@@ -210,7 +210,7 @@ export function createServices(input: ServiceInputs) {
           }
         }
       },
-      hooks: { queueDepth: (n) => metrics.auditQueueDepth.set(n), dropped: () => metrics.auditDropped.inc(), flushed: (sec) => metrics.auditFlush.observe(sec) },
+      hooks: { queueDepth: (n) => metrics.auditQueueDepth.set(n), dropped: () => metrics.auditDropped.inc(), flushed: (sec) => metrics.auditFlush.observe(sec), quarantined: () => metrics.auditQuarantined.inc() },
     });
   // eval-only clear arguments (the audit log keeps them redacted): captured for watched eval keys, never persisted
   const evalArgs = new EvalArgsTap();
@@ -459,11 +459,13 @@ export function createServices(input: ServiceInputs) {
     executorHealth.stop();
     indexer?.close();
     await embedder.close().catch(() => {});
+    // SIGTERM (Cloud Run revision replacement: ~10 s to SIGKILL): write what is queued before waiting on jobs
+    await auditStore.flush(3_000).catch((err: unknown) => logger.error({ err }, 'audit flush on shutdown failed'));
     await jobs.idle();
     if (embedded) await embedded.close().catch(() => {});
     else if (executor && input.executor === undefined) await executor.close().catch(() => {});
     for (const c of closers) await c();
-    await auditStore.close(10_000).catch((err: unknown) => logger.error({ err }, 'audit flush on shutdown failed'));
+    await auditStore.close(5_000).catch((err: unknown) => logger.error({ err }, 'audit flush on shutdown failed'));
   };
 
   return {

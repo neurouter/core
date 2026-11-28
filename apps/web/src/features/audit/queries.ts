@@ -4,7 +4,9 @@ import { apiFetch } from '@/lib/api-client';
 
 export type AuditFilters = { serverId?: string; environmentId?: string; decision?: string[]; kind?: string[]; tool?: string; q?: string; via?: 'console' | 'direct' | 'script' | 'call_tool' | 'eval'; from?: string; to?: string; taskId?: string; cursor?: string };
 
-export const auditKeys = { list: (f: AuditFilters) => ['audit', 'list', f] as const, detail: (id: string) => ['audit', 'detail', id] as const };
+export const auditKeys = { list: (f: AuditFilters) => ['audit', 'list', f] as const, detail: (id: string) => ['audit', 'detail', id] as const, status: ['audit', 'status'] as const };
+/** The audit writer of the instance that answered (polled: a stuck writer is the thing to notice). */
+export const auditStatusQuery = () => queryOptions({ queryKey: auditKeys.status, queryFn: ({ signal }) => apiFetch(api.audit.status, { signal }), refetchInterval: 30_000 });
 export const auditQuery = (f: AuditFilters) =>
   queryOptions({ queryKey: auditKeys.list(f), queryFn: ({ signal }) => apiFetch(api.audit.list, { query: { limit: 50, ...f } as never, signal }), placeholderData: keepPreviousData });
 export const auditEventQuery = (id: string) => queryOptions({ queryKey: auditKeys.detail(id), queryFn: ({ signal }) => apiFetch(api.audit.get, { params: { id }, signal }) });

@@ -4,7 +4,8 @@ import type { RuntimeBundle } from '../../kernel/runtime-config.js';
 
 export type Principal =
   | { type: 'api_key'; userId: string; apiKeyId: string; scopes: Scope[]; profile: string | null; purpose: 'user' | 'eval'; name: string; rateLimit: { perMinute: number; burst: number } | null }
-  | { type: 'user'; userId: string; oauthTokenId: string; oauthClientId: string; scopes: Scope[]; familyId: string; name: string }
+  /** An OAuth token, or a console user acting in the console (`via: console`: no token or client, both null). */
+  | { type: 'user'; userId: string; oauthTokenId: string | null; oauthClientId: string | null; scopes: Scope[]; familyId: string; name: string }
   | { type: 'external'; subject: string; issuer: string; scopes: Scope[]; bearer: string; name: string };
 
 export interface ClientInfo {

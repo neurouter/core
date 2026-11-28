@@ -80,6 +80,12 @@ export async function auditRoutes(app: FastifyInstance, c: ApiContext): Promise<
     return { items: await Promise.all(rows.map(row)), nextCursor: nextSeq === null ? null : encodeCursor([nextSeq]) };
   });
 
+  // the writer of this instance (per process; the console shows a warning when it is degraded)
+  route(app, 'audit.status', api.audit.status, async () => {
+    const st = c.auditStore.stats();
+    return { state: st.state, reason: st.reason, queueDepth: st.queueDepth, queueMax: st.queueMax, dropped: st.dropped, quarantined: st.quarantined, failingSince: st.failingSince === null ? null : toIso(st.failingSince) };
+  });
+
   route(app, 'audit.get', api.audit.get, async (req) => {
     await c.auditStore.flush().catch(() => {});
     const r = await c.auditStore.get(tenantOf(req), req.params.id);

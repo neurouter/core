@@ -235,13 +235,13 @@ export async function overlayRoutes(app: FastifyInstance, c: ApiContext): Promis
     let sample: unknown = null;
     let source: 'mock' | 'example' = 'example';
     if (envId) {
-      sample = await c.ports.mockSample(tenantOf(req), envId, { ...before, shaping: {} } as ToolDef).catch(() => null);
+      sample = await c.ports.mockSample(tenantOf(req), envId, { ...before, shaping: {} } as ToolDef, requireUser(req).id).catch(() => null);
       if (sample !== null) source = 'mock';
     }
     if (sample === null) sample = before.examples[0]?.arguments ?? null;
     const shapedBefore = source === 'mock' ? shapeResponse(sample, before.shaping).value : sample;
     const shapedAfter = source === 'mock' ? shapeResponse(sample, after.shaping).value : sample;
-    const view = await agentView(c, tenantOf(req), s.slug, s.id, s.latest_build_id ?? '', after);
+    const view = await agentView(c, tenantOf(req), s.slug, s.id, s.latest_build_id ?? '', after, requireUser(req).id);
     return { agentView: view, sample: { before: shapedBefore, after: shapedAfter, source }, tokens: { definition: tokens(view.mcp), sampleBefore: tokens(shapedBefore), sampleAfter: tokens(shapedAfter), estimated: true as const }, diagnostics };
   });
   void parseJsonColumn;

@@ -130,7 +130,15 @@ export interface DecisionCount {
 }
 
 export interface AuditStats {
+  /** `degraded`: flushes are failing (`write_failing`) or the queue is backed up (`backlog`). Per instance. */
+  state: 'ok' | 'degraded';
+  reason: 'write_failing' | 'backlog' | null;
   queueDepth: number;
+  queueMax: number;
+  /** Events refused because the queue was full (since start). */
   dropped: number;
+  /** Events the database rejected, recorded as `audit.write_failed` instead (since start). */
+  quarantined: number;
   lastError: string | null;
+  failingSince: number | null;
 }
