@@ -18,6 +18,7 @@ import { serversQuery } from '@/features/servers/queries';
 import { useMe } from '@/hooks/use-me';
 import { formatNumber, formatPercent, formatRelative } from '@/lib/format';
 import { can } from '@/lib/permissions';
+import { orgName } from '@/lib/tenant';
 
 export const Route = createFileRoute('/_app/')({
   beforeLoad: guard(['servers:read']),
@@ -104,7 +105,7 @@ function Dashboard() {
     <>
       <PageHeader
         title="Overview"
-        description={`${me.instance.name} · last 7 days`}
+        description={`${orgName(me)} · last 7 days`}
         actions={
           <GatedButton cap="servers:write" demoOp="specs.preview" render={<Link to="/servers/new" />} nativeButton={false}>
             <FileUpIcon /> Import a spec

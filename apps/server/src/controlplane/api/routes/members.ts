@@ -11,8 +11,20 @@ import { route } from '../routes.js';
 import { toIso, toIsoOrNull } from '../../../kernel/lib/clock.js';
 import { clampLimit, decodeCursor, toPage } from '../../../kernel/lib/pagination.js';
 
-export function tenantSummary(t: TenantRef, role: TenantRole): TenantSummary {
-  return { id: t.id, slug: t.slug, name: t.name, kind: t.kind ?? 'org', status: t.status, role };
+/**
+ * The organization's display name: the one name every console surface shows (0.4.0 staging F7: Members said
+ * "People in Default" under a "P11 staging" header). Its `orgName` setting (Settings → General, or `instance.name`
+ * in neurouter.yaml) wins; else, on a single-tenant install, `ORG_NAME` (the one tenant's record is always named
+ * "Default"); else, multi-tenant, the tenant record's name (ORG_NAME there names the platform, not the organization).
+ */
+export async function orgDisplayName(c: Pick<ApiContext, 'settings' | 'tenancy' | 'config'>, t: Pick<TenantRef, 'id' | 'name'>): Promise<string> {
+  const configured = await c.settings.get('orgName', t.id);
+  if (configured) return configured;
+  return c.tenancy.multi ? t.name : c.config.env.ORG_NAME;
+}
+
+export async function tenantSummary(c: Pick<ApiContext, 'settings' | 'tenancy' | 'config'>, t: TenantRef, role: TenantRole): Promise<TenantSummary> {
+  return { id: t.id, slug: t.slug, name: await orgDisplayName(c, t), kind: t.kind ?? 'org', status: t.status, role };
 }
 
 /** The signed-in user's organizations (multi-tenancy spec §3.3): every active membership in a live tenant. */
@@ -30,7 +42,7 @@ export async function tenantsOf(c: ApiContext, userId: string): Promise<TenantSu
   for (const r of rows) {
     // the resolver decides which tenants exist for this deployment (OSS: only the default one)
     const t = await c.tenancy.byId(r.tenant_id);
-    if (isLive(t)) out.push(tenantSummary(t, r.role));
+    if (isLive(t)) out.push(await tenantSummary(c, t, r.role));
   }
   return out;
 }
@@ -51,7 +63,7 @@ export async function memberRoutes(app: FastifyInstance, c: ApiContext): Promise
     if (!t || !role) throw AppError.notFound('Organization');
     await c.sessions.setActiveTenant(req.webAuth!.session.idHash, t.id);
     c.audit.auth({ tenantId: t.id, userId: user.id, action: 'auth.tenant.switch', ...clientMeta(req) });
-    return { tenant: tenantSummary(t, role) };
+    return { tenant: await tenantSummary(c, t, role) };
   });
 
   /* ---------------------------------------------------------------- members */
@@ -83,13 +95,13 @@ export async function memberRoutes(app: FastifyInstance, c: ApiContext): Promise
 
   route(app, 'invites.preview', api.invites.preview, async (req) => {
     const p = await c.invites.preview(req.body.token, requireUser(req).id);
-    return { tenant: { slug: p.tenant.slug, name: p.tenant.name }, email: p.email, role: p.role, expiresAt: toIso(p.expiresAt), emailMatches: p.emailMatches, alreadyMember: p.alreadyMember };
+    return { tenant: { slug: p.tenant.slug, name: await orgDisplayName(c, p.tenant) }, email: p.email, role: p.role, expiresAt: toIso(p.expiresAt), emailMatches: p.emailMatches, alreadyMember: p.alreadyMember };
   });
 
   route(app, 'invites.accept', api.invites.accept, async (req) => {
     const user = requireUser(req);
     const out = await c.invites.accept(req.body.token, user, clientMeta(req));
     await c.sessions.setActiveTenant(req.webAuth!.session.idHash, out.tenant.id);
-    return { tenant: tenantSummary(out.tenant, out.role) };
+    return { tenant: await tenantSummary(c, out.tenant, out.role) };
   });
 }

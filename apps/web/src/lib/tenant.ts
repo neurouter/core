@@ -50,3 +50,11 @@ export function consumeOrgParam(loc: Pick<Location, 'pathname' | 'search' | 'has
   setTenantSlug(slug);
   return slug;
 }
+
+/**
+ * The current organization's name, for every console surface (header, Members, Overview, invite dialog). The server
+ * resolves it once (`orgName` setting, else ORG_NAME single-tenant, else the tenant record): `me.tenant.name`.
+ */
+export function orgName(me: { tenant: { name: string } | null; instance: { name: string } }): string {
+  return me.tenant?.name ?? me.instance.name;
+}
