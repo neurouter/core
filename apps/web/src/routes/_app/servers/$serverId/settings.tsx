@@ -37,7 +37,12 @@ function ServerSettings() {
   const ops = useQuery(opsToolsQuery(serverId));
   const update = useUpdateServer(serverId);
   const setOps = useSetOpsTools(serverId);
-  const del = useDeleteServer(serverId);
+  const del = useDeleteServer(serverId, {
+    onDeleted: async () => {
+      notifySuccess(`${server.data?.name ?? 'The server'} deleted`);
+      await navigate({ to: '/servers' });
+    },
+  });
   const gate = useGate('servers:write');
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [name, setName] = useState<string | null>(null);
@@ -173,13 +178,7 @@ function ServerSettings() {
         confirmText={s.slug}
         pending={del.isPending}
         onConfirm={() =>
-          del.mutate(s.slug, {
-            onSuccess: () => {
-              notifySuccess(`${s.name} deleted`);
-              void navigate({ to: '/servers' });
-            },
-            onError: (e) => notifyError(e),
-          })
+          del.mutate(s.slug, { onError: (e) => notifyError(e) })
         }
       />
     </div>
