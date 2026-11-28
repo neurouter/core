@@ -20,6 +20,8 @@ import {
 } from '@neurouter/shared';
 import type { AuditRecorder } from '../../kernel/audit/recorder.js';
 import type { AuditEventInput } from '../../kernel/audit/types.js';
+import type { QuotaEnforcer, QuotaOp } from '../../kernel/quotas/quotas.js';
+import type { TenantRef } from '../../kernel/tenancy/types.js';
 import { hashCanonical } from '../../kernel/lib/jcs.js';
 import { newId } from '../../kernel/lib/ids.js';
 import type { Metrics } from '../../kernel/observability/metrics.js';
@@ -123,6 +125,10 @@ export interface PipelineDeps {
   cursors?: CursorCodec;
   /** contract 2: confirm tokens for destructive writes outside prod (D5; absent: no token gate) */
   confirms?: ConfirmTokens;
+  /** Quota hook (`extensions.quotas`, spec §6.2): checked after the rate limits. Absent = no check (core allows everything). */
+  quotas?: QuotaEnforcer;
+  /** The tenant of a call whose context does not carry it (`RunContext.tenant`), for the quota check. */
+  tenantRef?: (tenantId: string) => Promise<TenantRef | null>;
   /** Records usage + traffic examples after a successful call (post-commit; never fails the call). */
   onSuccess?: (ctx: RunContext, tool: ToolDef, args: Record<string, unknown>) => void;
   log: { warn: (o: object, m: string) => void };
@@ -173,6 +179,12 @@ export function writeEnabled(ctx: RunContext, tool: ToolDef): boolean {
   const w = ctx.bundle.environment.writes;
   if (!w.enabled) return false;
   return w.tools === null || w.tools.includes(tool.name);
+}
+
+/** The quota path of a call: eval traffic (any path) is `eval`; console calls count as `direct`. */
+export function quotaVia(ctx: RunContext): Extract<QuotaOp, { kind: 'tool_call' }>['via'] {
+  if (ctx.origin === 'eval' || ctx.via === 'eval') return 'eval';
+  return ctx.via === 'script' || ctx.via === 'call_tool' ? ctx.via : 'direct';
 }
 
 /**
@@ -388,6 +400,22 @@ export class Pipeline {
       return out;
     }
     step('rate_limit', 'pass', rl.waitedMs ? `paced ${rl.waitedMs} ms` : undefined);
+
+    // 7b quotas (extensions.quotas, spec §6.2): a denial fails like a rate limit (audit `denied_rate_limit`, the
+    // decision's code as reason) with the tool error `quota_exceeded`; the trail step is `rate_limit` (`quota:<code>`)
+    if (this.d.quotas) {
+      const tenant = ctx.tenant ?? (await this.d.tenantRef?.(ctx.tenantId)) ?? null;
+      const q = tenant ? await this.d.quotas.check(tenant, { kind: 'tool_call', via: quotaVia(ctx) }) : null;
+      if (q && !q.allowed) {
+        step('rate_limit', 'fail', `quota:${q.code}${q.meter ? ` ${q.meter}` : ''}`);
+        const secs = q.retryAfterMs !== undefined ? Math.max(1, Math.ceil(q.retryAfterMs / 1000)) : null;
+        const message = `${q.message}${q.upgradeUrl ? ` See ${q.upgradeUrl}` : ''}`;
+        const detail = { message: q.message, quotaCode: q.code, retryHint: secs !== null ? ` Retry after ${secs}s.` : ' Retrying will not help until the limit changes.', upgradeHint: q.upgradeUrl ? ` Details: ${q.upgradeUrl}` : '', ...(secs !== null ? { retryAfterSec: secs } : {}) };
+        const data = { quota: { code: q.code, ...(q.meter ? { meter: q.meter } : {}), ...(q.upgradeUrl ? { upgradeUrl: q.upgradeUrl } : {}) } };
+        const out = await fail('denied_rate_limit', 'blocked', 'quota_exceeded', message, detail, { ...(q.retryAfterMs !== undefined ? { retryAfterMs: q.retryAfterMs } : {}), audit: { decisionReason: q.code }, spec: { retry: q.retryAfterMs !== undefined ? 'after_wait' : 'no' }, data });
+        return out;
+      }
+    }
     // contract 2 (§2.4): `state.left.calls` once a rate-limit bucket is down to 20%
     const left = rl.left && rl.left.calls <= rl.left.capacity * 0.2 ? { calls: rl.left.calls } : undefined;
 

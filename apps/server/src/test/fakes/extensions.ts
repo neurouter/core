@@ -13,7 +13,7 @@ import { openDatabase, type DbHandle } from '../../kernel/db/index.js';
 import type { MainDB } from '../../kernel/db/schema.js';
 import { MembershipDirectory, TenantDirectory, pickConsoleTenant } from '../../kernel/tenancy/index.js';
 import type { ModelKeyPolicy, SecretRefPolicy, TenantRef, TenantResolver, TenantRole } from '../../kernel/tenancy/types.js';
-import type { UsageEvent, UsageSink } from '../../extensions.js';
+import type { QuotaDecision, QuotaDenial, QuotaEnforcer, QuotaOp, UsageEvent, UsageSink } from '../../extensions.js';
 
 export class FakeMultiTenantResolver implements TenantResolver {
   readonly multi = true;
@@ -105,6 +105,33 @@ export class RecordingUsageSink implements UsageSink {
   readonly events: UsageEvent[] = [];
   record(e: readonly UsageEvent[]): void {
     this.events.push(...e);
+  }
+}
+
+/**
+ * `QuotaEnforcer` double: allows everything until `deny(kind)`; records every check (tenant + op). A hosted build's
+ * enforcer counts usage against plan limits; this one only answers what the test scripted.
+ */
+export class FakeQuotaEnforcer implements QuotaEnforcer {
+  readonly calls: Array<{ tenant: TenantRef; op: QuotaOp }> = [];
+  private readonly denials = new Map<QuotaOp['kind'], QuotaDenial>();
+
+  /** Denies every later check of this kind (default: `quota_exceeded`). */
+  deny(kind: QuotaOp['kind'], d: Partial<Omit<QuotaDenial, 'allowed'>> = {}): this {
+    this.denials.set(kind, { allowed: false, code: 'quota_exceeded', message: `Quota exceeded (${kind})`, ...d });
+    return this;
+  }
+
+  /** Allows this kind again (no argument: everything). */
+  allow(kind?: QuotaOp['kind']): this {
+    if (kind) this.denials.delete(kind);
+    else this.denials.clear();
+    return this;
+  }
+
+  async check(tenant: TenantRef, op: QuotaOp): Promise<QuotaDecision> {
+    this.calls.push({ tenant, op });
+    return this.denials.get(op.kind) ?? { allowed: true };
   }
 }
 

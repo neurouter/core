@@ -1,6 +1,7 @@
 import type { ContractVersion, OutputSchemaMode, Scope, TaskFraming, Via } from '@neurouter/shared';
 import type { CallTrace } from '../../kernel/observability/tracing.js';
 import type { RuntimeBundle } from '../../kernel/runtime-config.js';
+import type { TenantRef } from '../../kernel/tenancy/types.js';
 
 export type Principal =
   | { type: 'api_key'; userId: string; apiKeyId: string; scopes: Scope[]; profile: string | null; purpose: 'user' | 'eval'; name: string; rateLimit: { perMinute: number; burst: number } | null }
@@ -31,6 +32,8 @@ export function originOf(p: Principal): TrafficOrigin {
 /** Fixed at authentication; never taken from tool arguments (§9.2). */
 export interface RunContext {
   tenantId: string;
+  /** The resolved tenant (MCP route); absent on internal callers (console), which the pipeline resolves by id when it needs it. */
+  tenant?: TenantRef;
   server: { id: string; slug: string };
   environment: { id: string; slug: string; kind: 'dev' | 'qa' | 'prod' };
   principal: Principal;

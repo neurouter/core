@@ -20,6 +20,7 @@ import {
   LlmKeyError,
   RoutingLlmClient,
   QUICK_COUNTS,
+  DEFAULT_COUNTS,
   resolveTaskTools,
   scoreRun,
   selectVerifyTasks,
@@ -37,6 +38,7 @@ import {
 } from '@neurouter/evals';
 import { DETERMINISTIC_JUDGE_MODEL, HEADER_BUILD, HEADER_EXPOSURE, HEADER_MOCK_STATE, HEADER_REFERENCE, PROVIDER_ENV_KEYS, type EvalCategory, type ToolDef } from '@neurouter/shared';
 import type { ModelKeyPolicy, TenantResolver } from '../../kernel/tenancy/types.js';
+import { assertQuota, type QuotaEnforcer } from '../../kernel/quotas/quotas.js';
 import type { AuditStore } from '../../kernel/audit/store.js';
 import type { EvalRunsTable, EvalSuitesTable, EvalTasksTable, MainDB, SuggestionsTable } from '../../kernel/db/schema.js';
 import type { Clock } from '../../kernel/lib/clock.js';
@@ -86,6 +88,8 @@ export interface EvalDeps {
   /** Server-level LLM key policy (spec §8.8, G12). */
   modelKeys: ModelKeyPolicy;
   tenancy: Pick<TenantResolver, 'byId' | 'multi'>;
+  /** Quota hook (spec §6.2): `eval_run` with the run's task runs, checked before anything is written. Absent = allowed. */
+  quotas?: QuotaEnforcer;
   defaultModel: string;
   metrics?: Metrics;
   log: { warn: (o: object, m: string) => void; info: (o: object, m: string) => void };
@@ -522,20 +526,30 @@ export class EvalsService {
     const runModels = input.models?.length ? input.models : [await this.model(tenantId)];
     await this.llm(tenantId, stubLlm ? [] : [...runModels, await this.judgeModel(tenantId, runModels[0]!)]);
     let suiteId = input.suiteId ?? null;
-    if (!suiteId) {
+    let suiteTasks: number | null = null;
+    if (suiteId) suiteTasks = (await this.d.db.selectFrom('eval_suites').select('task_count').where('id', '=', suiteId).where('tenant_id', '=', tenantId).executeTakeFirst())?.task_count ?? null;
+    else {
       const latest = await this.d.db.selectFrom('eval_suites').select(['id', 'task_count']).where('tenant_id', '=', tenantId).where('server_id', '=', input.serverId).orderBy('version', 'desc').executeTakeFirst();
       suiteId = latest && latest.task_count > 0 ? latest.id : null;
+      if (suiteId) suiteTasks = latest!.task_count;
     }
-    // no suite yet: an empty draft suite now (the job generates its tasks), so the run always names its suite
-    if (!suiteId) suiteId = (await this.saveSuite(tenantId, input.serverId, null, [], { pending: true }, input.createdBy)).id;
-    const buildId = input.buildId ?? env.build_id ?? server.latest_build_id;
-    if (!buildId) throw AppError.conflict('The server has no build');
     const quick = input.preset === 'quick';
     // the stub plays every model: record it as such, never as the configured (real) model name
     const stub = !this.d.env.NEUROUTER_EVAL_FAKE_LLM && this.d.env.NEUROUTER_EVAL_LLM === 'stub';
     const models = stub ? [STUB_RUN_MODEL] : input.models?.length ? input.models : [await this.model(tenantId)];
     const modes = input.modes?.length ? input.modes : env.code_mode === 1 ? (['tool', 'code'] as const) : (['tool'] as const);
     const repeats = Math.min(5, Math.max(1, input.repeats ?? (quick ? 1 : await this.d.settings.get('evalRepeats', tenantId))));
+    // quota (spec §6.2) before anything is written: tasks × models × modes × repeats; the task count is the
+    // selection, else the suite's, else what the generator will produce for a suite without tasks yet
+    if (this.d.quotas) {
+      const tenant = await this.d.tenancy.byId(tenantId);
+      const tasks = input.taskKeys?.length ? input.taskKeys.length : suiteTasks ? suiteTasks : Object.values(quick ? QUICK_COUNTS : DEFAULT_COUNTS).reduce((a, b) => a + b, 0);
+      if (tenant) await assertQuota(this.d.quotas, tenant, { kind: 'eval_run', taskRuns: tasks * models.length * modes.length * repeats });
+    }
+    // no suite yet: an empty draft suite now (the job generates its tasks), so the run always names its suite
+    if (!suiteId) suiteId = (await this.saveSuite(tenantId, input.serverId, null, [], { pending: true }, input.createdBy)).id;
+    const buildId = input.buildId ?? env.build_id ?? server.latest_build_id;
+    if (!buildId) throw AppError.conflict('The server has no build');
     const id = newId();
     const now = this.d.clock.now();
     const build = await this.d.db.selectFrom('builds').select(['overlay_revision_id']).where('id', '=', buildId).where('tenant_id', '=', tenantId).executeTakeFirst();

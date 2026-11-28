@@ -32,6 +32,7 @@ const CODE_MAP: Record<ErrorCode, { code: EnvelopeErrorCode; retry: Retry }> = {
   executor_busy: { code: 'unavailable', retry: 'after_wait' },
   kill_switch: { code: 'unavailable', retry: 'no' },
   audit_unavailable: { code: 'unavailable', retry: 'after_wait' },
+  quota_exceeded: { code: 'limit_exceeded', retry: 'no' },
 };
 
 const DEFAULT_RETRY: Record<EnvelopeErrorCode, Retry> = {

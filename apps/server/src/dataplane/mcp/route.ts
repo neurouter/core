@@ -1,4 +1,4 @@
-import type { TenantResolver } from '../../kernel/tenancy/types.js';
+import type { TenantRef, TenantResolver } from '../../kernel/tenancy/types.js';
 import { Readable } from 'node:stream';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { createMcpHandler, inputRequired, inputResponse, ProtocolError, Server, type McpHttpHandler, type McpRequestContext, type ServerContext, type ServerEventBus } from '@modelcontextprotocol/server';
@@ -61,6 +61,8 @@ export interface McpRouteDeps {
 /** What the HTTP layer hands the SDK factory (per HTTP request). */
 interface RequestCtx {
   bundle: RuntimeBundle;
+  /** The tenant the resolver picked for the URL (`RunContext.tenant`). */
+  tenant: TenantRef;
   principal: Principal;
   credentialKey: string;
   origin: TrafficOrigin;
@@ -145,6 +147,7 @@ async function runContext(d: McpRouteDeps, rc: RequestCtx, c: ServerContext, ser
   const task = await d.tracker.resolve(owner, metaTask, { create: createTask });
   return {
     tenantId: b.tenantId,
+    tenant: rc.tenant,
     server: { id: b.server.id, slug: b.server.slug },
     environment: { id: b.environment.id, slug: b.environment.slug, kind: b.environment.kind },
     principal: p,
@@ -359,6 +362,7 @@ export async function mcpRoutes(app: FastifyInstance, d: McpRouteDeps): Promise<
       if (!effective) return reply.status(404).type('application/json').send({ error: 'build_not_found' });
       const rc: RequestCtx = {
         bundle: effective,
+        tenant: tenant!,
         principal: auth.principal,
         credentialKey: auth.credentialKey,
         origin,

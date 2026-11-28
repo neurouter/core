@@ -12,6 +12,7 @@ import { unindexBuildTools } from '../../../kernel/db/tools-fts.js';
 import { CONFIG_CHANGED, environmentRuntime, parseExposure, parseOpsTools } from '../../../kernel/runtime-config.js';
 import { requireTenant, requireUser, tenantOf } from '../../auth/guards.js';
 import { assertEnvRefsAllowed } from '../env-refs.js';
+import { assertCreateQuota } from '../quotas.js';
 import { envRefDenialMessage } from '../../../kernel/secrets/env-refs.js';
 import type { TenantRef } from '../../../kernel/tenancy/types.js';
 import { assertConsoleManaged, assertWithinCodeCap, EnvironmentsService } from '../../environments/environments.service.js';
@@ -227,6 +228,8 @@ export async function serverRoutes(app: FastifyInstance, c: ApiContext): Promise
   route(app, 'servers.create', api.servers.create, async (req, reply) => {
     const u = requireUser(req);
     const body = req.body;
+    await assertCreateQuota(c, req, 'server');
+    if (body.environments?.some((e) => e.slug !== 'mock')) await assertCreateQuota(c, req, 'environment');
     const cap = await c.settings.get('codeLimitsCap');
     for (const [i, e] of (body.environments ?? []).entries()) {
       assertWithinCodeCap(e.limits, cap);

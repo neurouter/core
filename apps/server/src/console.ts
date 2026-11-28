@@ -135,6 +135,7 @@ export function buildApiContext(s: Services, opts: { oidcProvider?: OidcProvider
     tenancy: s.tenancy,
     envRefs: s.envRefs,
     modelKeys: s.modelKeys,
+    quotas: s.quotas,
     features: s.extensions.features ?? (async () => ({})),
     version: s.version,
     settings: s.settings,

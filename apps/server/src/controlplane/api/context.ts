@@ -27,6 +27,7 @@ import type { Views } from './views.js';
 import type { TenantResolver } from '../../kernel/tenancy/types.js';
 import type { EnvRefGate } from '../../kernel/secrets/env-refs.js';
 import type { ModelKeyPolicy } from '../../kernel/tenancy/types.js';
+import type { QuotaEnforcer } from '../../kernel/quotas/quotas.js';
 
 /** Everything the console API needs, built by the composition root (no data-plane types). */
 export interface ApiContext {
@@ -41,6 +42,8 @@ export interface ApiContext {
   envRefs: EnvRefGate;
   /** Server-level LLM key policy (spec §8.8). */
   modelKeys: ModelKeyPolicy;
+  /** Quota hook for creates (spec §6.2); optional so route tests can build a context without it (= always allowed). */
+  quotas?: QuotaEnforcer;
   /** Console feature flags from extensions (`/api/auth/config`). */
   features: () => Promise<Record<string, unknown>>;
   version: string;

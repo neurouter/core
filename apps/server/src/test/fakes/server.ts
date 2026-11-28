@@ -2,6 +2,7 @@ import { DEFAULT_TENANT_ID } from '@neurouter/shared';
 import { resolve } from 'node:path';
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
 import { startServer, type RunningServer } from '../../server.js';
+import type { NeurouterExtensions } from '../../extensions.js';
 
 export const REPO_ROOT = resolve(import.meta.dirname, '../../../../..');
 
@@ -19,7 +20,7 @@ export async function freePort(): Promise<number> {
 }
 
 /** Boots a real server (SQLite in memory, in-process executor, embeddings off) on a free port. */
-export async function bootServer(env: Record<string, string> = {}): Promise<RunningServer> {
+export async function bootServer(env: Record<string, string> = {}, extensions?: NeurouterExtensions): Promise<RunningServer> {
   const port = String(await freePort());
   return startServer({
     env: {
@@ -39,6 +40,7 @@ export async function bootServer(env: Record<string, string> = {}): Promise<Runn
     },
     jobs: false,
     services: { defaultMetrics: false },
+    ...(extensions ? { extensions } : {}),
   });
 }
 

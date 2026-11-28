@@ -8,6 +8,7 @@ import type { MemberRowDb } from '../../users/users.service.js';
 import type { InviteRowDb } from '../../members/invites.service.js';
 import type { ApiContext } from '../context.js';
 import { route } from '../routes.js';
+import { assertCreateQuota } from '../quotas.js';
 import { toIso, toIsoOrNull } from '../../../kernel/lib/clock.js';
 import { clampLimit, decodeCursor, toPage } from '../../../kernel/lib/pagination.js';
 
@@ -84,6 +85,7 @@ export async function memberRoutes(app: FastifyInstance, c: ApiContext): Promise
   route(app, 'members.invites', api.members.invites, async (req) => ({ items: (await c.invites.list(tenantOf(req))).map(inviteRow) }));
 
   route(app, 'members.invite', api.members.invite, async (req, reply) => {
+    await assertCreateQuota(c, req, 'member');
     const out = await c.invites.create(tenantOf(req), req.body, requireUser(req).id);
     reply.status(201);
     return { invite: inviteRow(out.invite), url: out.url };

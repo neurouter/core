@@ -34,7 +34,13 @@ export interface CreateDatabasesOptions {
   auditPoolMax?: number;
   /** Base directory for relative sqlite paths (default cwd). */
   baseDir?: string;
+  /** Builds the pg Pool (Postgres only; ignored on SQLite). Default `new pg.Pool(config)`; also the audit default. */
   poolFactory?: PoolFactory;
+  /**
+   * Builds the audit database's pg Pool (default: `poolFactory`). When set while the audit database is the main one
+   * (Postgres), audit gets its own pool on that database, so the two pools can differ in their session setup.
+   */
+  auditPoolFactory?: PoolFactory;
   onWarn?: (msg: string, err?: unknown) => void;
 }
 
@@ -57,13 +63,15 @@ export function openDatabase<DB>(url: string, opts: { poolMax?: number; baseDir?
  * DATABASE_URL, both handles share one connection/pool (closing is reference-safe).
  */
 export function createDatabases(opts: CreateDatabasesOptions): Databases {
-  const common = { baseDir: opts.baseDir, poolFactory: opts.poolFactory, onWarn: opts.onWarn } as const;
+  const common = { baseDir: opts.baseDir, onWarn: opts.onWarn } as const;
   const clean = <T extends object>(o: T) => Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined)) as T;
-  const main = openDatabase<MainDB>(opts.databaseUrl, clean({ ...common, poolMax: opts.poolMax, applicationName: 'neurouter' }));
+  const main = openDatabase<MainDB>(opts.databaseUrl, clean({ ...common, poolFactory: opts.poolFactory, poolMax: opts.poolMax, applicationName: 'neurouter' }));
   const auditUrl = opts.auditDatabaseUrl ?? opts.databaseUrl;
-  const separateAudit = auditUrl !== opts.databaseUrl;
+  // an own audit pool on the main Postgres database when the audit pool is built differently
+  const ownAuditPool = opts.auditPoolFactory !== undefined && opts.auditPoolFactory !== opts.poolFactory && main.dialect === 'postgres';
+  const separateAudit = auditUrl !== opts.databaseUrl || ownAuditPool;
   const audit: DbHandle<AuditDB> = separateAudit
-    ? openDatabase<AuditDB>(auditUrl, clean({ ...common, poolMax: opts.auditPoolMax, applicationName: 'neurouter-audit' }))
+    ? openDatabase<AuditDB>(auditUrl, clean({ ...common, poolFactory: opts.auditPoolFactory ?? opts.poolFactory, poolMax: opts.auditPoolMax, applicationName: 'neurouter-audit' }))
     : { ...(main as unknown as DbHandle<AuditDB>), close: async () => {} };
   if (separateAudit && audit.dialect !== main.dialect) {
     opts.onWarn?.(`DATABASE_URL is ${main.dialect} but AUDIT_DATABASE_URL is ${audit.dialect}`);
@@ -104,4 +112,4 @@ export async function pingDatabase(handle: DbHandle<any>): Promise<{ ok: true; l
   }
 }
 
-export type { MainDB, AuditDB };
+export type { MainDB, AuditDB, PoolFactory };

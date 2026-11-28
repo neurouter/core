@@ -95,3 +95,46 @@ describe('postgres handle (fake pool)', () => {
     }
   });
 });
+
+describe('createDatabases pool factories (extensions.database)', () => {
+  const fakeFactory = (label: string, calls: Array<{ label: string; config: pg.PoolConfig }>) => (config: pg.PoolConfig) => {
+    calls.push({ label, config });
+    const pool = { on: () => pool, end: async () => {} };
+    return pool as unknown as pg.Pool;
+  };
+
+  it('builds the main pool with the main factory and an own audit pool with the audit factory (same database)', async () => {
+    const calls: Array<{ label: string; config: pg.PoolConfig }> = [];
+    const dbs = createDatabases({ databaseUrl: 'postgres://u:p@h/db', poolMax: 5, auditPoolMax: 3, poolFactory: fakeFactory('main', calls), auditPoolFactory: fakeFactory('audit', calls) });
+    expect(calls).toEqual([
+      { label: 'main', config: expect.objectContaining({ connectionString: 'postgres://u:p@h/db', max: 5, application_name: 'neurouter' }) },
+      { label: 'audit', config: expect.objectContaining({ connectionString: 'postgres://u:p@h/db', max: 3, application_name: 'neurouter-audit' }) },
+    ]);
+    expect(dbs.separateAudit).toBe(true);
+    expect(dbs.audit.db).not.toBe(dbs.main.db);
+    await dbs.close();
+  });
+
+  it('poolFactory alone serves both; a shared database keeps one pool', async () => {
+    const calls: Array<{ label: string; config: pg.PoolConfig }> = [];
+    const shared = createDatabases({ databaseUrl: 'postgres://u:p@h/db', poolFactory: fakeFactory('main', calls) });
+    expect(calls.map((c) => c.label)).toEqual(['main']);
+    expect(shared.separateAudit).toBe(false);
+    await shared.close();
+    calls.length = 0;
+    const split = createDatabases({ databaseUrl: 'postgres://u:p@h/db', auditDatabaseUrl: 'postgres://u:p@h/audit', poolFactory: fakeFactory('main', calls) });
+    expect(calls.map((c) => [c.label, c.config.connectionString, c.config.application_name])).toEqual([
+      ['main', 'postgres://u:p@h/db', 'neurouter'],
+      ['main', 'postgres://u:p@h/audit', 'neurouter-audit'],
+    ]);
+    await split.close();
+  });
+
+  it('is ignored on SQLite', async () => {
+    const calls: Array<{ label: string; config: pg.PoolConfig }> = [];
+    const dbs = createDatabases({ databaseUrl: 'sqlite::memory:', poolFactory: fakeFactory('main', calls), auditPoolFactory: fakeFactory('audit', calls) });
+    expect(calls).toEqual([]);
+    expect(dbs.separateAudit).toBe(false);
+    await dbs.close();
+  });
+});
