@@ -46,8 +46,8 @@ export async function buildMe(c: ApiContext, req: FastifyRequest, user: ConsoleU
   const codeMode = t ? (await c.settings.get('codeModeEnabled', t.id)) && c.ports.executorStatus().ok : false;
   return {
     user: { id: user.id, email: user.email, name: user.name, role, anonymous: user.anonymous },
-    tenant: t && tc?.role ? tenantSummary(t, tc.role) : null,
-    tenants: user.anonymous ? (t && tc?.role ? [tenantSummary(t, tc.role)] : []) : await tenantsOf(c, user.id),
+    tenant: t && tc?.role ? await tenantSummary(c, t, tc.role) : null,
+    tenants: user.anonymous ? (t && tc?.role ? [await tenantSummary(c, t, tc.role)] : []) : await tenantsOf(c, user.id),
     tenancy: { multi: c.tenancy.multi },
     capabilities: tc ? capabilitiesFor(role) : [],
     csrfToken,

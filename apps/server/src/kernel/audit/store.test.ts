@@ -58,8 +58,8 @@ describe('SqlAuditStore writer + chain', () => {
     expect(await s.headSeq()).toBe(450);
     const v = await s.verify('t1', {});
     expect(v).toMatchObject({ ok: true, checked: 450, firstSeq: 1, lastSeq: 450, brokenAt: null });
-    expect(s.stats()).toEqual({ queueDepth: 0, dropped: 0, lastError: null });
-    expect(await s.health()).toEqual({ ok: true });
+    expect(s.stats()).toEqual({ state: 'ok', reason: null, queueDepth: 0, queueMax: 10_000, dropped: 0, quarantined: 0, lastError: null, failingSince: null });
+    expect(await s.health()).toEqual({ ok: true, detail: 'queue 0/10000' });
     await s.close();
   });
 
@@ -160,7 +160,7 @@ describe('SqlAuditStore writer + chain', () => {
     broken = false;
     await s.flush();
     expect(await s.headSeq()).toBe(1);
-    expect(await s.health()).toEqual({ ok: true });
+    expect(await s.health()).toEqual({ ok: true, detail: 'queue 0/10000' });
     await s.close();
   });
 

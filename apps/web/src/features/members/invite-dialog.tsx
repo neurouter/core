@@ -30,15 +30,16 @@ export function InviteDialog({ orgName, onClose }: { orgName: string; onClose: (
   if (created) {
     return (
       <Dialog open onOpenChange={(o) => !o && onClose()}>
-        <DialogContent className="sm:max-w-xl">
+        {/* one shrinkable column: a long link (or email) must not widen the grid past the card (0.4.0 staging F5) */}
+        <DialogContent className="grid-cols-[minmax(0,1fr)] sm:max-w-xl">
           <DialogHeader>
-            <DialogTitle>Invite link for {created.invite.email}</DialogTitle>
-            <DialogDescription>
+            <DialogTitle className="break-words">Invite link for {created.invite.email}</DialogTitle>
+            <DialogDescription className="break-words">
               Copy the link now and send it to {created.invite.email}. It is shown only once, works once, and expires on {formatDate(created.invite.expiresAt)}. They must sign in with this email address to accept.
             </DialogDescription>
           </DialogHeader>
-          <div className="flex items-center gap-2">
-            <code aria-label="Invite link" className="min-w-0 flex-1 truncate rounded-lg border bg-muted/40 px-3 py-2 font-mono text-[12.5px]" title={created.url}>
+          <div className="flex min-w-0 items-start gap-2">
+            <code aria-label="Invite link" className="block max-h-28 min-w-0 flex-1 overflow-y-auto rounded-lg border bg-muted/40 px-3 py-2 font-mono text-[12.5px] break-all" title={created.url}>
               {created.url}
             </code>
             <CopyButton value={created.url} label="Copy link" variant="outline" size="sm" />

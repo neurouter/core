@@ -10,6 +10,7 @@ import { badgesQueryOptions } from '@/features/auth/queries';
 import { cn } from '@/lib/utils';
 import { BrandMark } from './brand-mark';
 import { TenantSwitcher } from './tenant-switcher';
+import { orgName } from '@/lib/tenant';
 
 // The shadcn badge switches its text to sidebar-accent-foreground when the item is hovered or
 // active; keep each tone's own text colour there too, or the count vanishes.
@@ -40,7 +41,7 @@ export function AppSidebar({ me }: { me: Me }) {
             <BrandMark className="group-data-[collapsible=icon]:size-8" />
             <div className="flex min-w-0 flex-1 flex-col leading-tight group-data-[collapsible=icon]:hidden">
               <span className="text-sm font-semibold">Neurouter</span>
-              {me.tenancy.multi ? <TenantSwitcher me={me} /> : <span className="truncate text-[12.5px] text-muted-foreground">{me.instance.name}</span>}
+              {me.tenancy.multi ? <TenantSwitcher me={me} /> : <span className="truncate text-[12.5px] text-muted-foreground">{orgName(me)}</span>}
             </div>
             <span className="rounded-full border px-1.5 py-px font-mono text-[11px] text-muted-foreground group-data-[collapsible=icon]:hidden">v{me.instance.version}</span>
           </div>

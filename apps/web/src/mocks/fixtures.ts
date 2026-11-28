@@ -1389,6 +1389,7 @@ export function contractFixtures(db: MockDb, opts: { demo?: boolean; me?: Me } =
     },
     'audit.export': () => new HttpResponse('ts,principal,tool,decision,status\n', { headers: { 'content-type': 'text/csv', 'content-disposition': 'attachment; filename="neurouter-audit.csv"' } }),
     'audit.verify': () => HttpResponse.json({ jobId: 'job_audit_verify', status: 'running' }, { status: 202 }),
+    'audit.status': { state: 'ok', reason: null, queueDepth: 0, queueMax: 10_000, dropped: 0, quarantined: 0, failingSince: null },
     'audit.get': (ctx) => {
       const row = auditRows(db).find((r) => r.id === p(ctx, 'id'));
       if (!row) return notFound('Audit event');

@@ -18,6 +18,7 @@ import { useMe } from '@/hooks/use-me';
 import { formatDate, formatRelative } from '@/lib/format';
 import { notifyError, notifySuccess } from '@/lib/notify';
 import { ROLE_LABEL, can } from '@/lib/permissions';
+import { orgName as orgNameOf } from '@/lib/tenant';
 
 const search = z.object({ invite: z.coerce.string().optional().catch(undefined) });
 
@@ -36,7 +37,7 @@ function MembersPage() {
   const f = Route.useSearch();
   const navigate = useNavigate({ from: Route.fullPath });
   const canInvite = can(me, 'members:invite');
-  const orgName = me.tenant?.name ?? me.instance.name;
+  const orgName = orgNameOf(me);
   return (
     <>
       <PageHeader
@@ -50,20 +51,66 @@ function MembersPage() {
           ) : null
         }
       />
-      <MembersTable />
+      <MembersTable orgName={orgName} />
       {canInvite ? <InvitesTable /> : null}
       {canInvite && f.invite ? <InviteDialog orgName={orgName} onClose={() => void navigate({ search: {} })} /> : null}
     </>
   );
 }
 
-function MembersTable() {
+/** A member change waiting for confirmation (your own role/status, or an owner's). */
+type PendingChange = { member: MemberRow; kind: 'role'; role: Role } | { member: MemberRow; kind: 'status'; status: MemberRow['status'] } | { member: MemberRow; kind: 'remove' };
+
+/**
+ * Changes that can lock people out ask first (0.4.0 staging F3): any change to your own role or status, removing
+ * yourself, and demoting, disabling or removing an owner. The server still refuses to leave no active owner (409).
+ */
+export function needsConfirmation(change: PendingChange, meId: string): boolean {
+  if (change.member.id === meId) return change.kind === 'remove' || (change.kind === 'role' ? change.role !== change.member.role : change.status !== change.member.status);
+  return change.member.role === 'owner' && (change.kind === 'remove' || (change.kind === 'role' && change.role !== 'owner') || (change.kind === 'status' && change.status === 'disabled'));
+}
+
+function confirmCopy(c: PendingChange, self: boolean, orgName: string): { title: string; description: string; confirmLabel: string } {
+  const who = c.member.name || c.member.email;
+  if (c.kind === 'remove') {
+    return self
+      ? { title: `Leave ${orgName}?`, description: `You lose access to ${orgName} at once. Only an owner can invite you back. Your audit history stays.`, confirmLabel: 'Remove me' }
+      : { title: `Remove ${who}?`, description: `${c.member.role === 'owner' ? `${who} is an owner. ` : ''}They lose access to this organization at once. Their audit history stays.${c.member.role === 'owner' ? ' Make sure another owner who can sign in remains.' : ''}`, confirmLabel: 'Remove member' };
+  }
+  if (c.kind === 'status') {
+    return self
+      ? { title: 'Disable your own account?', description: `You are signed out of ${orgName} and cannot sign back in until another owner enables you.`, confirmLabel: 'Disable me' }
+      : { title: `Disable ${who}?`, description: `${who} is an owner. They cannot sign in to ${orgName} until an owner enables them again. Make sure another owner who can sign in remains.`, confirmLabel: 'Disable owner' };
+  }
+  const lost = c.member.role === 'owner' ? (c.role === 'admin' ? 'manage members and roles' : 'manage members, roles, servers and settings') : c.role === 'viewer' ? 'change servers, keys and settings' : 'do anything an owner can';
+  const role = ROLE_LABEL[c.role].toLowerCase();
+  return self
+    ? { title: `Make yourself ${role}?`, description: `You can no longer ${lost} in ${orgName}. Only an owner can give the role back.`, confirmLabel: `Make me ${role}` }
+    : { title: `Make ${who} ${role}?`, description: `${who} is an owner and can no longer ${lost}. Make sure another owner who can sign in remains.`, confirmLabel: `Make ${role}` };
+}
+
+function MembersTable({ orgName }: { orgName: string }) {
   const me = useMe();
   const members = useQuery(membersQuery());
   const update = useUpdateMember();
   const remove = useRemoveMember();
   const gate = useGate('members:manage');
-  const [removing, setRemoving] = useState<MemberRow | null>(null);
+  const [pending, setPending] = useState<PendingChange | null>(null);
+  const apply = (c: PendingChange) => {
+    const done = () => setPending(null);
+    if (c.kind === 'remove') {
+      remove.mutate(c.member.id, {
+        onSuccess: () => (notifySuccess(`${c.member.name || c.member.email} removed`), done()),
+        onError: (err) => (notifyError(err, 'Could not remove the member'), done()),
+      });
+    } else if (c.kind === 'role') {
+      update.mutate({ id: c.member.id, role: c.role }, { onSuccess: () => (notifySuccess(`${c.member.name || c.member.email} is now ${ROLE_LABEL[c.role].toLowerCase()}`), done()), onError: (err) => (notifyError(err, 'Could not change the role'), done()) });
+    } else {
+      update.mutate({ id: c.member.id, status: c.status }, { onSuccess: (r) => (notifySuccess(`${r.name || r.email} ${r.status === 'active' ? 'enabled' : 'disabled'}`), done()), onError: (err) => (notifyError(err, 'Could not change the status'), done()) });
+    }
+  };
+  // removing always confirms (as before); role and status changes confirm when they can lock someone out
+  const request = (c: PendingChange) => (c.kind === 'remove' || needsConfirmation(c, me.user.id) ? setPending(c) : apply(c));
   const columns: ColumnSpec<MemberRow>[] = [
     {
       id: 'member',
@@ -89,9 +136,10 @@ function MembersTable() {
           <select
             aria-label={`Role of ${m.name || m.email}`}
             className="h-8 rounded-lg border bg-background px-2 text-[13px]"
-            value={m.role}
+            // while a change waits for confirmation the select shows it; cancelling puts the current role back
+            value={pending?.kind === 'role' && pending.member.id === m.id ? pending.role : m.role}
             disabled={update.isPending}
-            onChange={(e) => update.mutate({ id: m.id, role: e.target.value as Role }, { onSuccess: () => notifySuccess(`${m.name || m.email} is now ${ROLE_LABEL[e.target.value as Role].toLowerCase()}`), onError: (err) => notifyError(err, 'Could not change the role') })}
+            onChange={(e) => request({ member: m, kind: 'role', role: e.target.value as Role })}
           >
             {Role.options.map((r) => (
               <option key={r} value={r}>
@@ -108,24 +156,22 @@ function MembersTable() {
       id: 'actions',
       header: <span className="sr-only">Actions</span>,
       align: 'right',
+      // on phones the card lists priority columns only: the actions belong there too (0.4.0 staging F4)
+      priority: 2,
       cell: (m) =>
         gate.disabled ? null : (
           <span className="inline-flex gap-1">
-            <Button
-              variant="ghost"
-              size="xs"
-              aria-label={`${m.status === 'active' ? 'Disable' : 'Enable'} ${m.name || m.email}`}
-              onClick={() => update.mutate({ id: m.id, status: m.status === 'active' ? 'disabled' : 'active' }, { onSuccess: (r) => notifySuccess(`${r.name || r.email} ${r.status === 'active' ? 'enabled' : 'disabled'}`), onError: (err) => notifyError(err, 'Could not change the status') })}
-            >
+            <Button variant="ghost" size="xs" aria-label={`${m.status === 'active' ? 'Disable' : 'Enable'} ${m.name || m.email}`} onClick={() => request({ member: m, kind: 'status', status: m.status === 'active' ? 'disabled' : 'active' })}>
               {m.status === 'active' ? 'Disable' : 'Enable'}
             </Button>
-            <Button variant="ghost" size="xs" className="text-destructive" aria-label={`Remove ${m.name || m.email}`} onClick={() => setRemoving(m)}>
+            <Button variant="ghost" size="xs" className="text-destructive" aria-label={`Remove ${m.name || m.email}`} onClick={() => request({ member: m, kind: 'remove' })}>
               Remove
             </Button>
           </span>
         ),
     },
   ];
+  const copy = pending ? confirmCopy(pending, pending.member.id === me.user.id, orgName) : null;
   return (
     <section className="flex flex-col gap-2" aria-labelledby="members-title">
       <h2 id="members-title" className="text-base font-semibold">
@@ -142,18 +188,13 @@ function MembersTable() {
         empty={<EmptyState icon={UsersIcon} title="No members" />}
       />
       <ConfirmDialog
-        open={!!removing}
-        onOpenChange={(o) => !o && setRemoving(null)}
-        title={`Remove ${removing?.name || removing?.email}?`}
-        description="They lose access to this organization at once. Their audit history stays."
-        confirmLabel="Remove member"
-        pending={remove.isPending}
-        onConfirm={() =>
-          remove.mutate(removing!.id, {
-            onSuccess: () => (notifySuccess(`${removing!.name || removing!.email} removed`), setRemoving(null)),
-            onError: (err) => (notifyError(err, 'Could not remove the member'), setRemoving(null)),
-          })
-        }
+        open={!!pending}
+        onOpenChange={(o) => !o && setPending(null)}
+        title={copy?.title ?? ''}
+        description={copy?.description}
+        confirmLabel={copy?.confirmLabel ?? 'Confirm'}
+        pending={update.isPending || remove.isPending}
+        onConfirm={() => pending && apply(pending)}
       />
     </section>
   );
@@ -175,6 +216,7 @@ function InvitesTable() {
       id: 'actions',
       header: <span className="sr-only">Actions</span>,
       align: 'right',
+      priority: 2, // Revoke on phone cards too (same gap as the member cards, F4)
       cell: (i) =>
         i.status === 'pending' && !gate.disabled ? (
           <Button variant="ghost" size="xs" aria-label={`Revoke the invite for ${i.email}`} onClick={() => setRevoking(i)}>

@@ -55,6 +55,8 @@ const SPEC_KEYS = [
   // multi-tenancy spec §2.4, §3.3 (P1)
   'tenants.list', 'tenants.switch', 'members.list', 'members.update', 'members.remove', 'members.invites', 'members.invite', 'members.revokeInvite',
   'invites.preview', 'invites.accept',
+  // 0.4.0: audit writer health (staging F1)
+  'audit.status',
 ] as const;
 
 /** Keys of §14 that are aliases of another key (registered once). */

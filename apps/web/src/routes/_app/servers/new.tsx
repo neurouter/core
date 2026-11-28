@@ -3,7 +3,7 @@ import { Link, createFileRoute, useNavigate } from '@tanstack/react-router';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import * as z from 'zod';
 import { AlertCircleIcon, CheckIcon, CircleDashedIcon, FileUpIcon, LoaderCircleIcon, SparklesIcon, XIcon } from 'lucide-react';
-import { api, readinessBand, SAMPLE_SPEC_URL, type EnvironmentCreate, type SpecPreview, type UpstreamAuthIn } from '@/contract';
+import { api, readinessBand, SAMPLE_SPEC_URL, type EnvironmentCreate, type LintRule, type SpecPreview, type UpstreamAuthIn } from '@/contract';
 import { guard } from '@/app/route-guards';
 import { GatedButton, useGate } from '@/components/app/gated';
 import { ButtonTabs } from '@/components/app/link-tabs';
@@ -744,7 +744,14 @@ function EnvironmentStep({ preview, onBack, onNext }: { preview: SpecPreview; on
 
 /* ================================================================== step 5: readiness */
 
-const LINT_LABEL: Record<string, string> = { description_present: 'Descriptions', examples_present: 'Examples', names_clear: 'Naming', params_described: 'Argument descriptions', toolset_size: 'Toolset size', output_shaped: 'Response shaping', description_actionable: 'Actionable descriptions', params_typed: 'Typed arguments', writes_marked: 'Writes marked', schema_depth: 'Schema depth' };
+/** The spec checks the preliminary readiness shows, with short labels (every one labelled: no raw rule keys, 0.4.0 staging F6). */
+const WIZARD_LINT: ReadonlyArray<readonly [LintRule, string]> = [
+  ['description_present', 'Descriptions'],
+  ['examples_present', 'Examples'],
+  ['example_runs', 'Examples run'],
+  ['names_clear', 'Naming'],
+];
+const WIZARD_LINT_LABEL = new Map<string, string>(WIZARD_LINT);
 
 function ReadinessStep({ preview, serverId, runId, onBack, onState }: { preview: SpecPreview; serverId?: string | undefined; runId?: string | undefined; onBack: () => void; onState: (extra: Record<string, string>) => void }) {
   const me = useMe();
@@ -779,7 +786,7 @@ function ReadinessStep({ preview, serverId, runId, onBack, onState }: { preview:
   const done = r?.status === 'succeeded' && r.score;
   const running = !!runId && (!r || r.status === 'running' || r.status === 'queued');
   const prelim = preview.preliminaryScore ?? preview.lint?.score ?? 0;
-  const lintRows = (preview.lint?.rules ?? []).filter((x) => ['description_present', 'examples_present', 'example_runs', 'names_clear'].includes(x.rule));
+  const lintRows = (preview.lint?.rules ?? []).filter((x) => WIZARD_LINT_LABEL.has(x.rule));
   const noModel = !me.features.evals;
   const modeCell = (mode: 'tool' | 'code') => {
     const cells = r?.matrix.filter((c) => c.mode === mode) ?? [];
@@ -850,7 +857,7 @@ function ReadinessStep({ preview, serverId, runId, onBack, onState }: { preview:
                     const v = Math.round(x.score * 100);
                     return (
                       <li key={x.rule} className="grid grid-cols-[140px_1fr_44px] items-center gap-2.5 text-[13.5px]" title={x.detail}>
-                        <span>{LINT_LABEL[x.rule] ?? x.rule}</span>
+                        <span>{WIZARD_LINT_LABEL.get(x.rule)}</span>
                         <span aria-hidden="true" className="h-2 overflow-hidden rounded-full bg-muted">
                           <span className={cn('block h-full', v >= 75 ? 'bg-success' : v >= 50 ? 'bg-warning' : 'bg-destructive')} style={{ width: `${v}%` }} />
                         </span>

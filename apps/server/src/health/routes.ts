@@ -12,7 +12,7 @@ export interface HealthDeps {
   infoChecks?: Record<string, () => Promise<{ ok: boolean; error?: string; detail?: string }>>;
 }
 
-/** /healthz (liveness), /readyz (readiness: DB + audit store; executor/embedder informational), /health alias (COPY Hub). */
+/** /healthz (liveness), /readyz (readiness: DB + audit store and writer; executor/embedder informational; `audit: ok|degraded`), /health alias (COPY Hub). */
 export async function healthRoutes(app: FastifyInstance, deps: HealthDeps): Promise<void> {
   const live = async () => ({ status: 'ok' as const, version: deps.version });
   app.get('/healthz', { logLevel: 'warn' }, live);
@@ -46,6 +46,8 @@ export async function healthRoutes(app: FastifyInstance, deps: HealthDeps): Prom
       }
     }
     const codeMode = info.executor ? (info.executor.ok ? 'ok' : 'degraded') : undefined;
-    return reply.status(ok ? 200 : 503).send({ status: ok ? 'ready' : 'not_ready', version: deps.version, checks: { ...checks, ...info }, ...(codeMode ? { codeMode } : {}) });
+    // the audit writer of this instance: failing flushes also fail readiness (auditStore check); a backlog only reports
+    const audit = deps.auditStore.stats().state;
+    return reply.status(ok ? 200 : 503).send({ status: ok ? 'ready' : 'not_ready', version: deps.version, checks: { ...checks, ...info }, audit, ...(codeMode ? { codeMode } : {}) });
   });
 }

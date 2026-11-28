@@ -50,8 +50,10 @@ describe('members page', () => {
     const { user } = await renderRoute('/settings/members', { db: dbAs('usr_maya') });
     const select = await screen.findByRole('combobox', { name: 'Role of Maya Lindqvist' });
     await user.selectOptions(select, 'viewer');
+    // your own role: confirm first (0.4.0 F3); the server still refuses to leave no owner
+    await user.click(within(await screen.findByRole('alertdialog', { name: 'Make yourself viewer?' })).getByRole('button', { name: 'Make me viewer' }));
     expect(await screen.findByText(/needs at least one active owner/)).toBeInTheDocument();
-    await waitFor(() => expect(select).toHaveValue('owner'));
+    await waitFor(() => expect(screen.getByRole('combobox', { name: 'Role of Maya Lindqvist' })).toHaveValue('owner'));
   });
 
   it('admin: can invite but not change roles or remove members', async () => {

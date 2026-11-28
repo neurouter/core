@@ -51,7 +51,7 @@ export interface AuditStore {
   maintainPartitions(): Promise<{ created: string[]; failed: { name: string; error: string }[] }>;
   stats(): AuditStats;
   /** Liveness of the underlying store (readiness probe). */
-  health(): Promise<{ ok: boolean; error?: string }>;
+  health(): Promise<{ ok: boolean; error?: string; detail?: string }>;
   close(deadlineMs?: number): Promise<void>;
 }
 
@@ -241,13 +241,16 @@ export class SqlAuditStore implements AuditStore {
   }
 
   stats(): AuditStats {
-    return { queueDepth: this.writer.depth, dropped: this.writer.droppedTotal, lastError: this.writer.lastError };
+    return this.writer.status();
   }
 
-  async health(): Promise<{ ok: boolean; error?: string }> {
+  async health(): Promise<{ ok: boolean; error?: string; detail?: string }> {
     try {
       await sql`select count(*) from audit_sink_cursors`.execute(this.db);
-      return this.writer.lastError ? { ok: false, error: `audit flush failing: ${this.writer.lastError}` } : { ok: true };
+      const st = this.writer.status();
+      const queue = `queue ${st.queueDepth}/${st.queueMax}${st.quarantined ? `, ${st.quarantined} rejected events recorded as audit.write_failed` : ''}`;
+      if (st.reason === 'write_failing') return { ok: false, error: `audit flush failing: ${st.lastError}`, detail: `degraded: ${queue}` };
+      return { ok: true, detail: st.reason === 'backlog' ? `degraded: backlog, ${queue}` : queue };
     } catch (err) {
       return { ok: false, error: (err as Error).message };
     }
