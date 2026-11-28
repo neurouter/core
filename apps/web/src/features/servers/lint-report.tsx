@@ -1,8 +1,8 @@
-import type { LintReport } from '@/contract';
+import type { LintReport, LintRule } from '@/contract';
 import { Pill } from '@/components/status/status';
 
-/** Console labels of the lint rules (backend §8.6; contract-v2 description standard). */
-export const LINT_RULE_LABELS: Record<string, string> = {
+/** Console labels of the lint rules (backend §8.6; contract-v2 description standard). Typed by rule: a new rule needs a label. */
+export const LINT_RULE_LABELS: Record<LintRule, string> = {
   description_present: 'Descriptions present',
   description_actionable: 'Descriptions start with a verb',
   params_described: 'Arguments described',
@@ -36,7 +36,7 @@ export interface LintRow {
 export function lintRows(report: LintReport): LintRow[] {
   return report.rules
     .filter((r) => r.weight > 0)
-    .map((r) => ({ rule: r.rule, label: LINT_RULE_LABELS[r.rule] ?? r.rule, score: r.score, weight: r.weight, passed: r.passed, detail: r.detail, findings: report.findings.filter((f) => f.rule === r.rule) }))
+    .map((r) => ({ rule: r.rule, label: LINT_RULE_LABELS[r.rule], score: r.score, weight: r.weight, passed: r.passed, detail: r.detail, findings: report.findings.filter((f) => f.rule === r.rule) }))
     .sort((a, b) => Number(a.passed) - Number(b.passed) || b.weight * (1 - b.score) - a.weight * (1 - a.score));
 }
 
