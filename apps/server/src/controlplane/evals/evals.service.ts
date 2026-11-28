@@ -540,10 +540,10 @@ export class EvalsService {
     const modes = input.modes?.length ? input.modes : env.code_mode === 1 ? (['tool', 'code'] as const) : (['tool'] as const);
     const repeats = Math.min(5, Math.max(1, input.repeats ?? (quick ? 1 : await this.d.settings.get('evalRepeats', tenantId))));
     // quota (spec §6.2) before anything is written: tasks × models × modes × repeats; the task count is the
-    // selection, else the suite's, else what the generator will produce for a suite that does not exist yet
+    // selection, else the suite's, else what the generator will produce for a suite without tasks yet
     if (this.d.quotas) {
       const tenant = await this.d.tenancy.byId(tenantId);
-      const tasks = input.taskKeys?.length ? input.taskKeys.length : (suiteTasks ?? Object.values(quick ? QUICK_COUNTS : DEFAULT_COUNTS).reduce((a, b) => a + b, 0));
+      const tasks = input.taskKeys?.length ? input.taskKeys.length : suiteTasks ? suiteTasks : Object.values(quick ? QUICK_COUNTS : DEFAULT_COUNTS).reduce((a, b) => a + b, 0);
       if (tenant) await assertQuota(this.d.quotas, tenant, { kind: 'eval_run', taskRuns: tasks * models.length * modes.length * repeats });
     }
     // no suite yet: an empty draft suite now (the job generates its tasks), so the run always names its suite
