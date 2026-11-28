@@ -12,7 +12,10 @@ import { canonicalResource, resolveResource, sameResource } from '../../controlp
 import { sameResource as dataplaneSameResource } from '../../dataplane/auth/authenticate.js';
 import { createTestContext, importPetstore } from '../fakes/app-context.js';
 import { countingExecutor, RecordingUsageSink } from '../fakes/extensions.js';
-import { freePort, keyFor, mcpClient, REPO_ROOT } from '../fakes/server.js';
+import { freePort, keyFor, mcpClient, REPO_ROOT, resetPg } from '../fakes/server.js';
+import pg from 'pg';
+
+const PG = process.env.NEUROUTER_TEST_PG_URL;
 
 describe('extension points (StartOptions.extensions)', () => {
   let s: RunningServer;
@@ -65,6 +68,40 @@ describe('extension points (StartOptions.extensions)', () => {
     expect(calls[0]!.tenantId).toBe((await s.services.tenancy.defaultTenant())!.id);
     expect(exec.runs).toBeGreaterThanOrEqual(1);
   });
+});
+
+describe.runIf(PG)('database pool factories (extensions.database, Postgres)', () => {
+  it('startServer builds the main and the audit pool through the extension factories', async () => {
+    const url = await resetPg(PG!, 'nr_it_pool_factory');
+    const made: Array<{ which: string; app: unknown }> = [];
+    const factory = (which: string) => (c: pg.PoolConfig) => {
+      made.push({ which, app: c.application_name });
+      return new pg.Pool(c);
+    };
+    const port = String(await freePort());
+    const s = await startServer({
+      env: { NODE_ENV: 'test', HOST: '127.0.0.1', PORT: port, PUBLIC_URL: `http://127.0.0.1:${port}`, DATABASE_URL: url, EMBEDDINGS_ENABLED: 'false', NEUROUTER_EXECUTOR_MODE: 'off', LOG_LEVEL: 'error' },
+      listen: false,
+      jobs: false,
+      loadDotenv: false,
+      services: { defaultMetrics: false },
+      extensions: { database: { mainPoolFactory: factory('main'), auditPoolFactory: factory('audit') } },
+    });
+    try {
+      expect(made).toEqual([
+        { which: 'main', app: 'neurouter' },
+        { which: 'audit', app: 'neurouter-audit' },
+      ]);
+      expect(s.services.dbs.separateAudit).toBe(true);
+      // both pools work: an audited admin action lands in the audit database
+      s.services.audit.admin({ tenantId: (await s.services.tenancy.defaultTenant())!.id, actorUserId: null, action: 'test.pool_factory', targetType: 'test', targetId: null });
+      await s.services.auditStore.flush();
+      const row = await s.services.dbs.audit.db.selectFrom('audit_log').select('action').where('action', '=', 'test.pool_factory').executeTakeFirst();
+      expect(row?.action).toBe('test.pool_factory');
+    } finally {
+      await s.close();
+    }
+  }, 120_000);
 });
 
 describe('NEUROUTER_MAINTENANCE', () => {

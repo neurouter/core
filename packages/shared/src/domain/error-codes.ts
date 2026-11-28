@@ -29,6 +29,7 @@ export const ERROR_CODES = [
   'executor_busy',
   'kill_switch',
   'audit_unavailable',
+  'quota_exceeded',
 ] as const;
 export type ErrorCode = (typeof ERROR_CODES)[number];
 
@@ -65,6 +66,7 @@ export const ERROR_CATALOG: Record<ErrorCode, ErrorCatalogEntry> = {
   executor_busy: { title: 'Code mode busy', explanation: 'All code-mode workers are busy.', howToFix: 'Retry in {retryAfterSec}s.' },
   kill_switch: { title: 'Disabled by the operator', explanation: '{target} is disabled ({kind}){reason}.', howToFix: 'Do not retry; tell the user this capability is switched off.' },
   audit_unavailable: { title: 'Audit unavailable', explanation: 'The audit log cannot accept records right now, so calls are refused.', howToFix: 'Retry in a few seconds.' },
+  quota_exceeded: { title: 'Usage limit reached', explanation: '{message}', howToFix: 'Tell the user a usage limit of this deployment was reached.{retryHint}{upgradeHint}' },
 };
 
 /** Fills `{name}` placeholders; unknown placeholders become empty strings. */

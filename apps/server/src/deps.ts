@@ -336,6 +336,8 @@ export function createServices(input: ServiceInputs) {
     log: logger,
     cursors,
     confirms,
+    // quotas (spec §6.2): only an extension's enforcer is consulted on the hot path (the core default allows everything)
+    ...(ext.quotas ? { quotas: ext.quotas, tenantRef: (id: string) => tenancy.byId(id) } : {}),
     onSuccess: (ctx, tool, args) => void recordTrafficExample(db, ctx.bundle.server.id, ctx.tenantId, tool.name, args, ctx.bundle.build.hash).catch(() => {}),
   });
   const ops = new OpsTools({
@@ -425,6 +427,7 @@ export function createServices(input: ServiceInputs) {
     env: config.env as unknown as Record<string, string | undefined>,
     modelKeys,
     tenancy,
+    quotas,
     defaultModel: config.env.NEUROUTER_EVAL_MODEL,
     metrics,
     log: logger,

@@ -33,6 +33,10 @@ export interface PoolLike {
   end(): Promise<void>;
 }
 
+/**
+ * Builds the pg Pool from the config core derives (`connectionString`, `max`, `application_name`). The default is
+ * `new pg.Pool(config)`; an extension may return its own pg.Pool (e.g. one that sets per-transaction session settings).
+ */
 export type PoolFactory = (config: pg.PoolConfig) => pg.Pool;
 
 export interface PostgresHandle<DB> {

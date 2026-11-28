@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { sql, type Kysely, type Transaction } from 'kysely';
 import type { AuditDB, AuditLogTable } from '../db/schema.js';
 import type { Dialect } from '../db/url.js';
@@ -141,6 +142,10 @@ const HIGH_WATER = 0.5;
  * `audit.write_failed` record (same tenant, ts and kind of event; the original id in `target_id`), logged at error
  * and counted (`quarantined`). If even that record can't be written, the failure is treated as transient (the
  * database itself is broken) and the row stays at the head.
+ *
+ * Batches mix rows of many tenants, so the writes and `onCommitted` never run in the async context
+ * (AsyncLocalStorage) of the request whose event happened to start the timer or that awaits `flush()`: they
+ * run in the context captured when the writer was constructed (boot).
  */
 export class AuditWriter {
   private queue: AuditEventInput[] = [];
@@ -157,6 +162,8 @@ export class AuditWriter {
   failingSince: number | null = null;
   private consecutiveFailures = 0;
   private backedUp = false;
+  /** Runs a function in the construction-time async context (detached from any request). */
+  private readonly detached = AsyncLocalStorage.snapshot();
 
   constructor(private readonly o: AuditWriterOptions) {
     this.queueMax = o.queueMax ?? 10_000;
@@ -208,13 +215,15 @@ export class AuditWriter {
     if (delay === 0) {
       if (this.timer) clearTimeout(this.timer);
       this.timer = null;
-      void this.flush().catch(() => {});
+      void this.detached(() => this.flush()).catch(() => {});
       return;
     }
     if (this.timer) return;
     this.timer = setTimeout(() => {
-      this.timer = null;
-      void this.flush().catch(() => {});
+      this.detached(() => {
+        this.timer = null;
+        void this.flush().catch(() => {});
+      });
     }, delay);
     this.timer.unref?.();
   }
@@ -243,7 +252,7 @@ export class AuditWriter {
     while (this.flushing) await this.flushing.catch(() => false);
     while (this.queue.length && Date.now() < until) {
       const batch = this.queue.splice(0, this.batchMax);
-      this.flushing = this.writeOrIsolate(batch);
+      this.flushing = this.detached(() => this.writeOrIsolate(batch));
       const ok = await this.flushing.finally(() => {
         this.flushing = null;
         this.o.hooks?.queueDepth?.(this.queue.length);

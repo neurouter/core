@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import type { Kysely } from 'kysely';
 import type { CoordinationStore } from '../../kernel/coordination/types.js';
 import type { MainDB } from '../../kernel/db/schema.js';
@@ -26,13 +27,15 @@ interface Log {
  * `sha256(document + model_id)` with the stored `text_hash` and re-embeds what changed in
  * batches of 16. The keyword index (FTS5 / generated tsvector) is maintained by the tool write
  * path, so this only handles vectors. Runs under a cluster-wide lock so replicas don't duplicate
- * the work; `kick()` debounces triggers from tool sync / catalog changes.
+ * the work; `kick()` debounces triggers from tool sync / catalog changes. A pass indexes every tenant's tools,
+ * so it runs in the async context captured at construction (boot), never in that of the request that kicked it.
  */
 export class SearchIndexer {
   private kickTimer: NodeJS.Timeout | null = null;
   private running: Promise<IndexRunResult | null> | null = null;
   private closed = false;
   lastRun: (IndexRunResult & { at: number }) | null = null;
+  private readonly detached = AsyncLocalStorage.snapshot();
 
   constructor(
     private readonly d: {
@@ -52,8 +55,10 @@ export class SearchIndexer {
     if (this.closed || this.d.embedder.status() !== 'ready') return;
     if (this.kickTimer) clearTimeout(this.kickTimer);
     this.kickTimer = setTimeout(() => {
-      this.kickTimer = null;
-      void this.run().catch((err: unknown) => this.d.log.warn({ err }, 'search indexing failed'));
+      this.detached(() => {
+        this.kickTimer = null;
+        void this.run().catch((err: unknown) => this.d.log.warn({ err }, 'search indexing failed'));
+      });
     }, this.d.debounceMs ?? 2000);
     this.kickTimer.unref?.();
   }
@@ -62,7 +67,7 @@ export class SearchIndexer {
   async run(opts: { force?: boolean; progress?: (p: number) => Promise<void> } = {}): Promise<IndexRunResult | null> {
     if (this.d.embedder.status() !== 'ready') return null;
     if (this.running) return opts.force ? this.running.then(() => this.run(opts)) : this.running;
-    this.running = this.d.coord.withLock('search-index', 10 * 60_000, () => this.pass(opts)).finally(() => {
+    this.running = this.detached(() => this.d.coord.withLock('search-index', 10 * 60_000, () => this.pass(opts))).finally(() => {
       this.running = null;
     });
     return this.running;

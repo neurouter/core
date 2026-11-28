@@ -9,6 +9,7 @@ import type { ApiContext } from '../context.js';
 import { route } from '../routes.js';
 import { serverOr404 } from './servers.js';
 import { assertEnvRefsAllowed } from '../env-refs.js';
+import { assertCreateQuota } from '../quotas.js';
 
 /** `environments.*`, `writeSwitches.get` (§14.7, §14.15). */
 export async function environmentRoutes(app: FastifyInstance, c: ApiContext): Promise<void> {
@@ -33,6 +34,7 @@ export async function environmentRoutes(app: FastifyInstance, c: ApiContext): Pr
     const s = await serverOr404(c, req, req.params.id);
     assertWithinCodeCap(req.body.limits, await c.settings.get('codeLimitsCap'));
     await assertEnvRefsAllowed(c.envRefs, req, req.body.auth, ['auth']);
+    await assertCreateQuota(c, req, 'environment');
     const e = await envsFor(req).create(s.id, req.body);
     reply.status(201);
     return detail(req, e);
