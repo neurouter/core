@@ -6,8 +6,12 @@ const KEYS = ['ok', 'data', 'page', 'truncated', 'error', 'state'];
 
 /**
  * Contract-2 conformance of one `tools/call` result (contract-v2 §2, §7): exactly one text item that is the
- * compact JSON of `structuredContent` (search hits leave out `similarity` there), fixed key order, `isError === !ok`, the envelope schema, and the
- * state (≤ 50 tok), error (≤ 150 tok) and hint (≤ 200 chars) budgets. Returns the envelope.
+ * compact JSON of `structuredContent`, fixed key order, `isError === !ok`, the envelope schema, and the state
+ * (≤ 50 tok), error (≤ 150 tok) and hint (≤ 200 chars) budgets. Returns the envelope.
+ *
+ * The one documented exception to "text = compact structuredContent": each `search_tools` hit's `similarity` is in
+ * `structuredContent` only. The text item, which is what most clients give the model, leaves it out on purpose:
+ * showing match scores to agents has not been tested. `withoutHitSimilarity` is the text item's view.
  */
 export function assertEnvelope(result: unknown, label = 'result'): Record<string, any> {
   const r = result as { content?: Array<{ type: string; text: string }>; structuredContent?: Record<string, any>; isError?: boolean };

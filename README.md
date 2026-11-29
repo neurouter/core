@@ -126,7 +126,8 @@ Tool results follow one of two contracts, chosen per session:
   embeddings, or for a model without a calibrated floor, it uses how many of the query's words the top hits cover.
   When the top hits are the same operation for different owners (the authenticated user, a user, an organization,
   a repository, an enterprise), `near_tie` says which is which. Each hit's `similarity` is in `structuredContent`
-  only, not in the text item.
+  only, not in the text item: the one exception to "the text item is the compact `structuredContent`", kept on
+  purpose because showing match scores to agents has not been tested.
   A `search_tools` result over 8,192 characters (`limits.searchResultChars`, split evenly between queries) keeps
   the full detail (`doc`, schema, example) for the top 3 hits only, then drops the last hits; `truncated` says what
   was cut and `truncated.next` is `search_tools` for one tool by name with its full detail.
