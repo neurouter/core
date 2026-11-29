@@ -37,6 +37,8 @@ import { errorDraft, okDraft, type Draft, type ErrorSpec } from '../envelope/dra
 import { clippedView, isListTool, listView, untrustedPaths, type ListPaging } from '../envelope/page.js';
 import { CursorError, isNeurouterCursor, type CursorBinding, type CursorCodec, type CursorPayload } from '../paging/cursor.js';
 import { projectFields } from '../paging/fields.js';
+import { checkFields, fitList, joinHints, listMarks, type FieldsCheck, type ListFit } from '../paging/fit.js';
+import { BUDGET } from '../envelope/types.js';
 import { applyPosition, boundArgs, itemsOf, nextSignals, pagingPlan, splitArgs, type NextSignals, type PagingPlan } from '../paging/plan.js';
 import { nounOf, pathId } from '../envelope/relations.js';
 import { NO_RESULT, v1Result } from '../envelope/v1.js';
@@ -616,6 +618,8 @@ export class Pipeline {
     let value: unknown = body;
     let text: string;
     let shaped: ReturnType<typeof shapeResponse> | undefined;
+    let listFit: ListFitNotes | null = null;
+    let fieldsNote: (FieldsCheck & { fellBack: boolean }) | null = null;
     // contract 2: where the upstream's next page starts (read from the raw body, before shaping drops keys)
     const signals = plan?.list ? nextSignals(plan, specArgs, body, upstream.headers, env.isMock ? MOCK_BASE : env.baseUrl, sizeDefault(tool, plan)) : null;
     try {
@@ -625,7 +629,16 @@ export class Pipeline {
       // agent-visible names; a projection gets the whole 64 KB tool-mode budget.
       // eval reference calls (ground truth) get full objects: the overlay's default projection is the agent's default, not the truth (B7)
       const shaping = ctx.fullObjects && tool.shaping?.include ? { ...tool.shaping, include: undefined } : tool.shaping;
-      shaped = own?.fields ? this.shapeFields(body, tool, own.fields, plan!.list) : shapeResponse(body, shaping, ctx.via === 'script' ? { limits: false } : { maxBytes: 64 * 1024 });
+      if (own && plan?.list) {
+        // contract 2, tool mode: lists are fitted without silent cuts (the agent's limit, a 24 KB floor, nested values before items)
+        const r = this.shapeList(body, shaping, own.fields, agentLimitOf(plan, rawArgs));
+        shaped = r.shaped;
+        listFit = r.fit ? { fit: r.fit, full: r.full, fields: r.fields, agentLimit: agentLimitOf(plan, rawArgs), shaping: { ...(shaping?.maxItems !== undefined ? { maxItems: shaping.maxItems } : {}), ...(shaping?.maxBytes !== undefined ? { maxBytes: shaping.maxBytes } : {}) } } : null;
+      } else if (own?.fields) {
+        const r = this.shapeFields(body, tool, own.fields, false, shaping);
+        shaped = r;
+        fieldsNote = r.check;
+      } else shaped = shapeResponse(body, shaping, ctx.via === 'script' ? { limits: false } : { maxBytes: 64 * 1024 });
       value = shaped.value;
       if (shaped.truncated) {
         const handle = await this.d.pages.store(ctx.tenantId, ctx.credentialKey, shaped.full);
@@ -671,7 +684,7 @@ export class Pipeline {
     }
     void urlTemplate;
     const handle = (meta[META_RESULT_HANDLE] as string | undefined) ?? null;
-    const draft = this.successDraft(ctx, tool, rawArgs, value, shaped?.truncated, { signals, handle, plan }, upstream.headers, decision, metaBase(), wroteLabel);
+    const draft = this.successDraft(ctx, tool, rawArgs, value, shaped?.truncated, { signals, handle, plan, listFit, fieldsNote }, upstream.headers, decision, metaBase(), wroteLabel);
     if (left) draft.left = left;
     return { ok: true, unknown: false, decision, status: 'ok', value, result: v1Result(text, wrapStructured(value), meta), auditId, tool, draft, ...(signals ? { paging: { more: signals.more, next: signals.next } } : {}) };
   }
@@ -689,12 +702,47 @@ export class Pipeline {
     return (p) => codec.encode(p, binding);
   }
 
-  /** Shaping with a `fields` projection: shaped without `include` or limits, projected, then cut to the limits. */
-  private shapeFields(body: unknown, tool: ToolDef, fields: string[], list: boolean): ReturnType<typeof shapeResponse> {
-    const { include: _i, maxItems, maxBytes, ...rest } = tool.shaping ?? {};
+  /**
+   * Shaping with a `fields` projection: shaped without `include` or limits, projected, then cut to the limits. `check`:
+   * paths that match nothing are named; when none matches, the default shaping is returned instead of `{}`.
+   */
+  private shapeFields(body: unknown, tool: ToolDef, fields: string[], list: boolean, shaping: ToolDef['shaping'] = tool.shaping): ReturnType<typeof shapeResponse> & { check: (FieldsCheck & { fellBack: boolean }) | null } {
+    const { include: _i, maxItems, maxBytes, ...rest } = shaping ?? {};
     const base = shapeResponse(body, rest, { limits: false });
-    const projected = projectFields(base.value, fields, list);
-    return shapeResponse(projected, { ...(maxItems !== undefined ? { maxItems } : {}), maxBytes: Math.max(maxBytes ?? 0, 64 * 1024) }, { maxBytes: 64 * 1024 });
+    const c = checkFields(fields, base.value, list);
+    if (c.missing.length && c.missing.length === c.fields.length) return { ...shapeResponse(body, shaping, { maxBytes: 64 * 1024 }), check: { ...c, fellBack: true } };
+    const projected = projectFields(base.value, c.fields, list);
+    return { ...shapeResponse(projected, { ...(maxItems !== undefined ? { maxItems } : {}), maxBytes: Math.max(maxBytes ?? 0, 64 * 1024) }, { maxBytes: 64 * 1024 }), check: c.missing.length ? { ...c, fellBack: false } : null };
+  }
+
+  /**
+   * Contract 2, tool mode, list tools: include/exclude/flatten/redact (and `fields`, read per item), then `fitList`: the
+   * agent's limit over the overlay maxItems (up to the ceiling), a byte budget of at least 24 KB, large nested values
+   * left out before items. `shaped.truncated` is set only when items were cut (the stored rest pages on).
+   */
+  private shapeList(body: unknown, shaping: ToolDef['shaping'], fields: string[] | undefined, agentLimit: number | undefined): { shaped: ReturnType<typeof shapeResponse>; fit: ListFit | null; full: unknown; fields: (FieldsCheck & { fellBack: boolean }) | null } {
+    const { maxItems, maxBytes, ...rest } = shaping ?? {};
+    let full: unknown;
+    let projected = false;
+    let check: (FieldsCheck & { fellBack: boolean }) | null = null;
+    if (fields?.length) {
+      const { include: _i, ...noInclude } = rest;
+      const base = shapeResponse(body, noInclude, { limits: false }).value;
+      const c = checkFields(fields, base, true);
+      if (c.missing.length && c.missing.length === c.fields.length) {
+        // no item has any of the fields: the default fields, and say so (not a list of empty objects)
+        full = shapeResponse(body, rest, { limits: false }).value;
+        check = { ...c, fellBack: true };
+      } else {
+        full = projectFields(base, c.fields, true);
+        projected = true;
+        if (c.missing.length) check = { ...c, fellBack: false };
+      }
+    } else full = shapeResponse(body, rest, { limits: false }).value;
+    const fit = fitList(full, { ...(maxItems !== undefined ? { maxItems } : {}), ...(maxBytes !== undefined ? { maxBytes } : {}), ...(agentLimit !== undefined ? { agentLimit } : {}), projected });
+    if (!fit) return { shaped: shapeResponse(full, { ...(maxItems !== undefined ? { maxItems } : {}), ...(maxBytes !== undefined ? { maxBytes } : {}) }, { maxBytes: 64 * 1024 }), fit: null, full, fields: check };
+    const truncated = fit.cutBy ? { totalItems: fit.total, returnedItems: fit.shown, totalBytes: fit.totalBytes, returnedBytes: fit.returnedBytes } : undefined;
+    return { shaped: { value: fit.value, full, ...(truncated ? { truncated } : {}) }, fit, full, fields: check };
   }
 
   /**
@@ -725,7 +773,12 @@ export class Pipeline {
     // `fields` is not bound into the cursor (B5): this page's projection applies to the stored items
     const remainder = fields?.length ? projectFields(cut, fields, true) : cut;
     const { maxItems, maxBytes } = tool.shaping ?? {};
-    const shaped = shapeResponse(remainder, { ...(maxItems !== undefined ? { maxItems } : {}), ...(maxBytes !== undefined ? { maxBytes: fields ? Math.max(maxBytes, 64 * 1024) : maxBytes } : {}) }, { maxBytes: 64 * 1024 });
+    // the rest of a stored list is fitted like the first part (agent limit, byte budget, nested values first)
+    const agentLimit = agentLimitOf(plan, rawArgs);
+    const fit = fitList(remainder, { ...(maxItems !== undefined ? { maxItems } : {}), ...(maxBytes !== undefined ? { maxBytes } : {}), ...(agentLimit !== undefined ? { agentLimit } : {}), projected: Boolean(fields?.length) });
+    const shaped: ReturnType<typeof shapeResponse> = fit
+      ? { value: fit.value, full: remainder, ...(fit.cutBy ? { truncated: { totalItems: fit.total, returnedItems: fit.shown, totalBytes: fit.totalBytes, returnedBytes: fit.returnedBytes } } : {}) }
+      : shapeResponse(remainder, { ...(maxItems !== undefined ? { maxItems } : {}), ...(maxBytes !== undefined ? { maxBytes: fields ? Math.max(maxBytes, 64 * 1024) : maxBytes } : {}) }, { maxBytes: 64 * 1024 });
     h.step('response', 'pass', 'result page');
     h.record(h.decision, 'ok', { output: shaped.value, decisionReason: 'result_page' });
     const meta = h.metaBase();
@@ -737,12 +790,14 @@ export class Pipeline {
       own: [plan.names.cursor, plan.names.fields].filter((x): x is string => Boolean(x)),
     };
     const v = listView(tool, agentArgs, shaped.value, shaped.truncated, paging);
-    const draft = okDraft(shaped.value, { page: v.page, truncated: v.truncated, ...(v.hint ? { hint: v.hint } : {}), meta });
+    const marks = fit ? listMarks({ tool, plan, args: rawArgs, fit, full: remainder, page: v.page, signals: null, ...(agentLimit !== undefined ? { agentLimit } : {}), shaping: { ...(maxItems !== undefined ? { maxItems } : {}), ...(maxBytes !== undefined ? { maxBytes } : {}) }, stored: true }) : null;
+    const hint = joinHints([...(marks?.hints ?? []), v.hint], BUDGET.hintChars);
+    const draft = okDraft(shaped.value, { page: v.page, truncated: marks?.truncated ?? v.truncated, ...(hint ? { hint } : {}), meta });
     return { ok: true, unknown: false, decision: h.decision, status: 'ok', value: shaped.value, result: v1Result(compactJson(shaped.value), wrapStructured(shaped.value), meta), auditId: String(meta[META_CALL_ID]), tool, draft };
   }
 
   /** Contract-neutral success: `page` on list tools, `truncated` for clipped objects, flags for instruction-like text, `wrote` after writes. */
-  private successDraft(ctx: RunContext, tool: ToolDef, args: Record<string, unknown>, value: unknown, cut: Parameters<typeof listView>[3], p: { signals: NextSignals | null; handle: string | null; plan: PagingPlan | null }, headers: Record<string, string>, decision: AuditDecision, meta: Record<string, unknown>, wroteLabel?: string): Draft {
+  private successDraft(ctx: RunContext, tool: ToolDef, args: Record<string, unknown>, value: unknown, cut: Parameters<typeof listView>[3], p: { signals: NextSignals | null; handle: string | null; plan: PagingPlan | null; listFit?: ListFitNotes | null; fieldsNote?: (FieldsCheck & { fellBack: boolean }) | null }, headers: Record<string, string>, decision: AuditDecision, meta: Record<string, unknown>, wroteLabel?: string): Draft {
     void headers;
     const extra: Omit<Draft, 'ok' | 'data'> = { meta };
     const own = p.plan ? [p.plan.names.cursor, p.plan.names.fields].filter((x): x is string => Boolean(x)) : [];
@@ -750,8 +805,17 @@ export class Pipeline {
       const v = listView(tool, args, value, cut, { encode: this.cursorEncoder(ctx, tool, args, p.plan), signals: p.signals, handle: p.handle, own });
       extra.page = v.page;
       extra.truncated = v.truncated;
-      if (v.hint) extra.hint = v.hint;
-    } else if (cut) extra.truncated = clippedView(cut, tool, args, p.plan?.names.fields ?? 'fields', p.handle);
+      // contract 2, tool mode: every cut is marked (truncated + one call for the rest), fields that match nothing are named
+      const f = p.listFit;
+      const marks = f && p.plan ? listMarks({ tool, plan: p.plan, args, fit: f.fit, full: f.full, page: v.page, signals: p.signals, ...(f.agentLimit !== undefined ? { agentLimit: f.agentLimit } : {}), shaping: f.shaping, fields: f.fields }) : null;
+      if (marks?.truncated) extra.truncated = marks.truncated;
+      const hint = joinHints([...(marks?.hints ?? []), v.hint], BUDGET.hintChars);
+      if (hint) extra.hint = hint;
+    } else {
+      if (cut) extra.truncated = clippedView(cut, tool, args, p.plan?.names.fields ?? 'fields', p.handle);
+      const n = p.fieldsNote;
+      if (n) extra.hint = joinHints([n.fellBack ? `fields: none of ${n.missing.slice(0, 4).join(', ')} exists; showing the default fields. Fields: ${n.available.slice(0, 8).join(', ')}.` : `fields: ${n.missing.slice(0, 4).join(', ')} not found. Fields: ${n.available.slice(0, 8).join(', ')}.`], BUDGET.hintChars);
+    }
     const flagged = untrustedPaths(value, looksLikeInjection);
     if (flagged.length) {
       extra.flags = ['instruction_like_text'];
@@ -857,6 +921,21 @@ export class Pipeline {
 const MOCK_BASE = 'http://mock.invalid';
 
 /** The default page size of a tool's upstream page-size argument (page/offset arithmetic). */
+/** What the success draft needs to mark a fitted list (contract 2, tool mode). */
+interface ListFitNotes {
+  fit: ListFit;
+  full: unknown;
+  fields: (FieldsCheck & { fellBack: boolean }) | null;
+  agentLimit?: number;
+  shaping: { maxItems?: number; maxBytes?: number };
+}
+
+/** The agent's own `limit` (contract-2 name) on a list call, when it is a positive integer. */
+function agentLimitOf(plan: PagingPlan, args: Record<string, unknown>): number | undefined {
+  const v = (plan.names.limit ? args[plan.names.limit] : undefined) ?? (plan.size ? args[plan.size.arg] : undefined);
+  return typeof v === 'number' && Number.isInteger(v) && v > 0 ? v : undefined;
+}
+
 function sizeDefault(tool: ToolDef, plan: PagingPlan): number | undefined {
   if (!plan.size) return undefined;
   const p = (tool.inputSchema.properties as Record<string, { default?: unknown }> | undefined)?.[plan.size.arg];

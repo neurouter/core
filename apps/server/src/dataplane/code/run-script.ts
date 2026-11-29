@@ -402,7 +402,7 @@ export class ScriptRunner {
   private scriptDraft(
     ctx: RunContext,
     status: ScriptStatus,
-    body: { error?: Record<string, unknown>; truncated?: boolean; preview?: unknown; valueBytes?: number; stdout?: string; agentCut?: AgentCut | null; resultChars?: number },
+    body: { error?: Record<string, unknown>; truncated?: boolean; preview?: unknown; valueBytes?: number; stdout?: string; agentCut?: AgentCut | null; resultChars?: number; listNotes?: string[] },
     value: unknown,
     mode: 'dry_run' | 'execute',
     planned: PlannedChange[],
@@ -425,8 +425,10 @@ export class ScriptRunner {
       const shownValue = cut ? cut.value : value;
       const data = mode === 'dry_run' ? { result: shownValue, plan, ...(next ? { next } : {}) } : shownValue;
       // over the agent budget (B3): the first part, `truncated` with the stored whole value, and how to need less
-      if (cut) return okDraft(data, { ...extra, truncated: cut.truncated, hint: cut.hint });
-      if (!body.truncated) return okDraft(data, extra);
+      // lists the script read only in part: said in the hint (the return value may be incomplete)
+      const listHint = body.listNotes?.length ? body.listNotes.join(' ') : undefined;
+      if (cut) return okDraft(data, { ...extra, truncated: cut.truncated, hint: listHint ? `${listHint} ${cut.hint}` : cut.hint });
+      if (!body.truncated) return okDraft(data, { ...extra, ...(listHint ? { hint: listHint } : {}) });
       // H4: the executor's preview (JSON text, a string) is cut so its JSON form fits the budget too
       const whole = typeof body.preview === 'string' ? body.preview : '';
       const preview = body.resultChars && JSON.stringify(whole).length > body.resultChars ? cutJsonText(whole, body.resultChars) : whole;
@@ -482,6 +484,7 @@ export class ScriptRunner {
     onBlocked: () => void,
     pace: PaceBudget | null,
     invoke: InvokeFn,
+    lists?: ListReads,
   ): Promise<HostCallResult> {
     const name = typeof kwargs.fn === 'string' ? kwargs.fn : '';
     const t = byFn.get(name);
@@ -532,8 +535,12 @@ export class ScriptRunner {
       return refuse({ code: 'upstream_error', message: out.error?.message ?? 'The call failed.', retry: 'no', next: [] });
     }
     const data = innerValue(ctx, out, args);
+    const page = out.draft.page ?? null;
+    // a direct call that set its page size chose to read one page; one that did not gets the note
+    const sized = Boolean((plan.size && args[plan.size.arg] !== undefined) || (plan.names.limit && args[plan.names.limit] !== undefined));
+    lists?.seen(name, kwargs.page === true, cursor ?? null, page, sized);
     if (kwargs.page !== true) return { ok: true, value: { ok: true, data } };
-    return { ok: true, value: { ok: true, data, items: itemsOf(data), page: out.draft.page ?? null } };
+    return { ok: true, value: { ok: true, data, items: itemsOf(data), page } };
   }
 
   /** Stubs regenerated from the filtered tool list, cached by (build, allowedSetHash, contract). */
@@ -590,6 +597,8 @@ export class ScriptRunner {
     await this.d.db.insertInto('script_runs').values({ id: runId, tenant_id: ctx.tenantId, task_id: taskId, server_id: ctx.server.id, environment_id: ctx.environment.id, user_id: ctx.principal.type === 'external' ? null : ctx.principal.userId, credential_key: ctx.credentialKey, code: code.slice(0, 16384), code_hash: codeHash, mode, status: 'running', started_at: started }).execute();
 
     const ns = ctx.server.slug.replace(/-/g, '_');
+    // contract 2: list reads that stopped while the API had more (a direct call's first page, a .pages()/.page() walk left open)
+    const lists = new ListReads();
     const finish = async (status: ScriptStatus, body: { value?: unknown; error?: Record<string, unknown>; stats?: Record<string, unknown>; stdout?: string; truncated?: boolean; preview?: unknown; valueBytes?: number }): Promise<RunOnce> => {
       const ended = this.d.now();
       const mode = recordedMode();
@@ -638,7 +647,7 @@ export class ScriptRunner {
       const text = JSON.stringify(structured);
       const resultChars = lim.resultChars ?? SCRIPT_RESULT_CHARS;
       const agentCut = ctx.contract === 2 && status === 'ok' && !body.truncated ? await this.agentCut(ctx, value ?? null, resultChars) : null;
-      const draft = this.scriptDraft(ctx, status, { ...body, agentCut, resultChars }, value ?? null, mode, planned, callAs, { calls, left: { calls: Math.max(0, lim.maxToolCalls - calls), seconds: Math.max(0, Math.floor((lim.wallTimeSec * 1000 - (ended - started)) / 1000)) } }, innerErrors, { [META_CALL_ID]: auditId, [META_TASK_ID]: taskId, 'dev.neurouter/script-run-id': runId }, { code, inputs });
+      const draft = this.scriptDraft(ctx, status, { ...body, agentCut, resultChars, listNotes: lists.notes() }, value ?? null, mode, planned, callAs, { calls, left: { calls: Math.max(0, lim.maxToolCalls - calls), seconds: Math.max(0, Math.floor((lim.wallTimeSec * 1000 - (ended - started)) / 1000)) } }, innerErrors, { [META_CALL_ID]: auditId, [META_TASK_ID]: taskId, 'dev.neurouter/script-run-id': runId }, { code, inputs });
       return { status, planned, runId, result: v1Result(text.length > resultChars ? `${text.slice(0, resultChars - 42)}… (truncated preview)` : text, structured, meta, isError), draft };
     };
     /** contract 2: the error objects raised into the script (by JSON message), so an uncaught one becomes the run's error */
@@ -713,7 +722,7 @@ export class ScriptRunner {
             return { ok: true, value: { ok: false, py: scriptErrorType(info.code), text, error } };
           };
           const unknownFn = async (name: string): Promise<ErrorInfo> => errorInfoFor(ctx, { code: 'unknown_tool', message: '', text: `No function ${name} in this script's namespaces; nothing was called.`, name, closest: closestNames(name, [...byFn.keys()]), next: [{ tool: 'search_tools', args: { query: name.split('.').pop() ?? name } }] });
-          if (fn === '_nr.call' && v2) return this.nrCall(ctx, kwargs, byFn, refuse, unknownFn, planned, signal, () => blocked++, pace, invoke);
+          if (fn === '_nr.call' && v2) return this.nrCall(ctx, kwargs, byFn, refuse, unknownFn, planned, signal, () => blocked++, pace, invoke, lists);
           if (fn.startsWith('ops.')) {
             const op = opFor(ctx, fn);
             if (!op || !(surface.opsFunctions as readonly string[]).includes(op)) return v2 ? raise(await unknownFn(fn)) : { ok: false, error: { code: 'unknown_tool', message: `Tool not found or not permitted: ${fn}` } };
@@ -959,4 +968,36 @@ export function runScriptDescriptionV2(ctx: RunContext, tools: ToolDef[]): strin
     lines.push('', 'Example:', ...ex.map((l) => `  ${l}`), '');
   }
   return lines.join('\n');
+}
+
+/**
+ * Contract 2, code mode: list reads a script stopped while the API had more, so the run says its result may be
+ * incomplete. A direct call (`ns.list_x(…)`) without a page size returns the upstream's first page only; a
+ * `.page()` / `.pages(max_items=…)` walk
+ * whose last `next_cursor` was never followed stopped early (the max_items cap, or the script did not page on).
+ */
+export class ListReads {
+  private readonly firstPageOnly = new Map<string, number>();
+  private readonly open = new Map<string, { cursors: Set<string>; items: number }>();
+
+  seen(fn: string, paged: boolean, cursor: string | null, page: { count: number; has_more: boolean; next_cursor: string | null } | null, sized = false): void {
+    if (!page) return;
+    if (!paged) {
+      if (page.has_more && cursor === null && !sized) this.firstPageOnly.set(fn, page.count);
+      return;
+    }
+    const o = this.open.get(fn) ?? { cursors: new Set<string>(), items: 0 };
+    if (cursor) o.cursors.delete(cursor);
+    o.items += page.count;
+    if (page.has_more && page.next_cursor) o.cursors.add(page.next_cursor);
+    this.open.set(fn, o);
+  }
+
+  /** One sentence per list function, at most 3. */
+  notes(): string[] {
+    const out: string[] = [];
+    for (const [fn, n] of this.firstPageOnly) if (!(this.open.get(fn)?.cursors.size === 0)) out.push(`${fn}(…) returned its first page only (${n} items; more exist): ${fn}.pages(…) reads all.`);
+    for (const [fn, o] of this.open) if (o.cursors.size) out.push(`${fn} pages stopped after ${o.items} items while more exist (max_items, or no .next()).`);
+    return out.slice(0, 3);
+  }
 }

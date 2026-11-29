@@ -13,12 +13,14 @@ import { firstSentence, pyCallText } from '@neurouter/compiler';
 import { opFor, opsDefinition, reportEnabled, type OpsOp, type OpsTools } from '../ops/ops.js';
 import type { TaskTracker } from '../tasks/tracker.js';
 import { errorDraft, okDraft, type Draft } from '../envelope/draft.js';
-import { EnvelopeRenderer, TypedSchemaIssues } from '../envelope/render.js';
+import { EnvelopeRenderer, errorInfoFor, TypedSchemaIssues } from '../envelope/render.js';
 import { closestNames, exampleArgs } from '../envelope/relations.js';
 import { TaskStateSource } from '../envelope/state.js';
 import { BUDGET } from '../envelope/types.js';
 import { v1Result, withExtraText } from '../envelope/v1.js';
 import { agentInputSchema, visibleTools, type Surface } from './surface.js';
+import { readCallShape } from './call-shape.js';
+import type { ErrorInfo } from '../envelope/types.js';
 
 export interface DispatchDeps {
   pipeline: Pipeline;
@@ -156,6 +158,7 @@ export class Dispatcher {
     }
     if (name === CALL_TOOL) {
       if (surface.discovery !== 'search' && surface.mode === 'code') return { kind: 'unknown', message: `Unknown tool: ${name}` };
+      if (ctx.contract === 2) return this.callToolV2(ctx, args, surface, confirmer, signal);
       const inner = typeof args.name === 'string' ? args.name : '';
       const innerArgs = args.arguments === undefined ? {} : args.arguments;
       if (!inner || typeof innerArgs !== 'object' || innerArgs === null || Array.isArray(innerArgs)) {
@@ -163,21 +166,7 @@ export class Dispatcher {
         const issues = !inner ? [{ path: '', keyword: 'required', params: { missingProperty: 'name' }, message: 'required' }] : [{ path: '/arguments', keyword: 'type', params: { type: 'object' }, message: 'must be object' }];
         return { kind: 'reply', result: errorResult(message, null, 'invalid_args'), draft: errorDraft({ code: 'invalid_args', message, text: `${message}; nothing was called.`, name: CALL_TOOL, args, issues, next: inner ? [{ tool: CALL_TOOL, args: { name: inner, arguments: {} } }] : [] }) };
       }
-      if ((META_TOOL_NAMES as readonly string[]).includes(inner)) {
-        const message = `call_tool cannot call ${inner}`;
-        return { kind: 'reply', result: errorResult(message, null, 'invalid_args'), draft: errorDraft({ code: 'invalid_args', message, text: `call_tool cannot call ${inner}; call ${inner} directly. Nothing was called.`, name: CALL_TOOL, args, next: [{ tool: inner, args: innerArgs as Record<string, unknown> }] }) };
-      }
-      const as = { name: inner, args: innerArgs as Record<string, unknown> };
-      const op = opFor(ctx, inner);
-      if (op) {
-        const r = await this.d.ops.call(ctx, op, innerArgs as Record<string, unknown>);
-        return { kind: 'reply', result: r.result, draft: r.draft, as, tip: true };
-      }
-      const composite = await this.composite(ctx, inner, innerArgs as Record<string, unknown>, confirmer, signal);
-      if (composite) return composite.kind === 'reply' ? { ...composite, as } : composite;
-      const out = await this.d.pipeline.invoke({ ...ctx, via: ctx.via === 'eval' ? 'eval' : 'call_tool' }, inner, innerArgs as Record<string, unknown>, { confirmer, ...(signal ? { signal } : {}) });
-      if (out.inputRequired) return { kind: 'input_required', result: out.inputRequired };
-      return { kind: 'reply', result: out.result, draft: out.draft, tool: out.tool ?? null, as, tip: true };
+      return this.callOne(ctx, inner, innerArgs as Record<string, unknown>, confirmer, signal);
     }
     const op = opFor(ctx, name);
     // contract 2 also answers the unlisted v1 names (begin/end_task, whoami, explain_error, get_examples, read_result; contract-v2 §1)
@@ -192,6 +181,108 @@ export class Dispatcher {
     if (out.unknown && ctx.contract !== 2) return { kind: 'unknown', message: `Unknown tool: ${name}` };
     if (out.inputRequired) return { kind: 'input_required', result: out.inputRequired };
     return { kind: 'reply', result: out.result, draft: out.draft, tool: out.tool ?? null, tip: true };
+  }
+
+  /** One `call_tool` call (both contracts): meta tools refused, ops tools, composites, then the pipeline. */
+  private async callOne(ctx: RunContext, inner: string, innerArgs: Record<string, unknown>, confirmer: Confirmer | null, signal?: AbortSignal): Promise<Routed> {
+    if ((META_TOOL_NAMES as readonly string[]).includes(inner)) {
+      const message = `call_tool cannot call ${inner}`;
+      return { kind: 'reply', result: errorResult(message, null, 'invalid_args'), draft: errorDraft({ code: 'invalid_args', message, text: `call_tool cannot call ${inner}; call ${inner} directly. Nothing was called.`, name: CALL_TOOL, args: { name: inner, arguments: innerArgs }, next: [{ tool: inner, args: innerArgs }] }) };
+    }
+    const as = { name: inner, args: innerArgs };
+    const op = opFor(ctx, inner);
+    if (op) {
+      const r = await this.d.ops.call(ctx, op, innerArgs);
+      return { kind: 'reply', result: r.result, draft: r.draft, as, tip: true };
+    }
+    const composite = await this.composite(ctx, inner, innerArgs, confirmer, signal);
+    if (composite) return composite.kind === 'reply' ? { ...composite, as } : composite;
+    const out = await this.d.pipeline.invoke({ ...ctx, via: ctx.via === 'eval' ? 'eval' : 'call_tool' }, inner, innerArgs, { confirmer, ...(signal ? { signal } : {}) });
+    if (out.inputRequired) return { kind: 'input_required', result: out.inputRequired };
+    return { kind: 'reply', result: out.result, draft: out.draft, tool: out.tool ?? null, as, tip: true };
+  }
+
+  /**
+   * Contract 2 `call_tool`: `{name, arguments}`; an unambiguous misplaced shape read as the call it means (the hint
+   * says so); `{calls: […]}` a batch. Anything else is `invalid_args` with one valid call.
+   */
+  private async callToolV2(ctx: RunContext, args: Record<string, unknown>, surface: Surface, confirmer: Confirmer | null, signal?: AbortSignal): Promise<Routed> {
+    void surface;
+    const shape = readCallShape(args);
+    if (shape.kind === 'batch') return this.batch(ctx, args, shape.calls, confirmer, signal);
+    if (shape.kind === 'invalid') {
+      const message = `call_tool: ${shape.problem}`;
+      const known = shape.name ? visibleTools(ctx).find((t) => t.name === shape.name) : undefined;
+      const sample = known ?? visibleTools(ctx).find((t) => !t.risk.write && t.kind !== 'composite' && toolExample(t));
+      const next = shape.name && !known ? [{ tool: CALL_TOOL, args: { name: shape.name, arguments: {} } }] : sample ? [{ tool: CALL_TOOL, args: { name: sample.name, arguments: toolExample(sample) ?? {} } }] : [];
+      const text = `${message}. Pass {"name": "<tool>", "arguments": {…}} or {"calls": [{"name", "arguments"}, …]}; nothing was called.`;
+      return { kind: 'reply', result: errorResult(message, null, 'invalid_args'), draft: errorDraft({ code: 'invalid_args', message, text: text.length <= BUDGET.messageChars ? text : `${message}; nothing was called.`.slice(0, BUDGET.messageChars), name: CALL_TOOL, args, issues: [{ path: shape.path, keyword: 'shape', params: {}, message: shape.problem }], next }) };
+    }
+    const out = await this.callOne(ctx, shape.name, shape.arguments, confirmer, signal);
+    if (!shape.misplaced || out.kind !== 'reply') return out;
+    // read as the call it means: say so, so the next call can use the right shape
+    const read = `Read as call_tool({"name":${JSON.stringify(shape.name)},"arguments":{…}}); pass name and arguments at the top level.`;
+    const hint = out.draft.hint ? `${read} ${out.draft.hint}` : read;
+    return { ...out, draft: { ...out.draft, hint: hint.length <= BUDGET.hintChars ? hint : read } };
+  }
+
+  /**
+   * Contract 2 `call_tool({calls})`: 1–10 calls, each through the same route as a single call (policy pipeline,
+   * audit, write and confirm rules per item). Reads run concurrently; writes run one at a time, in order. Results come
+   * back in order, each `{name, ok, data, page, truncated, error[, hint]}`; a batch over BATCH_CHARS leaves the data
+   * of its largest items out (marked, with the call that returns each).
+   */
+  private async batch(ctx: RunContext, args: Record<string, unknown>, calls: Array<{ name: string; arguments: Record<string, unknown> }>, confirmer: Confirmer | null, signal?: AbortSignal): Promise<Routed> {
+    const outs: Routed[] = new Array(calls.length);
+    const isWrite = (n: string) => Boolean(resolveVisibleTool(ctx, n)?.risk.write);
+    const run = async (i: number) => {
+      outs[i] = await this.callOne(ctx, calls[i]!.name, calls[i]!.arguments, confirmer, signal);
+    };
+    const writes = calls.map((c, i) => (isWrite(c.name) ? i : -1)).filter((i) => i >= 0);
+    const reads = calls.map((_, i) => i).filter((i) => !writes.includes(i));
+    await Promise.all([...reads.map(run), (async () => {
+      for (const i of writes) await run(i);
+    })()]);
+    type Item = { name: string; ok: boolean; data: unknown; page: unknown; truncated: unknown; error: ErrorInfo | null; hint?: string };
+    const results: Item[] = [];
+    const wrote: string[] = [];
+    for (let i = 0; i < outs.length; i++) {
+      const o = outs[i]!;
+      const c = calls[i]!;
+      if (o.kind === 'reply' && o.draft.ok) {
+        results.push({ name: c.name, ok: true, data: o.draft.data ?? null, page: o.draft.page ?? null, truncated: o.draft.truncated ?? null, error: null, ...(o.draft.hint ? { hint: o.draft.hint } : {}) });
+        if (o.draft.wrote) wrote.push(o.draft.wrote);
+      } else if (o.kind === 'reply') {
+        const error = await errorInfoFor(ctx, o.draft.error ?? { code: 'unavailable', message: `${c.name} failed.` }, (x, n) => this.closest(x, n));
+        results.push({ name: c.name, ok: false, data: o.draft.data ?? null, page: null, truncated: null, error });
+      } else {
+        // an approval the client must give (elicitation) cannot be asked for inside a batch
+        const error: ErrorInfo = o.kind === 'unknown'
+          ? await errorInfoFor(ctx, { code: 'unknown_tool', message: o.message, name: c.name, args: c.arguments }, (x, n) => this.closest(x, n))
+          : { code: 'confirmation_required', message: `${c.name} needs your user's approval, which a batch cannot ask for; nothing changed. Call it alone.`, retry: 'after_fix', next: [{ tool: c.name, args: c.arguments }] };
+        results.push({ name: c.name, ok: false, data: null, page: null, truncated: null, error });
+      }
+    }
+    // the batch's size budget: the largest successful items lose their data (one call returns each)
+    let truncated: Draft['truncated'] = null;
+    const size = () => JSON.stringify(results).length;
+    const omitted: number[] = [];
+    let omittedBytes = 0;
+    while (size() > BATCH_CHARS) {
+      const i = results.map((r, k) => ({ k, n: r.ok && r.data !== null ? JSON.stringify(r.data).length : 0 })).sort((a, b) => b.n - a.n)[0];
+      if (!i || i.n === 0) break;
+      const r = results[i.k]!;
+      omittedBytes += i.n;
+      results[i.k] = { ...r, data: null, page: null, truncated: { omitted_bytes: i.n, next: { tool: r.name, args: calls[i.k]!.arguments } }, hint: 'Left out to fit the batch; truncated.next returns it.' };
+      omitted.push(i.k);
+    }
+    if (omitted.length) truncated = { items_omitted: omitted.length, omitted_bytes: omittedBytes, next: { tool: results[omitted[0]!]!.name, args: calls[omitted[0]!]!.arguments } };
+    const ok = results.filter((r) => r.ok).length;
+    const notFound = results.filter((r) => r.error?.code === 'not_found').length;
+    const failed = results.length - ok;
+    const hint = `${ok} of ${results.length} calls ok${failed ? `; ${failed} failed${notFound ? ` (${notFound} not found)` : ''}: see results[i].error` : ''}.${omitted.length ? ` ${omitted.length} result(s) left out to fit (results[i].truncated.next).` : ''}`;
+    const draft = okDraft({ results }, { ...(truncated ? { truncated } : {}), hint, ...(calls.some((c) => isWrite(c.name)) ? { write: true } : {}), ...(wrote.length ? { wrote: wrote.join('; ').slice(0, 120) } : {}) });
+    return { kind: 'reply', result: v1Result(JSON.stringify({ results }), { results }, {}), draft, as: { name: CALL_TOOL, args } };
   }
 
   /**
@@ -377,6 +468,9 @@ export class Dispatcher {
     return { tools: items.slice(0, Math.max(limit, q.includes('neurouter') ? limit + 8 : limit)), totalVisible: visible.length, mode };
   }
 }
+
+/** A batch answer over this many characters leaves out the data of its largest items (~16k tokens). */
+const BATCH_CHARS = 64 * 1024;
 
 /** `def list_orders(*, status: … = None) -> ListOrdersResult` → `acme.list_orders(*, status: … = None) -> ListOrdersResult`. */
 /** Hits that keep their full detail (`doc`, `input_schema`, `returns`) and example when a search result is cut. */

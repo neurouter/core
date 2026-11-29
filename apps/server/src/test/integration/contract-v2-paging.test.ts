@@ -174,7 +174,12 @@ servers:
     expect(new Set(ids).size).toBe(20);
     expect(pages).toHaveLength(5);
     expect(pages[0]!.page).toMatchObject({ count: 4, total: 20, has_more: true, scope: {} });
-    expect(pages[0]!.truncated).toBeNull();
+    // the cut is marked (0.4.1 left it to page.has_more): counts, and the call for the next items (no limit argument lifts the cap)
+    expect(pages[0]!.truncated).toMatchObject({ items_omitted: 16, next: { tool: 'list_notes', args: { cursor: pages[0]!.page.next_cursor } } });
+    expect(pages[0]!.hint).toBe('Showing 4 of 20 items (4 per call by default). Next items: truncated.next (= page.next_cursor).');
+    expect(pages[1]!.truncated).toMatchObject({ items_omitted: 12, next: { tool: 'list_notes', args: { cursor: pages[1]!.page.next_cursor } } });
+    expect(pages[1]!.hint).toMatch(/^Showing 4 of the remaining 16 items/);
+    expect(pages.at(-1)!.truncated).toBeNull();
     expect(pages.at(-1)!.page).toMatchObject({ count: 4, total: 20, has_more: false, next_cursor: null });
   });
 

@@ -1,0 +1,90 @@
+openapi: 3.1.0
+info:
+  title: List results
+  version: 1.0.0
+  description: Lists for the contract-2 "no silent cuts" tests (a fake HTTP upstream serves them).
+servers:
+  - url: https://api.results.test
+paths:
+  /topups:
+    get:
+      operationId: listTopups
+      summary: List top-ups (Stripe-style starting_after, every item has a large source object)
+      parameters:
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 100, default: 10 } }
+        - { name: starting_after, in: query, schema: { type: string } }
+      responses:
+        '200':
+          description: A page of top-ups
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  object: { type: string }
+                  data: { type: array, items: { $ref: '#/components/schemas/Topup' } }
+                  has_more: { type: boolean }
+  /logs:
+    get:
+      operationId: listLogs
+      summary: List log lines (every line is a long scalar text)
+      parameters:
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, default: 100 } }
+        - { name: offset, in: query, schema: { type: integer, minimum: 0, default: 0 } }
+      responses:
+        '200':
+          description: A page of log lines
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items: { type: array, items: { $ref: '#/components/schemas/Log' } }
+                  total_count: { type: integer }
+  /repos:
+    get:
+      operationId: listInstallationRepos
+      summary: List repositories of an installation (a wrapped list)
+      parameters:
+        - { name: per_page, in: query, schema: { type: integer, minimum: 1, maximum: 100, default: 30 } }
+        - { name: page, in: query, schema: { type: integer, minimum: 1, default: 1 } }
+      responses:
+        '200':
+          description: The repositories
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  total_count: { type: integer }
+                  repositories: { type: array, items: { $ref: '#/components/schemas/Repo' } }
+  /account:
+    get:
+      operationId: getAccount
+      summary: Get the account
+      responses:
+        '200':
+          description: The account
+          content:
+            application/json:
+              schema: { type: object, properties: { id: { type: string }, name: { type: string } } }
+components:
+  schemas:
+    Topup:
+      type: object
+      properties:
+        id: { type: string }
+        amount: { type: integer }
+        status: { type: string }
+        initiated_by: { type: string }
+        source: { type: object }
+    Log:
+      type: object
+      properties:
+        id: { type: string }
+        line: { type: string }
+    Repo:
+      type: object
+      properties:
+        id: { type: integer }
+        full_name: { type: string }
