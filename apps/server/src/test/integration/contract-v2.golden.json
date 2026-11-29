@@ -1610,20 +1610,32 @@
   {
    "name": "search_tools",
    "title": "Search the API tools",
-   "description": "Find tools for what you want to do (natural language). Each hit has its signature and an example call. Example: search_tools({\"query\":\"cancel an order\"})",
+   "description": "Find tools for what you want to do, in plain words. Write one query per operation; a request with several steps is several queries, e.g. search_tools({\"queries\":[\"find a customer by email\",\"list the open orders of a customer\"]}). For one operation pass query. Each hit has its signature and an example call; each answer says how many tools matched and whether any matched well.",
    "inputSchema": {
     "type": "object",
     "properties": {
      "query": {
       "type": "string",
       "minLength": 1,
-      "maxLength": 500
+      "maxLength": 500,
+      "description": "One operation in plain words, e.g. \"cancel an order\""
+     },
+     "queries": {
+      "type": "array",
+      "items": {
+       "type": "string",
+       "minLength": 1,
+       "maxLength": 300
+      },
+      "minItems": 1,
+      "maxItems": 5,
+      "description": "One query per operation (1–5); results are grouped per query. Use instead of query."
      },
      "limit": {
       "type": "integer",
       "minimum": 1,
       "maximum": 25,
-      "default": 8
+      "description": "Hits per query (at most 10 with several queries). Default: the close matches, up to 8 (3 per query with several queries)."
      },
      "detail": {
       "type": "string",
@@ -1635,9 +1647,6 @@
       "description": "full adds input_schema and the result keys"
      }
     },
-    "required": [
-     "query"
-    ],
     "additionalProperties": false
    },
    "annotations": {
@@ -4542,7 +4551,7 @@
   "content": [
    {
     "type": "text",
-    "text": "{\"ok\":true,\"data\":{\"tools\":[{\"name\":\"list_order_refunds\",\"purpose\":\"Lists the refunds issued for one order.\",\"signature\":\"list_order_refunds(order_id*: string, cursor?: string, fields?: string[])\",\"example\":\"list_order_refunds({\\\"order_id\\\":\\\"order_1\\\"})\",\"read_only\":true,\"destructive\":false},{\"name\":\"create_refund\",\"purpose\":\"Refunds part or all of a paid order.\",\"signature\":\"create_refund(order_id*: string, amount*: number, reason*: \\\"damaged\\\"|\\\"not_received\\\"|\\\"wrong_item\\\"|\\\"goodwill\\\", fields?: string[], dry_run?: boolean, confirm?: string)\",\"example\":\"create_refund({\\\"order_id\\\":\\\"order_1\\\",\\\"amount\\\":0.01,\\\"reason\\\":\\\"damaged\\\"})\",\"read_only\":false,\"destructive\":true},{\"name\":\"get_order\",\"purpose\":\"Returns one order with its line items, totals and status.\",\"signature\":\"get_order(order_id*: string, fields?: string[])\",\"example\":\"get_order({\\\"order_id\\\":\\\"order_1\\\"})\",\"read_only\":true,\"destructive\":false},{\"name\":\"cancel_order\",\"purpose\":\"Cancels an order that has not shipped.\",\"signature\":\"cancel_order(order_id*: string, reason?: \\\"customer_request\\\"|\\\"out_of_stock\\\"|\\\"fraud\\\"|\\\"other\\\", fields?: string[], dry_run?: boolean, confirm?: string)\",\"example\":\"cancel_order({\\\"order_id\\\":\\\"order_1\\\"})\",\"read_only\":false,\"destructive\":true},{\"name\":\"update_order\",\"purpose\":\"Changes the shipping address or the note of an order that has not shipped yet.\",\"signature\":\"update_order(order_id*: string, shippingAddress?: object, note?: string, fields?: string[], dry_run?: boolean)\",\"example\":\"update_order({\\\"order_id\\\":\\\"order_1\\\"})\",\"read_only\":false,\"destructive\":false},{\"name\":\"create_order\",\"purpose\":\"Creates a pending order for a customer with one or more line items.\",\"signature\":\"create_order(customerId*: string, items*: object[], shippingAddress?: object, fields?: string[], dry_run?: boolean)\",\"example\":\"create_order({\\\"customerId\\\":\\\"customer_1\\\",\\\"items\\\":[{\\\"sku\\\":\\\"product_1\\\",\\\"quantity\\\":1}]})\",\"read_only\":false,\"destructive\":false},{\"name\":\"list_orders\",\"purpose\":\"Lists orders, newest first.\",\"signature\":\"list_orders(status?: \\\"pending\\\"|\\\"paid\\\"|\\\"shipped\\\"|\\\"delivered\\\"|\\\"cancelled\\\"|\\\"refunded\\\", customer_id?: string, limit?: integer, cursor?: string, fields?: string[])\",\"example\":\"list_orders({\\\"limit\\\":5})\",\"read_only\":true,\"destructive\":false},{\"name\":\"list_shipments\",\"purpose\":\"Lists shipments, optionally only those of one order.\",\"signature\":\"list_shipments(order_id?: string, limit?: integer, cursor?: string, fields?: string[])\",\"example\":\"list_shipments({\\\"limit\\\":5})\",\"read_only\":true,\"destructive\":false}],\"total_matches\":null},\"page\":{\"count\":8,\"total\":null,\"has_more\":true,\"next_cursor\":null},\"truncated\":null,\"error\":null,\"state\":{\"task\":\"t_<id>\",\"call\":25}}"
+    "text": "{\"ok\":true,\"data\":{\"tools\":[{\"name\":\"list_order_refunds\",\"purpose\":\"Lists the refunds issued for one order.\",\"signature\":\"list_order_refunds(order_id*: string, cursor?: string, fields?: string[])\",\"example\":\"list_order_refunds({\\\"order_id\\\":\\\"order_1\\\"})\",\"read_only\":true,\"destructive\":false},{\"name\":\"create_refund\",\"purpose\":\"Refunds part or all of a paid order.\",\"signature\":\"create_refund(order_id*: string, amount*: number, reason*: \\\"damaged\\\"|\\\"not_received\\\"|\\\"wrong_item\\\"|\\\"goodwill\\\", fields?: string[], dry_run?: boolean, confirm?: string)\",\"example\":\"create_refund({\\\"order_id\\\":\\\"order_1\\\",\\\"amount\\\":0.01,\\\"reason\\\":\\\"damaged\\\"})\",\"read_only\":false,\"destructive\":true},{\"name\":\"get_order\",\"purpose\":\"Returns one order with its line items, totals and status.\",\"signature\":\"get_order(order_id*: string, fields?: string[])\",\"example\":\"get_order({\\\"order_id\\\":\\\"order_1\\\"})\",\"read_only\":true,\"destructive\":false},{\"name\":\"cancel_order\",\"purpose\":\"Cancels an order that has not shipped.\",\"signature\":\"cancel_order(order_id*: string, reason?: \\\"customer_request\\\"|\\\"out_of_stock\\\"|\\\"fraud\\\"|\\\"other\\\", fields?: string[], dry_run?: boolean, confirm?: string)\",\"example\":\"cancel_order({\\\"order_id\\\":\\\"order_1\\\"})\",\"read_only\":false,\"destructive\":true},{\"name\":\"update_order\",\"purpose\":\"Changes the shipping address or the note of an order that has not shipped yet.\",\"signature\":\"update_order(order_id*: string, shippingAddress?: object, note?: string, fields?: string[], dry_run?: boolean)\",\"example\":\"update_order({\\\"order_id\\\":\\\"order_1\\\"})\",\"read_only\":false,\"destructive\":false},{\"name\":\"create_order\",\"purpose\":\"Creates a pending order for a customer with one or more line items.\",\"signature\":\"create_order(customerId*: string, items*: object[], shippingAddress?: object, fields?: string[], dry_run?: boolean)\",\"example\":\"create_order({\\\"customerId\\\":\\\"customer_1\\\",\\\"items\\\":[{\\\"sku\\\":\\\"product_1\\\",\\\"quantity\\\":1}]})\",\"read_only\":false,\"destructive\":false},{\"name\":\"list_orders\",\"purpose\":\"Lists orders, newest first.\",\"signature\":\"list_orders(status?: \\\"pending\\\"|\\\"paid\\\"|\\\"shipped\\\"|\\\"delivered\\\"|\\\"cancelled\\\"|\\\"refunded\\\", customer_id?: string, limit?: integer, cursor?: string, fields?: string[])\",\"example\":\"list_orders({\\\"limit\\\":5})\",\"read_only\":true,\"destructive\":false}],\"shown\":7,\"total_matches\":9,\"match\":\"strong\",\"more\":{\"count\":2,\"next\":{\"tool\":\"search_tools\",\"args\":{\"query\":\"refund an order\",\"limit\":9}}}},\"page\":{\"count\":7,\"total\":9,\"has_more\":true,\"next_cursor\":null},\"truncated\":null,\"error\":null,\"state\":{\"task\":\"t_<id>\",\"call\":25},\"hint\":\"Showing 7 of 9 matches; more: search_tools({\\\"query\\\":\\\"refund an order\\\",\\\"limit\\\":9}).\"}"
    }
   ],
   "structuredContent": {
@@ -4555,7 +4564,8 @@
       "signature": "list_order_refunds(order_id*: string, cursor?: string, fields?: string[])",
       "example": "list_order_refunds({\"order_id\":\"order_1\"})",
       "read_only": true,
-      "destructive": false
+      "destructive": false,
+      "similarity": null
      },
      {
       "name": "create_refund",
@@ -4563,7 +4573,8 @@
       "signature": "create_refund(order_id*: string, amount*: number, reason*: \"damaged\"|\"not_received\"|\"wrong_item\"|\"goodwill\", fields?: string[], dry_run?: boolean, confirm?: string)",
       "example": "create_refund({\"order_id\":\"order_1\",\"amount\":0.01,\"reason\":\"damaged\"})",
       "read_only": false,
-      "destructive": true
+      "destructive": true,
+      "similarity": null
      },
      {
       "name": "get_order",
@@ -4571,7 +4582,8 @@
       "signature": "get_order(order_id*: string, fields?: string[])",
       "example": "get_order({\"order_id\":\"order_1\"})",
       "read_only": true,
-      "destructive": false
+      "destructive": false,
+      "similarity": null
      },
      {
       "name": "cancel_order",
@@ -4579,7 +4591,8 @@
       "signature": "cancel_order(order_id*: string, reason?: \"customer_request\"|\"out_of_stock\"|\"fraud\"|\"other\", fields?: string[], dry_run?: boolean, confirm?: string)",
       "example": "cancel_order({\"order_id\":\"order_1\"})",
       "read_only": false,
-      "destructive": true
+      "destructive": true,
+      "similarity": null
      },
      {
       "name": "update_order",
@@ -4587,7 +4600,8 @@
       "signature": "update_order(order_id*: string, shippingAddress?: object, note?: string, fields?: string[], dry_run?: boolean)",
       "example": "update_order({\"order_id\":\"order_1\"})",
       "read_only": false,
-      "destructive": false
+      "destructive": false,
+      "similarity": null
      },
      {
       "name": "create_order",
@@ -4595,7 +4609,8 @@
       "signature": "create_order(customerId*: string, items*: object[], shippingAddress?: object, fields?: string[], dry_run?: boolean)",
       "example": "create_order({\"customerId\":\"customer_1\",\"items\":[{\"sku\":\"product_1\",\"quantity\":1}]})",
       "read_only": false,
-      "destructive": false
+      "destructive": false,
+      "similarity": null
      },
      {
       "name": "list_orders",
@@ -4603,22 +4618,27 @@
       "signature": "list_orders(status?: \"pending\"|\"paid\"|\"shipped\"|\"delivered\"|\"cancelled\"|\"refunded\", customer_id?: string, limit?: integer, cursor?: string, fields?: string[])",
       "example": "list_orders({\"limit\":5})",
       "read_only": true,
-      "destructive": false
-     },
-     {
-      "name": "list_shipments",
-      "purpose": "Lists shipments, optionally only those of one order.",
-      "signature": "list_shipments(order_id?: string, limit?: integer, cursor?: string, fields?: string[])",
-      "example": "list_shipments({\"limit\":5})",
-      "read_only": true,
-      "destructive": false
+      "destructive": false,
+      "similarity": null
      }
     ],
-    "total_matches": null
+    "shown": 7,
+    "total_matches": 9,
+    "match": "strong",
+    "more": {
+     "count": 2,
+     "next": {
+      "tool": "search_tools",
+      "args": {
+       "query": "refund an order",
+       "limit": 9
+      }
+     }
+    }
    },
    "page": {
-    "count": 8,
-    "total": null,
+    "count": 7,
+    "total": 9,
     "has_more": true,
     "next_cursor": null
    },
@@ -4627,7 +4647,8 @@
    "state": {
     "task": "t_<id>",
     "call": 25
-   }
+   },
+   "hint": "Showing 7 of 9 matches; more: search_tools({\"query\":\"refund an order\",\"limit\":9})."
   }
  },
  "search_full": {
@@ -4638,7 +4659,7 @@
   "content": [
    {
     "type": "text",
-    "text": "{\"ok\":true,\"data\":{\"tools\":[{\"name\":\"cancel_order\",\"purpose\":\"Cancels an order that has not shipped.\",\"signature\":\"cancel_order(order_id*: string, reason?: \\\"customer_request\\\"|\\\"out_of_stock\\\"|\\\"fraud\\\"|\\\"other\\\", fields?: string[], dry_run?: boolean, confirm?: string)\",\"example\":\"cancel_order({\\\"order_id\\\":\\\"order_1\\\"})\",\"read_only\":false,\"destructive\":true,\"input_schema\":{\"type\":\"object\",\"properties\":{\"order_id\":{\"type\":\"string\",\"description\":\"The order id.\"},\"reason\":{\"type\":\"string\",\"enum\":[\"customer_request\",\"out_of_stock\",\"fraud\",\"other\"],\"description\":\"Why the order is cancelled.\"},\"fields\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"maxItems\":50,\"description\":\"Return only these fields (dot paths, e.g. [\\\"id\\\",\\\"customer.name\\\"]).\"},\"dry_run\":{\"type\":\"boolean\",\"description\":\"true: return the plan (target, effect, reversible) without changing anything.\"},\"confirm\":{\"type\":\"string\",\"description\":\"Outside prod: the token from the plan this call returned (error.next); inside prod your user approves instead.\"}},\"required\":[\"order_id\"],\"additionalProperties\":false},\"returns\":[\"id\",\"customerId\",\"status\",\"items\",\"total\",\"currency\",\"shippingAddress\",\"note\",\"createdAt\"]},{\"name\":\"get_order\",\"purpose\":\"Returns one order with its line items, totals and status.\",\"signature\":\"get_order(order_id*: string, fields?: string[])\",\"example\":\"get_order({\\\"order_id\\\":\\\"order_1\\\"})\",\"read_only\":true,\"destructive\":false,\"input_schema\":{\"type\":\"object\",\"properties\":{\"order_id\":{\"type\":\"string\",\"description\":\"The order id.\"},\"fields\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"maxItems\":50,\"description\":\"Return only these fields (dot paths, e.g. [\\\"id\\\",\\\"customer.name\\\"]).\"}},\"required\":[\"order_id\"],\"additionalProperties\":false},\"returns\":[\"id\",\"customerId\",\"status\",\"items\",\"total\",\"currency\",\"shippingAddress\",\"note\",\"createdAt\"]}],\"total_matches\":null},\"page\":{\"count\":2,\"total\":null,\"has_more\":true,\"next_cursor\":null},\"truncated\":null,\"error\":null,\"state\":{\"task\":\"t_<id>\",\"call\":26}}"
+    "text": "{\"ok\":true,\"data\":{\"tools\":[{\"name\":\"cancel_order\",\"purpose\":\"Cancels an order that has not shipped.\",\"signature\":\"cancel_order(order_id*: string, reason?: \\\"customer_request\\\"|\\\"out_of_stock\\\"|\\\"fraud\\\"|\\\"other\\\", fields?: string[], dry_run?: boolean, confirm?: string)\",\"example\":\"cancel_order({\\\"order_id\\\":\\\"order_1\\\"})\",\"read_only\":false,\"destructive\":true,\"input_schema\":{\"type\":\"object\",\"properties\":{\"order_id\":{\"type\":\"string\",\"description\":\"The order id.\"},\"reason\":{\"type\":\"string\",\"enum\":[\"customer_request\",\"out_of_stock\",\"fraud\",\"other\"],\"description\":\"Why the order is cancelled.\"},\"fields\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"maxItems\":50,\"description\":\"Return only these fields (dot paths, e.g. [\\\"id\\\",\\\"customer.name\\\"]).\"},\"dry_run\":{\"type\":\"boolean\",\"description\":\"true: return the plan (target, effect, reversible) without changing anything.\"},\"confirm\":{\"type\":\"string\",\"description\":\"Outside prod: the token from the plan this call returned (error.next); inside prod your user approves instead.\"}},\"required\":[\"order_id\"],\"additionalProperties\":false},\"returns\":[\"id\",\"customerId\",\"status\",\"items\",\"total\",\"currency\",\"shippingAddress\",\"note\",\"createdAt\"]},{\"name\":\"get_order\",\"purpose\":\"Returns one order with its line items, totals and status.\",\"signature\":\"get_order(order_id*: string, fields?: string[])\",\"example\":\"get_order({\\\"order_id\\\":\\\"order_1\\\"})\",\"read_only\":true,\"destructive\":false,\"input_schema\":{\"type\":\"object\",\"properties\":{\"order_id\":{\"type\":\"string\",\"description\":\"The order id.\"},\"fields\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"maxItems\":50,\"description\":\"Return only these fields (dot paths, e.g. [\\\"id\\\",\\\"customer.name\\\"]).\"}},\"required\":[\"order_id\"],\"additionalProperties\":false},\"returns\":[\"id\",\"customerId\",\"status\",\"items\",\"total\",\"currency\",\"shippingAddress\",\"note\",\"createdAt\"]}],\"shown\":2,\"total_matches\":6,\"match\":\"strong\",\"more\":{\"count\":4,\"next\":{\"tool\":\"search_tools\",\"args\":{\"query\":\"cancel an order\",\"limit\":6,\"detail\":\"full\"}}}},\"page\":{\"count\":2,\"total\":6,\"has_more\":true,\"next_cursor\":null},\"truncated\":null,\"error\":null,\"state\":{\"task\":\"t_<id>\",\"call\":26},\"hint\":\"Showing 2 of 6 matches; more: search_tools({\\\"query\\\":\\\"cancel an order\\\",\\\"limit\\\":6,\\\"detail\\\":\\\"full\\\"}).\"}"
    }
   ],
   "structuredContent": {
@@ -4701,7 +4722,8 @@
        "shippingAddress",
        "note",
        "createdAt"
-      ]
+      ],
+      "similarity": null
      },
      {
       "name": "get_order",
@@ -4741,14 +4763,28 @@
        "shippingAddress",
        "note",
        "createdAt"
-      ]
+      ],
+      "similarity": null
      }
     ],
-    "total_matches": null
+    "shown": 2,
+    "total_matches": 6,
+    "match": "strong",
+    "more": {
+     "count": 4,
+     "next": {
+      "tool": "search_tools",
+      "args": {
+       "query": "cancel an order",
+       "limit": 6,
+       "detail": "full"
+      }
+     }
+    }
    },
    "page": {
     "count": 2,
-    "total": null,
+    "total": 6,
     "has_more": true,
     "next_cursor": null
    },
@@ -4757,7 +4793,8 @@
    "state": {
     "task": "t_<id>",
     "call": 26
-   }
+   },
+   "hint": "Showing 2 of 6 matches; more: search_tools({\"query\":\"cancel an order\",\"limit\":6,\"detail\":\"full\"})."
   }
  },
  "search_python": {
@@ -4768,7 +4805,7 @@
   "content": [
    {
     "type": "text",
-    "text": "{\"ok\":true,\"data\":{\"tools\":[{\"name\":\"list_orders\",\"purpose\":\"Lists orders, newest first.\",\"signature\":\"acme.list_orders(*, status: Literal[\\\"pending\\\", \\\"paid\\\", \\\"shipped\\\", \\\"delivered\\\", \\\"cancelled\\\", \\\"refunded\\\"] | None = None, customer_id: str | None = None, limit: int = 20, cursor: str | None = None) -> ListOrdersResult\",\"example\":\"acme.list_orders(limit=5)\",\"read_only\":true,\"destructive\":false},{\"name\":\"create_order\",\"purpose\":\"Creates a pending order for a customer with one or more line items.\",\"signature\":\"acme.create_order(*, customer_id: str, items: list[LineItem2], shipping_address: Address | None = None) -> dict[str, Any]\",\"example\":\"acme.create_order(customer_id=\\\"customer_1\\\", items=[{\\\"sku\\\": \\\"product_1\\\", \\\"quantity\\\": 1}])\",\"read_only\":false,\"destructive\":false},{\"name\":\"get_customer\",\"purpose\":\"Returns one customer with their lifetime order count and spend.\",\"signature\":\"acme.get_customer(*, customer_id: str) -> Customer\",\"example\":\"acme.get_customer(customer_id=\\\"customer_1\\\")\",\"read_only\":true,\"destructive\":false}],\"total_matches\":null},\"page\":{\"count\":3,\"total\":null,\"has_more\":true,\"next_cursor\":null},\"truncated\":null,\"error\":null,\"state\":{\"task\":\"t_<id>\",\"call\":27}}"
+    "text": "{\"ok\":true,\"data\":{\"tools\":[{\"name\":\"list_orders\",\"purpose\":\"Lists orders, newest first.\",\"signature\":\"acme.list_orders(*, status: Literal[\\\"pending\\\", \\\"paid\\\", \\\"shipped\\\", \\\"delivered\\\", \\\"cancelled\\\", \\\"refunded\\\"] | None = None, customer_id: str | None = None, limit: int = 20, cursor: str | None = None) -> ListOrdersResult\",\"example\":\"acme.list_orders(limit=5)\",\"read_only\":true,\"destructive\":false},{\"name\":\"create_order\",\"purpose\":\"Creates a pending order for a customer with one or more line items.\",\"signature\":\"acme.create_order(*, customer_id: str, items: list[LineItem2], shipping_address: Address | None = None) -> dict[str, Any]\",\"example\":\"acme.create_order(customer_id=\\\"customer_1\\\", items=[{\\\"sku\\\": \\\"product_1\\\", \\\"quantity\\\": 1}])\",\"read_only\":false,\"destructive\":false},{\"name\":\"get_customer\",\"purpose\":\"Returns one customer with their lifetime order count and spend.\",\"signature\":\"acme.get_customer(*, customer_id: str) -> Customer\",\"example\":\"acme.get_customer(customer_id=\\\"customer_1\\\")\",\"read_only\":true,\"destructive\":false}],\"shown\":3,\"total_matches\":13,\"match\":\"strong\",\"more\":{\"count\":10,\"next\":{\"tool\":\"search_tools\",\"args\":{\"query\":\"find orders of a customer\",\"limit\":13}}}},\"page\":{\"count\":3,\"total\":13,\"has_more\":true,\"next_cursor\":null},\"truncated\":null,\"error\":null,\"state\":{\"task\":\"t_<id>\",\"call\":27},\"hint\":\"Showing 3 of 13 matches; more: search_tools({\\\"query\\\":\\\"find orders of a customer\\\",\\\"limit\\\":13}).\"}"
    }
   ],
   "structuredContent": {
@@ -4781,7 +4818,8 @@
       "signature": "acme.list_orders(*, status: Literal[\"pending\", \"paid\", \"shipped\", \"delivered\", \"cancelled\", \"refunded\"] | None = None, customer_id: str | None = None, limit: int = 20, cursor: str | None = None) -> ListOrdersResult",
       "example": "acme.list_orders(limit=5)",
       "read_only": true,
-      "destructive": false
+      "destructive": false,
+      "similarity": null
      },
      {
       "name": "create_order",
@@ -4789,7 +4827,8 @@
       "signature": "acme.create_order(*, customer_id: str, items: list[LineItem2], shipping_address: Address | None = None) -> dict[str, Any]",
       "example": "acme.create_order(customer_id=\"customer_1\", items=[{\"sku\": \"product_1\", \"quantity\": 1}])",
       "read_only": false,
-      "destructive": false
+      "destructive": false,
+      "similarity": null
      },
      {
       "name": "get_customer",
@@ -4797,14 +4836,27 @@
       "signature": "acme.get_customer(*, customer_id: str) -> Customer",
       "example": "acme.get_customer(customer_id=\"customer_1\")",
       "read_only": true,
-      "destructive": false
+      "destructive": false,
+      "similarity": null
      }
     ],
-    "total_matches": null
+    "shown": 3,
+    "total_matches": 13,
+    "match": "strong",
+    "more": {
+     "count": 10,
+     "next": {
+      "tool": "search_tools",
+      "args": {
+       "query": "find orders of a customer",
+       "limit": 13
+      }
+     }
+    }
    },
    "page": {
     "count": 3,
-    "total": null,
+    "total": 13,
     "has_more": true,
     "next_cursor": null
    },
@@ -4813,7 +4865,8 @@
    "state": {
     "task": "t_<id>",
     "call": 27
-   }
+   },
+   "hint": "Showing 3 of 13 matches; more: search_tools({\"query\":\"find orders of a customer\",\"limit\":13})."
   }
  },
  "search_empty": {
@@ -4824,14 +4877,16 @@
   "content": [
    {
     "type": "text",
-    "text": "{\"ok\":true,\"data\":{\"tools\":[],\"total_matches\":0},\"page\":{\"count\":0,\"total\":0,\"has_more\":false,\"next_cursor\":null,\"scope\":{\"query\":\"zzqx frobnicate warp drive\",\"limit\":8}},\"truncated\":null,\"error\":null,\"state\":{\"task\":\"t_<id>\",\"call\":28},\"hint\":\"No tool matches. Try other words. If the API cannot do it: neurouter_report({\\\"kind\\\":\\\"unmet_need\\\",\\\"text\\\":\\\"…\\\"}).\"}"
+    "text": "{\"ok\":true,\"data\":{\"tools\":[],\"shown\":0,\"total_matches\":0,\"match\":\"none\"},\"page\":{\"count\":0,\"total\":0,\"has_more\":false,\"next_cursor\":null,\"scope\":{\"query\":\"zzqx frobnicate warp drive\",\"limit\":8}},\"truncated\":null,\"error\":null,\"state\":{\"task\":\"t_<id>\",\"call\":28},\"hint\":\"No tool matches. Try other words. If no tool fits, call neurouter_report({\\\"kind\\\":\\\"unmet_need\\\",\\\"text\\\":\\\"…\\\"}).\"}"
    }
   ],
   "structuredContent": {
    "ok": true,
    "data": {
     "tools": [],
-    "total_matches": 0
+    "shown": 0,
+    "total_matches": 0,
+    "match": "none"
    },
    "page": {
     "count": 0,
@@ -4849,7 +4904,7 @@
     "task": "t_<id>",
     "call": 28
    },
-   "hint": "No tool matches. Try other words. If the API cannot do it: neurouter_report({\"kind\":\"unmet_need\",\"text\":\"…\"})."
+   "hint": "No tool matches. Try other words. If no tool fits, call neurouter_report({\"kind\":\"unmet_need\",\"text\":\"…\"})."
   }
  },
  "search_invalid": {
@@ -6920,6 +6975,272 @@
    "state": {
     "task": "t_<id>",
     "call": 5
+   }
+  },
+  "isError": true
+ },
+ "search_queries": {
+  "_meta": {
+   "dev.neurouter/call-id": "<uuid>",
+   "dev.neurouter/task-id": "<uuid>"
+  },
+  "content": [
+   {
+    "type": "text",
+    "text": "{\"ok\":true,\"data\":{\"results\":[{\"query\":\"refund an order\",\"tools\":[{\"name\":\"list_order_refunds\",\"purpose\":\"Lists the refunds issued for one order.\",\"signature\":\"list_order_refunds(order_id*: string, cursor?: string, fields?: string[])\",\"example\":\"list_order_refunds({\\\"order_id\\\":\\\"order_1\\\"})\",\"read_only\":true,\"destructive\":false},{\"name\":\"create_refund\",\"purpose\":\"Refunds part or all of a paid order.\",\"signature\":\"create_refund(order_id*: string, amount*: number, reason*: \\\"damaged\\\"|\\\"not_received\\\"|\\\"wrong_item\\\"|\\\"goodwill\\\", fields?: string[], dry_run?: boolean, confirm?: string)\",\"example\":\"create_refund({\\\"order_id\\\":\\\"order_1\\\",\\\"amount\\\":0.01,\\\"reason\\\":\\\"damaged\\\"})\",\"read_only\":false,\"destructive\":true},{\"name\":\"get_order\",\"purpose\":\"Returns one order with its line items, totals and status.\",\"signature\":\"get_order(order_id*: string, fields?: string[])\",\"example\":\"get_order({\\\"order_id\\\":\\\"order_1\\\"})\",\"read_only\":true,\"destructive\":false}],\"shown\":3,\"total_matches\":9,\"match\":\"strong\",\"more\":{\"count\":6,\"next\":{\"tool\":\"search_tools\",\"args\":{\"query\":\"refund an order\",\"limit\":9}}}},{\"query\":\"list the shipments of an order\",\"tools\":[{\"name\":\"list_shipments\",\"purpose\":\"Lists shipments, optionally only those of one order.\",\"signature\":\"list_shipments(order_id?: string, limit?: integer, cursor?: string, fields?: string[])\",\"example\":\"list_shipments({\\\"limit\\\":5})\",\"read_only\":true,\"destructive\":false},{\"name\":\"list_orders\",\"purpose\":\"Lists orders, newest first.\",\"signature\":\"list_orders(status?: \\\"pending\\\"|\\\"paid\\\"|\\\"shipped\\\"|\\\"delivered\\\"|\\\"cancelled\\\"|\\\"refunded\\\", customer_id?: string, limit?: integer, cursor?: string, fields?: string[])\",\"example\":\"list_orders({\\\"limit\\\":5})\",\"read_only\":true,\"destructive\":false},{\"name\":\"list_order_refunds\",\"purpose\":\"Lists the refunds issued for one order.\",\"signature\":\"list_order_refunds(order_id*: string, cursor?: string, fields?: string[])\",\"example\":\"list_order_refunds({\\\"order_id\\\":\\\"order_1\\\"})\",\"read_only\":true,\"destructive\":false}],\"shown\":3,\"total_matches\":10,\"match\":\"strong\",\"more\":{\"count\":7,\"next\":{\"tool\":\"search_tools\",\"args\":{\"query\":\"list the shipments of an order\",\"limit\":10}}}}]},\"page\":{\"count\":6,\"total\":19,\"has_more\":true,\"next_cursor\":null},\"truncated\":null,\"error\":null,\"state\":{\"task\":\"t_<id>\",\"call\":6},\"hint\":\"queries[0]: 3 of 9 matches shown (results[0].more.next). queries[1]: 3 of 10 matches shown (results[1].more.next).\"}"
+   }
+  ],
+  "structuredContent": {
+   "ok": true,
+   "data": {
+    "results": [
+     {
+      "query": "refund an order",
+      "tools": [
+       {
+        "name": "list_order_refunds",
+        "purpose": "Lists the refunds issued for one order.",
+        "signature": "list_order_refunds(order_id*: string, cursor?: string, fields?: string[])",
+        "example": "list_order_refunds({\"order_id\":\"order_1\"})",
+        "read_only": true,
+        "destructive": false,
+        "similarity": null
+       },
+       {
+        "name": "create_refund",
+        "purpose": "Refunds part or all of a paid order.",
+        "signature": "create_refund(order_id*: string, amount*: number, reason*: \"damaged\"|\"not_received\"|\"wrong_item\"|\"goodwill\", fields?: string[], dry_run?: boolean, confirm?: string)",
+        "example": "create_refund({\"order_id\":\"order_1\",\"amount\":0.01,\"reason\":\"damaged\"})",
+        "read_only": false,
+        "destructive": true,
+        "similarity": null
+       },
+       {
+        "name": "get_order",
+        "purpose": "Returns one order with its line items, totals and status.",
+        "signature": "get_order(order_id*: string, fields?: string[])",
+        "example": "get_order({\"order_id\":\"order_1\"})",
+        "read_only": true,
+        "destructive": false,
+        "similarity": null
+       }
+      ],
+      "shown": 3,
+      "total_matches": 9,
+      "match": "strong",
+      "more": {
+       "count": 6,
+       "next": {
+        "tool": "search_tools",
+        "args": {
+         "query": "refund an order",
+         "limit": 9
+        }
+       }
+      }
+     },
+     {
+      "query": "list the shipments of an order",
+      "tools": [
+       {
+        "name": "list_shipments",
+        "purpose": "Lists shipments, optionally only those of one order.",
+        "signature": "list_shipments(order_id?: string, limit?: integer, cursor?: string, fields?: string[])",
+        "example": "list_shipments({\"limit\":5})",
+        "read_only": true,
+        "destructive": false,
+        "similarity": null
+       },
+       {
+        "name": "list_orders",
+        "purpose": "Lists orders, newest first.",
+        "signature": "list_orders(status?: \"pending\"|\"paid\"|\"shipped\"|\"delivered\"|\"cancelled\"|\"refunded\", customer_id?: string, limit?: integer, cursor?: string, fields?: string[])",
+        "example": "list_orders({\"limit\":5})",
+        "read_only": true,
+        "destructive": false,
+        "similarity": null
+       },
+       {
+        "name": "list_order_refunds",
+        "purpose": "Lists the refunds issued for one order.",
+        "signature": "list_order_refunds(order_id*: string, cursor?: string, fields?: string[])",
+        "example": "list_order_refunds({\"order_id\":\"order_1\"})",
+        "read_only": true,
+        "destructive": false,
+        "similarity": null
+       }
+      ],
+      "shown": 3,
+      "total_matches": 10,
+      "match": "strong",
+      "more": {
+       "count": 7,
+       "next": {
+        "tool": "search_tools",
+        "args": {
+         "query": "list the shipments of an order",
+         "limit": 10
+        }
+       }
+      }
+     }
+    ]
+   },
+   "page": {
+    "count": 6,
+    "total": 19,
+    "has_more": true,
+    "next_cursor": null
+   },
+   "truncated": null,
+   "error": null,
+   "state": {
+    "task": "t_<id>",
+    "call": 6
+   },
+   "hint": "queries[0]: 3 of 9 matches shown (results[0].more.next). queries[1]: 3 of 10 matches shown (results[1].more.next)."
+  }
+ },
+ "search_weak": {
+  "_meta": {
+   "dev.neurouter/call-id": "<uuid>",
+   "dev.neurouter/task-id": "<uuid>"
+  },
+  "content": [
+   {
+    "type": "text",
+    "text": "{\"ok\":true,\"data\":{\"tools\":[{\"name\":\"get_order\",\"purpose\":\"Returns one order with its line items, totals and status.\",\"signature\":\"get_order(order_id*: string, fields?: string[])\",\"example\":\"get_order({\\\"order_id\\\":\\\"order_1\\\"})\",\"read_only\":true,\"destructive\":false},{\"name\":\"cancel_order\",\"purpose\":\"Cancels an order that has not shipped.\",\"signature\":\"cancel_order(order_id*: string, reason?: \\\"customer_request\\\"|\\\"out_of_stock\\\"|\\\"fraud\\\"|\\\"other\\\", fields?: string[], dry_run?: boolean, confirm?: string)\",\"example\":\"cancel_order({\\\"order_id\\\":\\\"order_1\\\"})\",\"read_only\":false,\"destructive\":true},{\"name\":\"create_order\",\"purpose\":\"Creates a pending order for a customer with one or more line items.\",\"signature\":\"create_order(customerId*: string, items*: object[], shippingAddress?: object, fields?: string[], dry_run?: boolean)\",\"example\":\"create_order({\\\"customerId\\\":\\\"customer_1\\\",\\\"items\\\":[{\\\"sku\\\":\\\"product_1\\\",\\\"quantity\\\":1}]})\",\"read_only\":false,\"destructive\":false},{\"name\":\"update_order\",\"purpose\":\"Changes the shipping address or the note of an order that has not shipped yet.\",\"signature\":\"update_order(order_id*: string, shippingAddress?: object, note?: string, fields?: string[], dry_run?: boolean)\",\"example\":\"update_order({\\\"order_id\\\":\\\"order_1\\\"})\",\"read_only\":false,\"destructive\":false},{\"name\":\"list_orders\",\"purpose\":\"Lists orders, newest first.\",\"signature\":\"list_orders(status?: \\\"pending\\\"|\\\"paid\\\"|\\\"shipped\\\"|\\\"delivered\\\"|\\\"cancelled\\\"|\\\"refunded\\\", customer_id?: string, limit?: integer, cursor?: string, fields?: string[])\",\"example\":\"list_orders({\\\"limit\\\":5})\",\"read_only\":true,\"destructive\":false},{\"name\":\"list_order_refunds\",\"purpose\":\"Lists the refunds issued for one order.\",\"signature\":\"list_order_refunds(order_id*: string, cursor?: string, fields?: string[])\",\"example\":\"list_order_refunds({\\\"order_id\\\":\\\"order_1\\\"})\",\"read_only\":true,\"destructive\":false}],\"shown\":6,\"total_matches\":9,\"match\":\"weak\",\"more\":{\"count\":3,\"next\":{\"tool\":\"search_tools\",\"args\":{\"query\":\"weather forecast temperature humidity wind order\",\"limit\":9}}}},\"page\":{\"count\":6,\"total\":9,\"has_more\":true,\"next_cursor\":null},\"truncated\":null,\"error\":null,\"state\":{\"task\":\"t_<id>\",\"call\":7},\"hint\":\"No strong match for the query. If no tool fits, call neurouter_report({\\\"kind\\\":\\\"unmet_need\\\",\\\"text\\\":\\\"…\\\"}).\"}"
+   }
+  ],
+  "structuredContent": {
+   "ok": true,
+   "data": {
+    "tools": [
+     {
+      "name": "get_order",
+      "purpose": "Returns one order with its line items, totals and status.",
+      "signature": "get_order(order_id*: string, fields?: string[])",
+      "example": "get_order({\"order_id\":\"order_1\"})",
+      "read_only": true,
+      "destructive": false,
+      "similarity": null
+     },
+     {
+      "name": "cancel_order",
+      "purpose": "Cancels an order that has not shipped.",
+      "signature": "cancel_order(order_id*: string, reason?: \"customer_request\"|\"out_of_stock\"|\"fraud\"|\"other\", fields?: string[], dry_run?: boolean, confirm?: string)",
+      "example": "cancel_order({\"order_id\":\"order_1\"})",
+      "read_only": false,
+      "destructive": true,
+      "similarity": null
+     },
+     {
+      "name": "create_order",
+      "purpose": "Creates a pending order for a customer with one or more line items.",
+      "signature": "create_order(customerId*: string, items*: object[], shippingAddress?: object, fields?: string[], dry_run?: boolean)",
+      "example": "create_order({\"customerId\":\"customer_1\",\"items\":[{\"sku\":\"product_1\",\"quantity\":1}]})",
+      "read_only": false,
+      "destructive": false,
+      "similarity": null
+     },
+     {
+      "name": "update_order",
+      "purpose": "Changes the shipping address or the note of an order that has not shipped yet.",
+      "signature": "update_order(order_id*: string, shippingAddress?: object, note?: string, fields?: string[], dry_run?: boolean)",
+      "example": "update_order({\"order_id\":\"order_1\"})",
+      "read_only": false,
+      "destructive": false,
+      "similarity": null
+     },
+     {
+      "name": "list_orders",
+      "purpose": "Lists orders, newest first.",
+      "signature": "list_orders(status?: \"pending\"|\"paid\"|\"shipped\"|\"delivered\"|\"cancelled\"|\"refunded\", customer_id?: string, limit?: integer, cursor?: string, fields?: string[])",
+      "example": "list_orders({\"limit\":5})",
+      "read_only": true,
+      "destructive": false,
+      "similarity": null
+     },
+     {
+      "name": "list_order_refunds",
+      "purpose": "Lists the refunds issued for one order.",
+      "signature": "list_order_refunds(order_id*: string, cursor?: string, fields?: string[])",
+      "example": "list_order_refunds({\"order_id\":\"order_1\"})",
+      "read_only": true,
+      "destructive": false,
+      "similarity": null
+     }
+    ],
+    "shown": 6,
+    "total_matches": 9,
+    "match": "weak",
+    "more": {
+     "count": 3,
+     "next": {
+      "tool": "search_tools",
+      "args": {
+       "query": "weather forecast temperature humidity wind order",
+       "limit": 9
+      }
+     }
+    }
+   },
+   "page": {
+    "count": 6,
+    "total": 9,
+    "has_more": true,
+    "next_cursor": null
+   },
+   "truncated": null,
+   "error": null,
+   "state": {
+    "task": "t_<id>",
+    "call": 7
+   },
+   "hint": "No strong match for the query. If no tool fits, call neurouter_report({\"kind\":\"unmet_need\",\"text\":\"…\"})."
+  }
+ },
+ "search_query_and_queries": {
+  "_meta": {},
+  "content": [
+   {
+    "type": "text",
+    "text": "{\"ok\":false,\"data\":null,\"page\":null,\"truncated\":null,\"error\":{\"code\":\"invalid_args\",\"message\":\"search_tools takes query or queries, not both; nothing was searched.\",\"fields\":[{\"field\":\"queries\",\"received\":[\"list shipments\"],\"problem\":\"pass query (one operation) or queries (one per operation), not both\"}],\"retry\":\"after_fix\",\"next\":[{\"tool\":\"search_tools\",\"args\":{\"queries\":[\"refund an order\",\"list shipments\"]}}]},\"state\":{\"task\":\"t_<id>\",\"call\":8}}"
+   }
+  ],
+  "structuredContent": {
+   "ok": false,
+   "data": null,
+   "page": null,
+   "truncated": null,
+   "error": {
+    "code": "invalid_args",
+    "message": "search_tools takes query or queries, not both; nothing was searched.",
+    "fields": [
+     {
+      "field": "queries",
+      "received": [
+       "list shipments"
+      ],
+      "problem": "pass query (one operation) or queries (one per operation), not both"
+     }
+    ],
+    "retry": "after_fix",
+    "next": [
+     {
+      "tool": "search_tools",
+      "args": {
+       "queries": [
+        "refund an order",
+        "list shipments"
+       ]
+      }
+     }
+    ]
+   },
+   "state": {
+    "task": "t_<id>",
+    "call": 8
    }
   },
   "isError": true

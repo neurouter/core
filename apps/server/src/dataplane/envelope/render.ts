@@ -11,10 +11,12 @@ import type { McpToolResult } from './v1.js';
 
 /**
  * The contract-2 result: the envelope as the only content item (compact JSON) and, identically, as
- * `structuredContent`; `isError` = `!ok`. The only constructor of a contract-2 tool result.
+ * `structuredContent`; `isError` = `!ok`. The only constructor of a contract-2 tool result. `textData` replaces
+ * `data` in the text item only (server-side fields that are not shown to the model, e.g. search `similarity`).
  */
-export function envelopeResult(env: Envelope, meta: Record<string, unknown>): McpToolResult {
-  return { content: [{ type: 'text', text: JSON.stringify(env) }], structuredContent: env as unknown as Record<string, unknown>, ...(env.ok ? {} : { isError: true }), _meta: meta };
+export function envelopeResult(env: Envelope, meta: Record<string, unknown>, textData?: unknown): McpToolResult {
+  const text = JSON.stringify(textData === undefined ? env : { ...env, data: textData });
+  return { content: [{ type: 'text', text }], structuredContent: env as unknown as Record<string, unknown>, ...(env.ok ? {} : { isError: true }), _meta: meta };
 }
 
 /** Tools whose typed outputSchema a response did not match: listed without outputSchema from then on (per build). */
@@ -125,7 +127,7 @@ export class EnvelopeRenderer {
     if (draft.hint) env.hint = draft.hint.length <= BUDGET.hintChars ? draft.hint : `${draft.hint.slice(0, BUDGET.hintChars - 1)}…`;
     if (draft.logs) env.logs = clipLogs(draft.logs);
     this.selfCheck(env, input.name);
-    return envelopeResult(env, draft.meta ?? {});
+    return envelopeResult(env, draft.meta ?? {}, draft.ok ? draft.textData : undefined);
   }
 
   private selfCheck(env: Envelope, name: string): void {

@@ -6,8 +6,12 @@ const KEYS = ['ok', 'data', 'page', 'truncated', 'error', 'state'];
 
 /**
  * Contract-2 conformance of one `tools/call` result (contract-v2 §2, §7): exactly one text item that is the
- * compact JSON of `structuredContent`, fixed key order, `isError === !ok`, the envelope schema, and the
- * state (≤ 50 tok), error (≤ 150 tok) and hint (≤ 200 chars) budgets. Returns the envelope.
+ * compact JSON of `structuredContent`, fixed key order, `isError === !ok`, the envelope schema, and the state
+ * (≤ 50 tok), error (≤ 150 tok) and hint (≤ 200 chars) budgets. Returns the envelope.
+ *
+ * The one documented exception to "text = compact structuredContent": each `search_tools` hit's `similarity` is in
+ * `structuredContent` only. The text item, which is what most clients give the model, leaves it out on purpose:
+ * showing match scores to agents has not been tested. `withoutHitSimilarity` is the text item's view.
  */
 export function assertEnvelope(result: unknown, label = 'result'): Record<string, any> {
   const r = result as { content?: Array<{ type: string; text: string }>; structuredContent?: Record<string, any>; isError?: boolean };
@@ -15,7 +19,8 @@ export function assertEnvelope(result: unknown, label = 'result'): Record<string
   expect(r.content?.length, `${label}: one content item`).toBe(1);
   expect(r.content![0]!.type).toBe('text');
   const env = r.structuredContent!;
-  expect(r.content![0]!.text, `${label}: text = compact structuredContent`).toBe(JSON.stringify(env));
+  // the one exception: search_tools hits keep `similarity` in structuredContent only (not shown to the model)
+  expect(r.content![0]!.text, `${label}: text = compact structuredContent (minus search hit similarity)`).toBe(JSON.stringify(withoutHitSimilarity(env)));
   const keys = Object.keys(env);
   expect(keys.slice(0, 6), `${label}: key order`).toEqual(KEYS);
   // optional tail: hint, then logs (run_script)
@@ -30,4 +35,13 @@ export function assertEnvelope(result: unknown, label = 'result'): Record<string
   if (env.hint !== undefined) expect(env.hint.length).toBeLessThanOrEqual(BUDGET.hintChars);
   if (env.logs !== undefined) expect(env.logs.length).toBeLessThanOrEqual(BUDGET.logsChars);
   return env;
+}
+
+/** The envelope without `similarity` on search hits (`data.tools[]`, `data.results[].tools[]`): the text item's view. */
+export function withoutHitSimilarity(env: Record<string, any>): Record<string, any> {
+  const strip = (g: any) => (g && Array.isArray(g.tools) ? { ...g, tools: g.tools.map((t: any) => (t && typeof t === 'object' && 'similarity' in t ? Object.fromEntries(Object.entries(t).filter(([k]) => k !== 'similarity')) : t)) } : g);
+  const d = env.data;
+  if (!d || typeof d !== 'object') return env;
+  const data = Array.isArray(d.results) ? { ...d, results: d.results.map(strip) } : strip(d);
+  return { ...env, data };
 }

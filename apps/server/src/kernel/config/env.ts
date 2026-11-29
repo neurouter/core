@@ -92,6 +92,12 @@ export const EnvFields = z
     EMBEDDINGS_MODEL: z.string().default('onnx-community/granite-embedding-small-english-r2-ONNX'),
     EMBEDDINGS_DTYPE: z.enum(['fp32', 'fp16', 'q8', 'q4']).default('q8'),
     EMBEDDINGS_DIMS: z.coerce.number().int().positive().default(384),
+    /**
+     * `search_tools` (contract 2): the best top-3 cosine similarity below which a hybrid search has no strong match.
+     * Default: the floor calibrated for EMBEDDINGS_MODEL + EMBEDDINGS_DTYPE (granite-embedding-small-english-r2 q8:
+     * 0.86), none for other models (the keyword-coverage rule applies). 0 turns the similarity rule off.
+     */
+    EMBEDDINGS_WEAK_SIMILARITY: z.coerce.number().min(0).max(1).optional(),
     MODELS_DIR: z.string().default('./models'),
     EMBEDDINGS_ALLOW_REMOTE: zBool.default(true),
 

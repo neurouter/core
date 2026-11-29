@@ -20,3 +20,20 @@ export const MODEL_PROFILES: Readonly<Record<string, ModelProfile>> = {
 export function modelProfile(model: string, dims: number): ModelProfile {
   return MODEL_PROFILES[model] ?? { pooling: 'mean', queryPrefix: '', dims };
 }
+
+/**
+ * "No strong match" floors for `search_tools` (contract 2): below this best top-3 cosine similarity (2 decimals) a
+ * hybrid search reports `match: "weak"`. Per model and dtype, because the similarity scale is model-specific;
+ * re-check when the model changes. granite-embedding-small-english-r2 q8: on 168 short agent-style queries (12 with
+ * no fitting tool) the best top-3 similarity separated "nothing fits" with AUC 0.99; a floor of 0.86 flagged 11 of
+ * the 12 and 4 of the 156 answerable queries. It does not transfer to long natural-language prompts.
+ */
+export const WEAK_SIMILARITY_FLOORS: Readonly<Record<string, Partial<Record<string, number>>>> = {
+  [DEFAULT_EMBEDDING_MODEL]: { q8: 0.86 },
+};
+
+/** The calibrated floor for a model and dtype; an explicit override (0..1) wins, 0 turns the similarity rule off. */
+export function weakSimilarityFloor(model: string, dtype: string, override?: number): number | null {
+  if (override !== undefined) return override > 0 ? override : null;
+  return WEAK_SIMILARITY_FLOORS[model]?.[dtype] ?? null;
+}
