@@ -52,3 +52,19 @@ const isMeta = (t: string) => t === 'search_tools' || t === 'call_tool' || t ===
 export function upstreamCalls(rec: Pick<AttemptRecord, 'calls'>): number {
   return rec.calls.filter((c) => !isOps(c.tool) && !isMeta(c.tool) && c.status !== 'invalid_args' && c.decision !== 'dry_run').length;
 }
+
+/** Smallest announced tool-call budget (a search, a call and one spare). */
+export const MIN_ANNOUNCED_CALL_BUDGET = 3;
+
+/**
+ * The tool-call budget `eval` announces to the agent and enforces (`maxToolCalls`) when neither the suite nor the
+ * task sets `limits.maxToolCalls`: the reference path's calls, plus one discovery call (`search_tools`) and one spare,
+ * plus one per reference call that pages; at least `MIN_ANNOUNCED_CALL_BUDGET`. Tasks without reference calls
+ * (ambiguous, impossible) get the minimum, the same as a one-call task, so the budget does not give the category away.
+ * Every MCP tool call counts against it except the begin/end task framing calls.
+ */
+export function announcedCallBudget(task: { referenceCalls: Pick<ReferenceCall, 'tool' | 'arguments'>[] }): number {
+  const refs = task.referenceCalls;
+  const paged = refs.filter((r) => isPaginated(undefined, r.arguments)).length;
+  return Math.max(MIN_ANNOUNCED_CALL_BUDGET, refs.length + 2 + paged);
+}

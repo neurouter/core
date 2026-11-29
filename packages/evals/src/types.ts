@@ -254,6 +254,22 @@ export interface TaskRunResult {
   limits?: { maxTurns: number; maxToolCalls: number; maxTotalTokens: number; wallMs: number };
   /** LLM calls retried within the attempt (0.3.5; absent: none). */
   llmRetries?: LlmRetry[];
+  /** Round trips of the attempt (absent on results stored before 0.4.2; see `tripsOf`). */
+  trips?: AttemptTrips;
+  /** The tool-call budget the agent was told (`eval` announces it by default; null: not announced). */
+  announcedBudget?: number | null;
+}
+
+/**
+ * Round trips of an attempt, reported before tokens: what an interface change saves first. `mcpCalls`: every MCP tool
+ * call the agent made (framing, search and ops tools included; a script counts once). `llmTurns`: model calls.
+ * `searchCalls`: `search_tools` calls. `budgetHit`: the attempt ended at its tool-call limit (`max_tool_calls`).
+ */
+export interface AttemptTrips {
+  mcpCalls: number;
+  llmTurns: number;
+  searchCalls: number;
+  budgetHit: boolean;
 }
 
 export interface ReadinessComponent {

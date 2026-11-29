@@ -64,7 +64,7 @@ import { UsersService } from './controlplane/users/users.service.js';
 import { InvitesService } from './controlplane/members/invites.service.js';
 import { ExecutorHealth } from './dataplane/code/executor-health.js';
 import { EvalsService } from './controlplane/evals/evals.service.js';
-import { MemoryMockStateStore, sampleEntities, type GraphqlMockModel, type MockStateStore, type OpenApiMockModel } from '@neurouter/compiler';
+import { applySeedState, MemoryMockStateStore, sampleEntities, seedStateCollections, SeedStateError, type GraphqlMockModel, type MockStateStore, type OpenApiMockModel } from '@neurouter/compiler';
 import { AuthorizationService } from './controlplane/oauth/authorize.js';
 import { CimdResolver } from './controlplane/oauth/cimd.js';
 import { OAuthClientsService } from './controlplane/oauth/clients.service.js';
@@ -436,6 +436,12 @@ export function createServices(input: ServiceInputs) {
       evalArgs,
       baseUrl: () => localUrl.value,
       resetMock: (ns) => mockStore.reset(ns),
+      seedMock: async (ns, seedState) => {
+        if (!seedStateCollections(seedState).length) return;
+        const m = await mockModelFor(ns.tenantId, ns.environmentId);
+        if (!m) throw new SeedStateError('seed_state needs an OpenAPI mock environment');
+        await applySeedState(m, mockStore, ns, seedState);
+      },
       mockSamples: async (ns, n) => {
         const m = await mockModelFor(ns.tenantId, ns.environmentId);
         if (!m) return {};

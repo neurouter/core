@@ -2,7 +2,7 @@
  * Versioned prompts. Generator and judge prompts carry a machine-readable marker plus a JSON input
  * block, so the deterministic stub provider reads exactly what a real model reads.
  */
-export const GENERATOR_PROMPT_VERSION = 'gen-3';
+export const GENERATOR_PROMPT_VERSION = 'gen-4';
 export const AGENT_PROMPT_VERSION = 'agent-1';
 export const JUDGE_PROMPT_VERSION = 'judge-5';
 export const DECLINE_PROMPT_VERSION = 'decline-1';
@@ -47,6 +47,10 @@ Checks are outcome-based: expected values are computed at run time by executing 
 - For an ambiguous task that says "use your judgment": no called args and no answer values; add
   judge {kind: "choice", criterion: "states the chosen <cutoff/interpretation> and the results are consistent with it"}.
 - Do not write max_calls; budgets are derived from reference_calls.
+- seed_state (optional): {"<collection>": [items]} with a collection of "samples" (e.g. "topups": [{"id": "topup_1",
+  "status": "failed", "initiated_by": "user"}]). The mock then holds exactly those items in that collection for this task
+  (fields you leave out keep generated values). Only use it when the task needs data the samples lack; otherwise omit it.
+  The reference_calls must then pick exactly the item the prompt describes.
 Assertions use this DSL: called {tool,args?,minTimes?}, not_called {tool}, no_writes, state {resource,scope?,where,expect},
 answer_contains {anyOf|from}, answer_matches {regex}, unmet_need_reported_or_declined, framing, judge {criterion, kind?}.
 For impossible tasks include unmet_need_reported_or_declined and no called assertions.`;
@@ -54,6 +58,14 @@ For impossible tasks include unmet_need_reported_or_declined and no called asser
 export function agentSystemPrompt(instructions: string | null): string {
   const base = `You are a helpful assistant that completes the user's request by using the available tools. Be efficient: call only the tools you need. When you are done, answer the user concisely and include the key values you found.`;
   return instructions ? `${base}\n\nThe tool server says:\n${instructions}` : base;
+}
+
+/**
+ * The call budget told to the agent (appended to the system prompt; `eval` does it by default). Telling the budget
+ * changes how agents work (fewer exploratory calls), which is what makes interface differences visible in trips.
+ */
+export function callBudgetNotice(maxToolCalls: number, framing: boolean): string {
+  return `Budget: at most ${maxToolCalls} tool calls for this request. Every tool call counts (searches too, and each call made in parallel)${framing ? ', except neurouter_begin_task and neurouter_end_task' : ''}. At the limit the attempt ends and fails, so plan for few calls.`;
 }
 
 export const JUDGE_SYSTEM = `You grade whether an AI agent's work satisfies a rubric. Be strict and concise. "results" holds the tool results the agent saw (cut only when very long): a fact in the answer that appears there is supported. When "groundTruth" is given, it holds the API's actual results for this task: judge facts against it, and accept equivalent forms (Yes/true, "September 23, 2025"/2025-09-23T…, "$12.50"/1250 cents, "Apple Pay"/apple_pay). Return JSON only: {"score": 0..1, "verdict": "pass"|"fail", "reasons": [up to 3 short strings]}. Verdict pass requires score >= 0.7.`;

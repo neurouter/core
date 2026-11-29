@@ -55,6 +55,8 @@ interface EvalOpts {
   embeddings?: boolean;
   maxRunTokens?: string;
   concurrency?: string;
+  /** false with `--no-announce-budget`; default true. */
+  announceBudget?: boolean;
   calibrate?: boolean;
   calibrateWith?: string;
   calibrateOnly?: boolean;
@@ -207,11 +209,12 @@ export async function cmdEval(o: EvalOpts): Promise<void> {
       return;
     }
     const modes = o.modes.split(',').map((m) => m.trim()) as Array<'tool' | 'code'>;
-    console.error(`running ${tasks.length} tasks × ${modes.join('+')} × ${o.repeats} attempt(s)…`);
+    const callBudget = o.announceBudget === false ? 'off' : 'announce';
+    console.error(`running ${tasks.length} tasks × ${modes.join('+')} × ${o.repeats} attempt(s)${callBudget === 'announce' ? ', tool-call budget announced to the agents and enforced' : ', tool-call budget not announced (--no-announce-budget)'}…`);
     // --transcripts writes what the agent saw and said, untrimmed (the console keeps 4,096 chars per item)
     if (o.transcriptMaxChars !== undefined && !(Number(o.transcriptMaxChars) > 0)) throw new Error('--transcript-max-chars must be a positive number');
     const transcriptMaxChars = o.transcriptMaxChars !== undefined ? Math.floor(Number(o.transcriptMaxChars)) : o.transcripts ? null : undefined;
-    const run = await s.evals.createRun(tenant, { serverId, suiteId, environmentId: envRow.id, models: o.models ? o.models.split(',').map((m) => m.trim()) : null, modes, repeats: Number(o.repeats), trigger: 'cli', createdBy: null, wait: true, ...(transcriptMaxChars !== undefined ? { transcriptMaxChars } : {}), ...(maxRunTokens ? { maxRunTokens } : {}), ...(concurrency ? { concurrency } : {}) });
+    const run = await s.evals.createRun(tenant, { serverId, suiteId, environmentId: envRow.id, models: o.models ? o.models.split(',').map((m) => m.trim()) : null, modes, repeats: Number(o.repeats), trigger: 'cli', createdBy: null, wait: true, ...(transcriptMaxChars !== undefined ? { transcriptMaxChars } : {}), ...(maxRunTokens ? { maxRunTokens } : {}), ...(concurrency ? { concurrency } : {}), callBudget });
     if (run.status !== 'succeeded') throw new Error(`eval run ${run.status}: ${run.error ?? ''}`);
     // B3: the suggestion step's LLM usage is stored with the score; the report lists it on its own
     const { suggestUsage, ...score } = s.evals.score(run)!;
@@ -227,7 +230,7 @@ export async function cmdEval(o: EvalOpts): Promise<void> {
     const runLimits = effectiveLimits(s.evals.suiteMeta(await s.evals.suiteOf(tenant, serverId, suiteId)).limits, null);
     const report = buildReport({
       server: { slug, name: slug },
-      run: { id: run.id, models: JSON.parse(run.models) as string[], modes, repeats: run.repeats, environment: o.env, buildHash: null, provider: process.env.NEUROUTER_EVAL_LLM === 'stub' || results[0]?.servedByModel === 'stub' ? 'stub' : [...new Set((JSON.parse(run.models) as string[]).map((m) => providerForModel(m) ?? 'unknown'))].join(','), startedAt: new Date(run.started_at ?? run.created_at).toISOString(), endedAt: new Date(run.ended_at ?? Date.now()).toISOString(), contract, judgeModel, limits: runLimits },
+      run: { id: run.id, models: JSON.parse(run.models) as string[], modes, repeats: run.repeats, environment: o.env, buildHash: null, provider: process.env.NEUROUTER_EVAL_LLM === 'stub' || results[0]?.servedByModel === 'stub' ? 'stub' : [...new Set((JSON.parse(run.models) as string[]).map((m) => providerForModel(m) ?? 'unknown'))].join(','), startedAt: new Date(run.started_at ?? run.created_at).toISOString(), endedAt: new Date(run.ended_at ?? Date.now()).toISOString(), contract, judgeModel, limits: runLimits, callBudget: callBudget === 'announce' ? 'announced' : 'off' },
       judgeModel,
       score,
       suggestUsage: suggestUsage ?? null,

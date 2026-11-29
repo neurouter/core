@@ -69,6 +69,11 @@ export interface EvalPorts {
   mockState(ns: MockNs): StateReader;
   /** Drops a mock namespace (every instance sees it). */
   resetMock(ns: MockNs): Promise<void>;
+  /**
+   * Applies a task's `seedState` to a fresh namespace (backend spec §15.4: attempts run on the suite seed plus the
+   * task's seed state). Throws when it cannot be applied faithfully (calibration then rejects the task).
+   */
+  seedMock?(ns: MockNs, seedState: Record<string, unknown> | null | undefined): Promise<void>;
   /** Eval-only clear arguments of watched eval keys (the audit log stores them redacted). */
   evalArgs?: { watch(apiKeyId: string): void; peek(apiKeyId: string): ReadonlyMap<string, unknown>; release(apiKeyId: string): void };
 }
@@ -118,6 +123,8 @@ export interface CreateRunInput {
   maxRunTokens?: number | null;
   /** Attempts in flight at once (default 4; CLI `--concurrency`). */
   concurrency?: number | null;
+  /** `announce`: tell each agent its tool-call budget and enforce it (CLI default); default `off`. */
+  callBudget?: 'announce' | 'off' | null;
 }
 
 /** The suite's generator JSON fields this service reads (mock data version, calibration). */
@@ -277,10 +284,17 @@ export class EvalsService {
    * namespace (the key's own, G13) with the suite's data version, over MCP with tool exposure, so the
    * reference outcome goes through the same pipeline (shaping, contract) as the agent's calls.
    */
-  private refOpener(server: { slug: string }, env: { id: string; slug: string; tenant_id: string }, key: { id: string; token: string }, dv: MockDataVersion, build?: string | null, opts: { scale?: MockScale | null; code?: boolean } = {}): () => Promise<RefSession> {
+  private refOpener(server: { slug: string }, env: { id: string; slug: string; tenant_id: string }, key: { id: string; token: string }, dv: MockDataVersion, build?: string | null, opts: { scale?: MockScale | null; code?: boolean; seedState?: Record<string, unknown> | null } = {}): () => Promise<RefSession> {
     return async () => {
       const name = withMockScale(withMockDataVersion(`gen:${key.id}:gt-${newId()}`, dv), opts.scale);
       const ns: MockNs = { tenantId: env.tenant_id, environmentId: env.id, name };
+      // the data the task assumes (its seed state), as its attempts see it; a seed that cannot be applied throws
+      try {
+        await this.d.ports.seedMock?.(ns, opts.seedState);
+      } catch (err) {
+        await this.d.ports.resetMock(ns).catch(() => {});
+        throw err;
+      }
       // full objects (B7): ground-truth paths may name fields the overlay's default projection leaves out;
       // a script reference (long-workflow task) runs with code-mode exposure
       const headers: Record<string, string> = { [HEADER_MOCK_STATE]: name, [HEADER_EXPOSURE]: opts.code ? 'code' : 'tools', [HEADER_REFERENCE]: '1' };
@@ -298,7 +312,7 @@ export class EvalsService {
 
   /** A task's ground truth: its reference calls on a fresh namespace with the suite's data version and the task's mock scale. */
   private taskGroundTruth(server: { slug: string }, env: { id: string; slug: string; tenant_id: string }, key: { id: string; token: string }, dv: MockDataVersion, build?: string | null) {
-    return (task: EvalTask) => computeGroundTruth(task.referenceCalls, this.refOpener(server, env, key, dv, build, { scale: taskMockScale(task), code: hasScriptReference(task) }));
+    return (task: EvalTask) => computeGroundTruth(task.referenceCalls, this.refOpener(server, env, key, dv, build, { scale: taskMockScale(task), code: hasScriptReference(task), seedState: task.seedState ?? null }));
   }
 
   /** Mock data version of a suite: recorded at generation/import; suites from before 0.2.2 use version 1. */
@@ -335,7 +349,7 @@ export class EvalsService {
         ...(opts.instructions ? { instructions: opts.instructions } : {}),
         seed: opts.seed ?? 42,
         ...(opts.maxGeneratorTokens ? { maxGeneratorTokens: opts.maxGeneratorTokens } : {}),
-        openReference: this.refOpener(server, env, key, 2),
+        openReference: (seedState) => this.refOpener(server, env, key, 2, null, { seedState: seedState ?? null })(),
       });
       const generator = { ...out.generator, diagnostics: out.diagnostics } as unknown as Record<string, unknown>;
       this.d.log.info({ serverId, tasks: out.tasks.length, usage: out.generator.usage, coverage: out.generator.coverage, diagnostics: out.diagnostics.length }, 'eval suite generated');
@@ -429,7 +443,7 @@ export class EvalsService {
           repeats: 1,
           judgeModel: opts.calibrateWith,
           groundTruth: async (t) => gts.get(t.key) ?? null,
-          openSession: async (ctx) => this.attemptSession(tenantId, serverId, server, env, ctx.mode, (k) => withMockScale(withMockDataVersion(`gen:${k}:cal-${newId()}`, meta.mockDataVersion), taskMockScale(ctx.task)), null, openKeys),
+          openSession: async (ctx) => this.attemptSession(tenantId, serverId, server, env, ctx.mode, (k) => withMockScale(withMockDataVersion(`gen:${k}:cal-${newId()}`, meta.mockDataVersion), taskMockScale(ctx.task)), null, openKeys, ctx.task.seedState ?? null),
         });
         for (const r of out.results) {
           if (r.passed || r.failureCause === 'provider_refusal') continue;
@@ -485,6 +499,7 @@ export class EvalsService {
     nsName: (keyId: string) => string,
     buildHeader: string | null,
     openKeys: Set<string>,
+    seedState: Record<string, unknown> | null = null,
   ) {
     const key = await this.evalKey(tenantId, serverId, env.id, mode === 'code' ? ['tools:read', 'tools:write', 'code:run'] : ['tools:read', 'tools:write'], 'eval attempt');
     openKeys.add(key.id);
@@ -492,6 +507,15 @@ export class EvalsService {
     const name = nsName(key.id);
     const ns: MockNs = { tenantId, environmentId: env.id, name };
     await this.d.ports.resetMock(ns);
+    try {
+      await this.d.ports.seedMock?.(ns, seedState);
+    } catch (err) {
+      this.d.ports.evalArgs?.release(key.id);
+      await this.d.keys.revoke(tenantId, key.id, null).catch(() => {});
+      openKeys.delete(key.id);
+      await this.d.ports.resetMock(ns).catch(() => {});
+      throw err;
+    }
     const headers: Record<string, string> = { [HEADER_MOCK_STATE]: name, [HEADER_EXPOSURE]: mode === 'code' ? 'code' : 'tools' };
     if (buildHeader) headers[HEADER_BUILD] = buildHeader;
     const mcp = await createMcpHttpClient({ url: await this.mcpUrlOf(tenantId, server.slug, env.slug), apiKey: key.token, headers });
@@ -575,7 +599,7 @@ export class EvalsService {
         created_at: now,
       })
       .execute();
-    const work = async () => this.executeRun(tenantId, id, { quick, createdBy: input.createdBy, ...(input.transcriptMaxChars !== undefined ? { transcriptMaxChars: input.transcriptMaxChars } : {}), ...(input.maxRunTokens ? { maxRunTokens: input.maxRunTokens } : {}), ...(input.concurrency ? { concurrency: input.concurrency } : {}) });
+    const work = async () => this.executeRun(tenantId, id, { quick, createdBy: input.createdBy, ...(input.transcriptMaxChars !== undefined ? { transcriptMaxChars: input.transcriptMaxChars } : {}), ...(input.maxRunTokens ? { maxRunTokens: input.maxRunTokens } : {}), ...(input.concurrency ? { concurrency: input.concurrency } : {}), ...(input.callBudget === 'announce' ? { callBudget: 'announce' as const } : {}) });
     if (input.wait) await work();
     else {
       const jobId = await this.d.jobs.start(tenantId, 'eval_run', { runId: id }, input.createdBy, work);
@@ -597,7 +621,7 @@ export class EvalsService {
     return this.run(tenantId, id);
   }
 
-  private async executeRun(tenantId: string, runId: string, opts: { quick: boolean; createdBy: string | null; transcriptMaxChars?: number | null; maxRunTokens?: number; concurrency?: number }): Promise<void> {
+  private async executeRun(tenantId: string, runId: string, opts: { quick: boolean; createdBy: string | null; transcriptMaxChars?: number | null; maxRunTokens?: number; concurrency?: number; callBudget?: 'announce' }): Promise<void> {
     const ac = new AbortController();
     this.cancels.set(runId, ac);
     const db = this.d.db;
@@ -652,8 +676,9 @@ export class EvalsService {
         groundTruth: groundTruthOf,
         ...(opts.maxRunTokens ? { maxRunTokens: opts.maxRunTokens } : {}),
         ...(opts.concurrency ? { concurrency: opts.concurrency } : {}),
+        ...(opts.callBudget ? { callBudget: opts.callBudget } : {}),
         ...(meta.limits ? { limits: meta.limits } : {}),
-        openSession: async (ctx) => this.attemptSession(tenantId, run.server_id, server, env, ctx.mode, () => attemptNamespace(runId, ctx.key, meta.mockDataVersion, taskMockScale(ctx.task)), buildHeader, openKeys),
+        openSession: async (ctx) => this.attemptSession(tenantId, run.server_id, server, env, ctx.mode, () => attemptNamespace(runId, ctx.key, meta.mockDataVersion, taskMockScale(ctx.task)), buildHeader, openKeys, ctx.task.seedState ?? null),
         onResult: async (r) => {
           const u = (usage[r.model] ??= { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 });
           u.inputTokens += r.inputTokens;
@@ -689,7 +714,7 @@ export class EvalsService {
               served_by_model: r.servedByModel,
               fallback_used: r.fallbackUsed ? 1 : 0,
               task_id_neurouter: r.neurouterTaskId,
-              transcript: gz({ transcript: r.transcript, calls: r.calls, endReason: r.endReason, error: r.error, primaryTool: r.primaryTool, referenceCallCount: r.referenceCallCount, category: r.category, taskKey: r.taskKey, upstreamCalls: r.upstreamCalls, callBudget: r.callBudget, overBudget: r.overBudget, judgeUsage: r.judgeUsage, toolsListBytes: r.toolsListBytes, framingPassed: r.framingPassed, judgeVotes: r.judgeVotes ?? null, limits: r.limits ?? null, ...(r.llmRetries?.length ? { llmRetries: r.llmRetries } : {}) }),
+              transcript: gz({ transcript: r.transcript, calls: r.calls, endReason: r.endReason, error: r.error, primaryTool: r.primaryTool, referenceCallCount: r.referenceCallCount, category: r.category, taskKey: r.taskKey, upstreamCalls: r.upstreamCalls, callBudget: r.callBudget, overBudget: r.overBudget, judgeUsage: r.judgeUsage, toolsListBytes: r.toolsListBytes, framingPassed: r.framingPassed, judgeVotes: r.judgeVotes ?? null, limits: r.limits ?? null, ...(r.llmRetries?.length ? { llmRetries: r.llmRetries } : {}), ...(r.trips ? { trips: r.trips } : {}), ...(typeof r.announcedBudget === 'number' ? { announcedBudget: r.announcedBudget } : {}) }),
               created_at: this.d.clock.now(),
             })
             .execute();
@@ -745,7 +770,7 @@ export class EvalsService {
   async taskResults(tenantId: string, runId: string): Promise<TaskRunResult[]> {
     const rows = await this.d.db.selectFrom('eval_task_runs as r').where('r.tenant_id', '=', tenantId).innerJoin('eval_tasks as t', 't.id', 'r.task_id').select(['r.id', 'r.model', 'r.mode', 'r.attempt', 'r.passed', 'r.assertion_results', 'r.judge', 'r.failure_cause', 'r.framing_ok', 'r.tool_calls', 'r.scripts', 'r.input_tokens', 'r.output_tokens', 'r.cache_read_tokens', 'r.cache_write_tokens', 'r.latency_ms', 'r.served_by_model', 'r.fallback_used', 'r.task_id_neurouter', 'r.transcript', 't.key', 't.category']).where('r.run_id', '=', runId).execute();
     return rows.map((r) => {
-      const tr = gunz<{ transcript: TaskRunResult['transcript']; calls: ObservedCall[]; endReason: TaskRunResult['endReason']; error: string | null; primaryTool: string | null; referenceCallCount: number; framingPassed?: boolean | null; judgeVotes?: TaskRunResult['judgeVotes']; limits?: TaskRunResult['limits'] | null; llmRetries?: TaskRunResult['llmRetries'] } & Pick<TaskRunResult, 'upstreamCalls' | 'callBudget' | 'overBudget' | 'judgeUsage' | 'toolsListBytes'>>(r.transcript);
+      const tr = gunz<{ transcript: TaskRunResult['transcript']; calls: ObservedCall[]; endReason: TaskRunResult['endReason']; error: string | null; primaryTool: string | null; referenceCallCount: number; framingPassed?: boolean | null; judgeVotes?: TaskRunResult['judgeVotes']; limits?: TaskRunResult['limits'] | null; llmRetries?: TaskRunResult['llmRetries']; trips?: TaskRunResult['trips']; announcedBudget?: number | null } & Pick<TaskRunResult, 'upstreamCalls' | 'callBudget' | 'overBudget' | 'judgeUsage' | 'toolsListBytes'>>(r.transcript);
       return {
         key: `${r.key}|${r.model}|${r.mode}|${r.attempt}`,
         taskKey: r.key,
@@ -781,6 +806,8 @@ export class EvalsService {
         ...(tr?.judgeVotes ? { judgeVotes: tr.judgeVotes } : {}),
         ...(tr?.limits ? { limits: tr.limits } : {}),
         ...(tr?.llmRetries?.length ? { llmRetries: tr.llmRetries } : {}),
+        ...(tr?.trips ? { trips: tr.trips } : {}),
+        ...(typeof tr?.announcedBudget === 'number' ? { announcedBudget: tr.announcedBudget } : {}),
       } as TaskRunResult;
     });
   }

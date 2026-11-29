@@ -30,7 +30,7 @@ describe('generateSuite', () => {
     // budgets are derived from the reference path (1 call → the floor of 3)
     expect(s.tasks[0]!.assertions).toContainEqual({ type: 'max_calls', n: 3 });
     expect(String(llm.requests[1]!.messages[0]!.content)).toContain('duplicate prompt');
-    expect(s.generator).toMatchObject({ seed: 3, promptVersion: 'gen-3', mockDataVersion: 2 });
+    expect(s.generator).toMatchObject({ seed: 3, promptVersion: 'gen-4', mockDataVersion: 2 });
   });
 
   it('regenerates once with the errors appended, then drops with a diagnostic', async () => {

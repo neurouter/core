@@ -1,5 +1,7 @@
-import { agentSystemPrompt } from './prompts.js';
-import { BEGIN_TASK_TOOL, checkAttempt, failedAnswerExpectations, primaryTool, workCalls, type CheckOptions } from './check.js';
+import { agentSystemPrompt, callBudgetNotice } from './prompts.js';
+import { announcedCallBudget } from './budget.js';
+import { attemptTrips } from './trips.js';
+import { BEGIN_TASK_TOOL, END_TASK_TOOL, checkAttempt, failedAnswerExpectations, primaryTool, workCalls, type CheckOptions } from './check.js';
 import { emptyJudgeUsage, judgeAttemptVoted, judgeDecline, judgeEquivalenceVoted, judgeTokens, needsJudge } from './judge.js';
 import type { GroundTruth } from './groundtruth.js';
 import type { CheckResult, JudgeResult, JudgeUsage, JudgeVotes } from './types.js';
@@ -47,6 +49,16 @@ export function effectiveLimits(run: Partial<RunLimits> | null | undefined, task
   for (const o of [run, task]) for (const k of Object.keys(DEFAULT_LIMITS) as Array<keyof RunLimits>) if (typeof o?.[k] === 'number') out[k] = o[k];
   return out;
 }
+/**
+ * An attempt's limits in a suite run: `effectiveLimits`, and with `callBudget: 'announce'` a tool-call limit of the
+ * task's announced budget unless the suite or the task sets `maxToolCalls` (an explicit limit is what gets announced).
+ */
+export function attemptLimits(opts: Pick<RunSuiteOptions, 'limits' | 'callBudget'>, task: Pick<EvalTask, 'limits' | 'referenceCalls'>): RunLimits {
+  const out = effectiveLimits(opts.limits, task.limits);
+  const explicit = typeof task.limits?.maxToolCalls === 'number' || typeof opts.limits?.maxToolCalls === 'number';
+  if (opts.callBudget === 'announce' && !explicit) out.maxToolCalls = announcedCallBudget(task);
+  return out;
+}
 export const DEFAULT_SETTINGS: RunSettings = { effort: 'medium', fallbacks: true };
 export const TRANSCRIPT_ITEM_MAX = 4096;
 
@@ -58,6 +70,8 @@ export interface RunAttemptOptions {
   mode: EvalMode;
   settings?: Partial<RunSettings>;
   limits?: Partial<RunLimits>;
+  /** Tell the agent its tool-call budget (`limits.maxToolCalls`) in the system prompt. */
+  announceBudget?: boolean;
   signal?: AbortSignal;
   /** Injectable for tests. */
   now?: () => number;
@@ -66,6 +80,7 @@ export interface RunAttemptOptions {
 }
 
 const isOps = (n: string) => n.startsWith('neurouter_');
+const isFraming = (n: string) => n === BEGIN_TASK_TOOL || n === END_TASK_TOOL;
 
 /** Trims a transcript text to `max` characters (`null`: untrimmed). */
 export function cutTranscript(s: string, max: number | null = TRANSCRIPT_ITEM_MAX): string {
@@ -127,7 +142,8 @@ export async function runAttempt(opts: RunAttemptOptions): Promise<AttemptRun> {
   out.framingAvailable = tools.some((t) => t.name === BEGIN_TASK_TOOL);
   out.toolsListBytes = Buffer.byteLength(JSON.stringify(tools), 'utf8');
   const messages: LlmMessageParam[] = [{ role: 'user', content: opts.prompt }];
-  const system = agentSystemPrompt(opts.mcp.instructions);
+  const system = agentSystemPrompt(opts.mcp.instructions) + (opts.announceBudget ? `\n\n${callBudgetNotice(limits.maxToolCalls, out.framingAvailable)}` : '');
+  // tool calls counted against maxToolCalls: every call but the begin/end task framing (no work, asked for by the server)
   let totalCalls = 0;
   // predictive token limit: the next call's input ≈ the previous call's input + what was added since (4 chars/token)
   const maxOutput = settings.maxTokens ?? 16000;
@@ -198,11 +214,12 @@ export async function runAttempt(opts: RunAttemptOptions): Promise<AttemptRun> {
       if (res.stop_reason === 'max_tokens') return finish('max_tokens');
       return finish('end_turn');
     }
-    if (totalCalls + uses.length > limits.maxToolCalls) {
+    const counted = uses.filter((u) => !isFraming(u.name)).length;
+    if (totalCalls + counted > limits.maxToolCalls) {
       out.finalAnswer = text;
       return finish('max_tool_calls');
     }
-    totalCalls += uses.length;
+    totalCalls += counted;
     const results: LlmToolResultBlock[] = await Promise.all(
       uses.map(async (u) => {
         const args = (u.input && typeof u.input === 'object' ? u.input : {}) as Record<string, unknown>;
@@ -329,6 +346,11 @@ export interface RunSuiteOptions {
   settings?: Partial<RunSettings>;
   /** The run's (the suite's) limits over the defaults; a task's own `limits` win over them. */
   limits?: Partial<RunLimits>;
+  /**
+   * `announce`: tell each agent its tool-call budget and enforce it (`maxToolCalls`): the suite's or task's
+   * `limits.maxToolCalls` when set, else `announcedCallBudget(task)`. `off` (default): the limits as they are, untold.
+   */
+  callBudget?: 'announce' | 'off';
   /** Attempts in flight at once (default 4; CLI `--concurrency`). */
   concurrency?: number;
   signal?: AbortSignal;
@@ -406,6 +428,9 @@ export async function runSuiteDetailed(opts: RunSuiteOptions): Promise<RunSuiteO
       if (fatal || opts.signal?.aborted || stopped) return false;
       if (cap - used - reserved >= limit) {
         reserved += limit;
+        // in flight from the reservation on: a worker checking before this one resumes must not see an empty run
+        // and stop it (the race stopped runs at cap − used < concurrency × limit with budget left)
+        inFlight++;
         return true;
       }
       if (inFlight === 0) {
@@ -430,7 +455,7 @@ export async function runSuiteDetailed(opts: RunSuiteOptions): Promise<RunSuiteO
         wake();
         return;
       }
-      inFlight++;
+      if (!opts.maxRunTokens) inFlight++;
       try {
         const r = await runOne(opts, job, gtOf);
         ran++;
@@ -523,7 +548,8 @@ export async function gradeAttempt(task: EvalTask, record: AttemptRecord, o: Gra
 
 async function runOne(opts: RunSuiteOptions, job: AttemptContext, gtOf: (task: EvalTask) => Promise<GroundTruth | null>): Promise<TaskRunResult> {
   const session = await opts.openSession(job);
-  const limits = effectiveLimits(opts.limits, job.task.limits);
+  const limits = attemptLimits(opts, job.task);
+  const announce = opts.callBudget === 'announce';
   try {
     const run = await runAttempt({
       llm: opts.llm,
@@ -533,6 +559,7 @@ async function runOne(opts: RunSuiteOptions, job: AttemptContext, gtOf: (task: E
       mode: job.mode,
       ...(opts.settings ? { settings: opts.settings } : {}),
       limits,
+      ...(announce ? { announceBudget: true } : {}),
       ...(opts.signal ? { signal: opts.signal } : {}),
     });
     const calls = session.collectCalls ? await session.collectCalls(run) : callsFromAgent(run.agentCalls);
@@ -583,6 +610,8 @@ async function runOne(opts: RunSuiteOptions, job: AttemptContext, gtOf: (task: E
       ...(run.toolsListBytes !== undefined ? { toolsListBytes: run.toolsListBytes } : {}),
       limits,
       ...(run.llmRetries?.length ? { llmRetries: run.llmRetries } : {}),
+      trips: attemptTrips(run),
+      announcedBudget: announce ? limits.maxToolCalls : null,
     };
   } finally {
     await session.close?.().catch(() => {});

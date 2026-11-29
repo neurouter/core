@@ -4,7 +4,7 @@ import { parseJsonText, textOf, type LlmClient, type LlmUsage } from './llm/type
 import { DEFAULT_MAX_GENERATOR_TOKENS, estimateTokens, GENERATOR_MAX_OUTPUT_TOKENS, MAX_CALL_PROMPT_TOKENS, MIN_CALL_PROMPT_TOKENS, selectGeneratorInput } from './select.js';
 import { stampToolKeys } from './tool-identity.js';
 import { calibrateTask } from './calibrate.js';
-import { computeGroundTruth, type RefSession } from './groundtruth.js';
+import { computeGroundTruth, type GroundTruth, type RefSession } from './groundtruth.js';
 import { upgradeTask } from './migrate.js';
 import { planTopics, topicOf } from './select.js';
 import { tokens } from './rng.js';
@@ -66,7 +66,7 @@ export interface GenerateSuiteOptions {
    * task's reference outcome becomes its ground truth, literal answer values are bound to it, and the
    * task must pass calibration (its reference solution through its own assertions) to be accepted.
    */
-  openReference?: () => Promise<RefSession>;
+  openReference?: (seedState?: Record<string, unknown> | null) => Promise<RefSession>;
   signal?: AbortSignal;
   onProgress?: (done: number, total: number) => void;
   /**
@@ -382,9 +382,17 @@ export async function validateGenerated(
   const upTools = opts.tools.map((t) => ({ name: t.name, ...(t.key ? { key: t.key } : {}), ...(t.path ? { path: t.path } : {}), ...(t.method ? { method: t.method } : {}), inputSchema: t.inputSchema, write: t.write }));
   let calibration: TaskCalibration | undefined;
   if (opts.openReference) {
-    const gt = await computeGroundTruth(refs, opts.openReference);
-    task = upgradeTask(task, { tools: upTools, groundTruth: gt }).task;
-    const gt2 = refs.length ? await computeGroundTruth(task.referenceCalls, opts.openReference) : gt;
+    // the reference runs on the data the task assumes: its seed state applied to a fresh namespace
+    const open = () => opts.openReference!(task.seedState ?? null);
+    let gt: GroundTruth;
+    let gt2: GroundTruth;
+    try {
+      gt = await computeGroundTruth(refs, open);
+      task = upgradeTask(task, { tools: upTools, groundTruth: gt }).task;
+      gt2 = refs.length ? await computeGroundTruth(task.referenceCalls, open) : gt;
+    } catch (err) {
+      return { ok: false, errors: [`calibration: reference execution failed: ${(err as Error).message}`] };
+    }
     calibration = await calibrateTask(task, gt2);
     if (calibration.status === 'rejected') return { ok: false, errors: calibration.reasons.map((r) => `calibration: ${r}`) };
   } else task = upgradeTask(task, { tools: upTools }).task;
