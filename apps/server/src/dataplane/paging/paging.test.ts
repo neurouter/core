@@ -79,14 +79,16 @@ describe('paging plan and the contract-2 input schema (D6)', () => {
     expect(pagingPlan(tokenTool)).toMatchObject({ cursor: { arg: 'pageToken' }, size: { arg: 'pageSize' }, replaced: ['pageToken', 'pageSize'] });
     const s = v2InputSchema(pageTool, ['id', 'name']);
     expect(Object.keys(s.properties as object)).toEqual(['cursor', 'limit', 'fields']);
+    // `where` only when the server turns list filters on
+    expect(Object.keys(v2InputSchema(pageTool, ['id', 'name'], { where: true }).properties as object)).toEqual(['cursor', 'limit', 'fields', 'where']);
     expect((s.properties as Record<string, Record<string, unknown>>).limit).toMatchObject({ type: 'integer', default: 5 });
     expect(String((s.properties as Record<string, Record<string, unknown>>).fields!.description)).toContain('Default: id, name.');
   });
 
   it('prefixes nr_ on collisions with upstream arguments that mean something else; non-list tools only get fields', () => {
-    expect(pagingPlan(collide).names).toEqual({ cursor: 'cursor', limit: 'nr_limit', fields: 'nr_fields', dryRun: null, confirm: null });
+    expect(pagingPlan(collide).names).toEqual({ cursor: 'cursor', limit: 'nr_limit', fields: 'nr_fields', where: 'where', dryRun: null, confirm: null });
     expect(Object.keys(v2InputSchema(collide).properties as object).sort()).toEqual(['cursor', 'fields', 'limit', 'nr_fields', 'nr_limit']);
-    expect(pagingPlan(getTool)).toMatchObject({ list: false, names: { cursor: null, limit: null, fields: 'fields' } });
+    expect(pagingPlan(getTool)).toMatchObject({ list: false, names: { cursor: null, limit: null, fields: 'fields', where: null } });
     expect(Object.keys(v2InputSchema(getTool).properties as object)).toEqual(['note_id', 'fields']);
   });
 

@@ -3,7 +3,7 @@ import type { CursorPayload } from '../paging/cursor.js';
 import { clippedFields } from '../paging/fields.js';
 import type { NextSignals } from '../paging/plan.js';
 import { effectiveArgs, isPagingArg, requiredOf } from './relations.js';
-import { BUDGET, type Page, type Truncated } from './types.js';
+import { BUDGET, type Page, type PageFilter, type Truncated } from './types.js';
 
 /** What the compiler's `shapeResponse` reported about a Neurouter cut. */
 export interface ShapeCut {
@@ -83,6 +83,9 @@ export interface ListPaging {
   stored?: { offset: number; length: number; total: number | null; then: Exclude<CursorPayload, { k: 'r' }> | null };
   /** the arguments Neurouter adds (left out of `scope` and widening hints) */
   own: string[];
+  /** contract 2 `where`: what it kept. The upstream's next page is still offered when no item matched here, and
+   * `total` is the matched count only when the API has no more */
+  filter?: PageFilter;
 }
 
 /**
@@ -108,9 +111,10 @@ export function listView(t: ToolDef, args: Record<string, unknown>, value: unkno
     total = st.total;
   } else {
     const upMore = sig?.more ?? false;
-    has_more = count > 0 && (neurouterCut || upMore);
+    has_more = (count > 0 || Boolean(paging.filter)) && (neurouterCut || upMore);
     const upNext = upMore ? (sig?.next ?? null) : null;
-    total = sig?.total ?? (!upMore && (sig?.first ?? true) ? (neurouterCut ? cut!.totalItems! : count) : null);
+    // filtered: the upstream's total counts unfiltered items, so only the matched count of a single page is a total
+    total = paging.filter ? (!upMore && (sig?.first ?? true) ? paging.filter.matched : null) : (sig?.total ?? (!upMore && (sig?.first ?? true) ? (neurouterCut ? cut!.totalItems! : count) : null));
     if (neurouterCut && paging.handle) next = { k: 'r', h: paging.handle, n: returned, t: total, then: upNext };
     else if (upMore) next = upNext;
   }
@@ -119,7 +123,9 @@ export function listView(t: ToolDef, args: Record<string, unknown>, value: unkno
   const own = new Set(paging.own);
   const visibleArgs = Object.fromEntries(Object.entries(args).filter(([k]) => !own.has(k)));
   if (count === 0 || neurouterCut) page.scope = effectiveArgs(t, visibleArgs);
-  const hint = count === 0 ? widenHint(t, visibleArgs, args) : undefined;
+  if (paging.filter) page.filter = paging.filter;
+  // a filtered list says what `where` kept instead (its hint)
+  const hint = count === 0 && !(paging.filter && paging.filter.scanned > 0) ? widenHint(t, visibleArgs, args) : undefined;
   return { page, truncated: null, ...(hint ? { hint } : {}) };
 }
 

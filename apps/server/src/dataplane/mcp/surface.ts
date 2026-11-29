@@ -22,6 +22,7 @@ import { describeTool } from '@neurouter/compiler';
 import type { TypedSchemaIssues } from '../envelope/render.js';
 import { ADVERTISED_ENVELOPE_SCHEMA, typedEnvelopeSchema } from '../envelope/schema.js';
 import { pagingPlan, v2InputSchema } from '../paging/plan.js';
+import { listFiltersOn, WHERE_EXAMPLE } from '../paging/where.js';
 
 export interface McpToolEntry {
   name: string;
@@ -154,7 +155,7 @@ export function apiToolEntry(ctx: RunContext, t: ToolDef, deferLoading?: boolean
   const writes = !t.risk.write || writeEnabled(ctx, t);
   const outputSchema = view.contract === 2 ? v2OutputSchema(ctx, view, t) : view.outputSchema === 'typed' ? t.outputSchema : undefined;
   // contract 2 adds cursor/limit/fields (D6); composites keep their schema
-  const inputSchema = view.contract === 2 ? agentInputSchema(t) : t.inputSchema;
+  const inputSchema = view.contract === 2 ? agentInputSchema(t, { where: listFiltersOn(ctx) }) : t.inputSchema;
   const description = view.contract === 2 ? agentDescription(ctx, t) : t.description;
   return {
     name: t.name,
@@ -203,12 +204,12 @@ export function agentDescription(ctx: RunContext, t: ToolDef): string {
 }
 
 /** The input schema an agent sees in contract 2: the API tool's schema plus `cursor`/`limit`/`fields` (D6). */
-export function agentInputSchema(t: ToolDef): Record<string, unknown> {
+export function agentInputSchema(t: ToolDef, opts: { where?: boolean } = {}): Record<string, unknown> {
   if (t.kind === 'composite') return t.inputSchema;
   // the overlay `include` is the default set; on lists it is shown per item (`data[].id` → `id`)
   const include = t.shaping?.include;
   const list = pagingPlan(t).list;
-  return v2InputSchema(t, include && list ? include.map((p) => p.replace(/^[^.[\]]*\[\]\.?/, '')).filter(Boolean) : include);
+  return v2InputSchema(t, include && list ? include.map((p) => p.replace(/^[^.[\]]*\[\]\.?/, '')).filter(Boolean) : include, opts);
 }
 
 export function opsEntry(op: OpsOp): McpToolEntry {
@@ -274,7 +275,9 @@ export function buildSurface(ctx: RunContext, opts: { executorHealthy: boolean; 
     for (const t of visible) out.push(apiToolEntry(ctx, t, false, view));
   } else {
     for (const t of pinned) out.push(apiToolEntry(ctx, t, false, view));
-    out.push(meta(search), meta(v2 ? callToolDefinitionV2(ctx) : CALL_TOOL_DEFINITION));
+    // tool calls through call_tool: list tools take `where` (one example here; hits show `where?`)
+    const where = v2 && listFiltersOn(ctx) && visible.some((t) => t.kind !== 'composite' && pagingPlan(t).names.where);
+    out.push(meta(where ? searchWithWhere(search) : search), meta(v2 ? callToolDefinitionV2(ctx) : CALL_TOOL_DEFINITION));
   }
   out.push(...pinnedOps);
   if (discovery === 'full' && !native) {
@@ -283,6 +286,11 @@ export function buildSurface(ctx: RunContext, opts: { executorHealthy: boolean; 
   }
   if (mode === 'both') out.push(meta(runScriptEntry(ctx) as unknown as McpToolEntry));
   return { mode, discovery, code, tools: out };
+}
+
+/** The contract-2 `search_tools` entry with the one `where` example (tool calls through call_tool on list tools). */
+function searchWithWhere(e: McpToolEntry): McpToolEntry {
+  return { ...e, description: `${e.description} List tools take where? (Neurouter keeps only the matching items), e.g. "where":${WHERE_EXAMPLE}.` };
 }
 
 /** Server `instructions` (§9.5), generated per bundle and contract. */

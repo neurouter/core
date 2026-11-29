@@ -176,7 +176,7 @@ export class ConfigSync {
       const stored = server ? parseExposure(server.exposure) : null;
       const contract = s.exposure?.contract ?? stored?.contract;
       const outputSchema = s.exposure?.outputSchema ?? stored?.outputSchema;
-      const exposure = { mode: s.exposure?.mode ?? 'auto', discovery: s.exposure?.discovery ?? 'auto', pinned: s.exposure?.pinned ?? [], ...(contract ? { contract } : {}), ...(outputSchema ? { outputSchema } : {}) };
+      const exposure = { mode: s.exposure?.mode ?? 'auto', discovery: s.exposure?.discovery ?? 'auto', pinned: s.exposure?.pinned ?? [], ...(contract ? { contract } : {}), ...(outputSchema ? { outputSchema } : {}), ...(s.exposure?.listFilters ? { listFilters: true } : {}) };
       try {
         if (!server) {
           const created = await this.d.servers.create({

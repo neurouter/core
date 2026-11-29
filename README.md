@@ -106,6 +106,15 @@ Tool results follow one of two contracts, chosen per session:
   in the hint, and when none matches the default fields are returned instead of empty objects. In `run_script`, a
   list read the script left unfinished is named in the run's hint: a direct call without a page size (the first
   page only) or a `.page()`/`.pages(max_items=…)` walk that stopped while more pages exist.
+  With `exposure.listFilters: true` on a server (default off), its list tools also take `where` (tool mode):
+  `{field: value | {"eq"|"in"|"ne"|"gt"|"gte"|"lt"|"lte"|"contains"|"exists": …}}`, e.g.
+  `"where":{"status":"failed","amount":{"gte":1000}}`. Neurouter keeps the items whose fields
+  match, after the API call and before the size cut (fields are dot paths per item, as the agent sees the item;
+  strings compare case-insensitively, numbers and ISO dates by value, a path through an array matches any element).
+  Without `limit`, a call with `where` asks the API for its largest page. `page.filter` gives `matched`, `scanned`
+  and `more_upstream` (then `page.next_cursor`, with the same `where`, filters the next page), and `unknown_fields`
+  names `where` fields that no scanned item has instead of silently matching nothing. Search hits show it as
+  `where?`. Code mode has no `where`: a script filters its results in Python.
   `call_tool` takes one call, `{"name","arguments"}`, or a batch, `{"calls":[{"name","arguments"},…]}` (1–10
   calls). Each call in a batch goes through the same policy pipeline and audit as a single call, with the write
   and confirm rules applied per call. Reads run concurrently and writes one at a time, in order. The answer is

@@ -12,9 +12,10 @@ import { BuildRow, SpecRevisionRow, SpecSourceIn } from './specs.js';
 
 /**
  * `contract`: agent contract served when the client does not ask for one (absent = 1, servers created
- * before contract 2; new servers get the deployment default). `outputSchema`: see `OutputSchemaMode`.
+ * before contract 2; new servers get the deployment default). `outputSchema`: see `OutputSchemaMode`. `listFilters`:
+ * contract-2 list tools take `where` (Neurouter filters the items, with counts); absent = off.
  */
-export const ExposureConfig = z.object({ mode: ExposureMode, discovery: DiscoveryMode, pinned: z.array(z.string()), contract: ContractVersion.optional(), outputSchema: OutputSchemaMode.optional() });
+export const ExposureConfig = z.object({ mode: ExposureMode, discovery: DiscoveryMode, pinned: z.array(z.string()), contract: ContractVersion.optional(), outputSchema: OutputSchemaMode.optional(), listFilters: z.boolean().optional() });
 export type ExposureConfig = z.infer<typeof ExposureConfig>;
 
 /** Record of the 8 MVP ops tools → enabled. */

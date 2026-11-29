@@ -8,6 +8,12 @@ type Schema = Record<string, unknown>;
 
 const CALL: Schema = { type: 'object', properties: { tool: { type: 'string', minLength: 1 }, args: { type: 'object' } }, required: ['tool', 'args'], additionalProperties: false };
 const nullable = (s: Schema): Schema => ({ anyOf: [{ type: 'null' }, s] });
+const PAGE_FILTER: Schema = {
+  type: 'object',
+  properties: { matched: { type: 'integer', minimum: 0 }, scanned: { type: 'integer', minimum: 0 }, more_upstream: { type: 'boolean' }, unknown_fields: { type: 'array', items: { type: 'string' } } },
+  required: ['matched', 'scanned', 'more_upstream'],
+  additionalProperties: false,
+};
 
 /**
  * The full envelope schema (`envelope.schema.json`, contract-v2 §2): what every contract-2 `structuredContent`
@@ -23,7 +29,7 @@ export const ENVELOPE_SCHEMA: Schema = {
     data: {},
     page: nullable({
       type: 'object',
-      properties: { count: { type: 'integer', minimum: 0 }, total: { type: ['integer', 'null'], minimum: 0 }, has_more: { type: 'boolean' }, next_cursor: { type: ['string', 'null'] }, scope: { type: 'object' } },
+      properties: { count: { type: 'integer', minimum: 0 }, total: { type: ['integer', 'null'], minimum: 0 }, has_more: { type: 'boolean' }, next_cursor: { type: ['string', 'null'] }, scope: { type: 'object' }, filter: PAGE_FILTER },
       required: ['count', 'total', 'has_more', 'next_cursor'],
       additionalProperties: false,
     }),

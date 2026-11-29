@@ -22,6 +22,8 @@ import { agentInputSchema, visibleTools, type Surface } from './surface.js';
 import { readCallShape } from './call-shape.js';
 import type { ErrorInfo } from '../envelope/types.js';
 import { adaptiveCount, joinHints, matchCount, matchLabel, parseSearchArgs, scopeTie, SEARCH_DEPTH, SEARCH_MAX_LIMIT, serverWords, type MatchLabel } from './search-answer.js';
+import { pagingPlan } from '../paging/plan.js';
+import { listFiltersOn } from '../paging/where.js';
 
 export interface DispatchDeps {
   pipeline: Pipeline;
@@ -479,6 +481,8 @@ export class Dispatcher {
 
   /** Ranked hits with the API tool behind each (internal: contract-2 search entries need examples and schemas). */
   private async hits(ctx: RunContext, query: string, limit: number, format: 'json' | 'python', includeSchemas: boolean, v2: boolean): Promise<{ tools: SearchItem[]; totalVisible: number; mode: string }> {
+    // contract 2 list tools show `where` only when the server turns list filters on
+    const where = v2 && listFiltersOn(ctx);
     const visible = visibleTools(ctx).filter((t) => t.kind !== 'composite' || ctx.mode === 'code');
     const rowIds = ctx.bundle.build.toolRowIds;
     const allowed = new Map<string, string>();
@@ -499,8 +503,8 @@ export class Dispatcher {
         readOnly: t.risk.readOnly,
         write: t.risk.write,
         destructive: t.risk.destructive,
-        ...(includeSchemas && format === 'json' ? { inputSchema: v2 ? agentInputSchema(t) : t.inputSchema } : {}),
-        ...(format === 'json' ? { args: argSignature(v2 ? agentInputSchema(t) : t.inputSchema) } : {}),
+        ...(includeSchemas && format === 'json' ? { inputSchema: v2 ? agentInputSchema(t, { where }) : t.inputSchema } : {}),
+        ...(format === 'json' ? { args: argSignature(v2 ? agentInputSchema(t, { where }) : t.inputSchema, 12, where && t.kind !== 'composite' && pagingPlan(t).names.where ? [pagingPlan(t).names.where!] : []) } : {}),
         ...(format === 'python' ? { pySignature: t.pySignature, pyName: t.pyName } : {}),
         score: r.score,
         similarity: r.similarity,
@@ -603,7 +607,11 @@ function topKeys(s: Record<string, unknown>): string[] | undefined {
 }
 
 /** Compact argument list of an input schema: `owner*: string, state?: "open"|"closed", labels?: string[]`. */
-export function argSignature(schema: Record<string, unknown>, max = 12): string {
+/**
+ * The brief argument list of a search hit (`name*: type, name?: type`). `bare` arguments are shown by name only
+ * (`where?`: its shape is in its description) and always, even past `max`.
+ */
+export function argSignature(schema: Record<string, unknown>, max = 12, bare: readonly string[] = []): string {
   const props = schema.properties && typeof schema.properties === 'object' ? (schema.properties as Record<string, Record<string, unknown>>) : {};
   const req = new Set(Array.isArray(schema.required) ? (schema.required as string[]) : []);
   const typeOf = (p: Record<string, unknown>, depth = 0): string => {
@@ -614,8 +622,11 @@ export function argSignature(schema: Record<string, unknown>, max = 12): string 
     if (t === 'array') return `${typeOf((p.items ?? {}) as Record<string, unknown>, depth + 1)}[]`;
     return t;
   };
-  const names = Object.keys(props).sort((a, b) => Number(req.has(b)) - Number(req.has(a)));
-  const parts = names.slice(0, max).map((k) => `${k}${req.has(k) ? '*' : '?'}: ${typeOf(props[k]!)}`);
-  if (names.length > max) parts.push(`… ${names.length - max} more`);
+  const always = new Set(bare.filter((k) => k in props));
+  const names = Object.keys(props).filter((k) => !always.has(k)).sort((a, b) => Number(req.has(b)) - Number(req.has(a)));
+  const room = Math.max(0, max - always.size);
+  const parts = names.slice(0, room).map((k) => `${k}${req.has(k) ? '*' : '?'}: ${typeOf(props[k]!)}`);
+  parts.push(...[...always].map((k) => `${k}${req.has(k) ? '*' : '?'}`));
+  if (names.length > room) parts.push(`… ${names.length - room} more`);
   return parts.join(', ');
 }
