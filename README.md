@@ -106,8 +106,9 @@ Tool results follow one of two contracts, chosen per session:
   in the hint, and when none matches the default fields are returned instead of empty objects. In `run_script`, a
   list read the script left unfinished is named in the run's hint: a direct call without a page size (the first
   page only) or a `.page()`/`.pages(max_items=…)` walk that stopped while more pages exist.
-  List tools also take `where` (tool mode): `{field: value | {"eq"|"in"|"ne"|"gt"|"gte"|"lt"|"lte"|"contains"|
-  "exists": …}}`, e.g. `"where":{"status":"failed","amount":{"gte":1000}}`. Neurouter keeps the items whose fields
+  With `exposure.listFilters: true` on a server (default off), its list tools also take `where` (tool mode):
+  `{field: value | {"eq"|"in"|"ne"|"gt"|"gte"|"lt"|"lte"|"contains"|"exists": …}}`, e.g.
+  `"where":{"status":"failed","amount":{"gte":1000}}`. Neurouter keeps the items whose fields
   match, after the API call and before the size cut (fields are dot paths per item, as the agent sees the item;
   strings compare case-insensitively, numbers and ISO dates by value, a path through an array matches any element).
   Without `limit`, a call with `where` asks the API for its largest page. `page.filter` gives `matched`, `scanned`

@@ -126,17 +126,17 @@ servers:
     return { ids, pages };
   };
 
-  it('tools/list: cursor/limit/fields (and where on lists) injected per paging style; upstream position parameters replaced; nr_ on collisions', async () => {
+  it('tools/list: cursor/limit/fields injected per paging style; upstream position parameters replaced; nr_ on collisions', async () => {
     const tools = await mock.list();
     const props = (n: string) => Object.keys((tools.find((t) => t.name === n)!.inputSchema as { properties: object }).properties);
-    expect(props('list_widgets')).toEqual(['status', 'cursor', 'limit', 'fields', 'where']);
-    expect(props('list_gadgets')).toEqual(['cursor', 'limit', 'fields', 'where']);
-    expect(props('list_gizmos')).toEqual(['limit', 'cursor', 'fields', 'where']);
-    expect(props('list_charges')).toEqual(['limit', 'cursor', 'fields', 'where']);
-    expect(props('list_documents')).toEqual(['cursor', 'limit', 'fields', 'where']);
-    expect(props('list_notes')).toEqual(['cursor', 'fields', 'where']);
+    expect(props('list_widgets')).toEqual(['status', 'cursor', 'limit', 'fields']);
+    expect(props('list_gadgets')).toEqual(['cursor', 'limit', 'fields']);
+    expect(props('list_gizmos')).toEqual(['limit', 'cursor', 'fields']);
+    expect(props('list_charges')).toEqual(['limit', 'cursor', 'fields']);
+    expect(props('list_documents')).toEqual(['cursor', 'limit', 'fields']);
+    expect(props('list_notes')).toEqual(['cursor', 'fields']);
     expect(props('get_note')).toEqual(['note_id', 'fields']);
-    expect(props('list_reports').sort()).toEqual(['cursor', 'fields', 'limit', 'nr_fields', 'nr_limit', 'where']);
+    expect(props('list_reports').sort()).toEqual(['cursor', 'fields', 'limit', 'nr_fields', 'nr_limit']);
     const widgets = tools.find((t) => t.name === 'list_widgets')! as Env;
     expect(widgets.inputSchema.properties.fields.description).toContain('Default: id, name, status');
     // contract 1 keeps the upstream schema as is

@@ -312,9 +312,8 @@ describe('tools/list size, contract 1 vs 2 (examples)', () => {
         // the shared envelope schema costs ~0.3 KB per listed tool; typed is the old per-tool schema plus the envelope
         expect(v2.bytes - v2none.bytes).toBeLessThanOrEqual(v2.tools * (JSON.stringify(ADVERTISED_ENVELOPE_SCHEMA).length + 40));
         expect(v2.bytes).toBeLessThan(v1typed.bytes);
-        // `where` on list tools: at most WHERE_SCHEMA_MAX_BYTES each, contract 2 only
+        // `where` on list tools (exposure.listFilters, off here): at most WHERE_SCHEMA_MAX_BYTES each, contract 2 only
         expect(v1.whereTools).toBe(0);
-        expect(v2.whereTools).toBeGreaterThan(0);
         expect(v2.whereBytes).toBeLessThanOrEqual(v2.whereTools * (WHERE_SCHEMA_MAX_BYTES + 10));
       }
       console.log(`tools/list sizes (bytes of the tools array):\n${JSON.stringify(rows, null, 1)}`);

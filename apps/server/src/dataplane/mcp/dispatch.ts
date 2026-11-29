@@ -23,6 +23,7 @@ import { readCallShape } from './call-shape.js';
 import type { ErrorInfo } from '../envelope/types.js';
 import { adaptiveCount, joinHints, matchCount, matchLabel, parseSearchArgs, scopeTie, SEARCH_DEPTH, SEARCH_MAX_LIMIT, serverWords, type MatchLabel } from './search-answer.js';
 import { pagingPlan } from '../paging/plan.js';
+import { listFiltersOn } from '../paging/where.js';
 
 export interface DispatchDeps {
   pipeline: Pipeline;
@@ -480,6 +481,8 @@ export class Dispatcher {
 
   /** Ranked hits with the API tool behind each (internal: contract-2 search entries need examples and schemas). */
   private async hits(ctx: RunContext, query: string, limit: number, format: 'json' | 'python', includeSchemas: boolean, v2: boolean): Promise<{ tools: SearchItem[]; totalVisible: number; mode: string }> {
+    // contract 2 list tools show `where` only when the server turns list filters on
+    const where = v2 && listFiltersOn(ctx);
     const visible = visibleTools(ctx).filter((t) => t.kind !== 'composite' || ctx.mode === 'code');
     const rowIds = ctx.bundle.build.toolRowIds;
     const allowed = new Map<string, string>();
@@ -500,8 +503,8 @@ export class Dispatcher {
         readOnly: t.risk.readOnly,
         write: t.risk.write,
         destructive: t.risk.destructive,
-        ...(includeSchemas && format === 'json' ? { inputSchema: v2 ? agentInputSchema(t) : t.inputSchema } : {}),
-        ...(format === 'json' ? { args: argSignature(v2 ? agentInputSchema(t) : t.inputSchema, 12, v2 && t.kind !== 'composite' && pagingPlan(t).names.where ? [pagingPlan(t).names.where!] : []) } : {}),
+        ...(includeSchemas && format === 'json' ? { inputSchema: v2 ? agentInputSchema(t, { where }) : t.inputSchema } : {}),
+        ...(format === 'json' ? { args: argSignature(v2 ? agentInputSchema(t, { where }) : t.inputSchema, 12, where && t.kind !== 'composite' && pagingPlan(t).names.where ? [pagingPlan(t).names.where!] : []) } : {}),
         ...(format === 'python' ? { pySignature: t.pySignature, pyName: t.pyName } : {}),
         score: r.score,
         similarity: r.similarity,

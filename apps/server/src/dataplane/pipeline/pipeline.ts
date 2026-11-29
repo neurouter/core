@@ -38,7 +38,7 @@ import { clippedView, isListTool, listView, untrustedPaths, type ListPaging } fr
 import { CursorError, isNeurouterCursor, type CursorBinding, type CursorCodec, type CursorPayload } from '../paging/cursor.js';
 import { projectFields } from '../paging/fields.js';
 import { checkFields, fitList, joinHints, listMarks, sizeMaximum, type FieldsCheck, type ListFit } from '../paging/fit.js';
-import { applyWhere, pageFilter, whereHint, type Where, type WhereResult } from '../paging/where.js';
+import { applyWhere, listFiltersOn, pageFilter, whereHint, type Where, type WhereResult } from '../paging/where.js';
 import { BUDGET } from '../envelope/types.js';
 import { applyPosition, boundArgs, itemsOf, nextSignals, pagingPlan, splitArgs, type NextSignals, type PagingPlan } from '../paging/plan.js';
 import { nounOf, pathId } from '../envelope/relations.js';
@@ -327,7 +327,7 @@ export class Pipeline {
     // 5 arguments. Contract 2 first takes out its own (cursor, limit, fields; contract-v2 §2.1, D6) and checks them;
     // then overlay defaults and ajv against the upstream input schema (compiled per defHash)
     const plan: PagingPlan | null = ctx.contract === 2 && tool.kind !== 'composite' ? pagingPlan(tool) : null;
-    const own = plan && ctx.via !== 'script' ? splitArgs(plan, rawArgs) : null;
+    const own = plan && ctx.via !== 'script' ? splitArgs(plan, rawArgs, { where: listFiltersOn(ctx) }) : null;
     const extraArgs: Record<string, unknown> = {};
     if (own?.cursor !== undefined && plan?.names.cursor) extraArgs[plan.names.cursor] = own.cursor;
     if (own?.fields && plan) extraArgs[plan.names.fields] = own.fields;

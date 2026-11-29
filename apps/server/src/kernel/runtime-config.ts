@@ -31,6 +31,8 @@ export interface ExposureConfig {
   /** Absent: the server predates contract 2 and serves contract 1 unless the client negotiates. */
   contract?: ContractVersion;
   outputSchema?: OutputSchemaMode;
+  /** Contract 2: list tools take `where` (default off). */
+  listFilters?: boolean;
 }
 
 export interface RateLimitSpec {
@@ -180,6 +182,7 @@ export function parseExposure(v: unknown): ExposureConfig {
     pinned: Array.isArray(e.pinned) ? e.pinned : [],
     ...(e.contract === 1 || e.contract === 2 ? { contract: e.contract } : {}),
     ...(e.outputSchema === 'envelope' || e.outputSchema === 'none' || e.outputSchema === 'typed' ? { outputSchema: e.outputSchema } : {}),
+    ...(e.listFilters === true ? { listFilters: true } : {}),
   };
 }
 

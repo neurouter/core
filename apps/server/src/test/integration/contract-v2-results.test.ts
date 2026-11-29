@@ -59,6 +59,7 @@ describe('contract 2: list results say what they left out', () => {
   let api: Awaited<ReturnType<typeof fakeUpstream>>;
   let c: ReturnType<typeof rawMcp>;
   let v1: ReturnType<typeof rawMcp>;
+  let off: ReturnType<typeof rawMcp>;
 
   beforeAll(async () => {
     api = await fakeUpstream();
@@ -71,20 +72,22 @@ tools:
     response: { maxItems: 20, maxBytes: 8192 }
 `,
     );
-    const server = (slug: string, contract: number) => `  - slug: ${slug}
+    const server = (slug: string, contract: number, listFilters = true) => `  - slug: ${slug}
     name: Results
     spec: { path: ${SPEC} }
     overlay: ${join(dir, 'results.overlay.yaml')}
-    exposure: { contract: ${contract}, discovery: search }
+    exposure: { contract: ${contract}, discovery: search, listFilters: ${listFilters} }
     environments:
       - { slug: live, kind: dev, baseUrl: "http://127.0.0.1:${api.port}/api", allowHttp: true, codeMode: true }
 `;
-    writeFileSync(join(dir, 'neurouter.yaml'), `version: 1\nsettings: { codeMode: { enabled: true } }\nservers:\n${server('results', 2)}${server('results1', 1)}`);
+    writeFileSync(join(dir, 'neurouter.yaml'), `version: 1\nsettings: { codeMode: { enabled: true } }\nservers:\n${server('results', 2)}${server('results1', 1)}${server('results-off', 2, false)}`);
     s = await bootServer({ NEUROUTER_CONFIG: join(dir, 'neurouter.yaml'), UPSTREAM_ALLOW_PRIVATE_NETWORKS: 'true' });
     c = rawMcp(`${s.url}/mcp/results/live`, await keyFor(s, 'results', 'live', ['tools:read', 'code:run']), { headers: { 'x-neurouter-contract': '2' } });
     await c.initialize();
     v1 = rawMcp(`${s.url}/mcp/results1/live`, await keyFor(s, 'results1', 'live', ['tools:read']), { headers: { 'x-neurouter-contract': '1' } });
     await v1.initialize();
+    off = rawMcp(`${s.url}/mcp/results-off/live`, await keyFor(s, 'results-off', 'live', ['tools:read']), { headers: { 'x-neurouter-contract': '2' } });
+    await off.initialize();
   }, 90_000);
   afterAll(async () => {
     await s?.close();
@@ -202,7 +205,7 @@ tools:
     expect(all.hint).toBeUndefined();
   });
 
-  describe('where on list tools', () => {
+  describe('where on list tools (exposure.listFilters: true)', () => {
     const ids = (env: Env) => items(env).map((t) => t.id);
 
     it('without limit: the largest page is fetched, the matches come back with counts and a short hint', async () => {
@@ -290,6 +293,19 @@ tools:
       const sig = ((brief.data.tools ?? brief.data.results?.[0]?.tools) as Env[]).find((h) => h.name === 'list_topups')!.signature as string;
       expect(sig).toMatch(/where\?(,|\)|$)/);
       expect(sig).not.toContain('where?:');
+    });
+
+    it('off by default: no where in schemas, signatures or the search description, and where is not applied', async () => {
+      const desc = ((await off.list()) as Env[]).find((t) => t.name === 'search_tools')!.description as string;
+      expect(desc).not.toContain('where');
+      const full = assertEnvelope((await off.call('search_tools', { query: 'list top-ups', detail: 'full' })).result, 'search');
+      const hit = ((full.data.tools ?? full.data.results?.[0]?.tools) as Env[]).find((h) => h.name === 'list_topups')!;
+      expect(hit.input_schema.properties.where).toBeUndefined();
+      expect(hit.signature).not.toContain('where');
+      const r = assertEnvelope((await off.call('list_topups', { limit: 25, where: { status: 'failed' } })).result, 'list');
+      // not a Neurouter argument here: the API's own validation decides (no filtering, no page.filter)
+      expect(r.page?.filter).toBeUndefined();
+      if (r.ok) expect(items(r).length).toBe(25);
     });
 
     it('contract 1 is unchanged: no where in the schema and no filtering', async () => {

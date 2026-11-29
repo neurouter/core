@@ -18,6 +18,14 @@ export type Scalar = string | number | boolean | null;
 export type Cond = { eq: unknown } | { in: unknown[] } | { ne: unknown } | { contains: string } | { exists: boolean } | { gt?: number | string; gte?: number | string; lt?: number | string; lte?: number | string };
 export type Where = Record<string, Cond>;
 
+/**
+ * Whether list tools take `where` for this server: contract 2 with `exposure.listFilters: true` (default off: in the
+ * agent runs it was used rarely and did not change success measurably, so it is opt-in).
+ */
+export function listFiltersOn(c: { contract?: number | undefined; bundle: { server: { exposure: { listFilters?: boolean | undefined } } } }): boolean {
+  return c.contract === 2 && c.bundle.server.exposure.listFilters === true;
+}
+
 /** The size bound of the `where` schema (bytes of JSON), which every contract-2 list tool carries in tools/list. */
 export const WHERE_SCHEMA_MAX_BYTES = 320;
 /** At most this many fields in one `where`. */

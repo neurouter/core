@@ -106,10 +106,11 @@ export function pagingPlan(t: ToolDef): PagingPlan {
 
 /**
  * The contract-2 input schema (D6): `cursor` on list tools (replacing the upstream page/offset/cursor parameters),
- * `limit` where the upstream pages (the upstream page size under one name), `fields` on every tool. Arguments the
+ * `limit` where the upstream pages (the upstream page size under one name), `fields` on every tool, `where` on lists
+ * when the server turns list filters on (`opts.where`). Arguments the
  * upstream already uses for something else get the `nr_` prefix.
  */
-export function v2InputSchema(t: ToolDef, defaultFields?: string[]): Schema {
+export function v2InputSchema(t: ToolDef, defaultFields?: string[], opts: { where?: boolean } = {}): Schema {
   const plan = pagingPlan(t);
   const props = { ...propsOf(t) };
   for (const r of plan.replaced) delete props[r];
@@ -121,7 +122,7 @@ export function v2InputSchema(t: ToolDef, defaultFields?: string[]): Schema {
   }
   const def = defaultFields?.length ? ` Default: ${defaultFields.slice(0, 8).join(', ')}${defaultFields.length > 8 ? ', …' : ''}.` : '';
   props[plan.names.fields] = { type: 'array', items: { type: 'string' }, maxItems: 50, description: `Return only these fields (dot paths${plan.list ? ', per item' : ''}, e.g. ["id","customer.name"]).${def}` };
-  if (plan.names.where) props[plan.names.where] = whereSchema();
+  if (plan.names.where && opts.where) props[plan.names.where] = whereSchema();
   if (plan.names.dryRun) props[plan.names.dryRun] = { type: 'boolean', description: 'true: return the plan (target, effect, reversible) without changing anything.' };
   if (plan.names.confirm) props[plan.names.confirm] = { type: 'string', description: 'Outside prod: the token from the plan this call returned (error.next); inside prod your user approves instead.' };
   const required = Array.isArray(t.inputSchema.required) ? (t.inputSchema.required as string[]).filter((r) => !plan.replaced.includes(r)) : undefined;
@@ -147,7 +148,7 @@ export interface SplitArgs {
 }
 
 /** Takes the contract-2 arguments out of a call (and checks them; the upstream arguments are validated as before). */
-export function splitArgs(plan: PagingPlan, args: Record<string, unknown>): SplitArgs {
+export function splitArgs(plan: PagingPlan, args: Record<string, unknown>, opts: { where?: boolean } = {}): SplitArgs {
   const upstream = { ...args };
   const issues: ArgIssue[] = [];
   const out: SplitArgs = { upstream, issues };
@@ -175,7 +176,7 @@ export function splitArgs(plan: PagingPlan, args: Record<string, unknown>): Spli
     }
   }
   const w = plan.names.where;
-  if (w && upstream[w] !== undefined) {
+  if (w && opts.where && upstream[w] !== undefined) {
     const v = upstream[w];
     delete upstream[w];
     const parsed = parseWhere(v);

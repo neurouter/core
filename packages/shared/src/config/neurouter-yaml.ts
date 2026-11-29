@@ -130,6 +130,8 @@ export const YamlExposure = z.strictObject({
   contract: ContractVersion.optional(),
   /** `outputSchema` in tools/list: envelope (default) | none | typed. */
   outputSchema: OutputSchemaMode.optional(),
+  /** Contract 2: list tools take `where` (Neurouter filters the items after the call, with counts). Default off. */
+  listFilters: z.boolean().optional(),
 });
 
 export const YamlOpsTools = z.strictObject(Object.fromEntries(OPS_TOOLS.map((t) => [t, z.boolean().optional()])) as Record<(typeof OPS_TOOLS)[number], z.ZodOptional<z.ZodBoolean>>);
