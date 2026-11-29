@@ -21,7 +21,8 @@ import { v1Result, withExtraText } from '../envelope/v1.js';
 import { agentInputSchema, visibleTools, type Surface } from './surface.js';
 import { readCallShape } from './call-shape.js';
 import type { ErrorInfo } from '../envelope/types.js';
-import { adaptiveCount, joinHints, matchCount, matchLabel, parseSearchArgs, scopeTie, SEARCH_DEPTH, SEARCH_MAX_LIMIT, serverWords, type MatchLabel } from './search-answer.js';
+import { joinHints } from '../envelope/hint.js';
+import { adaptiveCount, matchCount, matchLabel, parseSearchArgs, scopeTie, SEARCH_DEPTH, SEARCH_MAX_LIMIT, serverWords, type MatchLabel } from './search-answer.js';
 import { pagingPlan } from '../paging/plan.js';
 import { listFiltersOn } from '../paging/where.js';
 

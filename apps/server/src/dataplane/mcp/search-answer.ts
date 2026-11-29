@@ -211,17 +211,3 @@ export function scopeTie(hits: readonly RankedHit[]): { tools: string[]; differs
   const label = (s: NonNullable<ReturnType<typeof scopeSplit>>) => `${SCOPE_LABELS[s.head] ?? `/${s.scope}`}${s.params.length ? ` (${s.params.join(', ')})` : ''}`;
   return { tools: group.map((g) => g.name), differs_by: `scope: ${group.map((g) => `${g.name} → ${label(g.split)}`).join('; ')}` };
 }
-
-/* ------------------------------------------------------------------------------------------- hint */
-
-/** Joins hint sentences in priority order while they fit `max` characters (the first one is always kept, clipped). */
-export function joinHints(parts: readonly string[], max: number): string | undefined {
-  let out = '';
-  for (const p of parts) {
-    if (!p) continue;
-    if (!out) out = p;
-    else if (out.length + 1 + p.length <= max) out = `${out} ${p}`;
-  }
-  if (!out) return undefined;
-  return out.length <= max ? out : `${out.slice(0, max - 1)}…`;
-}

@@ -37,7 +37,8 @@ import { errorDraft, okDraft, type Draft, type ErrorSpec } from '../envelope/dra
 import { clippedView, isListTool, listView, untrustedPaths, type ListPaging } from '../envelope/page.js';
 import { CursorError, isNeurouterCursor, type CursorBinding, type CursorCodec, type CursorPayload } from '../paging/cursor.js';
 import { projectFields } from '../paging/fields.js';
-import { checkFields, fitList, joinHints, listMarks, sizeMaximum, type FieldsCheck, type ListFit } from '../paging/fit.js';
+import { joinHints } from '../envelope/hint.js';
+import { checkFields, fitList, listMarks, sizeMaximum, type FieldsCheck, type ListFit } from '../paging/fit.js';
 import { applyWhere, listFiltersOn, pageFilter, whereHint, type Where, type WhereResult } from '../paging/where.js';
 import { BUDGET } from '../envelope/types.js';
 import { applyPosition, boundArgs, itemsOf, nextSignals, pagingPlan, splitArgs, type NextSignals, type PagingPlan } from '../paging/plan.js';

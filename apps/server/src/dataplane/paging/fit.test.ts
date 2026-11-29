@@ -1,6 +1,7 @@
 import type { ToolDef } from '@neurouter/shared';
 import { describe, expect, it } from 'vitest';
-import { checkFields, fitList, idKey, joinHints, jsonBytes, LIST_BUDGET_FLOOR, LIST_BUDGET_MAX, LIST_ITEMS_CEILING, listMarks, scalarKeys, sizeMaximum } from './fit.js';
+import { joinHints } from '../envelope/hint.js';
+import { checkFields, fitList, idKey, jsonBytes, LIST_BUDGET_FLOOR, LIST_BUDGET_MAX, LIST_ITEMS_CEILING, listMarks, scalarKeys, sizeMaximum } from './fit.js';
 import { pagingPlan } from './plan.js';
 
 const item = (i: number, nested = 0, text = 0) => ({ id: `it_${i}`, n: i, ...(nested ? { meta: { blob: 'x'.repeat(nested) } } : {}), ...(text ? { text: 't'.repeat(text) } : {}) });

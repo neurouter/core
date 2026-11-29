@@ -191,18 +191,6 @@ export function checkFields(fields: string[], value: unknown, list: boolean): Fi
   return { fields: out, missing, available: first ? Object.keys(first).slice(0, 12) : [] };
 }
 
-/** Joins hint sentences in priority order while they fit `max` characters (the first is always kept, clipped). */
-export function joinHints(parts: ReadonlyArray<string | undefined>, max: number): string | undefined {
-  let out = '';
-  for (const p of parts) {
-    if (!p) continue;
-    if (!out) out = p;
-    else if (out.length + 1 + p.length <= max) out = `${out} ${p}`;
-  }
-  if (!out) return undefined;
-  return out.length <= max ? out : `${out.slice(0, max - 1)}…`;
-}
-
 /* ------------------------------------------------------------------------------------------- marks */
 
 export interface ListMarksInput {
