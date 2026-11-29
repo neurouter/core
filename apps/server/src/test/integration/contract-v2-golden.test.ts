@@ -81,7 +81,9 @@ describe('contract v2 goldens (acme, mock)', () => {
     // truncated list and clipped object
     const cut = await call('list_products_truncated', 'list_products', {});
     expect(cut.page).toMatchObject({ count: 3, total: 20, has_more: true });
-    expect(cut.truncated).toBeNull();
+    // the overlay cap (3) is marked: counts, and one call that returns all 20 (limit lifts the cap)
+    expect(cut.truncated).toMatchObject({ items_omitted: 17, next: { tool: 'list_products', args: { limit: 20 } } });
+    expect(cut.hint).toBe('Showing 3 of 20 items (3 per call by default). All 20 in one call: truncated.next.');
     const cut2 = await call('list_products_page2', 'list_products', { cursor: cut.page.next_cursor });
     expect(cut2.page).toMatchObject({ count: 3, total: 20, has_more: true });
     const created = await call('create_customer', 'create_customer', { name: `Ada ${'Lovelace '.repeat(30)}`.trim(), email: 'ada@example.com' });
@@ -192,6 +194,21 @@ describe('contract v2 goldens (acme, mock)', () => {
     const np = await reader.call('cancel_order', { order_id: 'order_1', reason: 'other' });
     expect(assertEnvelope(np.result, 'forbidden').error).toMatchObject({ code: 'forbidden' });
     golden.check('forbidden', np.result);
+
+    // call_tool batches and misplaced shapes: added last so the cases above keep their state.call numbers
+    const batch = await call('call_tool_batch', 'call_tool', { calls: [{ name: 'get_order', arguments: { order_id: 'order_1' } }, { name: 'get_order', arguments: { order_id: 'ord_doesnotexist' } }, { name: 'list_products', arguments: { limit: 2 } }] });
+    expect(batch.data.results.map((r: { name: string; ok: boolean }) => [r.name, r.ok])).toEqual([['get_order', true], ['get_order', false], ['list_products', true]]);
+    expect(batch.data.results[1].error).toMatchObject({ code: 'not_found' });
+    expect(batch.hint).toBe('2 of 3 calls ok; 1 failed (1 not found): see results[i].error.');
+    // writes in a batch follow the write and confirm rules per item (destructive outside prod: the confirm step)
+    const wb = await call('call_tool_batch_write', 'call_tool', { calls: [{ name: 'get_order', arguments: { order_id: 'order_2' } }, { name: 'cancel_order', arguments: { order_id: 'order_2', reason: 'other' } }] });
+    expect(wb.data.results[1].error).toMatchObject({ code: 'confirmation_required', next: [{ tool: 'cancel_order' }] });
+    await call('call_tool_batch_invalid', 'call_tool', { calls: [] });
+    const misplaced = await call('call_tool_misplaced', 'call_tool', { arguments: { name: 'get_order', arguments: { order_id: 'order_1' } } });
+    expect(misplaced.ok).toBe(true);
+    expect(misplaced.hint).toMatch(/^Read as call_tool\(\{"name":"get_order","arguments":\{…\}\}\); pass name and arguments at the top level\./);
+    const ambiguous = await call('call_tool_ambiguous', 'call_tool', { arguments: { name: 'get_order' }, extra: { order_id: 'order_1' } });
+    expect(ambiguous.error).toMatchObject({ code: 'invalid_args', next: [{ tool: 'call_tool', args: { name: 'get_order' } }] });
 
     golden.finish();
   }, 120_000);

@@ -78,6 +78,37 @@ export const CALL_TOOL_DEFINITION: McpToolEntry = {
 };
 
 /**
+ * Contract 2 `call_tool`: one call (`name` + `arguments`) or a batch (`calls`, 1–10, run concurrently, results in
+ * order). The description's examples use a real read tool of the server (its checked example), so they are
+ * copy-ready; neither `name` nor `calls` is `required` (exactly one is checked by the server).
+ */
+export function callToolDefinitionV2(ctx: RunContext): McpToolEntry {
+  const reads = visibleTools(ctx).filter((x) => !x.risk.write && x.kind !== 'composite' && toolExample(x));
+  const callOf = (t: ToolDef | undefined): string => {
+    if (!t) return JSON.stringify({ name: 'tool_name', arguments: {} });
+    const one = JSON.stringify({ name: t.name, arguments: toolExample(t) ?? {} });
+    return one.length <= 160 ? one : JSON.stringify({ name: t.name, arguments: {} });
+  };
+  const example = callOf(reads[0]);
+  const second = callOf(reads[1] ?? reads[0]);
+  return {
+    name: CALL_TOOL,
+    title: 'Call a tool by name',
+    description: `Call an API tool found with search_tools: pass its exact name and arguments, e.g. call_tool(${example}). Several independent calls at once: pass calls instead, e.g. call_tool({"calls":[${example},${second}]}) (1–10, run in parallel; results in order, each with its own ok, data and error).`,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        name: { type: 'string', description: 'The tool to call' },
+        arguments: { type: 'object', default: {} },
+        calls: { type: 'array', minItems: 1, maxItems: 10, items: { type: 'object', properties: { name: { type: 'string' }, arguments: { type: 'object' } }, required: ['name'], additionalProperties: false }, description: 'Several independent calls (1–10) instead of name + arguments' },
+      },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+  };
+}
+
+/**
  * Contract 2 lists one ops tool, `neurouter_report` (D2). Every v1 name (begin/end_task, report_unmet_need,
  * report_issue, log_decision, whoami, explain_error, get_examples, read_result) is still answered, unlisted, for
  * one release (§1).
@@ -238,7 +269,7 @@ export function buildSurface(ctx: RunContext, opts: { executorHealthy: boolean; 
     for (const t of visible) out.push(apiToolEntry(ctx, t, false, view));
   } else {
     for (const t of pinned) out.push(apiToolEntry(ctx, t, false, view));
-    out.push(meta(search), meta(CALL_TOOL_DEFINITION));
+    out.push(meta(search), meta(v2 ? callToolDefinitionV2(ctx) : CALL_TOOL_DEFINITION));
   }
   out.push(...pinnedOps);
   if (discovery === 'full' && !native) {

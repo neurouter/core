@@ -94,6 +94,26 @@ Tool results follow one of two contracts, chosen per session:
   0 fails at once). Only a wait that cannot fit raises `RateLimited` with `retry_after_ms`. The waits appear in the
   run's stats (`rateLimitWaits`, `rateLimitWaitMs`). One tool result inside a script may be up to 16 MiB (results
   over the executor's 2 MiB frame go in parts); over that, the call raises `response_too_large`.
+  List results are never cut silently (tool mode). The agent's `limit` wins over the overlay `maxItems`, up to 100
+  items per call. A list response gets up to 64 KB, as before, when the overlay sets no `maxBytes`. An overlay
+  `maxBytes` below 24 KB is raised to 24 KB (and one above 64 KB is held to 64 KB); a `fields` projection gets
+  64 KB. When the items do not fit, large nested values (objects, arrays, then long strings) are left out of every
+  item before any item is dropped. Every cut sets `truncated` with the counts (`items_omitted`,
+  `fields`, `omitted_bytes`) and `truncated.next`, one call for the rest: the same call with `limit` raised, with
+  the left-out fields, or with only scalar fields when that returns all items, else the next cursor. When the
+  API's default page stopped short and the agent set no `limit`, the hint says `limit` can go higher. `fields` is
+  per item on lists even when written with the wrapper (`repositories[].name`); fields that no item has are named
+  in the hint, and when none matches the default fields are returned instead of empty objects. In `run_script`, a
+  list read the script left unfinished is named in the run's hint: a direct call without a page size (the first
+  page only) or a `.page()`/`.pages(max_items=…)` walk that stopped while more pages exist.
+  `call_tool` takes one call, `{"name","arguments"}`, or a batch, `{"calls":[{"name","arguments"},…]}` (1–10
+  calls). Each call in a batch goes through the same policy pipeline and audit as a single call, with the write
+  and confirm rules applied per call. Reads run concurrently and writes one at a time, in order. The answer is
+  `{"results":[{"name","ok","data","page","truncated","error"},…]}` in call order (an unknown id is that item's
+  `not_found` error), and a batch over 64 KB leaves out the data of its largest results, each with
+  `truncated.next`. A misplaced call whose intent is clear (`{"arguments":{"name":…,"arguments":{…}}}`, the
+  arguments next to `name`, `tool`/`args` for `name`/`arguments`) is run as that call and the hint says how it was
+  read; anything else is `invalid_args` with one valid call in `next`.
   A `search_tools` result over 8,192 characters (`limits.searchResultChars`) keeps the full detail (`doc`, schema,
   example) for the top 3 hits only, then drops the last hits; `truncated` says what was cut and `truncated.next`
   is `search_tools` for one tool by name with its full detail.

@@ -3952,7 +3952,7 @@
   "content": [
    {
     "type": "text",
-    "text": "{\"ok\":true,\"data\":{\"total_count\":20,\"items\":[{\"sku\":\"product_1\",\"name\":\"Elegant Metal Gloves\",\"price\":392.37,\"currency\":\"cad\",\"stock\":97},{\"sku\":\"product_2\",\"name\":\"Oriental Metal Pizza\",\"price\":1362.64,\"currency\":\"usd\",\"stock\":83},{\"sku\":\"product_3\",\"name\":\"Licensed Rubber Gloves\",\"price\":1832.52,\"currency\":\"usd\",\"stock\":1}]},\"page\":{\"count\":3,\"total\":20,\"has_more\":true,\"next_cursor\":\"c_<cursor>\",\"scope\":{\"limit\":20}},\"truncated\":null,\"error\":null,\"state\":{\"task\":\"t_<id>\",\"call\":12}}"
+    "text": "{\"ok\":true,\"data\":{\"total_count\":20,\"items\":[{\"sku\":\"product_1\",\"name\":\"Elegant Metal Gloves\",\"price\":392.37,\"currency\":\"cad\",\"stock\":97},{\"sku\":\"product_2\",\"name\":\"Oriental Metal Pizza\",\"price\":1362.64,\"currency\":\"usd\",\"stock\":83},{\"sku\":\"product_3\",\"name\":\"Licensed Rubber Gloves\",\"price\":1832.52,\"currency\":\"usd\",\"stock\":1}]},\"page\":{\"count\":3,\"total\":20,\"has_more\":true,\"next_cursor\":\"c_<cursor>\",\"scope\":{\"limit\":20}},\"truncated\":{\"items_omitted\":17,\"omitted_bytes\":1610,\"next\":{\"tool\":\"list_products\",\"args\":{\"limit\":20}}},\"error\":null,\"state\":{\"task\":\"t_<id>\",\"call\":12},\"hint\":\"Showing 3 of 20 items (3 per call by default). All 20 in one call: truncated.next.\"}"
    }
   ],
   "structuredContent": {
@@ -3992,12 +3992,22 @@
      "limit": 20
     }
    },
-   "truncated": null,
+   "truncated": {
+    "items_omitted": 17,
+    "omitted_bytes": 1610,
+    "next": {
+     "tool": "list_products",
+     "args": {
+      "limit": 20
+     }
+    }
+   },
    "error": null,
    "state": {
     "task": "t_<id>",
     "call": 12
-   }
+   },
+   "hint": "Showing 3 of 20 items (3 per call by default). All 20 in one call: truncated.next."
   }
  },
  "list_products_page2": {
@@ -4008,7 +4018,7 @@
   "content": [
    {
     "type": "text",
-    "text": "{\"ok\":true,\"data\":{\"total_count\":20,\"items\":[{\"sku\":\"product_4\",\"name\":\"Recycled Aluminum Pants\",\"price\":429.95,\"currency\":\"jpy\",\"stock\":43},{\"sku\":\"product_5\",\"name\":\"Licensed Metal Pants\",\"price\":913.26,\"currency\":\"cad\",\"stock\":1},{\"sku\":\"product_6\",\"name\":\"Generic Rubber Keyboard\",\"price\":721.58,\"currency\":\"aud\",\"stock\":100}]},\"page\":{\"count\":3,\"total\":20,\"has_more\":true,\"next_cursor\":\"c_<cursor>\",\"scope\":{\"limit\":20}},\"truncated\":null,\"error\":null,\"state\":{\"task\":\"t_<id>\",\"call\":13}}"
+    "text": "{\"ok\":true,\"data\":{\"total_count\":20,\"items\":[{\"sku\":\"product_4\",\"name\":\"Recycled Aluminum Pants\",\"price\":429.95,\"currency\":\"jpy\",\"stock\":43},{\"sku\":\"product_5\",\"name\":\"Licensed Metal Pants\",\"price\":913.26,\"currency\":\"cad\",\"stock\":1},{\"sku\":\"product_6\",\"name\":\"Generic Rubber Keyboard\",\"price\":721.58,\"currency\":\"aud\",\"stock\":100}]},\"page\":{\"count\":3,\"total\":20,\"has_more\":true,\"next_cursor\":\"c_<cursor>\",\"scope\":{\"limit\":20}},\"truncated\":{\"items_omitted\":14,\"omitted_bytes\":1325,\"next\":{\"tool\":\"list_products\",\"args\":{\"cursor\":\"c_<cursor>\"}}},\"error\":null,\"state\":{\"task\":\"t_<id>\",\"call\":13},\"hint\":\"Showing 3 of the remaining 17 items (3 per call by default). Next items: truncated.next (= page.next_cursor).\"}"
    }
   ],
   "structuredContent": {
@@ -4048,12 +4058,22 @@
      "limit": 20
     }
    },
-   "truncated": null,
+   "truncated": {
+    "items_omitted": 14,
+    "omitted_bytes": 1325,
+    "next": {
+     "tool": "list_products",
+     "args": {
+      "cursor": "c_<cursor>"
+     }
+    }
+   },
    "error": null,
    "state": {
     "task": "t_<id>",
     "call": 13
-   }
+   },
+   "hint": "Showing 3 of the remaining 17 items (3 per call by default). Next items: truncated.next (= page.next_cursor)."
   }
  },
  "create_customer": {
@@ -5514,7 +5534,7 @@
   "content": [
    {
     "type": "text",
-    "text": "{\"ok\":false,\"data\":null,\"page\":null,\"truncated\":null,\"error\":{\"code\":\"invalid_args\",\"message\":\"call_tool needs { name: string, arguments?: object }; nothing was called.\",\"fields\":[{\"field\":\"name\",\"problem\":\"required\"}],\"retry\":\"after_fix\",\"next\":[]},\"state\":{\"task\":\"t_<id>\",\"call\":48}}"
+    "text": "{\"ok\":false,\"data\":null,\"page\":null,\"truncated\":null,\"error\":{\"code\":\"invalid_args\",\"message\":\"call_tool: name is required. Pass {\\\"name\\\": \\\"<tool>\\\", \\\"arguments\\\": {…}} or {\\\"calls\\\": [{\\\"name\\\", \\\"arguments\\\"}, …]}; nothing was called.\",\"fields\":[{\"field\":\"name\",\"problem\":\"name is required\"}],\"retry\":\"after_fix\",\"next\":[{\"tool\":\"call_tool\",\"args\":{\"name\":\"list_orders\",\"arguments\":{\"limit\":5}}}]},\"state\":{\"task\":\"t_<id>\",\"call\":48}}"
    }
   ],
   "structuredContent": {
@@ -5524,15 +5544,25 @@
    "truncated": null,
    "error": {
     "code": "invalid_args",
-    "message": "call_tool needs { name: string, arguments?: object }; nothing was called.",
+    "message": "call_tool: name is required. Pass {\"name\": \"<tool>\", \"arguments\": {…}} or {\"calls\": [{\"name\", \"arguments\"}, …]}; nothing was called.",
     "fields": [
      {
       "field": "name",
-      "problem": "required"
+      "problem": "name is required"
      }
     ],
     "retry": "after_fix",
-    "next": []
+    "next": [
+     {
+      "tool": "call_tool",
+      "args": {
+       "name": "list_orders",
+       "arguments": {
+        "limit": 5
+       }
+      }
+     }
+    ]
    },
    "state": {
     "task": "t_<id>",
@@ -6545,6 +6575,351 @@
     "writes": "off",
     "task": "t_<id>",
     "call": 1
+   }
+  },
+  "isError": true
+ },
+ "call_tool_batch": {
+  "_meta": {},
+  "content": [
+   {
+    "type": "text",
+    "text": "{\"ok\":true,\"data\":{\"results\":[{\"name\":\"get_order\",\"ok\":true,\"data\":{\"id\":\"order_1\",\"customerId\":\"ectoderm\",\"status\":\"paid\",\"items\":[{\"sku\":\"SKU-QQNZ78\",\"quantity\":73,\"unitPrice\":472.9}],\"total\":184.68,\"currency\":\"EUR\",\"shippingAddress\":{\"line1\":\"6078 Rodriguez Mountain\",\"line2\":\"Suite 216\",\"city\":\"Jessycafurt\",\"postalCode\":\"44913-4299\",\"country\":\"KN\"},\"note\":\"We need to generate the online SCSI application!\",\"createdAt\":\"2026-01-15T04:38:59.755Z\"},\"page\":null,\"truncated\":null,\"error\":null},{\"name\":\"get_order\",\"ok\":false,\"data\":null,\"page\":null,\"truncated\":null,\"error\":{\"code\":\"not_found\",\"message\":\"No order 'ord_doesnotexist' in mock. Nothing changed.\",\"retry\":\"after_fix\",\"next\":[{\"tool\":\"list_orders\",\"args\":{\"limit\":20}}],\"upstream\":{\"status\":404,\"detail\":\"order ord_doesnotexist not found\"},\"error_id\":\"err_<id>\"}},{\"name\":\"list_products\",\"ok\":true,\"data\":{\"total_count\":20,\"items\":[{\"sku\":\"product_1\",\"name\":\"Elegant Metal Gloves\",\"price\":392.37,\"currency\":\"cad\",\"stock\":97},{\"sku\":\"product_2\",\"name\":\"Oriental Metal Pizza\",\"price\":1362.64,\"currency\":\"usd\",\"stock\":83}]},\"page\":{\"count\":2,\"total\":20,\"has_more\":true,\"next_cursor\":null},\"truncated\":null,\"error\":null}]},\"page\":null,\"truncated\":null,\"error\":null,\"state\":{\"env\":\"mock\",\"writes\":\"on\",\"task\":\"t_<id>\",\"call\":1},\"hint\":\"2 of 3 calls ok; 1 failed (1 not found): see results[i].error.\"}"
+   }
+  ],
+  "structuredContent": {
+   "ok": true,
+   "data": {
+    "results": [
+     {
+      "name": "get_order",
+      "ok": true,
+      "data": {
+       "id": "order_1",
+       "customerId": "ectoderm",
+       "status": "paid",
+       "items": [
+        {
+         "sku": "SKU-QQNZ78",
+         "quantity": 73,
+         "unitPrice": 472.9
+        }
+       ],
+       "total": 184.68,
+       "currency": "EUR",
+       "shippingAddress": {
+        "line1": "6078 Rodriguez Mountain",
+        "line2": "Suite 216",
+        "city": "Jessycafurt",
+        "postalCode": "44913-4299",
+        "country": "KN"
+       },
+       "note": "We need to generate the online SCSI application!",
+       "createdAt": "2026-01-15T04:38:59.755Z"
+      },
+      "page": null,
+      "truncated": null,
+      "error": null
+     },
+     {
+      "name": "get_order",
+      "ok": false,
+      "data": null,
+      "page": null,
+      "truncated": null,
+      "error": {
+       "code": "not_found",
+       "message": "No order 'ord_doesnotexist' in mock. Nothing changed.",
+       "retry": "after_fix",
+       "next": [
+        {
+         "tool": "list_orders",
+         "args": {
+          "limit": 20
+         }
+        }
+       ],
+       "upstream": {
+        "status": 404,
+        "detail": "order ord_doesnotexist not found"
+       },
+       "error_id": "err_<id>"
+      }
+     },
+     {
+      "name": "list_products",
+      "ok": true,
+      "data": {
+       "total_count": 20,
+       "items": [
+        {
+         "sku": "product_1",
+         "name": "Elegant Metal Gloves",
+         "price": 392.37,
+         "currency": "cad",
+         "stock": 97
+        },
+        {
+         "sku": "product_2",
+         "name": "Oriental Metal Pizza",
+         "price": 1362.64,
+         "currency": "usd",
+         "stock": 83
+        }
+       ]
+      },
+      "page": {
+       "count": 2,
+       "total": 20,
+       "has_more": true,
+       "next_cursor": null
+      },
+      "truncated": null,
+      "error": null
+     }
+    ]
+   },
+   "page": null,
+   "truncated": null,
+   "error": null,
+   "state": {
+    "env": "mock",
+    "writes": "on",
+    "task": "t_<id>",
+    "call": 1
+   },
+   "hint": "2 of 3 calls ok; 1 failed (1 not found): see results[i].error."
+  }
+ },
+ "call_tool_batch_write": {
+  "_meta": {},
+  "content": [
+   {
+    "type": "text",
+    "text": "{\"ok\":true,\"data\":{\"results\":[{\"name\":\"get_order\",\"ok\":true,\"data\":{\"id\":\"order_2\",\"customerId\":\"suitcase\",\"status\":\"cancelled\",\"items\":[{\"sku\":\"SKU-UGL10D\",\"quantity\":26,\"unitPrice\":46.75},{\"sku\":\"SKU-8UNWEE\",\"quantity\":83,\"unitPrice\":497.74},{\"sku\":\"SKU-UCFV3F\",\"quantity\":26,\"unitPrice\":350.8}],\"total\":1993.77,\"currency\":\"usd\",\"shippingAddress\":{\"line1\":\"776 Stark Summit\",\"line2\":\"Suite 518\",\"city\":\"East Sergio\",\"postalCode\":\"92121\",\"country\":\"BN\"},\"note\":\"parsing the panel won't do anything, we need to hack the cross-platform COM interface!\",\"createdAt\":\"2026-01-14T22:47:07.819Z\"},\"page\":null,\"truncated\":null,\"error\":null},{\"name\":\"cancel_order\",\"ok\":false,\"data\":{\"plan\":{\"tool\":\"cancel_order\",\"target\":\"order order_2\",\"method\":\"POST\",\"path\":\"/orders/{orderId}/cancel\",\"args\":{\"order_id\":\"order_2\",\"reason\":\"other\"},\"reversible\":false,\"effect\":\"Cancels an order that has not shipped. Paid orders are refunded in full automatically.\"}},\"page\":null,\"truncated\":null,\"error\":{\"code\":\"confirmation_required\",\"message\":\"cancel_order is destructive and irreversible; nothing changed yet. Repeat with the confirm token to execute.\",\"retry\":\"after_fix\",\"next\":[{\"tool\":\"cancel_order\",\"args\":{\"order_id\":\"order_2\",\"reason\":\"other\",\"confirm\":\"ct_<token>\"}}]}}]},\"page\":null,\"truncated\":null,\"error\":null,\"state\":{\"env\":\"mock\",\"writes\":\"on\",\"task\":\"t_<id>\",\"call\":2},\"hint\":\"1 of 2 calls ok; 1 failed: see results[i].error.\"}"
+   }
+  ],
+  "structuredContent": {
+   "ok": true,
+   "data": {
+    "results": [
+     {
+      "name": "get_order",
+      "ok": true,
+      "data": {
+       "id": "order_2",
+       "customerId": "suitcase",
+       "status": "cancelled",
+       "items": [
+        {
+         "sku": "SKU-UGL10D",
+         "quantity": 26,
+         "unitPrice": 46.75
+        },
+        {
+         "sku": "SKU-8UNWEE",
+         "quantity": 83,
+         "unitPrice": 497.74
+        },
+        {
+         "sku": "SKU-UCFV3F",
+         "quantity": 26,
+         "unitPrice": 350.8
+        }
+       ],
+       "total": 1993.77,
+       "currency": "usd",
+       "shippingAddress": {
+        "line1": "776 Stark Summit",
+        "line2": "Suite 518",
+        "city": "East Sergio",
+        "postalCode": "92121",
+        "country": "BN"
+       },
+       "note": "parsing the panel won't do anything, we need to hack the cross-platform COM interface!",
+       "createdAt": "2026-01-14T22:47:07.819Z"
+      },
+      "page": null,
+      "truncated": null,
+      "error": null
+     },
+     {
+      "name": "cancel_order",
+      "ok": false,
+      "data": {
+       "plan": {
+        "tool": "cancel_order",
+        "target": "order order_2",
+        "method": "POST",
+        "path": "/orders/{orderId}/cancel",
+        "args": {
+         "order_id": "order_2",
+         "reason": "other"
+        },
+        "reversible": false,
+        "effect": "Cancels an order that has not shipped. Paid orders are refunded in full automatically."
+       }
+      },
+      "page": null,
+      "truncated": null,
+      "error": {
+       "code": "confirmation_required",
+       "message": "cancel_order is destructive and irreversible; nothing changed yet. Repeat with the confirm token to execute.",
+       "retry": "after_fix",
+       "next": [
+        {
+         "tool": "cancel_order",
+         "args": {
+          "order_id": "order_2",
+          "reason": "other",
+          "confirm": "ct_<token>"
+         }
+        }
+       ]
+      }
+     }
+    ]
+   },
+   "page": null,
+   "truncated": null,
+   "error": null,
+   "state": {
+    "env": "mock",
+    "writes": "on",
+    "task": "t_<id>",
+    "call": 2
+   },
+   "hint": "1 of 2 calls ok; 1 failed: see results[i].error."
+  }
+ },
+ "call_tool_batch_invalid": {
+  "_meta": {},
+  "content": [
+   {
+    "type": "text",
+    "text": "{\"ok\":false,\"data\":null,\"page\":null,\"truncated\":null,\"error\":{\"code\":\"invalid_args\",\"message\":\"call_tool: calls must be an array of 1–10 {name, arguments}. Pass {\\\"name\\\": \\\"<tool>\\\", \\\"arguments\\\": {…}} or {\\\"calls\\\": [{\\\"name\\\", \\\"arguments\\\"}, …]}; nothing was called.\",\"fields\":[{\"field\":\"calls\",\"received\":[],\"problem\":\"calls must be an array of 1–10 {name, arguments}\"}],\"retry\":\"after_fix\",\"next\":[{\"tool\":\"call_tool\",\"args\":{\"name\":\"list_orders\",\"arguments\":{\"limit\":5}}}]},\"state\":{\"task\":\"t_<id>\",\"call\":3}}"
+   }
+  ],
+  "structuredContent": {
+   "ok": false,
+   "data": null,
+   "page": null,
+   "truncated": null,
+   "error": {
+    "code": "invalid_args",
+    "message": "call_tool: calls must be an array of 1–10 {name, arguments}. Pass {\"name\": \"<tool>\", \"arguments\": {…}} or {\"calls\": [{\"name\", \"arguments\"}, …]}; nothing was called.",
+    "fields": [
+     {
+      "field": "calls",
+      "received": [],
+      "problem": "calls must be an array of 1–10 {name, arguments}"
+     }
+    ],
+    "retry": "after_fix",
+    "next": [
+     {
+      "tool": "call_tool",
+      "args": {
+       "name": "list_orders",
+       "arguments": {
+        "limit": 5
+       }
+      }
+     }
+    ]
+   },
+   "state": {
+    "task": "t_<id>",
+    "call": 3
+   }
+  },
+  "isError": true
+ },
+ "call_tool_misplaced": {
+  "_meta": {
+   "dev.neurouter/call-id": "<uuid>",
+   "dev.neurouter/task-id": "<uuid>"
+  },
+  "content": [
+   {
+    "type": "text",
+    "text": "{\"ok\":true,\"data\":{\"id\":\"order_1\",\"customerId\":\"ectoderm\",\"status\":\"paid\",\"items\":[{\"sku\":\"SKU-QQNZ78\",\"quantity\":73,\"unitPrice\":472.9}],\"total\":184.68,\"currency\":\"EUR\",\"shippingAddress\":{\"line1\":\"6078 Rodriguez Mountain\",\"line2\":\"Suite 216\",\"city\":\"Jessycafurt\",\"postalCode\":\"44913-4299\",\"country\":\"KN\"},\"note\":\"We need to generate the online SCSI application!\",\"createdAt\":\"2026-01-15T04:38:59.755Z\"},\"page\":null,\"truncated\":null,\"error\":null,\"state\":{\"task\":\"t_<id>\",\"call\":4},\"hint\":\"Read as call_tool({\\\"name\\\":\\\"get_order\\\",\\\"arguments\\\":{…}}); pass name and arguments at the top level.\"}"
+   }
+  ],
+  "structuredContent": {
+   "ok": true,
+   "data": {
+    "id": "order_1",
+    "customerId": "ectoderm",
+    "status": "paid",
+    "items": [
+     {
+      "sku": "SKU-QQNZ78",
+      "quantity": 73,
+      "unitPrice": 472.9
+     }
+    ],
+    "total": 184.68,
+    "currency": "EUR",
+    "shippingAddress": {
+     "line1": "6078 Rodriguez Mountain",
+     "line2": "Suite 216",
+     "city": "Jessycafurt",
+     "postalCode": "44913-4299",
+     "country": "KN"
+    },
+    "note": "We need to generate the online SCSI application!",
+    "createdAt": "2026-01-15T04:38:59.755Z"
+   },
+   "page": null,
+   "truncated": null,
+   "error": null,
+   "state": {
+    "task": "t_<id>",
+    "call": 4
+   },
+   "hint": "Read as call_tool({\"name\":\"get_order\",\"arguments\":{…}}); pass name and arguments at the top level."
+  }
+ },
+ "call_tool_ambiguous": {
+  "_meta": {},
+  "content": [
+   {
+    "type": "text",
+    "text": "{\"ok\":false,\"data\":null,\"page\":null,\"truncated\":null,\"error\":{\"code\":\"invalid_args\",\"message\":\"call_tool: unexpected extra next to the nested call. Pass {\\\"name\\\": \\\"<tool>\\\", \\\"arguments\\\": {…}} or {\\\"calls\\\": [{\\\"name\\\", \\\"arguments\\\"}, …]}; nothing was called.\",\"fields\":[{\"field\":\"(arguments)\",\"received\":\"{\\\"arguments\\\":{\\\"name\\\":\\\"get_order\\\"},\\\"extra\\\":{\\\"order_id\\\":\\\"orde…\",\"problem\":\"unexpected extra next to the nested call\"}],\"retry\":\"after_fix\",\"next\":[{\"tool\":\"call_tool\",\"args\":{\"name\":\"get_order\",\"arguments\":{\"order_id\":\"order_1\"}}}]},\"state\":{\"task\":\"t_<id>\",\"call\":5}}"
+   }
+  ],
+  "structuredContent": {
+   "ok": false,
+   "data": null,
+   "page": null,
+   "truncated": null,
+   "error": {
+    "code": "invalid_args",
+    "message": "call_tool: unexpected extra next to the nested call. Pass {\"name\": \"<tool>\", \"arguments\": {…}} or {\"calls\": [{\"name\", \"arguments\"}, …]}; nothing was called.",
+    "fields": [
+     {
+      "field": "(arguments)",
+      "received": "{\"arguments\":{\"name\":\"get_order\"},\"extra\":{\"order_id\":\"orde…",
+      "problem": "unexpected extra next to the nested call"
+     }
+    ],
+    "retry": "after_fix",
+    "next": [
+     {
+      "tool": "call_tool",
+      "args": {
+       "name": "get_order",
+       "arguments": {
+        "order_id": "order_1"
+       }
+      }
+     }
+    ]
+   },
+   "state": {
+    "task": "t_<id>",
+    "call": 5
    }
   },
   "isError": true
