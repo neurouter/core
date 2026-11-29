@@ -70,7 +70,7 @@ describe('contract 2: search_tools answers (hybrid)', () => {
 
   it('queries: one group per query, 3 hits each by default, the weak flag per query', async () => {
     const { env, raw } = await call({ queries: ['refund an order', 'weather forecast tomorrow'] });
-    const [a, b] = env.data.results as Env[];
+    const [a, b] = env.data.results as [Env, Env];
     expect(a).toMatchObject({ query: 'refund an order', shown: 3, match: 'strong' });
     expect(a.tools.map((t: Env) => t.name)).toContain('create_refund');
     expect(b).toMatchObject({ query: 'weather forecast tomorrow', match: 'weak' });
