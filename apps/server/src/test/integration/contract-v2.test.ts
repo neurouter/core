@@ -11,6 +11,7 @@ import { ADVERTISED_ENVELOPE_SCHEMA } from '../../dataplane/envelope/schema.js';
 import { assertEnvelope } from '../fakes/envelope-assert.js';
 import { rawMcp } from '../fakes/golden.js';
 import { bootServer, keyFor, mcpClient, REPO_ROOT } from '../fakes/server.js';
+import { WHERE_SCHEMA_MAX_BYTES } from '../../dataplane/paging/where.js';
 
 const CONFIG = resolve(import.meta.dirname, '../fixtures/acme.neurouter.yaml');
 const V2 = { 'x-neurouter-contract': '2' };
@@ -289,7 +290,10 @@ describe('tools/list size, contract 1 vs 2 (examples)', () => {
         const k = await keyFor(s, slug, 'mock', [...ALL]);
         const size = async (headers: Record<string, string>) => {
           const list = await rawMcp(`${s.url}/mcp/${slug}/mock`, k, { headers }).list();
-          return { tools: list.length, bytes: Buffer.byteLength(JSON.stringify(list)) };
+          // contract 2 list tools carry `where` (a feature, bounded on its own below); the contract comparison leaves it out
+          const where = (list as Array<{ inputSchema?: { properties?: Record<string, unknown> } }>).map((t) => t.inputSchema?.properties?.where).filter(Boolean);
+          const whereBytes = where.reduce<number>((n, w) => n + Buffer.byteLength(`,"where":${JSON.stringify(w)}`), 0);
+          return { tools: list.length, bytes: Buffer.byteLength(JSON.stringify(list)) - whereBytes, whereTools: where.length, whereBytes };
         };
         const set = async (outputSchema: string | undefined) => {
           const srv = (await s.services.servers.bySlug(DEFAULT_TENANT_ID, slug))!;
@@ -308,6 +312,10 @@ describe('tools/list size, contract 1 vs 2 (examples)', () => {
         // the shared envelope schema costs ~0.3 KB per listed tool; typed is the old per-tool schema plus the envelope
         expect(v2.bytes - v2none.bytes).toBeLessThanOrEqual(v2.tools * (JSON.stringify(ADVERTISED_ENVELOPE_SCHEMA).length + 40));
         expect(v2.bytes).toBeLessThan(v1typed.bytes);
+        // `where` on list tools: at most WHERE_SCHEMA_MAX_BYTES each, contract 2 only
+        expect(v1.whereTools).toBe(0);
+        expect(v2.whereTools).toBeGreaterThan(0);
+        expect(v2.whereBytes).toBeLessThanOrEqual(v2.whereTools * (WHERE_SCHEMA_MAX_BYTES + 10));
       }
       console.log(`tools/list sizes (bytes of the tools array):\n${JSON.stringify(rows, null, 1)}`);
     } finally {

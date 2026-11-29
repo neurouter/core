@@ -3,6 +3,7 @@ import { parsePath } from '@neurouter/compiler';
 import type { ArgIssue } from '../envelope/draft.js';
 import { isListTool } from '../envelope/page.js';
 import type { CursorPayload } from './cursor.js';
+import { parseWhere, whereSchema, type Where } from './where.js';
 
 type Schema = Record<string, unknown>;
 
@@ -15,8 +16,8 @@ export interface PagingParam {
 
 /**
  * How a tool pages (contract-v2 §2.1, D6): the upstream paging parameters by role, and the names of the
- * arguments contract 2 adds (`cursor`, `limit`, `fields`; `nr_` prefixed when the upstream already uses the
- * name for something else).
+ * arguments contract 2 adds (`cursor`, `limit`, `fields`, `where` on lists; `nr_` prefixed when the upstream already
+ * uses the name for something else).
  */
 export interface PagingPlan {
   /** a list tool (page on every success) */
@@ -33,7 +34,7 @@ export interface PagingPlan {
   /** the spec declares `Link` response headers: no `rel=next` means the last page */
   link?: boolean;
   /** contract-2 argument names (`dry_run` on writes, `confirm` on destructive tools: P3, D5) */
-  names: { cursor: string | null; limit: string | null; fields: string; dryRun: string | null; confirm: string | null };
+  names: { cursor: string | null; limit: string | null; fields: string; where: string | null; dryRun: string | null; confirm: string | null };
   /** upstream arguments replaced by `cursor`/`limit` in the contract-2 input schema (still accepted) */
   replaced: string[];
 }
@@ -60,7 +61,7 @@ export function pagingPlan(t: ToolDef): PagingPlan {
     const arg = inv ?? p.arg;
     return arg in props ? arg : null;
   };
-  const plan: PagingPlan = { list: false, names: { cursor: null, limit: null, fields: 'fields', dryRun: null, confirm: null }, replaced: [] };
+  const plan: PagingPlan = { list: false, names: { cursor: null, limit: null, fields: 'fields', where: null, dryRun: null, confirm: null }, replaced: [] };
   if (t.binding.type === 'http') {
     for (const p of t.binding.params) {
       if (p.in !== 'query') continue;
@@ -94,6 +95,7 @@ export function pagingPlan(t: ToolDef): PagingPlan {
     if (plan.size) plan.names.limit = free('limit', plan.size.arg);
     for (const p of [plan.cursor, plan.page, plan.offset]) if (p && p.arg !== plan.names.cursor) plan.replaced.push(p.arg);
     if (plan.size && plan.names.limit !== plan.size.arg) plan.replaced.push(plan.size.arg);
+    plan.names.where = free('where', undefined);
   }
   plan.names.fields = free('fields', undefined);
   if (t.risk.write && t.kind !== 'composite') plan.names.dryRun = free('dry_run', undefined);
@@ -119,6 +121,7 @@ export function v2InputSchema(t: ToolDef, defaultFields?: string[]): Schema {
   }
   const def = defaultFields?.length ? ` Default: ${defaultFields.slice(0, 8).join(', ')}${defaultFields.length > 8 ? ', …' : ''}.` : '';
   props[plan.names.fields] = { type: 'array', items: { type: 'string' }, maxItems: 50, description: `Return only these fields (dot paths${plan.list ? ', per item' : ''}, e.g. ["id","customer.name"]).${def}` };
+  if (plan.names.where) props[plan.names.where] = whereSchema();
   if (plan.names.dryRun) props[plan.names.dryRun] = { type: 'boolean', description: 'true: return the plan (target, effect, reversible) without changing anything.' };
   if (plan.names.confirm) props[plan.names.confirm] = { type: 'string', description: 'Outside prod: the token from the plan this call returned (error.next); inside prod your user approves instead.' };
   const required = Array.isArray(t.inputSchema.required) ? (t.inputSchema.required as string[]).filter((r) => !plan.replaced.includes(r)) : undefined;
@@ -136,6 +139,8 @@ export interface SplitArgs {
   upstream: Record<string, unknown>;
   cursor?: string;
   fields?: string[];
+  /** contract 2 list filter, applied by Neurouter after the call */
+  where?: Where;
   dryRun?: boolean;
   confirm?: string;
   issues: ArgIssue[];
@@ -168,6 +173,14 @@ export function splitArgs(plan: PagingPlan, args: Record<string, unknown>): Spli
       if (bad.length) issues.push({ path: `/${f}`, keyword: 'format', params: { format: 'dot path (a.b.c)' }, message: `invalid paths: ${bad.slice(0, 3).join(', ')}` });
       else if (v.length) out.fields = [...new Set(v as string[])];
     }
+  }
+  const w = plan.names.where;
+  if (w && upstream[w] !== undefined) {
+    const v = upstream[w];
+    delete upstream[w];
+    const parsed = parseWhere(v);
+    if (parsed.issue) issues.push({ path: `/${w}`, keyword: 'format', params: { format: 'where' }, message: parsed.issue });
+    else if (parsed.where) out.where = parsed.where;
   }
   const d = plan.names.dryRun;
   if (d && upstream[d] !== undefined) {

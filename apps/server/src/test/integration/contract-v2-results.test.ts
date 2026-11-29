@@ -201,4 +201,102 @@ tools:
     expect(all.data).toBe(25);
     expect(all.hint).toBeUndefined();
   });
+
+  describe('where on list tools', () => {
+    const ids = (env: Env) => items(env).map((t) => t.id);
+
+    it('without limit: the largest page is fetched, the matches come back with counts and a short hint', async () => {
+      const env = await call('list_topups', { where: { status: 'failed', initiated_by: 'user' } });
+      expect(api.seen.at(-1)).toBe('/api/topups?limit=100');
+      expect(ids(env)).toEqual(['tu_04', 'tu_10', 'tu_16', 'tu_22']);
+      expect(items(env).every((t) => t.status === 'failed' && t.initiated_by === 'user')).toBe(true);
+      expect(env.page).toEqual({ count: 4, total: 4, has_more: false, next_cursor: null, filter: { matched: 4, scanned: 25, more_upstream: false } });
+      expect(env.truncated).toBeNull();
+      expect(env.hint).toBe('where: 4 of 25 items match (all items scanned).');
+    });
+
+    it('operators: range, ne, in, contains, exists; strings match case-insensitively', async () => {
+      const r1 = await call('list_topups', { where: { amount: { gte: 1010, lt: 1015 }, status: { ne: 'failed' } } });
+      expect(ids(r1)).toEqual(['tu_11', 'tu_12', 'tu_14', 'tu_15']);
+      const r2 = await call('list_topups', { where: { id: { in: ['tu_01', 'TU_02', 'tu_99'] } } });
+      expect(ids(r2)).toEqual(['tu_01', 'tu_02']);
+      const r3 = await call('list_topups', { where: { 'source.owner.address.city': { contains: 'helsin' }, amount: 1024 } });
+      expect(ids(r3)).toEqual(['tu_25']);
+      const r4 = await call('list_topups', { where: { 'source.id': { exists: true }, status: 'FAILED' } });
+      expect(r4.page.filter).toEqual({ matched: 9, scanned: 25, more_upstream: false });
+    });
+
+    it('a field no item has is reported, with the fields the items do have (never a silent empty list)', async () => {
+      const env = await call('list_topups', { where: { colour: 'red' } });
+      expect(items(env)).toEqual([]);
+      expect(env.page).toMatchObject({ count: 0, total: 0, has_more: false, filter: { matched: 0, scanned: 25, more_upstream: false, unknown_fields: ['colour'] } });
+      expect(env.hint).toBe('where: 0 of 25 items match (all items scanned). No item has colour. Item fields: id, amount, status, initiated_by, source.');
+    });
+
+    it('with fields: the filter reads fields the projection leaves out', async () => {
+      const env = await call('list_topups', { where: { status: 'failed' }, fields: ['id'] });
+      expect(items(env)).toEqual(['tu_01', 'tu_04', 'tu_07', 'tu_10', 'tu_13', 'tu_16', 'tu_19', 'tu_22', 'tu_25'].map((id) => ({ id })));
+      expect(env.page.filter).toEqual({ matched: 9, scanned: 25, more_upstream: false });
+    });
+
+    it('the size cut comes after the filter and is marked as usual', async () => {
+      // 21 matches of ~1.4 KB each are over the 24 KB floor of this tool's 8 KB overlay budget
+      const env = await call('list_topups', { where: { amount: { gte: 1004 } } });
+      expect(items(env)).toHaveLength(21);
+      expect(env.page).toMatchObject({ count: 21, total: 21, has_more: false, filter: { matched: 21, scanned: 25, more_upstream: false } });
+      expect(env.truncated).toMatchObject({ fields: ['source'] });
+      expect(JSON.stringify(env.data).length).toBeLessThanOrEqual(24 * 1024);
+      expect(env.hint).toMatch(/^where: 21 of 25 items match \(all items scanned\)\. All 21 items; large fields left out to fit: source\./);
+    });
+
+    it("with the agent's limit: one upstream page is filtered; the next cursor filters the next page", async () => {
+      const first = await call('list_topups', { limit: 2, where: { status: 'failed', initiated_by: 'user' } });
+      expect(api.seen.at(-1)).toBe('/api/topups?limit=2');
+      // nothing matched here, but the API has more: the page still says so (not an empty end)
+      expect(items(first)).toEqual([]);
+      expect(first.page).toMatchObject({ count: 0, total: null, has_more: true, filter: { matched: 0, scanned: 2, more_upstream: true } });
+      expect(first.page.next_cursor).toEqual(expect.any(String));
+      expect(first.hint).toBe('where: 0 of 2 items match; the API has more items: page.next_cursor (same where) filters the next page.');
+      const next = await call('list_topups', { limit: 2, where: { status: 'failed', initiated_by: 'user' }, cursor: first.page.next_cursor });
+      expect(ids(next)).toEqual(['tu_04']);
+      expect(next.page.filter).toEqual({ matched: 1, scanned: 2, more_upstream: true });
+      // the cursor is bound to the filter: another where is a different query
+      const other = await call('list_topups', { limit: 2, where: { status: 'succeeded' }, cursor: first.page.next_cursor });
+      expect(other.ok).toBe(false);
+      expect(other.error.code).toBe('invalid_args');
+    });
+
+    it('a malformed where is invalid_args and calls nothing', async () => {
+      const before = api.seen.length;
+      const env = await call('list_topups', { where: { amount: { between: [1, 2] } } });
+      expect(env.ok).toBe(false);
+      expect(env.error.code).toBe('invalid_args');
+      expect(JSON.stringify(env.error)).toContain('where');
+      expect(api.seen.length).toBe(before);
+    });
+
+    it('is typed in the list tool schema, absent on other tools, and shown as where? in search hits', async () => {
+      const full = await call('search_tools', { query: 'list top-ups', detail: 'full' });
+      const hits = (full.data.tools ?? full.data.results?.[0]?.tools) as Env[];
+      const topups = hits.find((h) => h.name === 'list_topups')!;
+      const w = topups.input_schema.properties.where;
+      expect(w).toMatchObject({ type: 'object' });
+      expect(w.additionalProperties).toMatchObject({ additionalProperties: false, properties: expect.objectContaining({ in: { type: 'array' }, contains: { type: 'string' } }) });
+      expect(w.description).toContain('e.g. {"status":"failed","amount":{"gte":1000}}');
+      const acct = await call('search_tools', { query: 'get the account', detail: 'full' });
+      const account = ((acct.data.tools ?? acct.data.results?.[0]?.tools) as Env[]).find((h) => h.name === 'get_account')!;
+      expect(account.input_schema.properties.where).toBeUndefined();
+      const brief = await call('search_tools', { query: 'list top-ups' });
+      const sig = ((brief.data.tools ?? brief.data.results?.[0]?.tools) as Env[]).find((h) => h.name === 'list_topups')!.signature as string;
+      expect(sig).toMatch(/where\?(,|\)|$)/);
+      expect(sig).not.toContain('where?:');
+    });
+
+    it('contract 1 is unchanged: no where in the schema and no filtering', async () => {
+      const r = (await v1.call('list_topups', { limit: 25 })).result as Env;
+      expect(JSON.stringify(r.structuredContent)).not.toContain('"filter"');
+      const s1 = (await v1.call('search_tools', { query: 'list top-ups', include_schemas: true })).result as Env;
+      expect(JSON.stringify(s1.structuredContent ?? s1.content)).not.toContain('"where"');
+    });
+  });
 });

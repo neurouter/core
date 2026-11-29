@@ -21,6 +21,17 @@ export interface Page {
   next_cursor: string | null;
   /** effective filters incl. defaults; set when count = 0 or Neurouter cut the list */
   scope?: Record<string, unknown>;
+  /** contract 2: what `where` kept (set only when the call had one) */
+  filter?: PageFilter;
+}
+
+/** Contract 2, `where` on a list: items matched of the items scanned (this upstream page), and whether the API has more. */
+export interface PageFilter {
+  matched: number;
+  scanned: number;
+  more_upstream: boolean;
+  /** `where` fields that no scanned item has */
+  unknown_fields?: string[];
 }
 
 export interface Truncated {

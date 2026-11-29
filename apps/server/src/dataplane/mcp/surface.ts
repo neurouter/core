@@ -22,6 +22,7 @@ import { describeTool } from '@neurouter/compiler';
 import type { TypedSchemaIssues } from '../envelope/render.js';
 import { ADVERTISED_ENVELOPE_SCHEMA, typedEnvelopeSchema } from '../envelope/schema.js';
 import { pagingPlan, v2InputSchema } from '../paging/plan.js';
+import { WHERE_EXAMPLE } from '../paging/where.js';
 
 export interface McpToolEntry {
   name: string;
@@ -274,7 +275,9 @@ export function buildSurface(ctx: RunContext, opts: { executorHealthy: boolean; 
     for (const t of visible) out.push(apiToolEntry(ctx, t, false, view));
   } else {
     for (const t of pinned) out.push(apiToolEntry(ctx, t, false, view));
-    out.push(meta(search), meta(v2 ? callToolDefinitionV2(ctx) : CALL_TOOL_DEFINITION));
+    // tool calls through call_tool: list tools take `where` (one example here; hits show `where?`)
+    const where = v2 && visible.some((t) => t.kind !== 'composite' && pagingPlan(t).names.where);
+    out.push(meta(where ? searchWithWhere(search) : search), meta(v2 ? callToolDefinitionV2(ctx) : CALL_TOOL_DEFINITION));
   }
   out.push(...pinnedOps);
   if (discovery === 'full' && !native) {
@@ -283,6 +286,11 @@ export function buildSurface(ctx: RunContext, opts: { executorHealthy: boolean; 
   }
   if (mode === 'both') out.push(meta(runScriptEntry(ctx) as unknown as McpToolEntry));
   return { mode, discovery, code, tools: out };
+}
+
+/** The contract-2 `search_tools` entry with the one `where` example (tool calls through call_tool on list tools). */
+function searchWithWhere(e: McpToolEntry): McpToolEntry {
+  return { ...e, description: `${e.description} List tools take where? (Neurouter keeps only the matching items), e.g. "where":${WHERE_EXAMPLE}.` };
 }
 
 /** Server `instructions` (§9.5), generated per bundle and contract. */
