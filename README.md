@@ -95,9 +95,10 @@ Tool results follow one of two contracts, chosen per session:
   run's stats (`rateLimitWaits`, `rateLimitWaitMs`). One tool result inside a script may be up to 16 MiB (results
   over the executor's 2 MiB frame go in parts); over that, the call raises `response_too_large`.
   List results are never cut silently (tool mode). The agent's `limit` wins over the overlay `maxItems`, up to 100
-  items per call. A list response is about 24 KB (an overlay `maxBytes` can raise that up to 64 KB; a `fields`
-  projection gets 64 KB). When the items do not fit, large nested values (objects, arrays, then long strings) are
-  left out of every item before any item is dropped. Every cut sets `truncated` with the counts (`items_omitted`,
+  items per call. A list response gets up to 64 KB, as before, when the overlay sets no `maxBytes`. An overlay
+  `maxBytes` below 24 KB is raised to 24 KB (and one above 64 KB is held to 64 KB); a `fields` projection gets
+  64 KB. When the items do not fit, large nested values (objects, arrays, then long strings) are left out of every
+  item before any item is dropped. Every cut sets `truncated` with the counts (`items_omitted`,
   `fields`, `omitted_bytes`) and `truncated.next`, one call for the rest: the same call with `limit` raised, with
   the left-out fields, or with only scalar fields when that returns all items, else the next cursor. When the
   API's default page stopped short and the agent set no `limit`, the hint says `limit` can go higher. `fields` is

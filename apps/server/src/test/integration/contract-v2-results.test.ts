@@ -49,7 +49,8 @@ function fakeUpstream(): Promise<{ server: Server; port: number; seen: string[] 
 }
 
 /**
- * Contract 2, tool mode: list results without silent cuts (the agent's limit over the overlay cap, a 24 KB floor,
+ * Contract 2, tool mode: list results without silent cuts (the agent's limit over the overlay cap, 64 KB without an
+ * overlay maxBytes and a 24 KB floor under one,
  * nested values dropped before items, every cut marked with counts and one call for the rest, the short default
  * page named), `fields` on wrapped lists and fields that match nothing; code mode marks list reads that stopped early.
  */
@@ -124,7 +125,11 @@ tools:
     expect(env.page).toMatchObject({ count: 100, total: 300, has_more: true });
     expect(env.truncated).toMatchObject({ items_omitted: 200, next: { tool: 'list_logs', args: { limit: 500, cursor: env.page.next_cursor } } });
     expect(env.hint).toMatch(/^Showing 100 of 300 items \(limit is at most 100\)/);
-    expect(JSON.stringify(env.data).length).toBeLessThanOrEqual(24 * 1024 + 100);
+    // no overlay maxBytes: the 64 KB budget of 0.4.1, so 100 lines of ~500 chars fit whole
+    expect(items(env).every((l) => typeof l.line === 'string' && l.line.endsWith('z'.repeat(500)))).toBe(true);
+    expect(env.truncated.fields).toBeUndefined();
+    expect(JSON.stringify(env.data).length).toBeGreaterThan(24 * 1024);
+    expect(JSON.stringify(env.data).length).toBeLessThanOrEqual(64 * 1024);
   });
 
   it('fields on a wrapped list: the wrapper prefix is read per item, and fields no item has are named', async () => {
@@ -162,12 +167,12 @@ tools:
     expect(r.map((x) => [x.name, x.ok])).toEqual([['get_account', true], ['list_logs', true], ['list_logs', true], ['list_logs', true], ['no_such_tool', false]]);
     expect(r[0]!.data).toEqual({ id: 'acct_1', name: 'Acme' });
     expect(r[4]!.error).toMatchObject({ code: 'unknown_tool' });
-    // three ~24 KB lists are over the 64 KB batch budget: the largest loses its data, with the call that returns it
+    // three ~52 KB lists are over the 64 KB batch budget: the largest lose their data, each with the call that returns it
     const left = r.filter((x) => x.ok && x.data === null);
-    expect(left).toHaveLength(1);
-    expect(left[0]!.truncated).toMatchObject({ next: { tool: 'list_logs' } });
-    expect(env.truncated).toMatchObject({ items_omitted: 1, next: { tool: 'list_logs' } });
-    expect(env.hint).toBe('4 of 5 calls ok; 1 failed: see results[i].error. 1 result(s) left out to fit (results[i].truncated.next).');
+    expect(left).toHaveLength(2);
+    for (const x of left) expect(x.truncated).toMatchObject({ next: { tool: 'list_logs' } });
+    expect(env.truncated).toMatchObject({ items_omitted: 2, next: { tool: 'list_logs' } });
+    expect(env.hint).toBe('4 of 5 calls ok; 1 failed: see results[i].error. 2 result(s) left out to fit (results[i].truncated.next).');
     expect(JSON.stringify(env.data).length).toBeLessThanOrEqual(64 * 1024);
   });
 

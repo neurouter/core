@@ -2,8 +2,9 @@
  * Contract 2, tool mode: no silent cuts in list results.
  *
  * - The agent's `limit` wins over the overlay `maxItems`, up to LIST_ITEMS_CEILING items per call.
- * - A list response is about LIST_BUDGET bytes (an overlay `maxBytes` can raise it up to LIST_BUDGET_MAX; a `fields`
- *   projection gets LIST_BUDGET_MAX).
+ * - A list response gets LIST_BUDGET_MAX bytes when the overlay sets no `maxBytes` (as in 0.4.1). An overlay `maxBytes`
+ *   applies between LIST_BUDGET_FLOOR and LIST_BUDGET_MAX: a lower one is raised to the floor. A `fields` projection
+ *   gets LIST_BUDGET_MAX.
  * - When the items do not fit, large nested values (objects/arrays, then long strings) are left out of every item
  *   before any item is dropped.
  * - The caller marks every cut (`truncated` with counts and one call for the rest, and a hint).
@@ -19,9 +20,9 @@ import { itemsOf, type NextSignals, type PagingPlan } from './plan.js';
 
 /** Items per call when the agent asks for more (an upstream page is rarely larger). */
 export const LIST_ITEMS_CEILING = 100;
-/** The byte budget of a list response (~6k tokens); an overlay `maxBytes` can raise it (up to LIST_BUDGET_MAX), not lower it. */
-export const LIST_BUDGET = 24 * 1024;
-/** The tool-mode response cap (also the budget of a `fields` projection). */
+/** The least byte budget a list gets (~6k tokens): an overlay `maxBytes` below it is raised to it. */
+export const LIST_BUDGET_FLOOR = 24 * 1024;
+/** The tool-mode response cap: the budget of a list without an overlay `maxBytes` and of a `fields` projection. */
 export const LIST_BUDGET_MAX = 64 * 1024;
 /** Nested values over these sizes (bytes) are left out of items, largest threshold first, until the list fits. */
 const NESTED_STEPS = [400, 200, 100, 60];
@@ -69,7 +70,7 @@ export function fitList(full: unknown, o: { maxItems?: number; maxBytes?: number
   const total = s.items.length;
   const overCeiling = o.agentLimit !== undefined && o.agentLimit > LIST_ITEMS_CEILING;
   const cap = o.agentLimit !== undefined ? Math.min(Math.max(1, o.agentLimit), LIST_ITEMS_CEILING) : (o.maxItems ?? null);
-  const budget = o.projected ? LIST_BUDGET_MAX : Math.min(LIST_BUDGET_MAX, Math.max(o.maxBytes ?? LIST_BUDGET, LIST_BUDGET));
+  const budget = o.projected || o.maxBytes === undefined ? LIST_BUDGET_MAX : Math.min(LIST_BUDGET_MAX, Math.max(o.maxBytes, LIST_BUDGET_FLOOR));
   const totalBytes = jsonBytes(full);
   let items = cap !== null && total > cap ? s.items.slice(0, cap) : s.items;
   let cutBy: ListFit['cutBy'] = items.length < total ? 'cap' : null;

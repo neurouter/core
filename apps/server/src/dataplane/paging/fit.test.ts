@@ -1,6 +1,6 @@
 import type { ToolDef } from '@neurouter/shared';
 import { describe, expect, it } from 'vitest';
-import { checkFields, fitList, idKey, joinHints, jsonBytes, LIST_BUDGET, LIST_ITEMS_CEILING, listMarks, scalarKeys, sizeMaximum } from './fit.js';
+import { checkFields, fitList, idKey, joinHints, jsonBytes, LIST_BUDGET_FLOOR, LIST_BUDGET_MAX, LIST_ITEMS_CEILING, listMarks, scalarKeys, sizeMaximum } from './fit.js';
 import { pagingPlan } from './plan.js';
 
 const item = (i: number, nested = 0, text = 0) => ({ id: `it_${i}`, n: i, ...(nested ? { meta: { blob: 'x'.repeat(nested) } } : {}), ...(text ? { text: 't'.repeat(text) } : {}) });
@@ -32,7 +32,7 @@ function listTool(params: Array<{ name: string; maximum?: number }> = [{ name: '
 describe('fitList: no silent cuts', () => {
   it('a list that fits is returned as is', () => {
     const f = fitList(list(5), { projected: false })!;
-    expect(f).toMatchObject({ total: 5, shown: 5, cutBy: null, dropped: [], budget: LIST_BUDGET, overCeiling: false });
+    expect(f).toMatchObject({ total: 5, shown: 5, cutBy: null, dropped: [], budget: LIST_BUDGET_MAX, overCeiling: false });
     expect(f.value).toEqual(list(5));
   });
 
@@ -42,8 +42,13 @@ describe('fitList: no silent cuts', () => {
     expect(fitList(list(150), { agentLimit: 500, projected: false })).toMatchObject({ shown: LIST_ITEMS_CEILING, cap: LIST_ITEMS_CEILING, cutBy: 'cap', overCeiling: true });
   });
 
-  it('the byte budget is 24 KB by default; an overlay maxBytes can raise it (64 KB at most), never lower it; fields get 64 KB', () => {
+  it('the byte budget is 64 KB without an overlay maxBytes (as in 0.4.1); an overlay maxBytes applies between 24 KB and 64 KB; fields get 64 KB', () => {
+    expect(LIST_BUDGET_FLOOR).toBe(24 * 1024);
+    expect(LIST_BUDGET_MAX).toBe(64 * 1024);
+    expect(fitList(list(1), { projected: false })!.budget).toBe(64 * 1024);
+    // a lower overlay maxBytes is raised to the 24 KB floor
     expect(fitList(list(1), { maxBytes: 8192, projected: false })!.budget).toBe(24 * 1024);
+    expect(fitList(list(1), { maxBytes: 24 * 1024 - 1, projected: false })!.budget).toBe(24 * 1024);
     expect(fitList(list(1), { maxBytes: 40_000, projected: false })!.budget).toBe(40_000);
     expect(fitList(list(1), { maxBytes: 1_000_000, projected: false })!.budget).toBe(64 * 1024);
     expect(fitList(list(1), { maxBytes: 8192, projected: true })!.budget).toBe(64 * 1024);
@@ -59,13 +64,17 @@ describe('fitList: no silent cuts', () => {
   });
 
   it('long strings are clipped; when even that does not fit, the longest prefix of items that fits (at least one)', () => {
-    const f = fitList(list(1000, 0, 500), { projected: false })!;
+    const f = fitList(list(1000, 0, 500), { maxBytes: 8192, projected: false })!;
     expect(f.cutBy).toBe('bytes');
     expect(f.dropped).toEqual(['text']);
     expect(f.shown).toBeGreaterThan(100);
     expect(f.shown).toBeLessThan(1000);
     expect(jsonBytes(f.value)).toBeLessThanOrEqual(24 * 1024);
     const one = fitList([{ id: 1, blob: 'x'.repeat(100_000) }], { projected: false })!;
+    // without an overlay maxBytes the same list gets 64 KB
+    const wide = fitList(list(1000, 0, 500), { projected: false })!;
+    expect(wide.shown).toBeGreaterThan(f.shown);
+    expect(jsonBytes(wide.value)).toBeLessThanOrEqual(64 * 1024);
     expect(one.shown).toBe(1);
   });
 
@@ -94,24 +103,24 @@ describe('listMarks: every cut says so, with one call for the rest', () => {
     expect(fit.overCeiling).toBe(true);
     // over the ceiling: only the cursor reaches the rest
     expect(m.truncated?.next).toEqual({ tool: 'list_things', args: { limit: 400, cursor: 'c_x' } });
-    // 40 items of 10 scalar 100-char fields: over 24 KB even clipped, but their scalar projection fits 64 KB
+    // 40 items of 10 scalar 100-char fields under an 8 KB overlay maxBytes (raised to 24 KB): over 24 KB even clipped, but their scalar projection fits 64 KB
     const wide = (i: number) => ({ id: `w_${i}`, ...Object.fromEntries(Array.from({ length: 10 }, (_, k) => [`f${k}`, 'v'.repeat(100)])) });
     const full2 = { data: Array.from({ length: 40 }, (_, i) => wide(i)) };
-    const fit2 = fitList(full2, { projected: false })!;
+    const fit2 = fitList(full2, { maxBytes: 8192, projected: false })!;
     expect(fit2.cutBy).toBe('bytes');
-    const m2 = listMarks({ tool, plan, args: { limit: 40 }, fit: fit2, full: full2, page, signals: null, agentLimit: 40, shaping: {} });
+    const m2 = listMarks({ tool, plan, args: { limit: 40 }, fit: fit2, full: full2, page, signals: null, agentLimit: 40, shaping: { maxBytes: 8192 } });
     expect(m2.truncated?.next).toEqual({ tool: 'list_things', args: { limit: 40, fields: ['id', ...Array.from({ length: 10 }, (_, k) => `f${k}`)].slice(0, 12) } });
     expect(m2.hints[0]).toMatch(/^Showing \d+ of 40 items \(size budget\)\. All 40 in one call: truncated\.next\.$/);
     // a stored page: the cursor only
-    const m3 = listMarks({ tool, plan, args: { cursor: 'c_old' }, fit: fit2, full: full2, page: { ...page, next_cursor: 'c_new' }, signals: null, shaping: {}, stored: true });
+    const m3 = listMarks({ tool, plan, args: { cursor: 'c_old' }, fit: fit2, full: full2, page: { ...page, next_cursor: 'c_new' }, signals: null, shaping: { maxBytes: 8192 }, stored: true });
     expect(m3.truncated?.next).toEqual({ tool: 'list_things', args: { cursor: 'c_new' } });
     expect(m3.hints[0]).toMatch(/^Showing \d+ of the remaining 40 items \(size budget\)\. Next items: truncated\.next/);
   });
 
   it('only nested fields left out: every item, and the fields call that returns them', () => {
     const full = list(25, 1300);
-    const fit = fitList(full, { agentLimit: 25, projected: false })!;
-    const m = listMarks({ tool, plan, args: { limit: 25 }, fit, full, page, signals: null, agentLimit: 25, shaping: {} });
+    const fit = fitList(full, { maxBytes: 8192, agentLimit: 25, projected: false })!;
+    const m = listMarks({ tool, plan, args: { limit: 25 }, fit, full, page, signals: null, agentLimit: 25, shaping: { maxBytes: 8192 } });
     expect(m.truncated).toEqual({ fields: ['meta'], omitted_bytes: fit.totalBytes - fit.returnedBytes, next: { tool: 'list_things', args: { limit: 25, fields: ['id', 'meta'] } } });
     expect(m.hints).toEqual(['All 25 items; large fields left out to fit: meta. truncated.next returns them.']);
   });

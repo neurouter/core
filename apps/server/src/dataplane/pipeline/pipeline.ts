@@ -630,7 +630,7 @@ export class Pipeline {
       // eval reference calls (ground truth) get full objects: the overlay's default projection is the agent's default, not the truth (B7)
       const shaping = ctx.fullObjects && tool.shaping?.include ? { ...tool.shaping, include: undefined } : tool.shaping;
       if (own && plan?.list) {
-        // contract 2, tool mode: lists are fitted without silent cuts (the agent's limit, a 24 KB floor, nested values before items)
+        // contract 2, tool mode: lists are fitted without silent cuts (the agent's limit, 64 KB or the overlay maxBytes with a 24 KB floor, nested values before items)
         const r = this.shapeList(body, shaping, own.fields, agentLimitOf(plan, rawArgs));
         shaped = r.shaped;
         listFit = r.fit ? { fit: r.fit, full: r.full, fields: r.fields, agentLimit: agentLimitOf(plan, rawArgs), shaping: { ...(shaping?.maxItems !== undefined ? { maxItems: shaping.maxItems } : {}), ...(shaping?.maxBytes !== undefined ? { maxBytes: shaping.maxBytes } : {}) } } : null;
@@ -717,8 +717,8 @@ export class Pipeline {
 
   /**
    * Contract 2, tool mode, list tools: include/exclude/flatten/redact (and `fields`, read per item), then `fitList`: the
-   * agent's limit over the overlay maxItems (up to the ceiling), a byte budget of at least 24 KB, large nested values
-   * left out before items. `shaped.truncated` is set only when items were cut (the stored rest pages on).
+   * agent's limit over the overlay maxItems (up to the ceiling), a byte budget of 64 KB (or the overlay maxBytes, raised
+   * to at least 24 KB), large nested values left out before items. `shaped.truncated` is set only when items were cut (the stored rest pages on).
    */
   private shapeList(body: unknown, shaping: ToolDef['shaping'], fields: string[] | undefined, agentLimit: number | undefined): { shaped: ReturnType<typeof shapeResponse>; fit: ListFit | null; full: unknown; fields: (FieldsCheck & { fellBack: boolean }) | null } {
     const { maxItems, maxBytes, ...rest } = shaping ?? {};
