@@ -182,8 +182,8 @@ describe('eval reports: the contract, and per-category success and cost first', 
     });
     expect(rep.run.contract).toBe(2);
     expect(rep.categories).toEqual([
-      { model: 'm', mode: 'tool', category: 'single', attempts: 1, passes: 1, successRate: 1, tokensPerAttempt: 1000 },
-      { model: 'm', mode: 'tool', category: 'impossible', attempts: 1, passes: 0, successRate: 0, tokensPerAttempt: 300 },
+      { model: 'm', mode: 'tool', category: 'single', attempts: 1, passes: 1, successRate: 1, mcpCallsPerAttempt: 0, llmTurnsPerAttempt: null, searchCallsPerAttempt: 0, budgetHits: 0, tokensPerAttempt: 1000 },
+      { model: 'm', mode: 'tool', category: 'impossible', attempts: 1, passes: 0, successRate: 0, mcpCallsPerAttempt: 0, llmTurnsPerAttempt: null, searchCallsPerAttempt: 0, budgetHits: 0, tokensPerAttempt: 300 },
     ]);
     const md = renderMarkdown(rep);
     expect(md.indexOf('| Model | Mode | Category |')).toBeGreaterThan(0);

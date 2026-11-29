@@ -138,6 +138,34 @@ Budgets are efficiency, not correctness.
   fails as `over_budget` (a runaway loop).
 - **Hard**: `n: 0` ("answer without calling the API", clarification tasks) and `hard: true` fail at `n + 1`.
 
+### Announced call budget (`neurouter eval` default)
+
+`neurouter eval` tells every agent its tool-call budget and enforces it. Telling the budget changes how agents work
+(fewer exploratory calls), and an interface that saves round trips only scores differently from one that does not when
+calls are scarce and the agent knows it (see
+[Small models aren't dumb](https://spektiv.io/research/small-models-arent-dumb)). `--no-announce-budget` turns it off
+(the 60-call runaway limit applies, untold); console runs do not announce it.
+
+- **The budget** is the suite's or the task's `limits.maxToolCalls` when set; otherwise the reference path's calls
+  + 2 (one `search_tools` call and one spare) + 1 per reference call with a paging argument, at least 3. Tasks without
+  reference calls (ambiguous, impossible) get 3, like a one-call task, so the budget does not give the category away.
+- **Told** as one sentence appended to the agent's system prompt: at most N tool calls, every call counts (searches
+  and parallel calls too), the attempt ends and fails at the limit.
+- **Counted**: every MCP tool call of the agent except the begin/end task framing calls (`neurouter_begin_task`,
+  `neurouter_end_task`), on every run. A script counts once. This differs from the soft budget above, which counts
+  upstream calls only.
+- **Enforced** as the attempt's `maxToolCalls`: a turn whose calls would go over it is not executed and the attempt
+  ends `max_tool_calls` (a budget hit). Each result records `announcedBudget` and its `limits`.
+
+## Trips
+
+Reports list round trips before tokens, per task and per category: MCP tool calls, LLM turns, `search_tools` calls
+(averages per attempt) and budget hits (attempts that ended at their tool-call budget). The JSON report has them in
+`tasks[].cells[]` and `categories[]` (`mcpCallsPerAttempt`, `llmTurnsPerAttempt`, `searchCallsPerAttempt`,
+`budgetHits`, then `tokensPerAttempt`) and `tasks[].announcedBudget`; the Markdown report has a "Trips per task"
+table. Each attempt stores `trips` (`mcpCalls`, `llmTurns`, `searchCalls`, `budgetHit`). Results stored before trips
+were recorded are counted from their transcripts (LLM turns unknown, shown as `–`).
+
 ## Calibration gate
 
 Before a suite is accepted (generation, `eval --suite`), each task's reference solution runs through its
@@ -145,6 +173,21 @@ own assertions in the mock: the reference calls must succeed, every `from` path 
 answer values must occur in the reference outcome, and every deterministic assertion must pass on the
 reference path (judge assertions are not run). A task that fails is **rejected** with the reasons:
 generation regenerates it (one round), `eval --suite` disables it for the run, and it is never scored.
+
+The gate also rejects reference paths that do not pick what the prompt asks for:
+
+- **Unsatisfied filters.** A list reference call filtered by an argument the prompt states (a required argument) whose
+  returned items have that field with another value: the mock ignored the filter (`account_holder[customer]`,
+  `ownership`), so a later step that takes `data[0]` takes an arbitrary item. Range objects and comma lists are not
+  compared.
+- **Wrong picks.** When a later reference call is made on one item of an earlier list (`{"$from":
+  "ref[0].data.data[0].id"}`), the answer values of that item keep the generator's literal as a hint (`anyOf`). If the
+  pick now resolves to another value (`topup_16` where the task expects `topup_1`), the path picks another item than
+  the task meant. Not checked when the prompt asks by position ("the first account returned", "the newest event"),
+  or for wildcard paths (`data[*].id`, every item).
+- **Seed state that cannot be applied** (see [Seed state](#seed-state)).
+
+Literals bound by substring match as tokens only: `topup_1` is not part of `topup_16`.
 
 `--calibrate-with <model>` adds one tool-mode pass with that model and **flags** tasks whose results
 disagree with the ground truth for human review (flagged tasks stay in the suite). The calibration result
@@ -170,6 +213,35 @@ The mock is deterministic per namespace seed and **data version**:
   descriptions, addresses), timestamps that decrease with the item index (newest first).
 - **Data version 1**: the 0.2.1 values, kept unchanged for suites frozen on 0.2.1 (their prompts name
   those values). Version-1 suite files (and suites stored before 0.2.2) run on data version 1.
+
+- **Default page size**: a page-size parameter's default and maximum come from its schema, else from its
+  description (Stripe's `limit`: "Limit can range between 1 and 100, and the default is 10."). An unpaged Stripe
+  list returns 10 items and `has_more`, as the real API does; before, it returned up to 30 (every item of a default
+  collection).
+
+### Seed state
+
+A task's `seedState` names the data it assumes (backend spec §15.4). Its reference calls and every attempt run on a
+fresh namespace where each named collection holds exactly those items:
+
+```json
+"seedState": { "topups": [{ "id": "topup_1", "amount": 11, "status": "failed", "initiated_by": "user" },
+                          { "id": "topup_2", "amount": 76, "status": "failed", "initiated_by": "stripe" }] }
+```
+
+- **Keys** name a collection by its path (`financial_connections_accounts`, `/v1/topups`, `charge_refunds`), its last
+  path segment (`topups`) or its resource name (`topup`); top-level collections win. `mockScale` is not a collection.
+- **Items** keep the generated fields of the item with the same id (or of a new one) under the fields the seed
+  gives. An item without an id gets the id of its position. Items can also be an object keyed by id.
+- **Order**: the list shows the items in the seed's order. When the list sorts by a field by default (Stripe:
+  `created`, newest first) and no seed item sets it, the generated values of that field are reassigned to match.
+- **Nested collections** are seeded in the scope their items name (`"charge": "demo"`), else the default scope; their
+  objects are also written to the top-level collection that holds their state.
+- A seed that cannot be applied (a key that names no collection or several, items that are not objects, repeated ids,
+  mixed scopes, a GraphQL mock) rejects the task at calibration with the reason.
+
+Before this release `seedState` was stored but never applied (only `mockScale` was read), so a task that assumed its
+seed was graded against the default data.
 
 ### Mock scale (long-workflow tasks)
 
@@ -278,7 +350,9 @@ Each retry is recorded with the attempt as `llmRetries` (`turn`, `kind`: `rate_l
   an attempt in flight to finish, and when none is left the run stops. So attempts running at once cannot overshoot
   the cap (before 0.3.5 up to `--concurrency` × the per-attempt limit could). A cap below one attempt's limit runs
   nothing and says so. The run is marked incomplete and its scores cover the attempts that ran. Judge tokens are
-  counted after the attempt, outside the reservation.
+  counted after the attempt, outside the reservation. An attempt counts as in flight from its reservation on: before,
+  a worker that checked the cap before another had started its reserved attempt saw nothing in flight and stopped the
+  run as soon as `cap − used < concurrency × limit`, with budget left.
 - `--concurrency <n>`: attempts run at once (default 4). The fix-suggestion step after the run gets what is left: a suggestion LLM call that could cross the
   cap (estimated input plus its 4,000 max output) is not made, and that suggestion keeps its deterministic text.
 - Judge usage (rubric and equivalence judge) is counted per attempt and reported per judge model.

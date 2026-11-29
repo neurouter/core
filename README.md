@@ -57,7 +57,10 @@ meaning (booleans, numbers, minor units, dates, ids), and call budgets are soft 
 efficiency, not failure). A suite is accepted only when every task's reference solution passes its own
 checks (calibration; `--calibrate-with <model>` adds a model pass that flags disagreements for review).
 `--max-run-tokens` caps a run's spend (agent, judge and fix-suggestion tokens): every attempt in flight reserves its
-per-attempt token limit, so attempts running at once (`--concurrency`, default 4) cannot overshoot it. Per-attempt limits (turns, tool calls, tokens including cached input,
+per-attempt token limit, so attempts running at once (`--concurrency`, default 4) cannot overshoot it. Each agent is
+told its tool-call budget, which is enforced (`--no-announce-budget` turns that off), and reports list round trips
+(MCP calls, LLM turns, `search_tools` calls, budget hits) before tokens. A task's `seedState` is applied to the mock
+before its reference and its attempts. Per-attempt limits (turns, tool calls, tokens including cached input,
 wall time, enforced during calls) can be overridden per suite or per task (`limits`). Exact values (numbers,
 amounts, ids) are never passed by the equivalence judge. Details, score definitions and the 0.2.1 suite converter
 (`--migrate-suite`) and offline re-grade (`--regrade`): [packages/evals/README.md](packages/evals/README.md).

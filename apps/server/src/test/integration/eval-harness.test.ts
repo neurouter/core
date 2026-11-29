@@ -106,6 +106,36 @@ describe('eval harness (calibration, redaction, run cap)', () => {
     expect(tools.shaping?.include).toEqual(['[].id', '[].name']);
   }, 120_000);
 
+  it('seed state: the reference and every attempt run on the data the task assumes; a seed that cannot be applied is rejected', async () => {
+    const ev = s.services.evals;
+    const srv = (await s.services.servers.bySlug(DEFAULT_TENANT_ID, 'petstore'))!;
+    const env = (await s.services.servers.environments(srv.id)).find((e) => e.slug === 'dev')!;
+    const seeded = task({
+      key: 'seeded',
+      prompt: 'Find pet 1 (use pet_id=1) and tell me its name',
+      referenceCalls: [{ tool: 'get_pet_by_id', arguments: { pet_id: 1 }, required: ['pet_id'] }],
+      assertions: [{ type: 'called', tool: 'get_pet_by_id' }, { type: 'answer_contains', from: 'ref[0].data.name', anyOf: ['Seeded-Rex'] }],
+      seedState: { pet: [{ id: 1, name: 'Seeded-Rex', status: 'sold' }, { id: 2, name: 'Seeded-Tom' }] },
+    });
+    const unseedable = task({ key: 'unseedable', prompt: 'Find pet 1 (use pet_id=1)', referenceCalls: [{ tool: 'get_pet_by_id', arguments: { pet_id: 1 } }], assertions: [{ type: 'called', tool: 'get_pet_by_id' }], seedState: { payouts: [{ id: 'po_1' }] } });
+    const suite = await ev.saveSuite(DEFAULT_TENANT_ID, srv.id, null, [seeded, unseedable], { mockDataVersion: 2 }, null, true);
+    const cal = await ev.calibrateSuite(DEFAULT_TENANT_ID, srv.id, suite.id, { disableRejected: true, environmentId: env.id });
+    expect(cal.tasks.find((t) => t.key === 'seeded')).toMatchObject({ status: 'passed' });
+    expect(cal.tasks.find((t) => t.key === 'seeded')!.groundTruth).toContain('Seeded-Rex');
+    expect(cal.tasks.find((t) => t.key === 'unseedable')).toMatchObject({ status: 'rejected', reasons: [expect.stringContaining('seed_state key "payouts" names no mock collection')] });
+    // the CLI default: the budget is announced and enforced; trips are stored with the attempt
+    const run = await ev.createRun(DEFAULT_TENANT_ID, { serverId: srv.id, suiteId: suite.id, environmentId: env.id, modes: ['tool'], repeats: 1, trigger: 'cli', createdBy: null, wait: true, callBudget: 'announce' });
+    expect(run.status).toBe('succeeded');
+    const results = await ev.taskResults(DEFAULT_TENANT_ID, run.id);
+    expect(results.map((r) => r.taskKey)).toEqual(['seeded']);
+    const r = results[0]!;
+    const seen = r.transcript.filter((t) => t.kind === 'tool_result' && t.name === 'get_pet_by_id').map((t) => (t as { text: string }).text);
+    expect(seen.join('')).toContain('Seeded-Rex');
+    expect(r).toMatchObject({ announcedBudget: 3, limits: { maxToolCalls: 3 }, trips: { budgetHit: false } });
+    expect(r.trips!.mcpCalls).toBeGreaterThan(0);
+    expect(r.trips!.llmTurns).toBeGreaterThan(0);
+  }, 120_000);
+
   it('--max-run-tokens stops starting attempts and marks the run incomplete', async () => {
     const ev = s.services.evals;
     const srv = (await s.services.servers.bySlug(DEFAULT_TENANT_ID, 'petstore'))!;
