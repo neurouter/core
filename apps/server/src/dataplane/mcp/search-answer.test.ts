@@ -1,6 +1,7 @@
 import type { ToolDef } from '@neurouter/shared';
 import { describe, expect, it } from 'vitest';
-import { adaptiveCount, coverage, joinHints, matchCount, matchLabel, parseSearchArgs, scopeSplit, scopeTie, serverWords, type RankedHit } from './search-answer.js';
+import { joinHints } from '../envelope/hint.js';
+import { adaptiveCount, coverage, matchCount, matchLabel, parseSearchArgs, scopeSplit, scopeTie, serverWords, type RankedHit } from './search-answer.js';
 import { weakSimilarityFloor, DEFAULT_EMBEDDING_MODEL } from '../search/model-profiles.js';
 
 function tool(name: string, method: string, path: string): ToolDef {
