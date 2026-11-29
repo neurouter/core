@@ -51,19 +51,24 @@ export const SEARCH_TOOLS_DEFINITION: McpToolEntry = {
   annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
 };
 
-/** Contract 2 (contract-v2 §4.4): hits carry purpose, signature and a copy-ready example; `detail: "full"` adds schemas. */
+/**
+ * Contract 2 (contract-v2 §4.4): hits carry purpose, signature and a copy-ready example; `detail: "full"` adds schemas.
+ * `query` (one operation) or `queries` (one per operation, grouped answers; neither is `required` so either can be
+ * sent, and the server answers `invalid_args` for none or both).
+ */
 export const SEARCH_TOOLS_DEFINITION_V2: McpToolEntry = {
   name: SEARCH_TOOLS,
   title: 'Search the API tools',
-  description: 'Find tools for what you want to do (natural language). Each hit has its signature and an example call. Example: search_tools({"query":"cancel an order"})',
+  description:
+    'Find tools for what you want to do, in plain words. Write one query per operation; a request with several steps is several queries, e.g. search_tools({"queries":["find a customer by email","list the open orders of a customer"]}). For one operation pass query. Each hit has its signature and an example call; each answer says how many tools matched and whether any matched well.',
   inputSchema: {
     type: 'object',
     properties: {
-      query: { type: 'string', minLength: 1, maxLength: 500 },
-      limit: { type: 'integer', minimum: 1, maximum: 25, default: 8 },
+      query: { type: 'string', minLength: 1, maxLength: 500, description: 'One operation in plain words, e.g. "cancel an order"' },
+      queries: { type: 'array', items: { type: 'string', minLength: 1, maxLength: 300 }, minItems: 1, maxItems: 5, description: 'One query per operation (1–5); results are grouped per query. Use instead of query.' },
+      limit: { type: 'integer', minimum: 1, maximum: 25, description: 'Hits per query (at most 10 with several queries). Default: the close matches, up to 8 (3 per query with several queries).' },
       detail: { type: 'string', enum: ['brief', 'full'], default: 'brief', description: 'full adds input_schema and the result keys' },
     },
-    required: ['query'],
     additionalProperties: false,
   },
   annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },

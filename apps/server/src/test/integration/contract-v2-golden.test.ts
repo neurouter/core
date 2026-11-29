@@ -209,6 +209,16 @@ describe('contract v2 goldens (acme, mock)', () => {
     expect(misplaced.hint).toMatch(/^Read as call_tool\(\{"name":"get_order","arguments":\{…\}\}\); pass name and arguments at the top level\./);
     const ambiguous = await call('call_tool_ambiguous', 'call_tool', { arguments: { name: 'get_order' }, extra: { order_id: 'order_1' } });
     expect(ambiguous.error).toMatchObject({ code: 'invalid_args', next: [{ tool: 'call_tool', args: { name: 'get_order' } }] });
+    // search_tools queries / weak match: added after the call_tool cases so the cases above keep their state.call numbers
+    // one query per operation: grouped answers, 3 hits per query by default
+    const grouped = await call('search_queries', 'search_tools', { queries: ['refund an order', 'list the shipments of an order'] });
+    expect(grouped.data.results.map((g: { query: string }) => g.query)).toEqual(['refund an order', 'list the shipments of an order']);
+    expect(grouped.data.results.every((g: { tools: unknown[] }) => g.tools.length <= 3)).toBe(true);
+    // keyword-only (no embeddings): the weak flag comes from keyword coverage
+    const weak = await call('search_weak', 'search_tools', { query: 'weather forecast temperature humidity wind order' });
+    expect(weak.data.match).toBe('weak');
+    expect(weak.hint).toMatch(/^No strong match for the query\. If no tool fits, call neurouter_report/);
+    await call('search_query_and_queries', 'search_tools', { query: 'refund an order', queries: ['list shipments'] });
 
     golden.finish();
   }, 120_000);

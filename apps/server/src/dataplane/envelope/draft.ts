@@ -64,6 +64,11 @@ export interface Draft {
   meta?: Record<string, unknown>;
   /** run_script: the script's print() output (rendered as `logs`, bounded) */
   logs?: string;
+  /**
+   * `data` as written in the text content item, when it leaves out server-side fields that `structuredContent` keeps
+   * (`search_tools` hit `similarity`). The only exception to "text = compact structuredContent".
+   */
+  textData?: unknown;
 }
 
 export const okDraft = (data: unknown, extra: Omit<Draft, 'ok' | 'data'> = {}): Draft => ({ ok: true, data, ...extra });

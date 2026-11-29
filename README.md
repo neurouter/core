@@ -114,9 +114,22 @@ Tool results follow one of two contracts, chosen per session:
   `truncated.next`. A misplaced call whose intent is clear (`{"arguments":{"name":…,"arguments":{…}}}`, the
   arguments next to `name`, `tool`/`args` for `name`/`arguments`) is run as that call and the hint says how it was
   read; anything else is `invalid_args` with one valid call in `next`.
-  A `search_tools` result over 8,192 characters (`limits.searchResultChars`) keeps the full detail (`doc`, schema,
-  example) for the top 3 hits only, then drops the last hits; `truncated` says what was cut and `truncated.next`
-  is `search_tools` for one tool by name with its full detail.
+  `search_tools` takes `query` (one operation) or `queries` (1–5 strings, one per operation; the answer is
+  `{"results":[{"query",…}]}`, one group per query), e.g. `search_tools({"queries":["find a customer by email","list
+  the open orders of a customer"]})`. Without `limit`, each list is cut where the scores drop (up to 8 hits; 3 per
+  query with several queries); `limit` (hits per query, at most 25, or 10 with several queries) shows exactly that
+  many. Each answer states `shown` and `total_matches`, and when hits were left out, `more.next` is the exact call
+  that returns them. `match` is `strong`, `weak` (no hit fits the query well: then the hint names
+  `neurouter_report(kind=unmet_need)` for when no tool fits) or `none`. With embeddings the weak flag uses the best
+  cosine similarity of the top 3 hits against a floor calibrated per embedding model (0.86 for the default
+  `granite-embedding-small-english-r2` q8; `EMBEDDINGS_WEAK_SIMILARITY` overrides it, `0` turns it off); without
+  embeddings, or for a model without a calibrated floor, it uses how many of the query's words the top hits cover.
+  When the top hits are the same operation for different owners (the authenticated user, a user, an organization,
+  a repository, an enterprise), `near_tie` says which is which. Each hit's `similarity` is in `structuredContent`
+  only, not in the text item.
+  A `search_tools` result over 8,192 characters (`limits.searchResultChars`, split evenly between queries) keeps
+  the full detail (`doc`, schema, example) for the top 3 hits only, then drops the last hits; `truncated` says what
+  was cut and `truncated.next` is `search_tools` for one tool by name with its full detail.
   There is no task framing: Neurouter infers tasks per credential, client and MCP session (10-minute idle gap),
   counts `state.call`/`streak` in the task row (the same on every instance), and shows `state.left` when a
   rate limit is down to 20%. One ops tool is listed, `neurouter_report(kind: done|blocked|unmet_need|tool_problem|

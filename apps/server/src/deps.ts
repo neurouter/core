@@ -50,6 +50,7 @@ import { ScriptRunner } from './dataplane/code/run-script.js';
 import { Dispatcher } from './dataplane/mcp/dispatch.js';
 import { CoordinationEventBus } from './dataplane/mcp/event-bus.js';
 import { disabledEmbedder, WorkerEmbedder, type Embedder } from './dataplane/search/embedder.js';
+import { weakSimilarityFloor } from './dataplane/search/model-profiles.js';
 import { SearchIndexer } from './dataplane/search/indexer.js';
 import { KeywordIndex } from './dataplane/search/keyword-index.js';
 import { ToolSearchService } from './dataplane/search/search.service.js';
@@ -87,6 +88,8 @@ export interface ServiceInputs {
   archive?: ArchiveStore | null;
   defaultMetrics?: boolean;
   embedder?: Embedder;
+  /** `search_tools` weak-match similarity floor override (tests with a fake embedder); default from the embedder config. */
+  weakSimilarity?: number | null;
   /** Executor override (tests: LocalExecutor or a fake). null = code mode off. */
   executor?: Executor | null;
   /** OTel logs provider override for the audit sink (tests). */
@@ -286,7 +289,7 @@ export function createServices(input: ServiceInputs) {
       : disabledEmbedder(config.env.EMBEDDINGS_MODEL, config.env.EMBEDDINGS_DIMS));
   const vectorIndex = createVectorIndex(db, dbs.main.dialect);
   indexer = new SearchIndexer({ db, embedder, vectors: vectorIndex, clock, coord, log: logger });
-  const search = new ToolSearchService(db, new KeywordIndex(db, dbs.main.dialect), vectorIndex, embedder, logger);
+  const search = new ToolSearchService(db, new KeywordIndex(db, dbs.main.dialect), vectorIndex, embedder, logger, { weakSimilarity: input.weakSimilarity !== undefined ? input.weakSimilarity : weakSimilarityFloor(config.env.EMBEDDINGS_MODEL, config.env.EMBEDDINGS_DTYPE, config.env.EMBEDDINGS_WEAK_SIMILARITY) });
 
   /* ---------------------------------------------------------------- data plane */
   const runtime = new DbRuntimeConfigSource(db, clock, coord, { codeModeEnabled: (tenantId) => settings.get('codeModeEnabled', tenantId), codeLimitsCap: () => settings.get('codeLimitsCap') });

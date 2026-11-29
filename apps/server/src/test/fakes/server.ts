@@ -20,7 +20,7 @@ export async function freePort(): Promise<number> {
 }
 
 /** Boots a real server (SQLite in memory, in-process executor, embeddings off) on a free port. */
-export async function bootServer(env: Record<string, string> = {}, extensions?: NeurouterExtensions): Promise<RunningServer> {
+export async function bootServer(env: Record<string, string> = {}, extensions?: NeurouterExtensions, services: Parameters<typeof startServer>[0]['services'] = {}): Promise<RunningServer> {
   const port = String(await freePort());
   return startServer({
     env: {
@@ -39,7 +39,7 @@ export async function bootServer(env: Record<string, string> = {}, extensions?: 
       ...env,
     },
     jobs: false,
-    services: { defaultMetrics: false },
+    services: { defaultMetrics: false, ...services },
     ...(extensions ? { extensions } : {}),
   });
 }

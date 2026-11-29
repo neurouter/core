@@ -21,6 +21,7 @@ import { v1Result, withExtraText } from '../envelope/v1.js';
 import { agentInputSchema, visibleTools, type Surface } from './surface.js';
 import { readCallShape } from './call-shape.js';
 import type { ErrorInfo } from '../envelope/types.js';
+import { adaptiveCount, joinHints, matchCount, matchLabel, parseSearchArgs, scopeTie, SEARCH_DEPTH, SEARCH_MAX_LIMIT, serverWords, type MatchLabel } from './search-answer.js';
 
 export interface DispatchDeps {
   pipeline: Pipeline;
@@ -59,6 +60,8 @@ export interface SearchItem {
   pySignature?: string;
   pyName?: string;
   score: number;
+  /** cosine similarity from the vector index (null: keyword-only, or an ops tool); contract-2 structuredContent only */
+  similarity?: number | null;
   /** the API tool behind the hit (absent for ops tools) */
   tool?: ToolDef;
 }
@@ -134,7 +137,8 @@ export class Dispatcher {
     if (!ctx.taskId || ctx.framing === 'explicit') return;
     const call = ((result.structuredContent as { state?: { call?: number } } | undefined)?.state?.call ?? 99) as number;
     if (call > 3) return;
-    const goal = name === SEARCH_TOOLS && typeof args.query === 'string' ? `Find: ${args.query}` : tool && tool.kind !== 'composite' ? tool.title || tool.name : null;
+    const queries = name === SEARCH_TOOLS ? (typeof args.query === 'string' ? [args.query] : Array.isArray(args.queries) ? args.queries.filter((q): q is string => typeof q === 'string') : []) : [];
+    const goal = queries.length ? `Find: ${queries.join('; ')}` : tool && tool.kind !== 'composite' ? tool.title || tool.name : null;
     if (goal) void this.d.tracker.labelOnce(ctx.taskId, ctx.tenantId, goal).catch(() => {});
   }
 
@@ -323,7 +327,7 @@ export class Dispatcher {
   /** `search_tools` (§9.4): ACL before ranking (only the principal's visible tools are scored). v1 result + contract-2 draft. */
   private async searchReply(ctx: RunContext, args: Record<string, unknown>, surface: Surface): Promise<{ result: McpToolResult; draft: Draft }> {
     const start = this.d.now();
-    const v2 = ctx.contract === 2;
+    if (ctx.contract === 2) return this.searchReplyV2(ctx, args, surface, start);
     const query = typeof args.query === 'string' ? args.query.trim() : '';
     if (!query || query.length > 500) {
       const message = 'search_tools needs a query of 1–500 characters';
@@ -333,16 +337,14 @@ export class Dispatcher {
       };
     }
     const limit = Number.isInteger(args.limit) ? Math.min(25, Math.max(1, args.limit as number)) : 8;
-    const format = args.format === 'json' || args.format === 'python' ? args.format : (v2 ? surface.mode === 'code' : surface.code) ? 'python' : 'json';
-    const includeSchemas = v2 ? args.detail === 'full' : args.include_schemas !== false;
-    // contract 2 asks for one more hit to know whether there are more
-    const res = await this.hits(ctx, query, v2 ? limit + 1 : limit, format, includeSchemas, v2);
+    const format = args.format === 'json' || args.format === 'python' ? args.format : surface.code ? 'python' : 'json';
+    const includeSchemas = args.include_schemas !== false;
+    const res = await this.hits(ctx, query, limit, format, includeSchemas, false);
     const auditId = newId();
     this.d.audit.record({ ...this.d.pipeline.auditBase(ctx), id: auditId, kind: 'tool_search', toolName: SEARCH_TOOLS, decision: 'allowed', status: 'ok', decisionReason: `search:${res.mode}`, params: { query, limit, format }, output: { names: res.tools.map((t) => t.name) }, latencyMs: this.d.now() - start });
     this.d.tracker.bump(ctx.taskId, { ops_count: 0 });
     const meta: Record<string, unknown> = { [META_CALL_ID]: auditId, ...(ctx.taskId ? { [META_TASK_ID]: ctx.taskId } : {}) };
-    if (v2) return { result: v1Result('', {}, meta), draft: this.searchDraft(ctx, query, limit, format, includeSchemas, res.tools, meta) };
-    const structured: Record<string, unknown> = { tools: res.tools.map(({ tool: _t, destructive: _d, ...x }) => x), totalVisible: res.totalVisible };
+    const structured: Record<string, unknown> = { tools: res.tools.map(({ tool: _t, destructive: _d, similarity: _s, ...x }) => x), totalVisible: res.totalVisible };
     let text: string;
     if (!res.tools.length) {
       structured.hint = 'No tool matches. If the user needs something this API cannot do, call neurouter_report_unmet_need.';
@@ -362,13 +364,85 @@ export class Dispatcher {
   }
 
   /**
-   * Contract-2 search answer (contract-v2 §4.4): one entry per hit with purpose, signature (Python with the
-   * namespace in code mode) and a copy-ready example; `detail: "full"` adds the input schema and the
-   * top-level keys of the result. Zero hits: `ok`, `count: 0` and a hint naming the unmet-need report.
+   * Contract-2 search answer (contract-v2 §4.4). `query` (one operation) answers `{tools, shown, total_matches, match,
+   * near_tie?, more?}`; `queries` (1–5, one per operation) answers `{results: [{query, …the same}]}`. Each list is cut
+   * at a score gap (1 to `limit` hits) unless `limit` is given; `total_matches` and `more.next` say what was left out;
+   * `match` is `weak` when no hit fits the query well (cosine similarity against the embedder's calibrated floor, else
+   * keyword coverage); `near_tie` names top hits that differ only by scope. Each hit: purpose, signature (Python with
+   * the namespace in code mode), a copy-ready example; `detail: "full"` adds the input schema and result keys.
+   * `similarity` is in structuredContent only, not in the text item (showing it to agents is untested).
    */
-  private searchDraft(ctx: RunContext, query: string, limit: number, format: 'json' | 'python', full: boolean, hits: SearchItem[], meta: Record<string, unknown>): Draft {
+  private async searchReplyV2(ctx: RunContext, args: Record<string, unknown>, surface: Surface, start: number): Promise<{ result: McpToolResult; draft: Draft }> {
+    const parsed = parseSearchArgs(args, SEARCH_TOOLS);
+    if (!parsed.ok) {
+      return {
+        result: errorResult(parsed.message, null, 'invalid_args'),
+        draft: errorDraft({ code: 'invalid_args', message: parsed.message, text: `${parsed.message}; nothing was searched.`, name: SEARCH_TOOLS, args, issues: parsed.issues, next: parsed.next }),
+      };
+    }
+    const { queries, batch, limit, explicit } = parsed.req;
+    const format = args.format === 'json' || args.format === 'python' ? args.format : surface.mode === 'code' ? 'python' : 'json';
+    const full = args.detail === 'full';
+    const groups = await Promise.all(queries.map((q) => this.hits(ctx, q, SEARCH_DEPTH, format, full, true)));
+    const floor = this.d.search.weakSimilarity();
+    const ignore = serverWords(ctx.server.slug, ctx.bundle.server.name ?? '');
+    const budget = Math.floor((ctx.bundle.environment.limits.searchResultChars ?? SEARCH_RESULT_CHARS) / queries.length);
+    const report = reportEnabled(ctx) && ctx.bundle.server.opsTools.report_unmet_need;
+    const urgent: string[] = [];
+    const notes: string[] = [];
+    const outs = groups.map((res, i) => {
+      const q = queries[i]!;
+      const label = batch ? `queries[${i}]` : 'the query';
+      const hits = res.tools;
+      const shownN = !hits.length ? 0 : explicit ? Math.min(limit, hits.length) : adaptiveCount(hits, limit);
+      const fit = fitSearchHits(this.renderHits(ctx, hits.slice(0, shownN), format, full), budget, full);
+      const shown = fit.tools.length;
+      const total = hits.length ? Math.max(matchCount(hits), shownN) : 0;
+      const more = Math.max(0, total - shown);
+      const match: MatchLabel = matchLabel(q, hits, { mode: res.mode, floor, ignore });
+      const tie = match === 'strong' ? scopeTie(hits.slice(0, shownN)) : null;
+      const next = { tool: SEARCH_TOOLS, args: { query: q, limit: Math.min(SEARCH_MAX_LIMIT, total), ...(full ? { detail: 'full' } : {}) } };
+      if (match === 'none') {
+        const near = closestNames(q.replace(/\s+/g, '_'), visibleTools(ctx).map((t) => t.name), 3);
+        urgent.push(batch ? `No tool matches ${label}.` : `No tool matches.${near.length ? ` Closest: ${near.join(', ')}.` : ' Try other words.'}`);
+      } else if (match === 'weak') urgent.push(`No strong match for ${label}.`);
+      if (tie) notes.push(`Top hits for ${label} differ only by scope (near_tie): pick the one the user means.`);
+      // a weak list keeps its counts in data; the hint does not invite paging through it
+      if (more && match === 'strong') notes.push(batch ? `${label}: ${shown} of ${total} matches shown (results[${i}].more.next).` : `Showing ${shown} of ${total} matches; more: search_tools(${JSON.stringify(next.args)}).`);
+      const group: Record<string, unknown> = { ...(batch ? { query: q } : {}), tools: fit.tools, shown, total_matches: total, match, ...(tie ? { near_tie: tie } : {}), ...(more ? { more: { count: more, next } } : {}) };
+      const similarity = new Map(hits.slice(0, shownN).map((h) => [h.name, h.similarity ?? null]));
+      return { group, fit, total, more, similarity };
+    });
+    const auditId = newId();
+    this.d.audit.record({ ...this.d.pipeline.auditBase(ctx), id: auditId, kind: 'tool_search', toolName: SEARCH_TOOLS, decision: 'allowed', status: 'ok', decisionReason: `search:${groups[0]!.mode}`, params: { query: queries.join(' | '), ...(batch ? { queries } : {}), limit, format }, output: { names: outs.flatMap((o) => (o.group.tools as Array<{ name: string }>).map((t) => t.name)), match: outs.map((o) => o.group.match) }, latencyMs: this.d.now() - start });
+    this.d.tracker.bump(ctx.taskId, { ops_count: 0 });
+    const meta: Record<string, unknown> = { [META_CALL_ID]: auditId, ...(ctx.taskId ? { [META_TASK_ID]: ctx.taskId } : {}) };
+    if (urgent.length) urgent.push(report ? 'If no tool fits, call neurouter_report({"kind":"unmet_need","text":"…"}).' : 'If no tool fits, tell the user.');
+    // a group over its share of the character budget: the dropped detail of one hit is one exact call away
+    const cut = outs.find((o) => o.fit.cut);
+    let truncated: Draft['truncated'] = null;
+    if (cut) {
+      const f = cut.fit;
+      const next = { tool: SEARCH_TOOLS, args: { query: f.cut!.name, limit: 1, ...(full ? { detail: 'full' } : {}) } };
+      truncated = { ...(f.omitted ? { items_omitted: f.omitted } : {}), ...(f.fields.length ? { fields: f.fields } : {}), omitted_bytes: Math.max(0, f.fullChars - JSON.stringify({ tools: f.tools, total_matches: null }).length), next };
+      urgent.push(`Cut to ${budget} chars: ${f.detailed < f.tools.length ? `full detail for the top ${f.detailed} only` : 'shorter docs'}${f.omitted ? `, ${f.omitted} more hits omitted` : ''}. Use a narrower query or a smaller limit; truncated.next shows one tool in full.`);
+    }
+    const count = outs.reduce((n, o) => n + (o.group.shown as number), 0);
+    const hasMore = outs.some((o) => o.more > 0);
+    const capped = outs.some((o) => o.total >= SEARCH_DEPTH);
+    const page: NonNullable<Draft['page']> = { count, total: hasMore ? (capped ? null : outs.reduce((n, o) => n + o.total, 0)) : count, has_more: hasMore, next_cursor: null };
+    if (!count) page.scope = batch ? { queries, limit } : { query: queries[0], limit };
+    // similarity: structuredContent only (the text item, which most clients give the model, leaves it out)
+    const withSimilarity = (o: (typeof outs)[number]) => ({ ...o.group, tools: (o.group.tools as Array<Record<string, unknown>>).map((t) => ({ ...t, similarity: o.similarity.get(t.name as string) ?? null })) });
+    const data = batch ? { results: outs.map(withSimilarity) } : withSimilarity(outs[0]!);
+    const textData = batch ? { results: outs.map((o) => o.group) } : outs[0]!.group;
+    const hint = joinHints([...urgent, ...notes], BUDGET.hintChars);
+    return { result: v1Result('', {}, meta), draft: okDraft(data, { page, ...(truncated ? { truncated } : {}), ...(hint ? { hint } : {}), meta, textData }) };
+  }
+
+  /** Contract-2 search entries for ranked hits: purpose, signature, a copy-ready example; `full` adds schema, result keys and doc. */
+  private renderHits(ctx: RunContext, shown: SearchItem[], format: 'json' | 'python', full: boolean) {
     const ns = ctx.server.slug.replace(/-/g, '_');
-    const shown = hits.slice(0, limit);
     // python: contract-2 signatures (snake_case keywords, D8) and docstrings, as run_script sees them
     const apiTools = shown.map((h) => h.tool).filter((t): t is ToolDef => Boolean(t) && t!.kind !== 'composite');
     const api = format === 'python' && apiTools.length ? scriptApiFor(apiTools, ns, ctx.bundle.build.hash, ctx.bundle.environment.writes.confirm === 'none') : null;
@@ -394,32 +468,13 @@ export class Dispatcher {
         ...(doc ? { doc } : {}),
       };
     });
-    const has_more = hits.length > limit;
-    if (tools.length) {
-      const budget = ctx.bundle.environment.limits.searchResultChars ?? SEARCH_RESULT_CHARS;
-      const fit = fitSearchHits(tools, budget, full);
-      const more = has_more || fit.omitted > 0;
-      const data = { tools: fit.tools, total_matches: more ? null : fit.tools.length };
-      const page = { count: fit.tools.length, total: more ? null : fit.tools.length, has_more: more, next_cursor: null };
-      if (!fit.cut) return okDraft(data, { page, meta });
-      // H5: over the budget; the dropped detail of one hit (the first that lost it) is one exact call away
-      const next = { tool: SEARCH_TOOLS, args: { query: fit.cut.name, limit: 1, ...(full ? { detail: 'full' } : {}) } };
-      const truncated = { ...(fit.omitted ? { items_omitted: fit.omitted } : {}), ...(fit.fields.length ? { fields: fit.fields } : {}), omitted_bytes: Math.max(0, fit.fullChars - JSON.stringify(data).length), next };
-      const hint = `Cut to ${budget} chars: ${fit.detailed < fit.tools.length ? `full detail for the top ${fit.detailed} only` : 'shorter docs'}${fit.omitted ? `, ${fit.omitted} more hits omitted` : ''}. Use a narrower query or a smaller limit; truncated.next shows one tool in full.`;
-      return okDraft(data, { page, truncated, hint: hint.length <= BUDGET.hintChars ? hint : hint.slice(0, BUDGET.hintChars), meta });
-    }
-    const data = { tools, total_matches: 0 };
-    const names = visibleTools(ctx).map((t) => t.name);
-    const near = closestNames(query.replace(/\s+/g, '_'), names, 3);
-    const report = reportEnabled(ctx) && ctx.bundle.server.opsTools.report_unmet_need ? ` If the API cannot do it: neurouter_report({"kind":"unmet_need","text":"…"}).` : '';
-    const hint = `No tool matches.${near.length ? ` Closest: ${near.join(', ')}.` : ' Try other words.'}${report}`;
-    return okDraft(data, { page: { count: 0, total: 0, has_more: false, next_cursor: null, scope: { query, limit } }, hint: hint.length <= BUDGET.hintChars ? hint : hint.slice(0, BUDGET.hintChars), meta });
+    return tools;
   }
 
   /** Ranked search hits as the console and contract 1 show them. */
   async search(ctx: RunContext, query: string, limit: number, format: 'json' | 'python', includeSchemas: boolean): Promise<{ tools: SearchItem[]; totalVisible: number; mode: string }> {
     const r = await this.hits(ctx, query, limit, format, includeSchemas, false);
-    return { ...r, tools: r.tools.map(({ tool: _t, destructive: _d, ...x }) => x) };
+    return { ...r, tools: r.tools.map(({ tool: _t, destructive: _d, similarity: _s, ...x }) => x) };
   }
 
   /** Ranked hits with the API tool behind each (internal: contract-2 search entries need examples and schemas). */
@@ -448,6 +503,7 @@ export class Dispatcher {
         ...(format === 'json' ? { args: argSignature(v2 ? agentInputSchema(t) : t.inputSchema) } : {}),
         ...(format === 'python' ? { pySignature: t.pySignature, pyName: t.pyName } : {}),
         score: r.score,
+        similarity: r.similarity,
         tool: t,
       });
     }
@@ -463,7 +519,7 @@ export class Dispatcher {
       const hit = q.includes('neurouter') || (words.length > 0 && words.filter((w) => w.length > 3).some((w) => hay.includes(w)) && matched >= Math.min(2, words.length));
       // a strong match (most query words) ranks before the API tools, so the limit does not cut it
       const strong = words.length >= 2 && matched >= Math.ceil(words.length * 0.6);
-      if (hit && items.length < limit + 8) items[strong ? 'unshift' : 'push']({ name: d.name, title: d.title, description: d.description, readOnly: Boolean(d.annotations.readOnlyHint), write: false, ...(includeSchemas && format === 'json' ? { inputSchema: d.inputSchema } : {}), ...(format === 'json' ? { args: argSignature(d.inputSchema) } : {}), ...(format === 'python' && d.pyName ? { pySignature: `ops.${op}(...)`, pyName: d.pyName } : {}), score: 0 });
+      if (hit && items.length < limit + 8) items[strong ? 'unshift' : 'push']({ name: d.name, title: d.title, description: d.description, readOnly: Boolean(d.annotations.readOnlyHint), write: false, ...(includeSchemas && format === 'json' ? { inputSchema: d.inputSchema } : {}), ...(format === 'json' ? { args: argSignature(d.inputSchema) } : {}), ...(format === 'python' && d.pyName ? { pySignature: `ops.${op}(...)`, pyName: d.pyName } : {}), score: 0, similarity: null });
     }
     return { tools: items.slice(0, Math.max(limit, q.includes('neurouter') ? limit + 8 : limit)), totalVisible: visible.length, mode };
   }

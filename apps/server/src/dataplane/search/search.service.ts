@@ -3,7 +3,7 @@ import type { MainDB } from '../../kernel/db/schema.js';
 import type { Embedder } from './embedder.js';
 import { fuseRankings } from './hybrid.js';
 import type { KeywordIndex } from './keyword-index.js';
-import type { VectorIndex } from './vector-index.js';
+import type { VectorHit, VectorIndex } from './vector-index.js';
 
 /** Candidates taken from each ranked list before fusion. */
 export const LIST_DEPTH = 50;
@@ -14,6 +14,20 @@ export interface RankedTool {
   id: string;
   name: string;
   score: number;
+  /**
+   * Cosine similarity of the query and the tool document (1 − cosine distance, 2 decimals) when the tool is in the
+   * vector list; null in keyword mode or when only the keyword list found it. The scale is specific to the embedding
+   * model: compare it only with a floor calibrated for that model (`weakSimilarityFloor`).
+   */
+  similarity: number | null;
+}
+
+export interface ToolSearchOptions {
+  /**
+   * Below this best top-3 similarity a hybrid search has no strong match (the embedder's calibrated floor, see
+   * `weakSimilarityFloor`); null: not calibrated for the configured embedder (the keyword-coverage rule applies).
+   */
+  weakSimilarity?: number | null;
 }
 
 /**
@@ -29,17 +43,23 @@ export class ToolSearchService {
     private readonly vectors: VectorIndex | null = null,
     private readonly embedder: Embedder | null = null,
     private readonly log?: { debug: (o: object, m: string) => void },
+    private readonly opts: ToolSearchOptions = {},
   ) {}
 
   mode(): SearchMode {
     return this.vectors && this.embedder?.status() === 'ready' ? 'hybrid' : 'keyword';
   }
 
-  private async vectorList(query: string, ids: readonly string[]): Promise<string[]> {
+  /** The "no strong match" similarity floor of the configured embedder (null: use the keyword-coverage rule). */
+  weakSimilarity(): number | null {
+    return this.opts.weakSimilarity ?? null;
+  }
+
+  private async vectorList(query: string, ids: readonly string[]): Promise<VectorHit[]> {
     if (!this.vectors || !this.embedder || this.embedder.status() !== 'ready') return [];
     try {
       const q = await this.embedder.embedQuery(query);
-      return (await this.vectors.search(q, ids, this.embedder.modelId, LIST_DEPTH)).map((h) => h.toolId);
+      return await this.vectors.search(q, ids, this.embedder.modelId, LIST_DEPTH);
     } catch (err) {
       this.log?.debug({ err }, 'vector search skipped; keyword-only for this request');
       return [];
@@ -51,7 +71,9 @@ export class ToolSearchService {
     const ids = [...allowed.keys()];
     if (!ids.length) return { ranked: [], mode: this.mode() };
     const q = query.trim().toLowerCase();
-    const [kw, vec] = await Promise.all([this.keyword.search(query, ids, LIST_DEPTH), this.vectorList(query, ids)]);
+    const [kw, vecHits] = await Promise.all([this.keyword.search(query, ids, LIST_DEPTH), this.vectorList(query, ids)]);
+    const vec = vecHits.map((h) => h.toolId);
+    const similarity = new Map(vecHits.map((h) => [h.toolId, Math.round((1 - h.distance) * 100) / 100]));
     const exact = new Set(ids.filter((id) => allowed.get(id)?.toLowerCase() === q || allowed.get(id)?.toLowerCase() === q.replace(/\s+/g, '_')));
     const mode: SearchMode = vec.length ? 'hybrid' : 'keyword';
     const fused = fuseRankings({ lists: [kw.map((h) => h.toolId), vec], allowed: new Set(ids), names: new Map(allowed), exact, limit: Math.max(limit * 3, 25) });
@@ -67,7 +89,7 @@ export class ToolSearchService {
       })
       .sort((a, b) => b.score - a.score || (allowed.get(a.id) ?? '').localeCompare(allowed.get(b.id) ?? ''))
       .slice(0, limit);
-    return { mode, ranked: ranked.map((c) => ({ id: c.id, name: allowed.get(c.id) ?? '', score: Math.round(c.score * 1e6) / 1e6 })) };
+    return { mode, ranked: ranked.map((c) => ({ id: c.id, name: allowed.get(c.id) ?? '', score: Math.round(c.score * 1e6) / 1e6, similarity: similarity.get(c.id) ?? null })) };
   }
 }
 
