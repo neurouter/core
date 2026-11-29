@@ -115,6 +115,22 @@ function entityKey(s: JsonSchema | null | undefined): string | null {
   return schemaKey(s) ?? (isObj(s) && typeof s.title === 'string' && s.title.trim() && isObj(s.properties) ? `title:${s.title.trim()}` : null);
 }
 
+/**
+ * A page-size parameter's default and maximum as its description states them ("the default is 10", "defaults to
+ * 30", "(default: 25)"; "between 1 and 100", "maximum 100", "max 100"). Absent when the text says nothing usable.
+ */
+export function pageSizeFromText(text: unknown): { defaultLimit?: number; maxLimit?: number } {
+  if (typeof text !== 'string' || !text) return {};
+  const out: { defaultLimit?: number; maxLimit?: number } = {};
+  const d = /\bdefault(?:s)?(?:\s+(?:is|of|to|value\s+is))?\s*[:=]?\s*(\d{1,4})\b/i.exec(text) ?? /\b(\d{1,4})\s+(?:by\s+default|is\s+the\s+default)\b/i.exec(text);
+  if (d) out.defaultLimit = Number(d[1]);
+  const m = /\bbetween\s+\d{1,4}\s+and\s+(\d{1,4})\b/i.exec(text) ?? /\b(?:maximum|max)(?:\s+(?:is|of))?\s*[:=]?\s*(\d{1,4})\b/i.exec(text) ?? /\bup\s+to\s+(\d{1,4})\b/i.exec(text);
+  if (m) out.maxLimit = Number(m[1]);
+  if (out.defaultLimit !== undefined && (out.defaultLimit < 1 || (out.maxLimit !== undefined && out.defaultLimit > out.maxLimit))) delete out.defaultLimit;
+  if (out.maxLimit !== undefined && out.maxLimit < 1) delete out.maxLimit;
+  return out;
+}
+
 function singular(word: string): string {
   if (/ies$/.test(word)) return word.slice(0, -3) + 'y';
   if (/sses$|xes$|ches$|shes$/.test(word)) return word.slice(0, -2);
@@ -348,8 +364,13 @@ export function buildMockModel(tools: ToolDef[]): OpenApiMockModel {
         const ps = derefSchema(inProps[p.arg] ?? {}, inDefs);
         if (['limit', 'per_page', 'page_size', 'pagesize'].includes(n)) {
           base.paging.limit = p.name;
+          // the schema's default and maximum, else what the description states (Stripe: "Limit can range between 1
+          // and 100, and the default is 10."): an unpaged list returns the API's default page, not every item
+          const said = pageSizeFromText(ps.description);
           if (typeof ps.default === 'number') base.paging.defaultLimit = ps.default;
+          else if (said.defaultLimit !== undefined) base.paging.defaultLimit = said.defaultLimit;
           if (typeof ps.maximum === 'number') base.paging.maxLimit = ps.maximum;
+          else if (said.maxLimit !== undefined) base.paging.maxLimit = said.maxLimit;
         } else if (n === 'page') base.paging.page = p.name;
         else if (n === 'offset') base.paging.offset = p.name;
         else if (['cursor', 'page_token', 'pagetoken', 'after'].includes(n)) base.paging.cursor = p.name;
