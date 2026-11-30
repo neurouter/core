@@ -39,6 +39,8 @@ export type AuthorizeOutcome =
 export interface ConsentView {
   requestId: string;
   csrfToken: string;
+  /** Where Allow/Deny will redirect (the consent page's CSP must allow it as a form-action target). */
+  redirectUri: string;
   client: { name: string; id: string; idHost: string | null; verified: boolean; clientUri: string | null; localhostOnly: boolean; redirectHost: string };
   server: { slug: string; name: string };
   environment: { slug: string; name: string; kind: 'dev' | 'qa' | 'prod' };
@@ -156,6 +158,7 @@ export class AuthorizationService {
     return {
       requestId,
       csrfToken: viewer.csrfToken,
+      redirectUri: params.redirect_uri,
       client: { name: client.client_name, id: client.client_id, idHost: cimd ? new URL(client.client_id).host : null, verified: cimd, clientUri: client.client_uri, localhostOnly: redirectUris.length > 0 && redirectUris.every(isLoopbackRedirect), redirectHost: hostOf(params.redirect_uri) },
       server: { slug: target.server.slug, name: target.server.name },
       environment: { slug: target.environment.slug, name: target.environment.name, kind: target.environment.kind },

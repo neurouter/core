@@ -26,6 +26,26 @@ export function redirectUriMatches(registered: readonly string[], requested: str
 }
 
 /**
+ * CSP source for the consent page's `form-action`. Browsers (Chrome, Safari) apply `form-action` to every
+ * redirect after a form POST, and the consent POST answers with a 302 to the client's `redirect_uri`, so
+ * `form-action 'self'` alone blocks Allow and Deny. Returns the redirect URI's origin for http(s), the
+ * scheme for a private-use scheme (`cursor:`), or the scheme when CSP cannot name the host (IPv6 literal);
+ * null for anything unparsable.
+ */
+export function formActionSource(redirectUri: string): string | null {
+  let u: URL;
+  try {
+    u = new URL(redirectUri);
+  } catch {
+    return null;
+  }
+  if (!/^[a-z][a-z0-9+.-]*:$/.test(u.protocol)) return null;
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') return u.protocol;
+  if (u.hostname.startsWith('[')) return u.protocol;
+  return u.origin;
+}
+
+/**
  * Registration-time checks for a redirect URI: absolute, no fragment, https, loopback http,
  * or (native apps) a private-use scheme like `com.example.app:/cb`.
  */
