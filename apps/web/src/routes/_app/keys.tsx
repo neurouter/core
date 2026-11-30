@@ -48,7 +48,8 @@ function KeysPage() {
     { id: 'used', header: 'Last used', cell: (k) => <span className="text-[13px] text-muted-foreground">{formatRelative(k.lastUsedAt)}</span> },
     { id: 'expires', header: 'Expires', cell: (k) => <span className="text-[13px] text-muted-foreground">{k.expiresAt ? formatDate(k.expiresAt) : <span className="text-warning">never</span>}</span> },
     { id: 'status', header: 'Status', priority: 2, cell: (k) => <KeyStatusBadge status={k.status} /> },
-    { id: 'actions', header: <span className="sr-only">Actions</span>, cell: (k) => (k.status === 'active' && !gate.disabled ? <Button variant="ghost" size="xs" onClick={() => setRevoking(k)} aria-label={`Revoke ${k.name}`}>Revoke</Button> : null) },
+    // priority: on phones the list shows cards with priority columns only; without it there was no Revoke at all
+    { id: 'actions', header: <span className="sr-only">Actions</span>, priority: 2, cell: (k) => (k.status === 'active' && !gate.disabled ? <Button variant="ghost" size="xs" onClick={() => setRevoking(k)} aria-label={`Revoke ${k.name}`}>Revoke</Button> : null) },
   ];
   return (
     <>

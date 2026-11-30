@@ -16,7 +16,7 @@ export function ClientSnippet({ config, initialClient = 'claude-code', onClientC
   const [codeOnly, setCodeOnly] = useState(false);
   const c = config.clients.find((x) => x.id === client) ?? config.clients[0];
   if (!c) return null;
-  const raw = codeOnly ? c.codeModeOnlySnippet : c.snippet;
+  const raw = codeOnly && config.summary.codeMode ? c.codeModeOnlySnippet : c.snippet;
   const snippet = token ? withToken(raw, token) : raw;
   return (
     <div className="flex min-w-0 flex-col gap-3">
@@ -31,12 +31,15 @@ export function ClientSnippet({ config, initialClient = 'claude-code', onClientC
           }}
           options={config.clients.map((x) => ({ value: x.id, label: x.name }))}
         />
-        <span className="flex items-center gap-2">
-          <Switch id="code-only" checked={codeOnly} onCheckedChange={setCodeOnly} />
-          <Label htmlFor="code-only" className="text-[13px] font-normal">
-            Code mode only
-          </Label>
-        </span>
+        {/* only where code mode is on: a code-only client would get no tools at all otherwise */}
+        {config.summary.codeMode ? (
+          <span className="flex items-center gap-2">
+            <Switch id="code-only" checked={codeOnly} onCheckedChange={setCodeOnly} />
+            <Label htmlFor="code-only" className="text-[13px] font-normal">
+              Code mode only
+            </Label>
+          </span>
+        ) : null}
       </div>
       {/* On phones the copy button gets its own row: over the snippet it would cover long lines as they scroll. */}
       <div className="relative flex min-w-0 flex-col gap-2">
