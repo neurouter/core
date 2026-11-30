@@ -40,6 +40,18 @@ oidc:
   allowedEmailDomains: ""
   bootstrapAdminEmail: ""
 
+# Console sign-in providers (docs/sign-in.md). providers: comma list of google, github, microsoft, oidc
+# (empty: the oidc block above when its issuer is set, as before). Client ids here; the client secrets come from
+# auth.existingSecret (keys GOOGLE_CLIENT_SECRET, GITHUB_CLIENT_SECRET, MICROSOFT_CLIENT_SECRET). The oidc
+# block's allowedEmailDomains and defaultRole apply to every provider.
+auth:
+  providers: ""
+  googleClientId: ""
+  githubClientId: ""
+  microsoftClientId: ""
+  microsoftTenant: common     # common | organizations | consumers | <directory (tenant) id>
+  existingSecret: ""
+
 # onStart: every pod migrates under Kysely's DB lock. job: a pre-upgrade Job migrates and pods skip it
 # (the first install always migrates on start, because the Job's ServiceAccount and Secrets don't exist yet).
 migrations:

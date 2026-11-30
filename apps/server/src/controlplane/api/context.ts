@@ -13,6 +13,7 @@ import type { CommittedAuditRow } from '../../kernel/audit/writer.js';
 import type { LocalLinkService } from '../auth/local-link.js';
 import type { LoginService } from '../auth/login.js';
 import type { OidcProvider } from '../auth/oidc.js';
+import type { NoMembershipHook } from '../../extensions.js';
 import type { SessionService } from '../auth/sessions.js';
 import type { ConfigSync } from '../config-sync/reconcile.js';
 import type { ApiKeysService } from '../keys/api-keys.service.js';
@@ -64,6 +65,8 @@ export interface ApiContext {
   sessions: SessionService;
   login: LoginService;
   oidcProvider: OidcProvider | null;
+  /** Host hook for a signed-in user without any membership (`extensions.auth.onNoMembership`); null in OSS. */
+  onNoMembership: NoMembershipHook | null;
   links: LocalLinkService;
   views: Views;
   ports: ConsolePorts;

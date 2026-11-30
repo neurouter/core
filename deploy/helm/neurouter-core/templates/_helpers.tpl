@@ -43,6 +43,13 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 - name: OIDC_CLIENT_SECRET
   valueFrom: { secretKeyRef: { name: {{ include "neurouter-core.oidcSecret" . }}, key: OIDC_CLIENT_SECRET } }
 {{- end }}
+{{- $providers := splitList "," (.Values.auth.providers | nospace) }}
+{{- range $p, $var := dict "google" "GOOGLE_CLIENT_SECRET" "github" "GITHUB_CLIENT_SECRET" "microsoft" "MICROSOFT_CLIENT_SECRET" }}
+{{- if has $p $providers }}
+- name: {{ $var }}
+  valueFrom: { secretKeyRef: { name: {{ required "auth.existingSecret is required when auth.providers lists google, github or microsoft" $.Values.auth.existingSecret }}, key: {{ $var }} } }
+{{- end }}
+{{- end }}
 {{- if ne .Values.executor.mode "off" }}
 - name: NEUROUTER_EXECUTOR_TOKEN
   valueFrom: { secretKeyRef: { name: {{ include "neurouter-core.executorSecret" . }}, key: NEUROUTER_EXECUTOR_TOKEN } }

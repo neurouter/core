@@ -9,6 +9,8 @@ import type { RunContext } from './dataplane/pipeline/context.js';
 import { LocalLinkService } from './controlplane/auth/local-link.js';
 import { LoginService } from './controlplane/auth/login.js';
 import { OpenIdClientProvider, type OidcProvider } from './controlplane/auth/oidc.js';
+import { socialProvidersFromEnv, type SocialProvider, type SocialProviderId } from './controlplane/auth/providers.js';
+import { enabledAuthProviders } from './kernel/config/env.js';
 import { SessionService } from './controlplane/auth/sessions.js';
 import { embedderView, type ApiContext } from './controlplane/api/context.js';
 import { graphqlProbeVerdict, probeVerdict } from './controlplane/environments/probe.js';
@@ -21,7 +23,7 @@ import { graphqlCallUrl } from './dataplane/pipeline/graphql-url.js';
  * Console wiring (composition root, like `deps.ts`): builds the control plane's ApiContext and the
  * data-plane ports it is allowed to use (search, agent view, environment tests, mock reset).
  */
-export function buildApiContext(s: Services, opts: { oidcProvider?: OidcProvider | null } = {}): ApiContext {
+export function buildApiContext(s: Services, opts: { oidcProvider?: OidcProvider | null; socialProviders?: ReadonlyMap<SocialProviderId, SocialProvider> } = {}): ApiContext {
   const { config } = s;
   const sessions = new SessionService(s.dbs.main.db, s.clock, {
     cookieName: config.cookieNames.session,
@@ -29,10 +31,12 @@ export function buildApiContext(s: Services, opts: { oidcProvider?: OidcProvider
     ttlMs: config.env.SESSION_TTL_HOURS * 3_600_000,
     idleMs: config.env.SESSION_IDLE_MINUTES * 60_000,
   });
+  // AUTH_PROVIDERS (when set) decides which providers are on; unset = the OIDC_* provider when configured (0.5.1)
+  const enabled = enabledAuthProviders(config.env);
   const oidcProvider: OidcProvider | null =
     opts.oidcProvider !== undefined
       ? opts.oidcProvider
-      : config.env.OIDC_ISSUER && config.env.OIDC_CLIENT_ID && config.env.OIDC_CLIENT_SECRET
+      : enabled.includes('oidc') && config.env.OIDC_ISSUER && config.env.OIDC_CLIENT_ID && config.env.OIDC_CLIENT_SECRET
         ? new OpenIdClientProvider({ issuer: config.env.OIDC_ISSUER, clientId: config.env.OIDC_CLIENT_ID, clientSecret: config.env.OIDC_CLIENT_SECRET, allowInsecure: !config.isProduction && config.env.OIDC_ISSUER.startsWith('http://') })
         : null;
   const login = new LoginService(
@@ -42,11 +46,12 @@ export function buildApiContext(s: Services, opts: { oidcProvider?: OidcProvider
     s.users,
     s.audit,
     {
-      redirectUri: `${config.publicUrl}/api/auth/oidc/callback`, scopes: config.env.OIDC_SCOPES, groupsClaim: config.env.OIDC_GROUPS_CLAIM, adminGroups: config.env.OIDC_ADMIN_GROUPS, defaultRole: config.env.OIDC_DEFAULT_ROLE, allowedEmailDomains: config.env.OIDC_ALLOWED_EMAIL_DOMAINS,
+      redirectUri: `${config.publicUrl}/api/auth/oidc/callback`, publicUrl: config.publicUrl, scopes: config.env.OIDC_SCOPES, groupsClaim: config.env.OIDC_GROUPS_CLAIM, adminGroups: config.env.OIDC_ADMIN_GROUPS, defaultRole: config.env.OIDC_DEFAULT_ROLE, allowedEmailDomains: config.env.OIDC_ALLOWED_EMAIL_DOMAINS,
       // an invited email may sign in even outside the allowed domains (multi-tenancy spec §2.4)
       invited: (email) => s.invites.hasPendingFor(email),
     },
     oidcProvider,
+    opts.socialProviders ?? socialProvidersFromEnv(config.env, enabled, s.outboundFetch as typeof fetch),
   );
   const links = new LocalLinkService(s.dbs.main.db, s.clock, s.users, s.audit, config.publicUrl);
   const views = new Views(s.dbs.main.db, config.publicUrl, s.namedSecrets, s.envRefs, async (tenantId) => (s.tenancy.multi ? ((await s.tenancy.byId(tenantId))?.slug ?? null) : null));
@@ -169,6 +174,7 @@ export function buildApiContext(s: Services, opts: { oidcProvider?: OidcProvider
     sessions,
     login,
     oidcProvider,
+    onNoMembership: s.extensions.auth?.onNoMembership ?? null,
     links,
     views,
     ports,

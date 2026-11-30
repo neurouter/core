@@ -1,7 +1,8 @@
 import { randomBytes } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import { ConfigError, loadConfig, loadMigrateConfig } from './load.js';
-import { parseMasterKeys } from './env.js';
+import { enabledAuthProviders, parseMasterKeys } from './env.js';
+import { isInternalEnvName } from '../secrets/env-refs.js';
 
 const key = () => randomBytes(32).toString('base64');
 const prodEnv = () => ({
@@ -45,7 +46,7 @@ describe('loadConfig', () => {
     const c = loadConfig(prodEnv());
     expect(c.isProduction).toBe(true);
     expect(c.dialect).toBe('postgres');
-    expect(c.cookieNames).toEqual({ session: '__Host-neurouter_session', consent: '__Host-neurouter_consent' });
+    expect(c.cookieNames).toEqual({ session: '__Host-neurouter_session', consent: '__Host-neurouter_consent', login: '__Host-neurouter_login' });
     expect(c.serveWeb).toBe(true);
     expect(c.warnings).toEqual([]);
   });
@@ -110,5 +111,38 @@ describe('loadMigrateConfig', () => {
   it('keeps the database URL checks', () => {
     expect(() => loadMigrateConfig({ DATABASE_URL: 'mysql://x' })).toThrow(/DATABASE_URL must start with/);
     expect(() => loadMigrateConfig({ DATABASE_URL: 'sqlite::memory:', AUDIT_DATABASE_URL: 'http://x' })).toThrow(/AUDIT_DATABASE_URL must start with/);
+  });
+});
+
+describe('sign-in providers (AUTH_PROVIDERS)', () => {
+  const noOidc = () => ({ ...prodEnv(), OIDC_ISSUER: '', OIDC_CLIENT_ID: '', OIDC_CLIENT_SECRET: '' });
+
+  it('unset: the OIDC_* provider when configured, exactly as 0.5.1', () => {
+    expect(enabledAuthProviders(loadConfig(prodEnv()).env)).toEqual(['oidc']);
+    expect(enabledAuthProviders(loadConfig({ NODE_ENV: 'development' }).env)).toEqual([]);
+  });
+
+  it('enables the listed providers; each needs its client id and secret', () => {
+    const c = loadConfig({ ...noOidc(), AUTH_PROVIDERS: 'google, github,microsoft', GOOGLE_CLIENT_ID: 'g', GOOGLE_CLIENT_SECRET: 'gs', GITHUB_CLIENT_ID: 'h', GITHUB_CLIENT_SECRET: 'hs', MICROSOFT_CLIENT_ID: 'm', MICROSOFT_CLIENT_SECRET: 'ms' });
+    expect(enabledAuthProviders(c.env)).toEqual(['google', 'github', 'microsoft']);
+    expect(c.env.MICROSOFT_TENANT).toBe('common');
+    expect(() => loadConfig({ ...noOidc(), AUTH_PROVIDERS: 'github', GITHUB_CLIENT_ID: 'h' })).toThrow(/AUTH_PROVIDERS lists github: GITHUB_CLIENT_SECRET is required/);
+    expect(() => loadConfig({ ...noOidc(), AUTH_PROVIDERS: 'oidc' })).toThrow(/AUTH_PROVIDERS lists oidc/);
+    expect(() => loadConfig({ ...noOidc(), AUTH_PROVIDERS: 'facebook' })).toThrow(/AUTH_PROVIDERS/);
+    expect(enabledAuthProviders(loadConfig({ ...prodEnv(), AUTH_PROVIDERS: 'oidc' }).env)).toEqual(['oidc']);
+  });
+
+  it('a social provider is a production sign-in method on its own', () => {
+    expect(() => loadConfig({ ...noOidc(), NEUROUTER_LOCAL_LINK: 'false' })).toThrow(/required in production/);
+    expect(() => loadConfig({ ...noOidc(), NEUROUTER_LOCAL_LINK: 'false', AUTH_PROVIDERS: 'google', GOOGLE_CLIENT_ID: 'g', GOOGLE_CLIENT_SECRET: 'gs' })).not.toThrow();
+  });
+
+  it('MICROSOFT_TENANT: common, organizations, consumers or a tenant id', () => {
+    for (const v of ['common', 'organizations', 'consumers', '11111111-2222-3333-4444-555555555555', 'COMMON']) expect(loadConfig({ NODE_ENV: 'development', MICROSOFT_TENANT: v }).env.MICROSOFT_TENANT).toBe(v.toLowerCase());
+    for (const v of ['contoso.com', 'common/x', '../x']) expect(() => loadConfig({ NODE_ENV: 'development', MICROSOFT_TENANT: v })).toThrow(/MICROSOFT_TENANT/);
+  });
+
+  it('provider client secrets are gateway-internal: env: references can never read them', () => {
+    for (const n of ['GOOGLE_CLIENT_SECRET', 'GITHUB_CLIENT_SECRET', 'MICROSOFT_CLIENT_SECRET', 'GITHUB_CLIENT_ID', 'AUTH_PROVIDERS']) expect(isInternalEnvName(n)).toBe(true);
   });
 });

@@ -71,6 +71,8 @@ const PLAIN_PARAMS: Record<string, (f: Fixture) => string> = { taskRunId: (f) =>
 
 /** Endpoints whose path params don't name a tenant's row, with the reason (reviewed: adding one needs a reason). */
 const EXEMPT: Record<string, string> = {
+  'auth.providerStart': 'the :provider segment is a sign-in provider name, before any tenant is known',
+  'auth.providerCallback': 'the :provider segment is a sign-in provider name, before any tenant is known',
   'oauthClients.block': 'client registrations are global (spec §3.4); a block only affects the blocking tenant (cross-tenant.test.ts › G14)',
   'oauthClients.unblock': 'client registrations are global (spec §3.4); see G14',
   'modelProviders.update': 'the id is a provider name inside the tenant’s own settings',

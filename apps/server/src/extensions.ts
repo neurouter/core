@@ -14,7 +14,9 @@
  * detached from the async context of the request that triggered it; `quotas` at its enforcement points
  * (spec §6.2): `tool_call` (pipeline step after the rate limits: direct calls, `call_tool`, script inner
  * calls, composites, eval traffic), `create` (servers, environments, API keys, member invites) and
- * `eval_run`. `EXTENSION_FEATURES` lists what this core wires, for feature detection.
+ * `eval_run`. 0.5.2: `auth.onNoMembership` (a signed-in user without an organization; feature `auth.noMembership`)
+ * and the built-in Google, GitHub and Microsoft sign-in providers (feature `auth.providers`, docs/sign-in.md).
+ * `EXTENSION_FEATURES` lists what this core wires, for feature detection.
  * Declared with core defaults and wired later: the `script_start` and `mock_write` quota ops (P3),
  * `netPolicy` (per-tenant upstream policy; needs tenant-aware upstream fetchers, P2/P3),
  * `identityProviders` (P2).
@@ -40,7 +42,7 @@ export { DEFAULT_QUOTAS } from './kernel/quotas/quotas.js';
  * Capabilities this core wires, for feature detection by a hosted build (an extension refuses to start, or
  * falls back, when one it relies on is missing). Additive: names are never reused with another meaning.
  */
-export const EXTENSION_FEATURES = ['database.poolFactory', 'background.detached', 'quotas.tool_call', 'quotas.create', 'quotas.eval_run'] as const;
+export const EXTENSION_FEATURES = ['database.poolFactory', 'background.detached', 'quotas.tool_call', 'quotas.create', 'quotas.eval_run', 'auth.providers', 'auth.noMembership'] as const;
 export type ExtensionFeature = (typeof EXTENSION_FEATURES)[number];
 
 export interface UsageEvent {
@@ -64,7 +66,31 @@ export interface IdentityProvider {
   callback(req: FastifyRequest): Promise<{ subject: string; email: string; emailVerified: boolean; name: string; avatarUrl?: string }>;
 }
 
+/** The signed-in user a {@link NoMembershipHook} is called for. */
+export interface NoMembershipSignIn {
+  userId: string;
+  /** Provider-verified email. */
+  email: string;
+  name: string;
+  /** `oidc` (the OIDC_* provider), `google`, `github` or `microsoft`. */
+  provider: 'oidc' | 'google' | 'github' | 'microsoft';
+  /** Where the console would go next (a same-origin path). */
+  returnTo: string;
+}
+
+/**
+ * Called after a successful console sign-in when the user has no active membership in any organization
+ * (a first-time user of a multi-tenant deployment). The session is already created. The host decides:
+ * return a same-origin path to redirect to (e.g. a sign-up page), or create a membership (a personal
+ * organization) and return null to continue to `returnTo`. Unsafe paths are ignored. A thrown error is
+ * logged and the sign-in continues to `returnTo`. Not called when the hook is not set (core default: the
+ * console shows "You are not a member of any organization").
+ */
+export type NoMembershipHook = (u: NoMembershipSignIn, req: FastifyRequest) => Promise<string | null>;
+
 export interface NeurouterExtensions {
+  /** Console sign-in hooks (feature `auth.noMembership`). */
+  auth?: { onNoMembership?: NoMembershipHook };
   tenancy?: TenantResolver;
   quotas?: QuotaEnforcer;
   usage?: UsageSink;

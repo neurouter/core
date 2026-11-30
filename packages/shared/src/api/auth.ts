@@ -8,8 +8,18 @@ import { endpoint } from './endpoint.js';
 
 /* ------------------------------------------------------------------ auth (§14.2) */
 
+/** Console sign-in providers (`AUTH_PROVIDERS`): `oidc` is the OIDC_* provider. */
+export const AuthProviderId = z.enum(['google', 'github', 'microsoft', 'oidc']);
+export type AuthProviderId = z.infer<typeof AuthProviderId>;
+
+/** One sign-in button: a full-page navigation to `startUrl` (append `?returnTo=`). */
+export const AuthProviderButton = z.object({ id: AuthProviderId, displayName: z.string(), startUrl: z.string() });
+export type AuthProviderButton = z.infer<typeof AuthProviderButton>;
+
 export const AuthConfig = z.object({
   oidc: z.object({ enabled: z.boolean(), displayName: z.string() }),
+  /** Every enabled sign-in provider, in display order (0.5.2; the OIDC_* provider, when on, is listed too). */
+  providers: z.array(AuthProviderButton).optional(),
   /** One-time console sign-in links (`npx neurouter console-link`) are enabled. */
   localLink: z.boolean(),
   demoReadOnly: z.boolean(),
@@ -19,11 +29,15 @@ export const AuthConfig = z.object({
 });
 export type AuthConfig = z.infer<typeof AuthConfig>;
 
+/** `:provider` of the provider routes; unknown or disabled providers answer 404 (checked by the handler). */
+export const ProviderParams = z.object({ provider: z.string().max(32) });
+export type ProviderParams = z.infer<typeof ProviderParams>;
+
 export const OidcStartQuery = z.object({ returnTo: z.string().max(2048).optional() });
 export type OidcStartQuery = z.infer<typeof OidcStartQuery>;
 
 /** Error codes the backend puts on `/auth/login?error=`. `session_expired` is set by the SPA itself. */
-export const LoginErrorCode = z.enum(['access_denied', 'no_account', 'disabled', 'domain_not_allowed', 'idp_error', 'link_invalid', 'session_expired']);
+export const LoginErrorCode = z.enum(['access_denied', 'no_account', 'disabled', 'domain_not_allowed', 'email_not_verified', 'idp_error', 'link_invalid', 'session_expired']);
 export type LoginErrorCode = z.infer<typeof LoginErrorCode>;
 
 /** The token from the `PUBLIC_URL/auth/link#t=<token>` fragment. */
@@ -98,6 +112,14 @@ export const authEndpoints = {
   oidcCallback: endpoint({
     method: 'GET', path: '/api/auth/oidc/callback', kind: 'navigation', status: 302, access: ['public'],
     summary: 'OIDC callback (302 to returnTo or /auth/login?error=)',
+  }),
+  providerStart: endpoint({
+    method: 'GET', path: '/auth/login/:provider', kind: 'navigation', status: 302, access: ['public'],
+    summary: 'Start sign-in with a provider (google, github, microsoft, oidc; 302 to the provider; 404 when it is not enabled)', params: ProviderParams, query: OidcStartQuery,
+  }),
+  providerCallback: endpoint({
+    method: 'GET', path: '/auth/callback/:provider', kind: 'navigation', status: 302, access: ['public'],
+    summary: 'Provider callback (redirect URI PUBLIC_URL/auth/callback/<provider>; 302 to returnTo or /auth/login?error=)', params: ProviderParams,
   }),
   link: endpoint({
     method: 'POST', path: '/api/auth/link', kind: 'json', access: ['public'],

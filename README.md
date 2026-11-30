@@ -198,4 +198,6 @@ Local dev uses SQLite (no Docker). Production uses Postgres with pgvector.
   `anthropic.existingSecret`, `gemini.existingSecret`.
 - Cloud Run demo: `deploy/cloudrun/setup.sh` and `deploy/cloudrun/deploy.sh` (reviewed and run by a human).
 
+Console sign-in (Google, GitHub, Microsoft, any OIDC provider, one-time links): [docs/sign-in.md](docs/sign-in.md).
+
 See [SECURITY.md](SECURITY.md) for the code-mode threat model.
