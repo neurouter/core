@@ -993,20 +993,25 @@ export function contractFixtures(db: MockDb, opts: { demo?: boolean; me?: Me } =
       // the editor's unsaved base URL (optional body field): probed instead of the saved one, health not recorded
       const draftUrl = (await body<Record<string, unknown>>(ctx))[ENV_TEST_DRAFT_BASE_URL];
       if (typeof draftUrl === 'string' && draftUrl !== x.e.baseUrl) {
-        if (/unreachable|\.invalid/.test(draftUrl)) return { ok: false, latencyMs: null, credential: 'ok', detail: `${draftUrl} did not respond (timeout after 5 s).` };
-        return { ok: true, latencyMs: 97, status: 200, credential: x.e.auth.type === 'none' || x.e.auth.type === 'oauth_passthrough' ? 'not_required' : 'ok', detail: `GET ${draftUrl} → 200` };
+        if (/unreachable|\.invalid/.test(draftUrl)) return { ok: false, outcome: 'fail', latencyMs: null, credential: 'ok', detail: `${draftUrl} did not respond (timeout after 5 s).` };
+        const credential = x.e.auth.type === 'none' || x.e.auth.type === 'oauth_passthrough' ? 'not_required' : 'ok';
+        // 0.5.2: a base path that answers 404 with no read operation to try is a warning (reachable)
+        if (/base-404/.test(draftUrl)) return { ok: true, outcome: 'warning', latencyMs: 61, status: 404, credential, detail: `HEAD ${draftUrl} answered 404: reachable; the base path itself answers 404. The spec has no GET operation without required parameters to try, so check that tool calls work.` };
+        return { ok: true, outcome: 'ok', latencyMs: 97, status: 200, credential, detail: `GET ${draftUrl.replace(/\/+$/, '')}/orders (list_orders) answered 200: the API is reachable.` };
       }
-      if (x.e.health.status === 'down') return { ok: false, latencyMs: null, credential: 'ok', detail: x.e.health.error ?? 'Unreachable' };
+      if (x.e.health.status === 'down') return { ok: false, outcome: 'fail', latencyMs: null, credential: 'ok', detail: x.e.health.error ?? 'Unreachable' };
       x.e.health = { ...x.e.health, checkedAt: iso(Date.now()), status: 'up' };
       const credential = x.e.auth.type === 'none' || x.e.auth.type === 'oauth_passthrough' ? 'not_required' : 'ok';
-      return { ok: true, latencyMs: x.e.health.latencyMs ?? 84, status: 200, credential, detail: x.e.isMock ? 'Mock environment (seeded data)' : `GET ${x.e.baseUrl}/health → 200` };
+      return { ok: true, outcome: 'ok', latencyMs: x.e.health.latencyMs ?? 84, status: 200, credential, detail: x.e.isMock ? 'Mock environment (seeded data)' : `GET ${x.e.baseUrl.replace(/\/+$/, '')}/orders (list_orders) answered 200: the API is reachable.` };
     },
     'environments.resetMock': () => null,
     'environments.testDraft': async (ctx) => {
       const b = await body<{ baseUrl: string; auth: UpstreamAuthIn }>(ctx);
-      if (/unreachable|\.invalid/.test(b.baseUrl)) return { ok: false, latencyMs: null, credential: 'ok', detail: `${b.baseUrl} did not respond (timeout after 5 s).` };
+      if (/unreachable|\.invalid/.test(b.baseUrl)) return { ok: false, outcome: 'fail', latencyMs: null, credential: 'ok', detail: `${b.baseUrl} did not respond (timeout after 5 s).` };
       const hasSecret = 'secretRef' in b.auth || 'clientSecretRef' in b.auth;
-      return { ok: true, latencyMs: 112, status: 200, credential: b.auth.type === 'none' ? 'not_required' : hasSecret ? 'ok' : 'missing', detail: `GET ${b.baseUrl} → 200` };
+      const credential = b.auth.type === 'none' ? 'not_required' : hasSecret ? 'ok' : 'missing';
+      if (/base-404/.test(b.baseUrl)) return { ok: true, outcome: 'warning', latencyMs: 58, status: 404, credential, detail: `HEAD ${b.baseUrl} answered 404: reachable; the base path itself answers 404. The spec has no GET operation without required parameters to try, so check that tool calls work.` };
+      return { ok: true, outcome: 'ok', latencyMs: 112, status: 200, credential, detail: `GET ${b.baseUrl.replace(/\/+$/, '')}/orders (list_orders) answered 200: the API is reachable.` };
     },
     'writeSwitches.get': (ctx) => {
       const s = srv(ctx);

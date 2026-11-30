@@ -21,6 +21,7 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Progress } from '@/components/ui/progress';
 import { Textarea } from '@/components/ui/textarea';
+import { TestResultStatus } from '@/features/environments/test-result';
 import { runQuery } from '@/features/evals/queries';
 import { BAND_LABEL } from '@/features/readiness/score';
 import { ModeRecommendation } from '@/features/readiness/mode-recommendation';
@@ -870,11 +871,9 @@ function EnvironmentStep({ preview, onBack, onNext }: { preview: SpecPreview; on
                 {test.isPending ? <LoaderCircleIcon className="animate-spin" /> : null} Test connection
               </Button>
               {test.data ? (
-                <span role="status" className={cn('text-[13.5px]', test.data.ok ? 'text-success' : 'text-destructive')}>
-                  {test.data.ok ? `Connected in ${formatDuration(test.data.latencyMs)}` : 'Could not connect'}
-                  {test.data.detail ? ` · ${test.data.detail}` : ''}
+                <TestResultStatus result={test.data} okLabel="Connected" failLabel="Could not connect" className="text-[13.5px]">
                   {test.data.credential === 'missing' ? ' · credential missing' : ''}
-                </span>
+                </TestResultStatus>
               ) : null}
               {test.isError ? <span role="status" className="text-[13.5px] text-destructive">{sourceErrorMessage(test.error)}</span> : null}
             </div>

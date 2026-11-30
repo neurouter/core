@@ -139,6 +139,8 @@ interface PreviewState {
   overlayYaml: string;
   /** Prefill for the wizard's environment step (absent on previews stored before 0.4.0). */
   environmentHint?: PreviewEnvironmentHint | null;
+  /** The tools the wizard's Test connection probes (0.5.2): kept so a test does not compile the spec again. */
+  probeTools?: ToolDef[];
   result: Omit<SpecPreview, 'id' | 'expiresAt' | 'name' | 'slug' | 'overlayDraftYaml' | 'environmentHint'>;
 }
 
@@ -440,7 +442,7 @@ export async function serverRoutes(app: FastifyInstance, c: ApiContext): Promise
     const title = endpoint && (!r.title || r.title === 'GraphQL API') ? `${new URL(endpoint.url).hostname} GraphQL` : r.title;
     const slug = slugify(title || '');
     const environmentHint = environmentHintOf(endpoint, headers, graphql?.endpointPath, r.serverUrl);
-    const st: PreviewState = { name: title || null, slug, ...(format ? { format } : {}), ...(endpoint ? { graphqlEndpoint: endpoint } : {}), ...(graphql ? { graphql } : {}), overlayYaml: '', environmentHint, result: previewFrom(r, slug, c.clock.now() - started, diff) };
+    const st: PreviewState = { name: title || null, slug, ...(format ? { format } : {}), ...(endpoint ? { graphqlEndpoint: endpoint } : {}), ...(graphql ? { graphql } : {}), overlayYaml: '', environmentHint, probeTools: c.ports.probeTools(r.tools), result: previewFrom(r, slug, c.clock.now() - started, diff) };
     const id = newId();
     const expires = c.clock.now() + PREVIEW_TTL_MS;
     await db.insertInto('spec_previews').values({ id, tenant_id: tenantOf(req), server_id: body.serverId ?? null, status: st.result.status, content: Buffer.from(src.bytes), source_url: src.sourceUrl, state: toJsonColumn(st), created_by: u.id, created_at: c.clock.now(), expires_at: expires }).execute();
@@ -475,6 +477,7 @@ export async function serverRoutes(app: FastifyInstance, c: ApiContext): Promise
       const t0 = c.clock.now();
       const r = await compileBytes(p.content!, st.slug ?? 'preview', st.format, st.graphql, st.overlayYaml || undefined);
       st.result = previewFrom(r, st.result.suggestedSlug, c.clock.now() - t0, st.result.diff);
+      st.probeTools = c.ports.probeTools(r.tools);
     }
     await db.updateTable('spec_previews').where('tenant_id', '=', tenantOf(req)).set({ state: toJsonColumn(st), status: st.result.status }).where('id', '=', p.id).execute();
     return previewOut(p.id, p.expires_at, st);
