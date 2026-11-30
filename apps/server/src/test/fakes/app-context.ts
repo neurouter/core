@@ -33,7 +33,7 @@ export async function consoleOn(s: RunningServer): Promise<TestContext> {
 }
 
 /** In-process server (SQLite memory, embeddings off, executor off unless asked), no listening socket. */
-export async function createTestContext(env: Record<string, string> = {}, services: NonNullable<Parameters<typeof startServer>[0]>['services'] = {}): Promise<TestContext> {
+export async function createTestContext(env: Record<string, string> = {}, services: NonNullable<Parameters<typeof startServer>[0]>['services'] = {}, extensions?: NonNullable<Parameters<typeof startServer>[0]>['extensions']): Promise<TestContext> {
   return withHelpers(await startServer({
     env: {
       NODE_ENV: 'test',
@@ -50,6 +50,7 @@ export async function createTestContext(env: Record<string, string> = {}, servic
     listen: false,
     jobs: false,
     services: { defaultMetrics: false, ...services },
+    ...(extensions ? { extensions } : {}),
   }));
 }
 

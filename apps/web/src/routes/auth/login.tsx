@@ -3,7 +3,7 @@ import { createFileRoute } from '@tanstack/react-router';
 import { useQuery } from '@tanstack/react-query';
 import * as z from 'zod';
 import { LogInIcon, TerminalIcon } from 'lucide-react';
-import { api } from '@/contract';
+import { api, type AuthConfig, type AuthProviderButton } from '@/contract';
 import { BrandMark } from '@/components/layout/brand-mark';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
@@ -16,7 +16,7 @@ import { ApiError, apiFetch } from '@/lib/api-client';
 import { browserNavigation } from '@/lib/navigation';
 import { isSafeReturnTo } from '@/lib/permissions';
 
-const LoginErrorCode = z.enum(['access_denied', 'no_account', 'disabled', 'idp_error', 'session_expired', 'signed_out', 'link_expired']);
+const LoginErrorCode = z.enum(['access_denied', 'no_account', 'disabled', 'domain_not_allowed', 'email_not_verified', 'idp_error', 'session_expired', 'signed_out', 'link_expired']);
 
 const searchSchema = z.object({
   returnTo: z.string().optional().catch(undefined),
@@ -29,6 +29,8 @@ export const LOGIN_ERRORS: Record<z.infer<typeof LoginErrorCode>, string> = {
   access_denied: 'Your identity provider denied access.',
   no_account: 'There is no Neurouter account for you yet. Ask an admin to add you.',
   disabled: 'Your account is disabled.',
+  domain_not_allowed: 'Your email domain is not allowed to sign in to this console.',
+  email_not_verified: 'Your account did not provide a verified email address. Verify your email with the provider (for GitHub: make your primary email verified), or sign in another way.',
   idp_error: 'Sign-in failed at the identity provider. Try again.',
   session_expired: 'Your session expired. Sign in again to continue.',
   signed_out: 'You signed out. Sign in again to continue.',
@@ -68,11 +70,22 @@ export function safeReturnPath(returnTo: string | undefined, origin = window.loc
   return isSafeReturnTo(path) && !path.startsWith('/auth/') ? path : '/';
 }
 
-/** Sign-in (A-AUTH): the one-time local admin link printed by the CLI, or a single OIDC provider. */
+/**
+ * One button per enabled sign-in provider (`providers`, 0.5.2); a server without that field (0.5.1) has at most the
+ * OIDC_* provider.
+ */
+export function signInProviders(config: AuthConfig | undefined): AuthProviderButton[] {
+  if (!config) return [];
+  if (config.providers) return config.providers;
+  return config.oidc.enabled ? [{ id: 'oidc', displayName: config.oidc.displayName || 'SSO', startUrl: '/api/auth/oidc/start' }] : [];
+}
+
+/** Sign-in (A-AUTH): the one-time local admin link printed by the CLI, and/or the enabled providers (Google, GitHub, Microsoft, OIDC). */
 function LoginPage() {
   const { returnTo, error, token } = Route.useSearch();
   const target = safeReturnPath(returnTo);
   const { data } = useQuery(authConfigQueryOptions());
+  const providers = signInProviders(data);
   const [link, setLink] = useState(token ?? '');
   const [linkError, setLinkError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -117,14 +130,14 @@ function LoginPage() {
               <AlertDescription>{LOGIN_ERRORS[error]}</AlertDescription>
             </Alert>
           ) : null}
-          {data?.oidc.enabled ? (
-            <Button className="w-full" onClick={() => browserNavigation.assign(`/api/auth/oidc/start?returnTo=${encodeURIComponent(target)}`)}>
-              <LogInIcon /> Sign in with {data.oidc.displayName ?? 'SSO'}
+          {providers.map((p, i) => (
+            <Button key={p.id} className="w-full" variant={i === 0 ? 'default' : 'outline'} onClick={() => browserNavigation.assign(`${p.startUrl}?returnTo=${encodeURIComponent(target)}`)}>
+              <LogInIcon /> Sign in with {p.displayName}
             </Button>
-          ) : null}
+          ))}
           {data?.localLink !== false ? (
             <>
-              {data?.oidc.enabled ? <Separator /> : null}
+              {providers.length > 0 ? <Separator /> : null}
               <form className="flex flex-col gap-2" onSubmit={submit}>
                 <Label htmlFor="console-link">Console link</Label>
                 <p className="text-[13px] text-muted-foreground">

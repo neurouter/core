@@ -60,6 +60,8 @@ export interface OidcLoginStatesTable {
   nonce: string;
   return_to: string;
   expires_at: number;
+  provider: string | null;
+  browser_hash: Buffer | null;
 }
 
 export interface LocalLinksTable {
@@ -1067,7 +1069,7 @@ export const MAIN_TABLE_COLUMNS = {
   tenants: ['id', 'slug', 'name', 'created_at', 'kind', 'status', 'plan', 'created_by', 'deletion_requested_at', 'deleted_at', 'updated_at'],
   users: ['id', 'tenant_id', 'email', 'name', 'oidc_issuer', 'oidc_subject', 'role', 'role_source', 'status', 'last_login_at', 'preferences', 'created_at', 'updated_at', 'avatar_url'],
   web_sessions: ['id_hash', 'tenant_id', 'user_id', 'csrf_token', 'created_at', 'expires_at', 'last_seen_at', 'ip', 'user_agent', 'id_token_hint', 'anonymous', 'active_tenant_id', 'impersonation_id'],
-  oidc_login_states: ['state_hash', 'tenant_id', 'code_verifier_enc', 'nonce', 'return_to', 'expires_at'],
+  oidc_login_states: ['state_hash', 'tenant_id', 'code_verifier_enc', 'nonce', 'return_to', 'expires_at', 'provider', 'browser_hash'],
   local_links: ['token_hash', 'tenant_id', 'user_id', 'expires_at', 'used_at', 'created_at'],
   settings: ['tenant_id', 'key', 'value', 'updated_by', 'updated_at'],
   encryption_keys: ['id', 'tenant_id', 'kek_id', 'wrapped_key', 'status', 'created_at'],

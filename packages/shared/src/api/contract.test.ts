@@ -57,6 +57,8 @@ const SPEC_KEYS = [
   'invites.preview', 'invites.accept',
   // 0.4.0: audit writer health (staging F1)
   'audit.status',
+  // 0.5.2: multi-provider sign-in
+  'auth.providerStart', 'auth.providerCallback',
 ] as const;
 
 /** Keys of §14 that are aliases of another key (registered once). */
@@ -86,9 +88,9 @@ describe('endpoint registry', () => {
     expect(endpointByKey('writeSwitches.set')).toBe(api.environments.setToolWrite);
   });
 
-  it('paths live under /api (or the documented /public and /oauth exceptions) and declare params matching :segments', () => {
+  it('paths live under /api (or the documented /public, /oauth and sign-in provider /auth exceptions) and declare params matching :segments', () => {
     for (const { key, def } of ALL_ENDPOINTS) {
-      const ok = def.path.startsWith('/api/') || (key.startsWith('public.') && def.path.startsWith('/public/')) || (key === 'environments.connectUpstream' && def.path.startsWith('/oauth/'));
+      const ok = def.path.startsWith('/api/') || (key.startsWith('public.') && def.path.startsWith('/public/')) || (key === 'environments.connectUpstream' && def.path.startsWith('/oauth/')) || ((key === 'auth.providerStart' || key === 'auth.providerCallback') && /^\/auth\/(login|callback)\/:provider$/.test(def.path));
       expect(ok, `${key}: ${def.path}`).toBe(true);
       const names = pathParamNames(def.path);
       if (names.length === 0) {

@@ -39,6 +39,23 @@ export function parseMasterKeys(value: string): Map<string, Buffer> {
   return out;
 }
 
+/** Sign-in providers `AUTH_PROVIDERS` may list. */
+export const AUTH_PROVIDER_IDS = ['google', 'github', 'microsoft', 'oidc'] as const;
+export type AuthProviderId = (typeof AUTH_PROVIDER_IDS)[number];
+
+/** Client id/secret variables of each social provider. */
+export const SOCIAL_PROVIDER_ENV = {
+  google: ['GOOGLE_CLIENT_ID', 'GOOGLE_CLIENT_SECRET'],
+  github: ['GITHUB_CLIENT_ID', 'GITHUB_CLIENT_SECRET'],
+  microsoft: ['MICROSOFT_CLIENT_ID', 'MICROSOFT_CLIENT_SECRET'],
+} as const;
+
+/** The sign-in providers an env enables: `AUTH_PROVIDERS` when set, else `oidc` when OIDC_* is configured. */
+export function enabledAuthProviders(e: { AUTH_PROVIDERS?: readonly AuthProviderId[] | undefined; OIDC_ISSUER?: string | undefined; OIDC_CLIENT_ID?: string | undefined; OIDC_CLIENT_SECRET?: string | undefined }): AuthProviderId[] {
+  if (e.AUTH_PROVIDERS !== undefined) return [...new Set(e.AUTH_PROVIDERS)];
+  return e.OIDC_ISSUER && e.OIDC_CLIENT_ID && e.OIDC_CLIENT_SECRET ? ['oidc'] : [];
+}
+
 /** Env fields (Neurouter backend spec §6.1; names shared with Hub keep Hub's names), before cross-field checks. */
 export const EnvFields = z
   .object({
@@ -77,6 +94,22 @@ export const EnvFields = z
     /** Role for OIDC users not in OIDC_ADMIN_GROUPS (NEW). */
     OIDC_DEFAULT_ROLE: z.enum(['admin', 'viewer']).default('viewer'),
     BOOTSTRAP_ADMIN_EMAIL: opt(z.email()),
+    /**
+     * Console sign-in providers, comma-separated: `google`, `github`, `microsoft`, `oidc` (the OIDC_* provider).
+     * Unset: the OIDC_* provider when configured (0.5.1 behaviour). See docs/sign-in.md.
+     */
+    AUTH_PROVIDERS: opt(zCsv.pipe(z.array(z.enum(AUTH_PROVIDER_IDS)))),
+    GOOGLE_CLIENT_ID: opt(z.string()),
+    GOOGLE_CLIENT_SECRET: opt(z.string()),
+    GITHUB_CLIENT_ID: opt(z.string()),
+    GITHUB_CLIENT_SECRET: opt(z.string()),
+    MICROSOFT_CLIENT_ID: opt(z.string()),
+    MICROSOFT_CLIENT_SECRET: opt(z.string()),
+    /** Microsoft Entra tenant: `common` (work, school and personal accounts), `organizations`, `consumers`, or a directory (tenant) id. */
+    MICROSOFT_TENANT: z.preprocess(
+      (v) => (v === '' ? undefined : typeof v === 'string' ? v.trim().toLowerCase() : v),
+      z.string().regex(/^(common|organizations|consumers|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/, 'MICROSOFT_TENANT must be common, organizations, consumers or a directory (tenant) id').default('common'),
+    ),
     /** Jupyter-style one-time console sign-in link (§13.1). Default: true outside production. */
     NEUROUTER_LOCAL_LINK: opt(zBool),
     SESSION_TTL_HOURS: z.coerce.number().positive().default(12),
@@ -189,10 +222,19 @@ export const Env = EnvFields.superRefine((e, ctx) => {
     const oidcSet = [e.OIDC_ISSUER, e.OIDC_CLIENT_ID, e.OIDC_CLIENT_SECRET].filter(Boolean).length;
     if (oidcSet > 0 && oidcSet < 3)
       ctx.addIssue({ code: 'custom', path: ['OIDC_ISSUER'], message: 'OIDC_ISSUER, OIDC_CLIENT_ID and OIDC_CLIENT_SECRET must be set together' });
+    if (e.AUTH_PROVIDERS !== undefined) {
+      for (const p of e.AUTH_PROVIDERS) {
+        if (p === 'oidc') {
+          if (oidcSet < 3) ctx.addIssue({ code: 'custom', path: ['AUTH_PROVIDERS'], message: 'AUTH_PROVIDERS lists oidc: OIDC_ISSUER, OIDC_CLIENT_ID and OIDC_CLIENT_SECRET are required' });
+          continue;
+        }
+        for (const k of SOCIAL_PROVIDER_ENV[p]) if (!e[k]) ctx.addIssue({ code: 'custom', path: [k], message: `AUTH_PROVIDERS lists ${p}: ${k} is required` });
+      }
+    }
     // production needs a sign-in method other than the local link (§6.1). A read-only public demo
     // may run with none: visitors get the anonymous viewer session, admins use the CLI against the DB.
-    if (prod && oidcSet < 3 && e.NEUROUTER_LOCAL_LINK !== true && !e.NEUROUTER_DEMO_READ_ONLY)
-      ctx.addIssue({ code: 'custom', path: ['OIDC_ISSUER'], message: 'OIDC_ISSUER, OIDC_CLIENT_ID and OIDC_CLIENT_SECRET are required in production (or set NEUROUTER_LOCAL_LINK=true explicitly, or NEUROUTER_DEMO_READ_ONLY=true for a sign-in-free read-only demo)' });
+    if (prod && enabledAuthProviders(e).length === 0 && e.NEUROUTER_LOCAL_LINK !== true && !e.NEUROUTER_DEMO_READ_ONLY)
+      ctx.addIssue({ code: 'custom', path: ['OIDC_ISSUER'], message: 'OIDC_ISSUER, OIDC_CLIENT_ID and OIDC_CLIENT_SECRET (or AUTH_PROVIDERS) are required in production (or set NEUROUTER_LOCAL_LINK=true explicitly, or NEUROUTER_DEMO_READ_ONLY=true for a sign-in-free read-only demo)' });
     if (prod) {
       for (const k of ['NEUROUTER_MASTER_KEYS', 'NEUROUTER_ACTIVE_KEY_ID', 'HASH_PEPPER'] as const)
         if (!e[k]) ctx.addIssue({ code: 'custom', path: [k], message: `${k} is required in production` });

@@ -1,6 +1,8 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { mintConsoleLink } from '../../../console.js';
 import { createTestContext, importPetstore, type TestContext } from '../../../test/fakes/app-context.js';
+import { createFakeIdp, type FakeIdp, type Grant } from '../../../test/fakes/idp.js';
+import type { NoMembershipSignIn } from '../../../extensions.js';
 
 describe('console auth: local link, me, logout', () => {
   let t: TestContext;
@@ -76,5 +78,129 @@ describe('demo mode (NEUROUTER_DEMO_READ_ONLY)', () => {
 
   it('signed-in admins keep full access in demo mode', async () => {
     expect((await t.as(t.admin, { method: 'PATCH', url: `/api/servers/${serverId}`, payload: { description: 'Demo' } })).statusCode).toBe(200);
+  });
+});
+
+describe('sign-in providers: back-compat with the 0.5.1 OIDC config', () => {
+  it('without AUTH_PROVIDERS the OIDC_* provider is the only one and keeps its routes', async () => {
+    const t = await createTestContext({ OIDC_ISSUER: 'https://idp.example.com', OIDC_CLIENT_ID: 'c', OIDC_CLIENT_SECRET: 's', OIDC_DISPLAY_NAME: 'Acme SSO' });
+    try {
+      const r = await t.json(null, { url: '/api/auth/config' }, 200);
+      expect(r.oidc).toEqual({ enabled: true, displayName: 'Acme SSO' });
+      expect(r.providers).toEqual([{ id: 'oidc', displayName: 'Acme SSO', startUrl: '/api/auth/oidc/start' }]);
+      for (const p of ['google', 'github', 'microsoft']) expect((await t.as(null, { url: `/auth/login/${p}` })).statusCode).toBe(404);
+      // a callback without a matching state still lands on the login page with an error, as in 0.5.1
+      const cb = await t.as(null, { url: '/api/auth/oidc/callback?code=x&state=nope' });
+      expect(cb.statusCode).toBe(302);
+      expect(cb.headers.location).toBe('/auth/login?error=idp_error');
+    } finally {
+      await t.close();
+    }
+  }, 60_000);
+
+  it('AUTH_PROVIDERS without oidc turns the OIDC_* provider and its 0.5.1 routes off', async () => {
+    const t = await createTestContext({ AUTH_PROVIDERS: 'github', GITHUB_CLIENT_ID: 'gh', GITHUB_CLIENT_SECRET: 'ghs', OIDC_ISSUER: 'https://idp.example.com', OIDC_CLIENT_ID: 'c', OIDC_CLIENT_SECRET: 's' });
+    try {
+      const r = await t.json(null, { url: '/api/auth/config' }, 200);
+      expect(r.oidc.enabled).toBe(false);
+      expect(r.providers).toEqual([{ id: 'github', displayName: 'GitHub', startUrl: '/auth/login/github' }]);
+      expect((await t.as(null, { url: '/api/auth/oidc/start' })).statusCode).toBe(404);
+      expect((await t.as(null, { url: '/auth/login/oidc' })).statusCode).toBe(404);
+      expect((await t.as(null, { url: '/auth/login/nope' })).statusCode).toBe(404);
+    } finally {
+      await t.close();
+    }
+  }, 60_000);
+});
+
+describe('sign-in providers over HTTP (mocked Google, GitHub, Microsoft)', () => {
+  let t: TestContext;
+  let idp: FakeIdp;
+  const hookCalls: NoMembershipSignIn[] = [];
+  let hookResult: () => Promise<string | null> = async () => '/signup';
+  const TID = '11111111-2222-3333-4444-555555555555';
+  beforeAll(async () => {
+    idp = await createFakeIdp();
+    t = await createTestContext(
+      { AUTH_PROVIDERS: 'google,github,microsoft', GOOGLE_CLIENT_ID: 'g-cid', GOOGLE_CLIENT_SECRET: 'g-cs', GITHUB_CLIENT_ID: 'gh-cid', GITHUB_CLIENT_SECRET: 'gh-cs', MICROSOFT_CLIENT_ID: 'ms-cid', MICROSOFT_CLIENT_SECRET: 'ms-cs' },
+      { outboundFetch: idp.fetch },
+      {
+        auth: {
+          onNoMembership: async (u) => {
+            hookCalls.push(u);
+            return hookResult();
+          },
+        },
+      },
+    );
+  }, 60_000);
+  afterAll(async () => t?.close());
+
+  const cookieOf = (r: { headers: Record<string, unknown> }, name: string) => {
+    const all = ([] as string[]).concat((r.headers['set-cookie'] as string | string[] | undefined) ?? []);
+    return all.find((c) => c.startsWith(`${name}=`))?.split(';')[0] ?? null;
+  };
+
+  /** Browser: start → (provider) → callback with the binding cookie. */
+  async function signIn(provider: string, grant: Grant, returnTo = '/servers', opts: { dropCookie?: boolean } = {}) {
+    const start = await t.as(null, { url: `/auth/login/${provider}?returnTo=${encodeURIComponent(returnTo)}` });
+    expect(start.statusCode).toBe(302);
+    const bind = cookieOf(start, t.s.config.cookieNames.login);
+    expect(bind).toBeTruthy();
+    expect(String(start.headers['set-cookie'])).toMatch(/HttpOnly/i);
+    const loc = new URL(String(start.headers.location));
+    expect(loc.searchParams.get('redirect_uri')).toBe(`http://console.test/auth/callback/${provider}`);
+    const code = idp.authorize(loc.href, grant);
+    const cb = await t.as(null, { url: `/auth/callback/${provider}?code=${code}&state=${loc.searchParams.get('state')}`, headers: opts.dropCookie ? {} : { cookie: bind! } });
+    return { start, cb, session: cookieOf(cb, t.s.config.cookieNames.session) };
+  }
+
+  it('auth.config lists one button per provider', async () => {
+    const r = await t.json(null, { url: '/api/auth/config' }, 200);
+    expect(r.providers).toEqual([
+      { id: 'google', displayName: 'Google', startUrl: '/auth/login/google' },
+      { id: 'github', displayName: 'GitHub', startUrl: '/auth/login/github' },
+      { id: 'microsoft', displayName: 'Microsoft', startUrl: '/auth/login/microsoft' },
+    ]);
+    expect(r.oidc.enabled).toBe(false);
+  });
+
+  it('Google: start → callback signs in and returns to returnTo (a member: no hook)', async () => {
+    const { cb, session } = await signIn('google', { claims: { sub: 'g-1', email: 'ann@acme.dev', email_verified: true, name: 'Ann' } });
+    expect(cb.statusCode).toBe(302);
+    expect(cb.headers.location).toBe('/servers');
+    expect(session).toBeTruthy();
+    const me = await t.s.app.inject({ url: '/api/me', headers: { cookie: session! } });
+    expect(JSON.parse(me.body).user).toMatchObject({ email: 'ann@acme.dev', name: 'Ann' });
+    expect(hookCalls).toHaveLength(0);
+  });
+
+  it('a callback without the browser-binding cookie is refused', async () => {
+    const { cb, session } = await signIn('github', { github: { user: { id: 1 }, emails: [{ email: 'gh@acme.dev', primary: true, verified: true }] } }, '/', { dropCookie: true });
+    expect(cb.headers.location).toBe('/auth/login?error=idp_error');
+    expect(session).toBeNull();
+  });
+
+  it('Microsoft without a verified email: /auth/login?error=email_not_verified', async () => {
+    const { cb, session } = await signIn('microsoft', { claims: { tid: TID, oid: 'aaaaaaaa-0000-0000-0000-000000000001', email: 'admin@test.dev' } });
+    expect(cb.headers.location).toBe('/auth/login?error=email_not_verified');
+    expect(session).toBeNull();
+  });
+
+  it('a user with no active membership goes through extensions.auth.onNoMembership', async () => {
+    const u = await t.user('nomember@acme.dev', 'viewer');
+    await t.s.services.dbs.main.db.updateTable('memberships').set({ status: 'disabled' }).where('user_id', '=', u.id).execute();
+    const grant = (n: string): Grant => ({ github: { user: { id: 5000, login: n }, emails: [{ email: 'nomember@acme.dev', primary: true, verified: true }] } });
+    const first = await signIn('github', grant('nm'), '/evals');
+    expect(first.cb.headers.location).toBe('/signup');
+    expect(first.session).toBeTruthy();
+    expect(hookCalls.at(-1)).toEqual({ userId: u.id, email: 'nomember@acme.dev', name: 'nm', provider: 'github', returnTo: '/evals' });
+    // an unsafe path from the hook is ignored; a failing hook does not fail the sign-in
+    hookResult = async () => '//evil.example/x';
+    expect((await signIn('github', grant('nm'), '/evals')).cb.headers.location).toBe('/evals');
+    hookResult = async () => {
+      throw new Error('boom');
+    };
+    expect((await signIn('github', grant('nm'), '/evals')).cb.headers.location).toBe('/evals');
   });
 });

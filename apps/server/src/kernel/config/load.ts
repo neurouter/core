@@ -26,7 +26,7 @@ export interface Config {
   masterKeys: Map<string, Buffer>;
   activeKeyId: string;
   hashPepper: string;
-  cookieNames: { session: string; consent: string };
+  cookieNames: { session: string; consent: string; /** Browser binding of an in-flight console sign-in (state is only accepted with it). */ login: string };
   isProduction: boolean;
   serveWeb: boolean;
   webDistDir: string;
@@ -163,8 +163,8 @@ export function loadConfig(source: Record<string, string | undefined> = process.
     hashPepper,
     // `__Host-` requires Secure; plain names on http://localhost (backend §7.1, R12)
     cookieNames: secureCookies
-      ? { session: '__Host-neurouter_session', consent: '__Host-neurouter_consent' }
-      : { session: 'neurouter_session', consent: 'neurouter_consent' },
+      ? { session: '__Host-neurouter_session', consent: '__Host-neurouter_consent', login: '__Host-neurouter_login' }
+      : { session: 'neurouter_session', consent: 'neurouter_consent', login: 'neurouter_login' },
     isProduction,
     serveWeb: env.SERVE_WEB ?? isProduction,
     webDistDir,

@@ -135,16 +135,18 @@ export class UsersService {
   }
 
   /**
-   * OIDC sign-in (§13.1): the user is found by identity `(provider, subject)`, else by email, and the
-   * identity is recorded (verified email). A first-time user of a single-tenant deployment joins the
+   * OIDC and social sign-in (§13.1): the user is found by identity `(provider, subject)`, else by email, and the
+   * identity is recorded. Callers pass provider-verified emails only (LoginService), so linking by email is
+   * linking by a verified email. A first-time user of a single-tenant deployment joins the
    * home tenant with the role from claims; the bootstrap email is the home tenant's owner. Existing
    * OIDC-sourced memberships follow the claims; local, bootstrap and invite roles are kept.
    */
-  async upsertOidc(p: { email: string; name: string; issuer: string; subject: string; role: Role }): Promise<UserRowDb> {
+  async upsertOidc(p: { email: string; name: string; issuer: string; subject: string; role: Role; provider?: 'google' | 'github' | 'microsoft' }): Promise<UserRowDb> {
     const now = this.clock.now();
     const email = p.email.toLowerCase();
     const homeTenant = await this.homeTenant();
-    const provider = p.issuer === GOOGLE_ISSUER ? 'google' : `oidc:${homeTenant ?? 'instance'}`;
+    // the identity key: a built-in provider's id (`google` also for an OIDC_ISSUER of Google: same subjects), else the OIDC_* provider
+    const provider = p.provider ?? (p.issuer === GOOGLE_ISSUER ? 'google' : `oidc:${homeTenant ?? 'instance'}`);
     const ident = await this.db.selectFrom('user_identities').select('user_id').where('provider', '=', provider).where('subject', '=', p.subject).executeTakeFirst();
     const existing = ident
       ? await this.db.selectFrom('users').selectAll().where('id', '=', ident.user_id).executeTakeFirst()
