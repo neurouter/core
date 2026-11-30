@@ -26,6 +26,7 @@ import { runQuery } from '@/features/evals/queries';
 import { BAND_LABEL } from '@/features/readiness/score';
 import { ModeRecommendation } from '@/features/readiness/mode-recommendation';
 import { ScoreRing } from '@/features/readiness/score-ring';
+import { PlanLimitAlert, usePlanLimit } from '@/features/plan/plan-limit';
 import { isValidSlug, slugify } from '@/features/servers/slug';
 import { useMe } from '@/hooks/use-me';
 import { ApiError, apiFetch } from '@/lib/api-client';
@@ -303,9 +304,12 @@ function SourceStep({ onCompiled }: { onCompiled: (previewId: string) => void })
     else if (tab === 'paste') create.mutate({ content: paste });
   };
   const ready = tab === 'url' ? /^https?:\/\/.+/.test(url.trim()) : tab === 'graphql' ? /^https?:\/\/.+/.test(gqlUrl.trim()) : tab === 'upload' ? !!file : paste.trim().length > 0;
+  // the plan's server limit, before any step (0.5.3: it surfaced only as a 403 after all five steps)
+  const atLimit = usePlanLimit('server').reached;
   return (
     <>
       <StepBody title="Import a spec" description="Neurouter compiles an OpenAPI 3.x or GraphQL spec into MCP tools. Nothing calls your API until you add an environment.">
+        <PlanLimitAlert resource="server" action="import another" />
         <ButtonTabs
           label="Source"
           value={tab}
@@ -364,7 +368,8 @@ function SourceStep({ onCompiled }: { onCompiled: (previewId: string) => void })
           ) : null}
           <button
             type="button"
-            className="inline-flex items-center gap-1.5 self-start text-[13.5px] font-medium text-primary hover:underline"
+            disabled={atLimit}
+            className="inline-flex items-center gap-1.5 self-start text-[13.5px] font-medium text-primary hover:underline disabled:pointer-events-none disabled:opacity-50"
             onClick={() => {
               setTab('url');
               setUrl(SAMPLE_URL);
@@ -380,7 +385,7 @@ function SourceStep({ onCompiled }: { onCompiled: (previewId: string) => void })
       <StepFooter
         step={1}
         next={
-          <GatedButton cap="servers:write" demoOp="specs.preview" size="lg" type="submit" form="source-form" disabled={!ready || create.isPending}>
+          <GatedButton cap="servers:write" demoOp="specs.preview" size="lg" type="submit" form="source-form" disabled={!ready || create.isPending || atLimit}>
             {create.isPending ? <LoaderCircleIcon className="animate-spin" /> : <FileUpIcon />}
             {tab === 'url' || tab === 'graphql' ? 'Fetch and compile' : 'Compile'}
           </GatedButton>
@@ -436,6 +441,9 @@ export function slugProblem(slug: string): string | null {
 const SEVERITY_ORDER = { error: 0, warning: 1, info: 2 } as const;
 
 function CompileStep({ preview, onBack, onNext }: { preview: SpecPreview; onBack: () => void; onNext: () => void }) {
+  const me = useMe();
+  // the MCP URL of a multi-tenant deployment carries the organization (/mcp/<org>/<server>/<environment>)
+  const mcpPattern = me.tenancy.multi && me.tenant ? `/mcp/${me.tenant.slug}/<slug>/<environment>` : '/mcp/<slug>/<environment>';
   const update = useDraftUpdate(preview.id);
   const [nameEdit, setName] = useState<string | null>(null);
   const [slugEdit, setSlug] = useState<string | null>(null);
@@ -582,7 +590,7 @@ function CompileStep({ preview, onBack, onNext }: { preview: SpecPreview; onBack
                   className="font-mono"
                 />
                 <p id="slug-help" className={cn('text-[12.5px]', slugError ? 'text-destructive' : 'text-muted-foreground')}>
-                  {slugError ?? 'Used in the MCP URL (/mcp/<slug>/<environment>). It cannot change later.'}
+                  {slugError ?? `Used in the MCP URL (${mcpPattern}). It cannot change later.`}
                 </p>
               </div>
               {saveError ? (
@@ -924,6 +932,8 @@ function ReadinessStep({ preview, serverId, runId, onBack, onState }: { preview:
   const evalGate = useGate('evals:run', 'evals.createRun');
   const env = useMemo<EnvDraft>(() => loadEnvDraft(preview), [preview.id]); // eslint-disable-line react-hooks/exhaustive-deps -- read once per preview
   const createServer = useMutation({
+    // nested in `finish` / `startRun`: the outer mutation reports a refusal, once (0.5.3: the toast showed twice)
+    meta: { handlesForbidden: true },
     mutationFn: async () => {
       if (serverId) return serverId;
       const res = await apiFetch(api.servers.create, { body: { previewId: preview.id, slug: preview.slug ?? preview.suggestedSlug ?? 'imported-api', name: preview.name ?? preview.title ?? 'Imported API', environments: toEnvironmentCreate(env) } });
@@ -1057,7 +1067,7 @@ function ReadinessStep({ preview, serverId, runId, onBack, onState }: { preview:
           {!runId ? (
             <GatedButton cap="evals:run" demoOp="evals.createRun" size="lg" variant={noModel || evalGate.disabled ? 'outline' : 'default'} disabled={noModel || startRun.isPending} disabledReason={noModel ? 'Add a model provider key in Settings › Models first' : null} onClick={() => startRun.mutate()}>
               {startRun.isPending ? <LoaderCircleIcon className="animate-spin" /> : null}
-              Run a quick eval (12 tasks · 1 model · tool + code)
+              Run a quick eval (12 tasks · 1 model · {me.features.codeMode ? 'tool + code' : 'tool mode'})
             </GatedButton>
           ) : done ? (
             <Button size="lg" render={<Link to="/evals/runs/$runId" params={{ runId: r.id }} search={{ tab: 'fixes' }} />} nativeButton={false}>

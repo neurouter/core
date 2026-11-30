@@ -184,6 +184,36 @@ extensions: {
 - **Errors:** a thrown error is logged and the sign-in continues.
 - **Feature flag:** `EXTENSION_FEATURES` includes `auth.noMembership`.
 - **Without the hook:** the console shows "You are not a member of any organization".
+- **Sign-up link:** with `NEUROUTER_SIGNUP_URL` (a same-origin path such as `/signup`, or an http(s) URL), that
+  page also offers "Create a workspace". This covers sign-ins that don't run the hook, such as one-time links.
+
+## Hosting: public name and plans
+
+- **`NEUROUTER_PUBLIC_NAME`:** the name on signed-out pages (the sign-in page and `/api/auth/config` `orgName`).
+  Unset, they show the organization's name (`ORG_NAME` or the Settings name). On a multi-organization
+  deployment, set it to the product name so visitors don't see one organization's name.
+- **`extensions.entitlements(tenant)`:** what an organization's plan includes. Every field is optional:
+
+  ```ts
+  extensions: {
+    entitlements: async (tenant) => ({
+      plan: 'Free',
+      codeMode: false,                              // run_script is not listed; the console shows code mode as unavailable
+      limits: { server: { used: 1, limit: 1 } },    // the import wizard says so before step 1
+      upgradeUrl: 'https://example.com/pricing',    // shown with plan-limit messages
+    }),
+  }
+  ```
+
+  - `codeMode: false` hides `run_script` from `tools/list`, withholds the OAuth code scope, unticks the code
+    scope for new API keys and shows code mode as unavailable in Settings and on the Connect page. Keep it
+    consistent with the `script_start` quota op.
+  - `GET /api/me/entitlements` returns the result to the console. Limits above 10⁹ count as unlimited.
+  - A thrown error makes code mode unavailable and reports no limits.
+  - **Feature flag:** `EXTENSION_FEATURES` includes `entitlements`.
+  - **Without the hook:** everything is available and nothing is limited.
+- **Plan-limit errors:** a create refused by the `create` quota op answers 403 with `reason: plan_limit` (and the
+  denial's `upgradeUrl`). The console shows "Plan limit reached", with an Upgrade action when there is a URL.
 
 ## Helm
 

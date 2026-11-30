@@ -202,6 +202,8 @@ export function buildApiContext(s: Services, opts: { oidcProvider?: OidcProvider
     login,
     oidcProvider,
     onNoMembership: s.extensions.auth?.onNoMembership ?? null,
+    entitlements: s.entitlementsOf,
+    codeModeFor: s.codeModeFor,
     links,
     views,
     ports,

@@ -225,3 +225,32 @@ describe('auth.config issueUrl (NEUROUTER_ISSUE_URL)', () => {
     }
   }, 60_000);
 });
+
+describe('auth.config public name and sign-up link (NEUROUTER_PUBLIC_NAME, NEUROUTER_SIGNUP_URL)', () => {
+  it('defaults: the organization name, no sign-up link', async () => {
+    const t = await createTestContext({ ORG_NAME: 'Acme' });
+    try {
+      const r = await t.json(null, { url: '/api/auth/config' }, 200);
+      expect(r.orgName).toBe('Acme');
+      expect(r).toHaveProperty('signupUrl', null);
+    } finally {
+      await t.close();
+    }
+  }, 60_000);
+
+  it('a public name replaces the organization name on signed-out pages; the sign-up link is exposed', async () => {
+    const t = await createTestContext({ ORG_NAME: 'Acme', NEUROUTER_PUBLIC_NAME: 'Neurouter', NEUROUTER_SIGNUP_URL: '/signup' });
+    try {
+      await t.json(t.admin, { method: 'PATCH', url: '/api/settings', payload: { general: { orgName: 'Acme Ops' } } }, 200);
+      const r = await t.json(null, { url: '/api/auth/config' }, 200);
+      expect(r.orgName).toBe('Neurouter');
+      expect(r.signupUrl).toBe('/signup');
+      expect(JSON.stringify(r)).not.toContain('Acme');
+      // signed in, the console still shows the organization's own name
+      const me = await t.json<{ instance: { name: string } }>(t.admin, { url: '/api/me' }, 200);
+      expect(me.instance.name).toBe('Acme Ops');
+    } finally {
+      await t.close();
+    }
+  }, 60_000);
+});

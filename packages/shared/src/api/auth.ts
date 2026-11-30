@@ -26,6 +26,11 @@ export const AuthConfig = z.object({
   orgName: z.string(),
   /** Target of the console's "Report an issue" button (`NEUROUTER_ISSUE_URL`); null when `off`. Absent from older servers: no button. */
   issueUrl: z.string().nullable().optional(),
+  /**
+   * Where a signed-in user without an organization can create one (`NEUROUTER_SIGNUP_URL`, a same-origin path or an
+   * http(s) URL); the "not a member of any organization" page links to it. Null or absent: no link.
+   */
+  signupUrl: z.string().nullable().optional(),
   /** Deployment feature flags from server extensions (multi-tenancy spec §1.4, e.g. `{ tenancy: { multi: true } }`); `{}` in OSS. */
   features: z.record(z.string(), z.unknown()).optional(),
 });
@@ -133,6 +138,26 @@ export const authEndpoints = {
   }),
 } as const;
 
+/** Current count and plan limit of one resource. */
+export const ResourceLimit = z.object({ used: z.number().int().nonnegative(), limit: z.number().int().nonnegative() });
+export type ResourceLimit = z.infer<typeof ResourceLimit>;
+
+/**
+ * What the active organization's plan includes (0.5.3; the host's `entitlements` extension). On a self-hosted
+ * install everything is available and nothing is limited (`plan: null`, `limits: {}`).
+ */
+export const PlanEntitlements = z.object({
+  /** Display name of the plan (e.g. "Free"); null when the deployment has no plans. */
+  plan: z.string().nullable(),
+  /** Code mode is part of the plan (the organization's own switch is `features.codeMode` / Settings). */
+  codeMode: z.object({ available: z.boolean() }),
+  /** Resources the plan limits, with the current count; a resource that is not listed is not limited. */
+  limits: z.object({ server: ResourceLimit, environment: ResourceLimit, api_key: ResourceLimit, member: ResourceLimit }).partial(),
+  /** Where an owner can upgrade (http(s) URL or same-origin path); null when the deployment has none. */
+  upgradeUrl: z.string().nullable(),
+});
+export type PlanEntitlements = z.infer<typeof PlanEntitlements>;
+
 export const meEndpoints = {
   get: endpoint({
     method: 'GET', path: '/api/me', kind: 'json', access: ['user'], tenant: false,
@@ -141,5 +166,9 @@ export const meEndpoints = {
   badges: endpoint({
     method: 'GET', path: '/api/me/badges', kind: 'json', access: ['user'], tenant: false,
     summary: 'Sidebar badge counts', response: Badges,
+  }),
+  entitlements: endpoint({
+    method: 'GET', path: '/api/me/entitlements', kind: 'json', access: ['user'],
+    summary: "What the active organization's plan includes: code mode, resource limits with current counts, upgrade link", response: PlanEntitlements,
   }),
 } as const;

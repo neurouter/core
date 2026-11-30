@@ -6,6 +6,7 @@ import { createQueryClient } from '@/app/query-client';
 import { createAppRouter } from '@/app/router';
 import { toast } from '@/components/ui/toast';
 import { getDisplayPrefs } from '@/lib/display-prefs';
+import { notifyPlanLimit } from '@/lib/notify';
 import { signedOutSinceTabStart } from '@/lib/signed-out';
 import { consumeOrgParam } from '@/lib/tenant';
 import './styles/globals.css';
@@ -37,7 +38,9 @@ const queryClient = createQueryClient({
   onMutationForbidden: (err) =>
     err.isDemoReadOnly
       ? toast.add({ title: 'Read-only demo', description: err.detail ?? err.title, type: 'info' })
-      : toast.add({ title: "You don't have permission to do that", description: err.detail ?? err.title, type: 'error' }),
+      : err.isPlanLimit
+        ? notifyPlanLimit(err)
+        : toast.add({ title: "You don't have permission to do that", description: err.detail ?? err.title, type: 'error' }),
 });
 const router = createAppRouter({ queryClient });
 

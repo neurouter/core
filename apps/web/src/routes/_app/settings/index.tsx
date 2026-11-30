@@ -15,6 +15,7 @@ import { Label } from '@/components/ui/label';
 import { Switch } from '@/components/ui/switch';
 import { configStatusQuery, killSwitchesQuery, settingsQuery, systemInfoQuery, useClearKillSwitch, useReloadConfig, useSetKillSwitch, useTestProvider, useTestTelemetry, useUpdateSettings } from '@/features/settings/queries';
 import { modelGroups } from '@/features/settings/models';
+import { entitlementsQueryOptions } from '@/features/auth/queries';
 import { configExportUrl } from '@/lib/download';
 import { formatBytes, formatDuration, formatRelative } from '@/lib/format';
 import { notifyError, notifySuccess } from '@/lib/notify';
@@ -30,26 +31,40 @@ export const Route = createFileRoute('/_app/settings/')({
   component: SettingsPage,
 });
 
-/** Instance settings (spec §9.17). */
+/**
+ * What the settings apply to: the whole install (single organization), or this organization on a multi-tenant
+ * deployment, where neurouter.yaml and the platform's telemetry belong to the operator (0.5.3: a tenant's
+ * Settings said "Instance-wide" and offered kill switches "everywhere").
+ */
+export function settingsScope(s: { scope?: { kind: 'instance' | 'organization'; instanceConfig: boolean } | undefined }) {
+  const org = s.scope?.kind === 'organization';
+  return { org, instanceConfig: s.scope ? s.scope.instanceConfig : true, where: org ? 'in this organization' : 'everywhere' };
+}
+
+/** Settings (spec §9.17): the install's, or on a multi-tenant deployment the organization's. */
 function SettingsPage() {
   const { tab = 'general' } = Route.useSearch();
   const navigate = useNavigate({ from: Route.fullPath });
   const settings = useQuery(settingsQuery());
+  const scope = settings.data ? settingsScope(settings.data) : null;
+  const tabs = TABS.filter((t) => t !== 'config' || !scope || scope.instanceConfig);
+  const description = scope?.org ? `Settings of ${settings.data!.general.orgName}. They apply to this organization only.${scope.instanceConfig ? ' Fields set in neurouter.yaml are read-only here.' : ''}` : 'Instance-wide settings. Fields set in neurouter.yaml are read-only here.';
   return (
     <>
-      <PageHeader title="Settings" description="Instance-wide settings. Fields set in neurouter.yaml are read-only here." actions={<Link to="/settings/appearance" className="text-[13px] text-primary hover:underline">Appearance</Link>} />
-      <ButtonTabs label="Settings sections" value={tab} onChange={(v) => void navigate({ search: { tab: v }, replace: true })} tabs={TABS.map((t) => ({ value: t, label: LABEL[t] }))} />
+      <PageHeader title="Settings" description={settings.data ? description : ''} actions={<Link to="/settings/appearance" className="text-[13px] text-primary hover:underline">Appearance</Link>} />
+      <ButtonTabs label="Settings sections" value={tab} onChange={(v) => void navigate({ search: { tab: v }, replace: true })} tabs={tabs.map((t) => ({ value: t, label: t === 'telemetry' && scope?.org && !scope.instanceConfig ? 'Audit export' : LABEL[t] }))} />
       {settings.isError ? <ErrorState error={settings.error} onRetry={() => void settings.refetch()} /> : !settings.data ? <PageSkeleton /> : (
         <div role="tabpanel" id={`panel-${tab}`} aria-labelledby={`tab-${tab}`} className="flex max-w-3xl flex-col gap-5">
           {tab === 'general' ? <General /> : null}
           {tab === 'models' ? <Models /> : null}
-          {tab === 'config' ? <Config /> : null}
+          {tab === 'config' && (!scope || scope.instanceConfig) ? <Config /> : null}
           {tab === 'kill-switches' ? <KillSwitches /> : null}
           {tab === 'code-mode' ? <CodeMode /> : null}
           {tab === 'retention' ? <Retention /> : null}
           {tab === 'telemetry' ? (
             <>
-              <Telemetry />
+              {/* OpenTelemetry and /metrics are the platform's (process environment): not an organization setting */}
+              {!scope?.org || scope.instanceConfig ? <Telemetry /> : null}
               <AuditExportCard />
             </>
           ) : null}
@@ -67,14 +82,15 @@ function General() {
   const update = useUpdateSettings();
   const gate = useGate('settings:write');
   const [org, setOrg] = useState(s.general.orgName);
+  const scope = settingsScope(s);
   return (
     <>
       <section className={card} aria-labelledby="g-title">
         <h2 id="g-title" className="text-base font-semibold">
-          Instance
+          {scope.org ? 'Organization' : 'Instance'}
         </h2>
         <div className="flex flex-col gap-1.5">
-          <Label htmlFor="g-org">Instance name</Label>
+          <Label htmlFor="g-org">{scope.org ? 'Organization name' : 'Instance name'}</Label>
           <div className="flex gap-2">
             <Input id="g-org" value={org} disabled={gate.disabled} onChange={(e) => setOrg(e.target.value)} className="max-w-sm" />
             <GatedButton cap="settings:write" variant="outline" disabled={org === s.general.orgName} onClick={() => update.mutate({ general: { orgName: org } }, { onSuccess: () => notifySuccess('Saved'), onError: (e) => notifyError(e) })}>
@@ -231,18 +247,19 @@ function KillSwitches() {
   const gate = useGate('settings:write');
   const [reason, setReason] = useState('');
   const [kind, setKind] = useState<KillSwitchRow['kind']>('code_mode');
+  const { org, where } = settingsScope(useQuery(settingsQuery()).data ?? {});
   return (
     <section className={card} aria-labelledby="k-title">
       <h2 id="k-title" className="text-base font-semibold">
         Kill switches
       </h2>
-      <p className="text-[13px] text-muted-foreground">Stop code mode, writes or everything, instantly, with a reason. They apply on the next call.</p>
+      <p className="text-[13px] text-muted-foreground">Stop code mode, writes or everything{org ? ' in this organization' : ''}, instantly, with a reason. They apply on the next call.</p>
       <ul className="flex flex-col divide-y">
         {ks.data?.items.map((k) => (
           <li key={`${k.scope}-${k.target}-${k.kind}`} className="flex flex-wrap items-center gap-2 py-2.5 text-[13.5px]">
             <Pill tone="err">{k.kind.replace('_', ' ')} off</Pill>
             <span className="font-mono">
-              {k.scope}: {k.target}
+              {k.scope === 'global' && org ? 'this organization' : `${k.scope}: ${k.target}`}
             </span>
             <span className="flex-1 text-muted-foreground">
               “{k.reason}” · {k.createdBy?.name ?? 'neurouter.yaml'} · {formatRelative(k.createdAt)}
@@ -264,9 +281,9 @@ function KillSwitches() {
         <div className="flex flex-col gap-1.5">
           <Label htmlFor="k-kind">Stop</Label>
           <select id="k-kind" className="h-9 rounded-lg border bg-background px-2 text-sm" value={kind} disabled={gate.disabled} onChange={(e) => setKind(e.target.value as KillSwitchRow['kind'])}>
-            <option value="code_mode">Code mode, everywhere</option>
-            <option value="writes">Writes, everywhere</option>
-            <option value="all">All tool calls, everywhere</option>
+            <option value="code_mode">Code mode, {where}</option>
+            <option value="writes">Writes, {where}</option>
+            <option value="all">All tool calls, {where}</option>
           </select>
         </div>
         <div className="flex min-w-56 flex-1 flex-col gap-1.5">
@@ -285,15 +302,36 @@ function CodeMode() {
   const s = useQuery(settingsQuery()).data!;
   const update = useUpdateSettings();
   const gate = useGate('settings:write');
+  const plan = useQuery(entitlementsQueryOptions());
   const d = s.codeMode.defaults;
   const ex = s.codeMode.executor;
+  const { org, where } = settingsScope(s);
+  // the plan decides first: a plan without code mode shows it as unavailable, not as a switch that does nothing
+  if (s.codeMode.available === false) {
+    const upgradeUrl = plan.data?.upgradeUrl;
+    return (
+      <section className={card} aria-labelledby="cm-title">
+        <h2 id="cm-title" className="text-base font-semibold">
+          Code mode
+        </h2>
+        <p className="flex flex-wrap items-center gap-2 text-[13.5px]">
+          <Pill tone="muted">Not available</Pill> Code mode (run_script) is not part of {plan.data?.plan ? `the ${plan.data.plan} plan` : "this organization's plan"}. Agents call the API tools directly.
+          {upgradeUrl ? (
+            <a href={upgradeUrl} className="text-primary hover:underline" {...(upgradeUrl.startsWith('/') ? {} : { target: '_blank', rel: 'noopener noreferrer' })}>
+              Upgrade
+            </a>
+          ) : null}
+        </p>
+      </section>
+    );
+  }
   return (
     <section className={card} aria-labelledby="cm-title">
       <h2 id="cm-title" className="text-base font-semibold">
         Code mode
       </h2>
       <label className="flex items-center gap-2.5 text-[13.5px]">
-        <Switch checked={s.codeMode.enabled} disabled={gate.disabled} onCheckedChange={(v) => update.mutate({ codeMode: { enabled: v } }, { onSuccess: () => notifySuccess(v ? 'Code mode on' : 'Code mode off everywhere') })} /> Code mode on (global kill switch when off)
+        <Switch checked={s.codeMode.enabled} disabled={gate.disabled} onCheckedChange={(v) => update.mutate({ codeMode: { enabled: v } }, { onSuccess: () => notifySuccess(v ? 'Code mode on' : `Code mode off ${where}`) })} /> Code mode on ({org ? 'kill switch for this organization' : 'global kill switch'} when off)
       </label>
       <p className="text-[13.5px]">
         Default limits per script: {d.maxToolCalls} tool calls · {d.wallTimeSec} s wall · {d.cpuTimeSec} s CPU · {d.maxMemoryMb} MB · {d.maxConcurrentCalls} concurrent calls · {formatBytes(d.maxResultBytes)} result. Environments can lower them.
@@ -304,7 +342,7 @@ function CodeMode() {
         </p>
       ) : null}
       <p className="text-[13.5px]">
-        Executor: <Pill tone={ex.ok ? 'ok' : 'err'}>{ex.ok ? 'healthy' : 'unavailable'}</Pill> {ex.mode} · Monty {ex.montyVersion ?? '—'} · {ex.busy} of {ex.poolMax} workers busy
+        Executor{org ? ' (shared by the instance)' : ''}: <Pill tone={ex.ok ? 'ok' : 'err'}>{ex.ok ? 'healthy' : 'unavailable'}</Pill> {ex.mode} · Monty {ex.montyVersion ?? '—'} · {ex.busy} of {ex.poolMax} workers busy
       </p>
     </section>
   );
@@ -316,6 +354,7 @@ function Retention() {
   const gate = useGate('settings:write');
   const [tasks, setTasks] = useState(String(s.retention.taskDays));
   const [audit, setAudit] = useState(String(s.retention.auditDays));
+  const { org } = settingsScope(s);
   return (
     <section className={card} aria-labelledby="r-title">
       <h2 id="r-title" className="text-base font-semibold">
@@ -328,11 +367,13 @@ function Retention() {
         </div>
         <div className="flex flex-col gap-1.5">
           <Label htmlFor="r-audit">Audit log (days)</Label>
-          <Input id="r-audit" inputMode="numeric" className="w-28" value={audit} disabled={gate.disabled} onChange={(e) => setAudit(e.target.value.replace(/\D/g, ''))} />
+          {/* audit retention is an instance setting: read-only for an organization of a multi-tenant deployment */}
+          <Input id="r-audit" inputMode="numeric" className="w-28" value={audit} disabled={gate.disabled || org} onChange={(e) => setAudit(e.target.value.replace(/\D/g, ''))} />
+          {org ? <span className="text-[12.5px] text-muted-foreground">Instance-wide, set by the operator</span> : null}
         </div>
       </div>
-      <p className="text-[13px] text-muted-foreground">Eval runs: the last 50 per server. Longer history is part of Neurouter Cloud.</p>
-      <GatedButton cap="settings:write" className="self-start" onClick={() => update.mutate({ retention: { taskDays: Number(tasks), auditDays: Number(audit) } }, { onSuccess: () => notifySuccess('Retention saved'), onError: (e) => notifyError(e) })}>
+      <p className="text-[13px] text-muted-foreground">Eval runs: the last 50 per server.</p>
+      <GatedButton cap="settings:write" className="self-start" onClick={() => update.mutate({ retention: org ? { taskDays: Number(tasks) } : { taskDays: Number(tasks), auditDays: Number(audit) } }, { onSuccess: () => notifySuccess('Retention saved'), onError: (e) => notifyError(e) })}>
         Save
       </GatedButton>
     </section>

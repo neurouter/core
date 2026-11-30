@@ -88,6 +88,17 @@ describe('loadConfig', () => {
       expect(() => loadConfig({ NODE_ENV: 'test', NEUROUTER_ISSUE_URL: bad }), bad).toThrow(/NEUROUTER_ISSUE_URL/);
   });
 
+  it('NEUROUTER_PUBLIC_NAME and NEUROUTER_SIGNUP_URL: optional; the sign-up URL is a same-origin path or http(s)', () => {
+    const dflt = loadConfig({ NODE_ENV: 'test' });
+    expect(dflt.env.NEUROUTER_PUBLIC_NAME).toBeUndefined();
+    expect(dflt.env.NEUROUTER_SIGNUP_URL).toBeUndefined();
+    expect(loadConfig({ NODE_ENV: 'test', NEUROUTER_PUBLIC_NAME: ' Neurouter ' }).env.NEUROUTER_PUBLIC_NAME).toBe('Neurouter');
+    expect(loadConfig({ NODE_ENV: 'test', NEUROUTER_PUBLIC_NAME: '' }).env.NEUROUTER_PUBLIC_NAME).toBeUndefined();
+    for (const ok of ['/signup', '/join?from=console', 'https://example.com/start']) expect(loadConfig({ NODE_ENV: 'test', NEUROUTER_SIGNUP_URL: ok }).env.NEUROUTER_SIGNUP_URL, ok).toBe(ok);
+    for (const bad of ['//evil.example/x', 'javascript:alert(1)', 'signup', '/\\evil'])
+      expect(() => loadConfig({ NODE_ENV: 'test', NEUROUTER_SIGNUP_URL: bad }), bad).toThrow(/NEUROUTER_SIGNUP_URL/);
+  });
+
   it('allows a production read-only demo without any sign-in method (no OIDC, no local link)', () => {
     const noOidc = { ...prodEnv(), OIDC_ISSUER: '', OIDC_CLIENT_ID: '', OIDC_CLIENT_SECRET: '', NEUROUTER_LOCAL_LINK: 'false' };
     expect(() => loadConfig(noOidc)).toThrow(/required in production/);

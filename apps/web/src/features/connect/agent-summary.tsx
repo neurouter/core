@@ -50,7 +50,7 @@ export function agentSurface(config: ConnectConfig, server: Pick<ServerDetail, '
 const MODE = { tools: 'tool mode', code: 'code mode', both: 'tool and code mode' } as const;
 
 /** "What agents will see" (spec §9.16): the `tools/list` of this environment, from `agentSurface`. */
-export function AgentSummary({ config, server, env, ops }: { config: ConnectConfig; server?: Pick<ServerDetail, 'exposure'> | undefined; env?: Pick<EnvironmentDetail, 'discovery'> | undefined; ops?: OpsToolRow[] | undefined }) {
+export function AgentSummary({ config, server, env, ops, codeModeUnavailable }: { config: ConnectConfig; server?: Pick<ServerDetail, 'exposure'> | undefined; env?: Pick<EnvironmentDetail, 'discovery'> | undefined; ops?: OpsToolRow[] | undefined; /** Why code mode can't be on (e.g. "not available on the Free plan"). */ codeModeUnavailable?: string | null | undefined }) {
   const s = config.summary;
   const a = agentSurface(config, server, env, ops);
   const slug = config.environment.slug;
@@ -77,7 +77,7 @@ export function AgentSummary({ config, server, env, ops }: { config: ConnectConf
         {s.exposure === 'auto' ? ' (automatic)' : ''}
         {a.mode !== 'tools' ? <span className="text-muted-foreground"> · run_script needs a key with the code scope</span> : null}
       </li>
-      <li>Code mode {s.codeMode ? 'on' : 'off'} in {slug}</li>
+      <li>{codeModeUnavailable ? `Code mode ${codeModeUnavailable}` : `Code mode ${s.codeMode ? 'on' : 'off'} in ${slug}`}</li>
       <li>{s.writesEnabled ? `Some write tools are on in ${slug}` : `Writes: none in ${slug} (read-only)`}</li>
     </ul>
   );

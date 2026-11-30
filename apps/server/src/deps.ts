@@ -28,8 +28,8 @@ import { ConfirmTokens } from './dataplane/pipeline/confirm-token.js';
 import { NamedSecrets } from './kernel/secrets/named-secrets.js';
 import { SETTING_DEFAULTS, SettingsService } from './kernel/settings/settings.service.js';
 import { EnvRefGate } from './kernel/secrets/env-refs.js';
-import { SingleTenantResolver, type TenantResolver } from './kernel/tenancy/index.js';
-import { DEFAULT_MODEL_KEYS, DEFAULT_QUOTAS, DEFAULT_SECRET_REFS, DEFAULT_USAGE, type NeurouterExtensions } from './extensions.js';
+import { SingleTenantResolver, type TenantRef, type TenantResolver } from './kernel/tenancy/index.js';
+import { DEFAULT_MODEL_KEYS, DEFAULT_QUOTAS, DEFAULT_SECRET_REFS, DEFAULT_USAGE, type NeurouterExtensions, type TenantEntitlements } from './extensions.js';
 import { JobsService } from './kernel/jobs/jobs.service.js';
 import { McpAuthenticator } from './dataplane/auth/authenticate.js';
 import { ExternalJwtVerifier } from './dataplane/auth/external-jwt.js';
@@ -162,6 +162,26 @@ export function createServices(input: ServiceInputs) {
   const quotas = ext.quotas ?? DEFAULT_QUOTAS;
   const usage = ext.usage ?? DEFAULT_USAGE;
   const settings = new SettingsService(db, clock, coord);
+  /**
+   * What the organization's plan includes (extension `entitlements`; core default: everything). A failing hook
+   * fails closed for code mode (never advertise what the host may refuse) and reports no limits.
+   */
+  const entitlementsOf = async (t: TenantRef): Promise<TenantEntitlements> => {
+    if (!ext.entitlements) return {};
+    try {
+      return await ext.entitlements(t);
+    } catch (err) {
+      logger.warn({ err, tenantId: t.id }, 'entitlements hook failed; treating code mode as unavailable');
+      return { codeMode: false };
+    }
+  };
+  /** Code mode for an organization: its own switch (`codeModeEnabled`) and its plan (`entitlements.codeMode`). */
+  const codeModeFor = async (tenantId: string): Promise<boolean> => {
+    if (!(await settings.get('codeModeEnabled', tenantId))) return false;
+    if (!ext.entitlements) return true;
+    const t = await tenancy.byId(tenantId);
+    return t ? (await entitlementsOf(t)).codeMode !== false : false;
+  };
   /** `env:NAME` references on behalf of a tenant (spec §4.9 G12). */
   const envRefs = new EnvRefGate({ policy: secretRefs, allow: config.env.NEUROUTER_SECRET_ENV_ALLOW, tenant: (id) => tenancy.byId(id) });
   const keyring = new EnvKeyring(config.masterKeys, config.activeKeyId);
@@ -292,7 +312,7 @@ export function createServices(input: ServiceInputs) {
   const search = new ToolSearchService(db, new KeywordIndex(db, dbs.main.dialect), vectorIndex, embedder, logger, { weakSimilarity: input.weakSimilarity !== undefined ? input.weakSimilarity : weakSimilarityFloor(config.env.EMBEDDINGS_MODEL, config.env.EMBEDDINGS_DTYPE, config.env.EMBEDDINGS_WEAK_SIMILARITY) });
 
   /* ---------------------------------------------------------------- data plane */
-  const runtime = new DbRuntimeConfigSource(db, clock, coord, { codeModeEnabled: (tenantId) => settings.get('codeModeEnabled', tenantId), codeLimitsCap: () => settings.get('codeLimitsCap') });
+  const runtime = new DbRuntimeConfigSource(db, clock, coord, { codeModeEnabled: codeModeFor, codeLimitsCap: () => settings.get('codeLimitsCap') });
   const bus = new CoordinationEventBus(coord);
   runtime.subscribe(() => bus.publish({ kind: 'tools_list_changed' } as never));
   const rateLimitStore = coord.backend === 'postgres' && dbs.main.dialect === 'postgres' ? new LeaseRateLimitStore(new PgBucketExecutor(db), clock) : (coord.rateLimit ?? new MemoryRateLimitStore(clock));
@@ -409,7 +429,7 @@ export function createServices(input: ServiceInputs) {
   const resourceBase = { publicUrl: config.publicUrl, aliases: config.env.NEUROUTER_RESOURCE_ALIASES };
   const oauthTokens = new OAuthTokensService(db, clock, coord, audit, { pepper: config.hashPepper, accessTtlSec: config.env.OAUTH_ACCESS_TOKEN_TTL_SEC, refreshTtlDays: config.env.OAUTH_REFRESH_TOKEN_TTL_DAYS, resourceBase });
   const consoleSessions: ConsoleSessionLookup = new DbSessionLookup(db, clock, { cookieName: config.cookieNames.session, idleMs: config.env.SESSION_IDLE_MINUTES * 60_000 });
-  const authorization = new AuthorizationService(db, clock, oauthClients, oauthTokens, audit, { issuer: config.publicUrl, publicUrl: config.publicUrl, pepper: config.hashPepper, codeModeEnabled: (tenantId) => settings.get('codeModeEnabled', tenantId), isMember, tenancy, resourceAliases: config.env.NEUROUTER_RESOURCE_ALIASES, loginUrl: (r) => consoleSessions.loginUrl(r) });
+  const authorization = new AuthorizationService(db, clock, oauthClients, oauthTokens, audit, { issuer: config.publicUrl, publicUrl: config.publicUrl, pepper: config.hashPepper, codeModeEnabled: codeModeFor, isMember, tenancy, resourceAliases: config.env.NEUROUTER_RESOURCE_ALIASES, loginUrl: (r) => consoleSessions.loginUrl(r) });
 
   /* ---------------------------------------------------------------- evals (§15) */
   const localUrl = { value: config.publicUrl };
@@ -432,6 +452,7 @@ export function createServices(input: ServiceInputs) {
     modelKeys,
     tenancy,
     quotas,
+    codeModeFor,
     defaultModel: config.env.NEUROUTER_EVAL_MODEL,
     metrics,
     log: logger,
@@ -483,7 +504,7 @@ export function createServices(input: ServiceInputs) {
 
   return {
     config, logger, clock, dbs, coord, version: input.version,
-    extensions: ext, tenancy, quotas, usage, secretRefs, modelKeys, envRefs,
+    extensions: ext, tenancy, quotas, usage, secretRefs, modelKeys, envRefs, entitlementsOf, codeModeFor,
     settings, keyring, metrics, auditStore, audit, sinkDispatcher, redactionRules: redactionRules!, envelope, secretProvider, namedSecrets, jobs, postCommit,
     outboundFetch, upstreamFetchFor, embedder, vectorIndex, indexer: indexer!, search,
     runtime, bus, limiter, authenticator, tracker, errors, pages, mock, mockStore, mockNamespaces, credentials, http, pipeline, ops, scripts, dispatcher,

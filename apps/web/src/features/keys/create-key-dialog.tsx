@@ -12,6 +12,8 @@ import { Label } from '@/components/ui/label';
 import { ClientSnippet } from '@/features/connect/client-snippet';
 import { environmentsQuery } from '@/features/environments/queries';
 import { serversQuery } from '@/features/servers/queries';
+import { entitlementsQueryOptions } from '@/features/auth/queries';
+import { useMe } from '@/hooks/use-me';
 import { ApiError } from '@/lib/api-client';
 import { useCreateKey } from './queries';
 
@@ -26,7 +28,13 @@ export function CreateKeyDialog({ defaults, onClose }: { defaults: { server?: st
   const env = envs.data?.items.find((e) => e.id === eid);
   const [name, setName] = useState('');
   const [write, setWrite] = useState(false);
-  const [code, setCode] = useState(true);
+  const me = useMe();
+  const plan = useQuery(entitlementsQueryOptions());
+  // code mode is offered (and ticked by default) only when the organization has it: its switch and its plan
+  const codeOff = !me.features.codeMode;
+  const codeOffReason = plan.data && !plan.data.codeMode.available ? `not available on ${plan.data.plan ? `the ${plan.data.plan} plan` : 'your plan'}` : 'off for this organization (Settings › Code mode)';
+  const [codeChoice, setCode] = useState<boolean | null>(null);
+  const code = !codeOff && (codeChoice ?? true);
   const [expires, setExpires] = useState<'30' | '90' | '365' | 'never'>('90');
   const [error, setError] = useState<string | null>(null);
   const [created, setCreated] = useState<ApiKeyCreated | null>(null);
@@ -117,7 +125,8 @@ export function CreateKeyDialog({ defaults, onClose }: { defaults: { server?: st
               <Checkbox checked={write} onCheckedChange={(v) => setWrite(!!v)} /> Write tools (only those enabled in {env?.slug ?? 'the environment'})
             </label>
             <label className="inline-flex items-center gap-2 text-[13.5px]">
-              <Checkbox checked={code} onCheckedChange={(v) => setCode(!!v)} /> Code mode (run_script)
+              <Checkbox checked={code} disabled={codeOff} onCheckedChange={(v) => setCode(!!v)} /> Code mode (run_script)
+              {codeOff ? <span className="text-muted-foreground">: {codeOffReason}</span> : null}
             </label>
           </fieldset>
           <div className="flex flex-col gap-1.5">

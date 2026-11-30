@@ -95,6 +95,8 @@ export interface EvalDeps {
   tenancy: Pick<TenantResolver, 'byId' | 'multi'>;
   /** Quota hook (spec §6.2): `eval_run` with the run's task runs, checked before anything is written. Absent = allowed. */
   quotas?: QuotaEnforcer;
+  /** Code mode for an organization (its switch and its plan); absent = the environment's setting alone. */
+  codeModeFor?: (tenantId: string) => Promise<boolean>;
   defaultModel: string;
   metrics?: Metrics;
   log: { warn: (o: object, m: string) => void; info: (o: object, m: string) => void };
@@ -575,7 +577,9 @@ export class EvalsService {
     // the stub plays every model: record it as such, never as the configured (real) model name
     const stub = !this.d.env.NEUROUTER_EVAL_FAKE_LLM && this.d.env.NEUROUTER_EVAL_LLM === 'stub';
     const models = stub ? [STUB_RUN_MODEL] : input.models?.length ? input.models : [await this.model(tenantId)];
-    const modes = input.modes?.length ? input.modes : env.code_mode === 1 ? (['tool', 'code'] as const) : (['tool'] as const);
+    // default modes: code mode too when the environment has it and the organization's switch and plan allow it
+    const codeOk = env.code_mode === 1 && (this.d.codeModeFor ? await this.d.codeModeFor(tenantId) : true);
+    const modes = input.modes?.length ? input.modes : codeOk ? (['tool', 'code'] as const) : (['tool'] as const);
     const repeats = Math.min(5, Math.max(1, input.repeats ?? (quick ? 1 : await this.d.settings.get('evalRepeats', tenantId))));
     // quota (spec §6.2) before anything is written: tasks × models × modes × repeats; the task count is the
     // selection, else the suite's, else what the generator will produce for a suite without tasks yet

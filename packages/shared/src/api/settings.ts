@@ -51,13 +51,20 @@ export const Settings = z.object({
     fallbacks: z.enum(['default', 'off']),
   }),
   /** `defaults`: per-script defaults (within the cap); `cap`: the instance cap per-environment limits are clamped to. */
-  codeMode: z.object({ enabled: z.boolean(), executor: ExecutorStatus, defaults: CodeLimits, cap: CodeLimits }),
+  /** `available`: code mode is part of this organization's plan (0.5.3; absent from older servers = available). */
+  codeMode: z.object({ enabled: z.boolean(), available: z.boolean().optional(), executor: ExecutorStatus, defaults: CodeLimits, cap: CodeLimits }),
   retention: z.object({ auditDays: z.number().int(), taskDays: z.number().int() }),
   telemetry: z.object({ otelEnabled: z.boolean(), metricsEnabled: z.boolean(), otlpEndpoint: z.string().nullable() }),
   discovery: z.object({ nativeSearchClients: z.array(z.string()) }),
   audit: z.object({ storeOutputs: z.boolean(), export: AuditExport }),
   /** Dotted setting keys set by neurouter.yaml (read-only in the console; 409 config_managed). */
   fileManaged: z.array(z.string()),
+  /**
+   * What these settings apply to (0.5.3): `instance` on a single-organization install, `organization` on a
+   * multi-tenant deployment (each organization has its own). `instanceConfig`: neurouter.yaml applies to this
+   * organization (single-organization installs, and the deployment's default organization). Absent from older servers.
+   */
+  scope: z.object({ kind: z.enum(['instance', 'organization']), instanceConfig: z.boolean() }).optional(),
 });
 export type Settings = z.infer<typeof Settings>;
 

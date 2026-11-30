@@ -32,7 +32,7 @@ describe('quota hooks (extensions.quotas)', () => {
   };
 
   it('feature-detects the wired capabilities', () => {
-    expect(EXTENSION_FEATURES).toEqual(expect.arrayContaining(['database.poolFactory', 'background.detached', 'quotas.tool_call', 'quotas.create', 'quotas.eval_run', 'quotas.script_start', 'auth.providers', 'auth.noMembership']));
+    expect(EXTENSION_FEATURES).toEqual(expect.arrayContaining(['database.poolFactory', 'background.detached', 'quotas.tool_call', 'quotas.create', 'quotas.eval_run', 'quotas.script_start', 'auth.providers', 'auth.noMembership', 'entitlements']));
   });
 
   it('allowed: a tool call is checked once with the tenant and its path, and runs', async () => {
