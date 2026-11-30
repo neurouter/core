@@ -56,15 +56,15 @@ describe('redaction (built-in rules)', () => {
     expect(JSON.stringify(red(deep))).toContain('[truncated: max depth]');
   });
 
-  it('custom rules apply in order, first match wins, custom replacement used verbatim, matches reported', () => {
+  it('custom rules apply in order (each to what the earlier ones left), custom replacement used verbatim, matches reported', () => {
     const rules: RedactionRuleDef[] = [
       { id: 'r2', name: 'ticket', type: 'regex', pattern: 'TICKET-\\d+', replacement: '', enabled: true, order: 2, builtin: false },
       { id: 'r1', name: 'acct', type: 'regex', pattern: 'ACCT-\\d+', replacement: '***', enabled: true, order: 1, builtin: false },
       { id: 'r0', name: 'off', type: 'key', pattern: 'note', replacement: '', enabled: false, order: 0, builtin: false },
     ];
     const res = new Redactor(rules).redact({ a: 'ACCT-1 TICKET-2', note: 'visible' });
-    expect(res.value).toEqual({ a: '*** TICKET-2', note: 'visible' });
-    expect(res.matches).toEqual([{ path: ['a'], ruleId: 'r1' }]);
+    expect(res.value).toEqual({ a: '*** [REDACTED:ticket]', note: 'visible' });
+    expect(res.matches).toEqual([{ path: ['a'], ruleId: 'r1' }, { path: ['a'], ruleId: 'r2' }]);
   });
 });
 
@@ -83,5 +83,30 @@ describe('checkPattern', () => {
     expect(checkPattern('regex', 'ACCT-\\d+')).toEqual({ ok: true });
     expect(checkPattern('regex', '(')).toMatchObject({ ok: false, reason: 'invalid' });
     expect(checkPattern('regex', '^(a+)+$')).toMatchObject({ ok: false, reason: 'too_slow' });
+  });
+});
+
+describe('free text with secrets (run_script code, agent reports)', () => {
+  const red = (v: unknown) => Redactor.builtins().redact(v).value;
+  // built at run time so no scanner mistakes the fixture for a live key
+  const fakeKey = ['sk', 'live', 'NOTAREALKEY0123456789'].join('_');
+  it('redacts assigned secrets in code and every secret of a string, keeping the names and the rest', () => {
+    const code = 'r = shop.login_user(username="ann", password="Scr1ptPw-0000")\nkw = {"api_key": "abc123", "limit": 5}\nreturn r';
+    const out = red({ code }) as { code: string };
+    expect(out.code).not.toContain('Scr1ptPw-0000');
+    expect(out.code).not.toContain('abc123');
+    expect(out.code).toContain('password=[REDACTED:secret-assignment]');
+    expect(out.code).toContain('username="ann"');
+    expect(out.code).toContain('"limit": 5');
+    const text = `Login fails with password=pw-plain-1 and api_key ${fakeKey}; header Bearer abc.def`;
+    const r = red({ text }) as { text: string };
+    for (const s of ['pw-plain-1', fakeKey, 'abc.def']) expect(r.text).not.toContain(s);
+    expect(r.text).toContain('Login fails with password=');
+    expect(red({ t: ['sk', 'test', '51NOTAREALKEY'].join('_') })).toEqual({ t: { $redacted: 'api-secret-key' } });
+    // ordinary text stays
+    expect(red({ t: 'reset the password of a user; token count 5' })).toEqual({ t: 'reset the password of a user; token count 5' });
+  });
+  it('the new built-in patterns pass the backtracking check', () => {
+    for (const r of BUILTIN_RULES.filter((x) => x.name === 'secret-assignment' || x.name === 'api-secret-key')) expect([r.name, checkPattern('regex', r.pattern)]).toEqual([r.name, { ok: true }]);
   });
 });

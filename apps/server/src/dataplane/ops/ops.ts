@@ -160,6 +160,9 @@ export interface OpsDeps {
   onInboxChanged?: (tenantId: string) => void;
 }
 
+/** Error ids are explained to the caller that got them (server, environment, credential), like result handles. */
+const errorScope = (ctx: RunContext) => ({ serverId: ctx.server.id, environmentId: ctx.environment.id, credentialKey: ctx.credentialKey });
+
 const cap = (s: unknown, n = TEXT_CAP): string => (typeof s === 'string' ? s : s === undefined || s === null ? '' : JSON.stringify(s)).slice(0, n);
 
 /**
@@ -302,7 +305,7 @@ export class OpsTools {
         }
         if (ctx.origin === 'eval') return { recorded: true, issue_id: newId() };
         let related: string | null = null;
-        if (typeof a.error_id === 'string') related = (await this.d.errors.get(ctx.tenantId, a.error_id))?.auditId ?? null;
+        if (typeof a.error_id === 'string') related = (await this.d.errors.get(ctx.tenantId, a.error_id, errorScope(ctx)))?.auditId ?? null;
         const id = newId();
         await db.insertInto('issues').values({ id, tenant_id: ctx.tenantId, server_id: ctx.server.id, environment_id: ctx.environment.id, task_id: ctx.taskId, tool_name: tool, problem, evidence: evidence === null ? null : toJsonColumn(evidence), related_audit_id: related, status: 'open', note: null, created_at: now, updated_at: now }).execute();
         this.d.metrics?.issues.inc({ server: ctx.server.slug });
@@ -311,7 +314,7 @@ export class OpsTools {
       }
       case 'explain_error': {
         const id = typeof a.error_id === 'string' ? a.error_id : '';
-        const ev = id ? await this.d.errors.get(ctx.tenantId, id) : null;
+        const ev = id ? await this.d.errors.get(ctx.tenantId, id, errorScope(ctx)) : null;
         if (!ev) return { code: 'unknown', title: 'Unknown error id', explanation: `No error ${id} is known (they expire after 7 days).`, how_to_fix: 'Retry the call to get a fresh error_id.', details: {} };
         return { ...explain(ev.code as ErrorCode, ev.detail), details: ev.detail };
       }
@@ -445,7 +448,8 @@ function opsDraft(op: OpsOp, args: Record<string, unknown>, value: Record<string
     // bytes still behind the handle, estimated from this page (items) or exact (text characters)
     const remaining = next === null ? 0 : items ? Math.round(((total - next) * Buffer.byteLength(JSON.stringify(items))) / Math.max(1, items.length)) : total - next;
     const more = next !== null ? { items_omitted: items ? total - next : undefined, omitted_bytes: remaining, next: { tool: name, args: { ...args, offset: next } } } : null;
-    if (items) return okDraft(items, { page: { count: items.length, total, has_more: next !== null, next_cursor: null }, truncated: more && { ...(more.items_omitted !== undefined ? { items_omitted: more.items_omitted } : {}), omitted_bytes: more.omitted_bytes, next: more.next }, meta });
+    // the rest is behind truncated.next (an offset), not a cursor: has_more never points at a null next_cursor
+    if (items) return okDraft(items, { page: { count: items.length, total, has_more: false, next_cursor: null }, truncated: more && { ...(more.items_omitted !== undefined ? { items_omitted: more.items_omitted } : {}), omitted_bytes: more.omitted_bytes, next: more.next }, meta });
     return okDraft(value.text ?? '', { truncated: more && { omitted_bytes: more.omitted_bytes, next: more.next }, meta });
   }
   return okDraft(value, { meta });
