@@ -1007,6 +1007,7 @@ export function contractFixtures(db: MockDb, opts: { demo?: boolean; me?: Me } =
       return { ok: true, outcome: 'ok', latencyMs: x.e.health.latencyMs ?? 84, status: 200, credential, detail: x.e.isMock ? 'Mock environment (seeded data)' : `GET ${x.e.baseUrl.replace(/\/+$/, '')}/orders (list_orders) answered 200: the API is reachable.` };
     },
     'environments.resetMock': () => null,
+    'environments.detectLogin': () => ({ candidates: [] }),
     'environments.testDraft': async (ctx) => {
       const b = await body<{ baseUrl: string; auth: UpstreamAuthIn }>(ctx);
       if (/unreachable|\.invalid/.test(b.baseUrl)) return { ok: false, outcome: 'fail', latencyMs: null, credential: 'ok', detail: `${b.baseUrl} did not respond (timeout after 5 s).` };

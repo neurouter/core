@@ -348,6 +348,7 @@ export function createServices(input: ServiceInputs) {
     limiter,
     args: new ArgValidator(),
     credentials,
+    upstreamStale: (tenantId, environmentId, userId) => upstreamOAuth.markStale(tenantId, environmentId, userId),
     http,
     mock,
     pages,

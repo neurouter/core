@@ -116,6 +116,8 @@ export interface PipelineDeps {
   limiter: RateLimiter;
   args: ArgValidator;
   credentials: CredentialResolver;
+  /** The API rejected a user's own upstream token: expire it so the next call refreshes or asks to reconnect. */
+  upstreamStale?: (tenantId: string, environmentId: string, userId: string) => Promise<void>;
   http: HttpInvoker;
   mock: MockUpstream;
   pages: ResultPages;
@@ -197,8 +199,35 @@ export function quotaVia(ctx: RunContext): Extract<QuotaOp, { kind: 'tool_call' 
  * of a script and composite tools. Each step appends to `policy_trail`; every non-allowed outcome
  * creates an `error_events` row and returns `error_id` + `next-tools` hints.
  */
+/**
+ * Classifies GraphQL errors that mean "not signed in" or "not allowed" (APIs answer them with HTTP 200):
+ * `extensions.code` UNAUTHENTICATED/FORBIDDEN (Apollo, graphql-yoga, Hasura …) or an unmistakable message.
+ */
+export function graphqlAuthError(errors: ReadonlyArray<{ message?: string; extensions?: { code?: unknown } }>): 'unauthenticated' | 'forbidden' | null {
+  for (const e of errors) {
+    const code = typeof e.extensions?.code === 'string' ? e.extensions.code.toUpperCase() : '';
+    if (code === 'UNAUTHENTICATED' || code === 'UNAUTHORIZED' || code === 'AUTHENTICATION_ERROR' || code === 'INVALID_TOKEN' || code === 'INVALID-JWT' || code === 'TOKEN_EXPIRED') return 'unauthenticated';
+    if (code === 'FORBIDDEN' || code === 'ACCESS_DENIED') return 'forbidden';
+  }
+  const m = errors.map((e) => e.message ?? '').join(' ');
+  if (/\b(authentication required|not authenticated|unauthenticated|not logged in|login required|jwt expired|token (has )?expired|invalid token)\b/i.test(m)) return 'unauthenticated';
+  return null;
+}
+
 export class Pipeline {
   constructor(private readonly d: PipelineDeps) {}
+
+  /**
+   * The connect URL when the environment signs each user in upstream (login_exchange, OAuth broker) and the
+   * API just rejected that user's token; the token is expired so the next call refreshes or asks again.
+   */
+  private async reconnectHint(ctx: RunContext, env: { id: string; auth: { type: string; forwardInboundToken?: boolean } }): Promise<string | null> {
+    const perUser = env.auth.type === 'login_exchange' || (env.auth.type === 'oauth_passthrough' && !env.auth.forwardInboundToken);
+    const userId = principalUserId(ctx.principal);
+    if (!perUser || !userId) return null;
+    await this.d.upstreamStale?.(ctx.tenantId, env.id, userId).catch(() => undefined);
+    return `${this.d.publicUrl}/oauth/upstream/${env.id}/connect`;
+  }
 
   private base(ctx: RunContext): Omit<AuditEventInput, 'id' | 'ts' | 'kind' | 'decision' | 'status'> {
     const p = ctx.principal;
@@ -605,7 +634,13 @@ export class Pipeline {
       const excerpt = compactJson(upstream.body).slice(0, 1024);
       const retryAfterMs = upstreamRetryAfterMs(st, upstream.headers, this.d.now()) || undefined;
       const a = { audit: upstreamMeta, spec: { upstream: { status: st, body: upstream.body } } };
-      if (st === 401 || st === 403) return fail(decision, 'tool_error', 'upstream_auth', `The API answered ${st} for ${tool.name}.`, { status: st }, a);
+      if (st === 401 || st === 403) {
+        if (st === 401) {
+          const reconnect = await this.reconnectHint(ctx, env);
+          if (reconnect) return fail(decision, 'tool_error', 'upstream_auth_required', `Your sign-in to this API expired or was revoked. Ask the user to reconnect: ${reconnect}`, { connectUrl: reconnect, status: st }, a);
+        }
+        return fail(decision, 'tool_error', 'upstream_auth', `The API answered ${st} for ${tool.name}.`, { status: st }, a);
+      }
       if (st === 404) return fail(decision, 'tool_error', 'upstream_not_found', `The API answered 404 for ${tool.name}: ${excerpt}`, { status: st }, a);
       if (st === 409) return fail(decision, 'tool_error', 'upstream_conflict', `The API reported a conflict: ${excerpt}`, { detail: excerpt }, a);
       if (st === 400 || st === 422) return fail(decision, 'tool_error', 'upstream_validation', `The API rejected the request: ${excerpt}`, { detail: excerpt }, a);
@@ -617,7 +652,16 @@ export class Pipeline {
     let body = upstream.body;
     const meta: Record<string, unknown> = metaBase();
     if (tool.binding.type === 'graphql' && body && typeof body === 'object') {
-      const g = body as { data?: Record<string, unknown> | null; errors?: Array<{ message?: string }> };
+      const g = body as { data?: Record<string, unknown> | null; errors?: Array<{ message?: string; extensions?: { code?: unknown } }> };
+      const authKind = g.errors?.length && (g.data === null || g.data === undefined || Object.values(g.data).every((v) => v === null)) ? graphqlAuthError(g.errors) : null;
+      if (authKind) {
+        const msg = g.errors!.map((e) => e.message).join('; ').slice(0, 300);
+        const ga = { audit: upstreamMeta, spec: { upstream: { status: upstream.status, body: msg } } };
+        const reconnect = authKind === 'unauthenticated' ? await this.reconnectHint(ctx, env) : null;
+        if (reconnect) return fail(decision, 'tool_error', 'upstream_auth_required', `Your sign-in to this API expired or was revoked (${msg}). Ask the user to reconnect: ${reconnect}`, { connectUrl: reconnect, detail: msg }, ga);
+        const why = authKind === 'unauthenticated' ? (env.auth.type === 'none' ? ' The environment sends no credential; an administrator must configure its upstream auth.' : ' The environment credential was not accepted.') : '';
+        return fail(decision, 'tool_error', 'upstream_auth', `The API refused ${tool.name}: ${msg}.${why}`, { detail: msg }, ga);
+      }
       if (g.errors?.length && !g.data) return fail(decision, 'tool_error', 'upstream_validation', `GraphQL errors: ${g.errors.map((e) => e.message).join('; ').slice(0, 800)}`, { detail: g.errors.map((e) => e.message).join('; ').slice(0, 800) }, { audit: upstreamMeta, spec: { upstream: { status: upstream.status, body: g.errors.map((e) => e.message).join('; ') } } });
       if (g.errors?.length) meta[META_GRAPHQL_ERRORS] = g.errors.map((e) => e.message ?? '');
       let v: unknown = g.data ?? null;

@@ -22,7 +22,7 @@ import {
   type GraphQLOutputType,
   type GraphQLSchema,
 } from 'graphql';
-import type { Diagnostic, GraphqlBinding, JsonSchema, ToolDef } from '@neurouter/shared';
+import { isCredentialOperation, type Diagnostic, type GraphqlBinding, type JsonSchema, type ToolDef } from '@neurouter/shared';
 import { toToolName, uniquify, destructiveVerb } from '../naming.js';
 import { isObj } from '../util.js';
 
@@ -231,6 +231,14 @@ export function compileGraphql(schema: GraphQLSchema, opts: { selectionDepth: nu
   }
   const { names, collided } = uniquify(drafts.map((d) => d.baseName));
   for (const i of collided) diagnostics.push({ severity: 'warning', code: 'name_collision', message: `Tool name "${drafts[i]!.baseName}" is used more than once; renamed to "${names[i]}"` });
+  // credential operations (sign-in, token refresh/revoke, SSO exchange) are hidden from agents: users sign in
+  // through the environment's upstream auth (login_exchange), never by handing a password to an agent
+  for (const d of drafts) {
+    if (!isCredentialOperation({ name: d.baseName, binding: d.binding, inputSchema: d.inputSchema, outputSchema: d.outputSchema })) continue;
+    d.hidden = true;
+    d.tags = [...d.tags, 'auth'];
+    diagnostics.push({ severity: 'info', code: 'credential_operation_hidden', message: `${d.sourceRef && 'rootType' in d.sourceRef ? d.sourceRef.rootType : 'Mutation'}.${d.field.name} exchanges credentials and is hidden from agents (configure login_exchange upstream auth instead)` });
+  }
   const tools = drafts.map(({ baseName: _b, field, ...d }, i) => {
     const name = names[i]!;
     if (name !== _b) (d.binding as GraphqlBinding).document = buildDocument((d.binding as GraphqlBinding).operationType, name, field, selectionFor(field.type, opts.selectionDepth).text);

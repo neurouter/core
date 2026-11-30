@@ -10,6 +10,7 @@ export const envKeys = {
 };
 
 export const environmentsQuery = (serverId: string) => queryOptions({ queryKey: envKeys.list(serverId), queryFn: ({ signal }) => apiFetch(api.environments.list, { params: { id: serverId }, signal }) });
+export const loginDetectQuery = (envId: string) => queryOptions({ queryKey: ['environments', 'login-detect', envId], queryFn: ({ signal }) => apiFetch(api.environments.detectLogin, { params: { id: envId }, signal }), staleTime: 60_000 });
 export const writeSwitchesQuery = (serverId: string) => queryOptions({ queryKey: envKeys.matrix(serverId), queryFn: ({ signal }) => apiFetch(api.writeSwitches.get, { params: { id: serverId }, signal }) });
 
 function useInvalidate(serverId: string) {

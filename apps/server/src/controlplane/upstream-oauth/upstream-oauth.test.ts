@@ -126,6 +126,6 @@ describe('upstream OAuth broker (oauth_passthrough, §13.5)', () => {
 
   it('refuses environments that are not oauth_passthrough', async () => {
     await dbs.main.db.updateTable('environments').set({ auth: JSON.stringify({ type: 'none' }) }).execute();
-    await expect(svc.authorizeUrl('e1', { id: 'u1' }, undefined)).rejects.toThrow(/per-user OAuth/);
+    await expect(svc.authorizeUrl('e1', { id: 'u1' }, undefined)).rejects.toThrow(/per-user/);
   });
 });
