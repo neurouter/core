@@ -328,7 +328,7 @@ export async function mcpRoutes(app: FastifyInstance, d: McpRouteDeps): Promise<
       const bundle = tenant ? await d.runtime.get(tenant.id, serverSlug, envSlug) : null;
       if (!bundle) {
         if (!authz) return reply.status(401).header('www-authenticate', challenge()).type('application/json').send({ error: 'unauthorized', error_description: 'Authentication required' });
-        return reply.status(404).type('application/json').send({ error: 'not_found' });
+        return reply.status(404).type('application/json').send({ error: 'not_found', error_description: `No MCP endpoint for server "${serverSlug.slice(0, 64)}" and environment "${envSlug.slice(0, 64)}". Copy the URL from the console's Connect page: a key works only on the endpoint it was made for.` });
       }
       // the canonical resource: the tenant's current slug (an alias URL authenticates against it)
       const resourceUri = mcpUrl(d.publicUrl, serverSlug, envSlug, tenantSlug === null ? null : tenant!.slug);
@@ -340,7 +340,7 @@ export async function mcpRoutes(app: FastifyInstance, d: McpRouteDeps): Promise<
           .status(status)
           .header('www-authenticate', challenge(auth.error === 'missing_token' ? undefined : auth.error))
           .type('application/json')
-          .send({ error: auth.error === 'missing_token' ? 'unauthorized' : auth.error, error_description: auth.error === 'missing_token' ? 'Authentication required' : 'The access token is invalid or not permitted' });
+          .send({ error: auth.error === 'missing_token' ? 'unauthorized' : auth.error, error_description: auth.error === 'missing_token' ? 'Authentication required' : `The access token is invalid or not permitted${authWhy(auth.reason)}` });
       }
       if (tenant!.status === 'suspended') return reply.status(403).type('application/json').send({ error: 'tenant_suspended', error_description: 'This organization is suspended' });
       if (bundle.environment.status !== 'active' || bundle.server.status !== 'active') return reply.status(503).type('application/json').send({ error: 'environment_disabled' });
@@ -421,4 +421,26 @@ export async function mcpRoutes(app: FastifyInstance, d: McpRouteDeps): Promise<
     }
   });
   return { handlers: [callHandler, defaultHandler] };
+}
+
+/**
+ * Why an API key was refused (0.5.1), for the reasons that are only known once the key's secret matched (so they
+ * tell its holder nothing new); other failures stay generic.
+ */
+export function authWhy(reason: string): string {
+  switch (reason) {
+    case 'api key revoked':
+      return ': this API key was revoked; create a new one in the console.';
+    case 'api key expired':
+      return ': this API key has expired; create a new one in the console.';
+    case 'api key bound to another environment':
+      return ': this API key is for another server or environment; use the MCP URL shown when it was created.';
+    case 'owner disabled':
+      return ": this API key's owner is disabled.";
+    case 'unknown api key':
+    case 'malformed api key':
+      return ': unknown API key (check that it was copied whole).';
+    default:
+      return '';
+  }
 }

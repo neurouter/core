@@ -18,12 +18,13 @@ import { closestNames, exampleArgs } from '../envelope/relations.js';
 import { TaskStateSource } from '../envelope/state.js';
 import { BUDGET } from '../envelope/types.js';
 import { v1Result, withExtraText } from '../envelope/v1.js';
-import { agentInputSchema, visibleTools, type Surface } from './surface.js';
-import { readCallShape } from './call-shape.js';
+import { agentInputSchema, listedTools, visibleTools, type Surface } from './surface.js';
+import { BATCH_MAX, readCallShape } from './call-shape.js';
 import type { ErrorInfo } from '../envelope/types.js';
 import { joinHints } from '../envelope/hint.js';
-import { adaptiveCount, matchCount, matchLabel, parseSearchArgs, scopeTie, SEARCH_DEPTH, SEARCH_MAX_LIMIT, serverWords, type MatchLabel } from './search-answer.js';
+import { adaptiveCount, coverage, matchCount, matchLabel, parseSearchArgs, scopeTie, SEARCH_DEPTH, SEARCH_MAX_LIMIT, serverWords, WEAK_COVERAGE, type MatchLabel } from './search-answer.js';
 import { pagingPlan } from '../paging/plan.js';
+import type { ErrorEvents } from '../pipeline/errors.js';
 import { listFiltersOn } from '../paging/where.js';
 
 export interface DispatchDeps {
@@ -42,6 +43,8 @@ export interface DispatchDeps {
   log?: { warn: (o: object, m: string) => void };
   /** contract 2: throw on envelopes that fail the envelope schema or a budget (tests) */
   strictEnvelopes?: boolean;
+  /** error ids for invalid `search_tools` / `call_tool` requests (neurouter_explain_error), like tool errors */
+  errors?: ErrorEvents;
 }
 
 export type DispatchResult =
@@ -120,6 +123,7 @@ export class Dispatcher {
   /** The one exit of every tools/call answer: contract 1 → the v1 result; contract 2 → the envelope. */
   private async finish(ctx: RunContext, name: string, args: Record<string, unknown>, out: Routed): Promise<DispatchResult> {
     if (out.kind === 'input_required') return out;
+    if (ctx.contract === 2 && out.kind === 'reply') await this.withErrorId(ctx, name, out);
     if (ctx.contract === 2) {
       // contract 2: unknown tools are an envelope (`unknown_tool` + closest + next), never a JSON-RPC error
       const reply = out.kind === 'unknown' ? { draft: errorDraft({ code: 'unknown_tool', message: out.message, name, args }), tool: null, as: undefined } : out;
@@ -130,6 +134,21 @@ export class Dispatcher {
     }
     if (out.kind === 'unknown') return out;
     return { kind: 'result', result: out.tip ? await this.tip(ctx, name, out.result) : out.result };
+  }
+
+  /**
+   * An invalid `search_tools` / `call_tool` request (the envelope, before any tool runs) gets an error id like a tool
+   * error, so `neurouter_explain_error` works on it too (0.5.1).
+   */
+  private async withErrorId(ctx: RunContext, name: string, out: Extract<Routed, { kind: 'reply' }>): Promise<void> {
+    const e = out.draft.error;
+    if (!e || e.errorId || e.code !== 'invalid_args' || !this.d.errors || (name !== SEARCH_TOOLS && name !== CALL_TOOL)) return;
+    if (out.as && out.as.name !== CALL_TOOL) return; // an inner call's own error (the pipeline gave it its id)
+    try {
+      e.errorId = await this.d.errors.record({ tenantId: ctx.tenantId, taskId: ctx.taskId, auditId: null, toolName: name, code: 'invalid_args', detail: { tool: name, environment: ctx.environment.slug, errors: (e.text ?? e.message).slice(0, 500) }, scope: { serverId: ctx.server.id, environmentId: ctx.environment.id, credentialKey: ctx.credentialKey } });
+    } catch {
+      // the answer does not depend on it
+    }
   }
 
   /**
@@ -221,8 +240,9 @@ export class Dispatcher {
       const message = `call_tool: ${shape.problem}`;
       const known = shape.name ? visibleTools(ctx).find((t) => t.name === shape.name) : undefined;
       const sample = known ?? visibleTools(ctx).find((t) => !t.risk.write && t.kind !== 'composite' && toolExample(t));
-      const next = shape.name && !known ? [{ tool: CALL_TOOL, args: { name: shape.name, arguments: {} } }] : sample ? [{ tool: CALL_TOOL, args: { name: sample.name, arguments: toolExample(sample) ?? {} } }] : [];
-      const text = `${message}. Pass {"name": "<tool>", "arguments": {…}} or {"calls": [{"name", "arguments"}, …]}; nothing was called.`;
+      const over = Array.isArray(args.calls) && args.calls.length > BATCH_MAX;
+      const next = callToolRepair(args) ?? (over ? [] : shape.name && !known ? [{ tool: CALL_TOOL, args: { name: shape.name, arguments: {} } }] : sample ? [{ tool: CALL_TOOL, args: { name: sample.name, arguments: toolExample(sample) ?? {} } }] : []);
+      const text = over ? `call_tool takes at most ${BATCH_MAX} calls (got ${(args.calls as unknown[]).length}); nothing was called. Send the first ${BATCH_MAX}, then the rest.` : `${message}. Pass {"name": "<tool>", "arguments": {…}} or {"calls": [{"name", "arguments"}, …]}; nothing was called.`;
       return { kind: 'reply', result: errorResult(message, null, 'invalid_args'), draft: errorDraft({ code: 'invalid_args', message, text: text.length <= BUDGET.messageChars ? text : `${message}; nothing was called.`.slice(0, BUDGET.messageChars), name: CALL_TOOL, args, issues: [{ path: shape.path, keyword: 'shape', params: {}, message: shape.problem }], next }) };
     }
     const out = await this.callOne(ctx, shape.name, shape.arguments, confirmer, signal);
@@ -398,11 +418,17 @@ export class Dispatcher {
       const label = batch ? `queries[${i}]` : 'the query';
       const hits = res.tools;
       const shownN = !hits.length ? 0 : explicit ? Math.min(limit, hits.length) : adaptiveCount(hits, limit);
-      const fit = fitSearchHits(this.renderHits(ctx, hits.slice(0, shownN), format, full), budget, full);
+      const rendered = this.renderHits(ctx, hits.slice(0, shownN), format, full);
+      // the group's other keys (counts, match, more) and each hit's similarity count against the budget too
+      const overhead = 160 + q.length + 22 * rendered.length;
+      const fit = fitSearchHits(rendered, Math.max(1000, budget - overhead), full);
       const shown = fit.tools.length;
-      const total = hits.length ? Math.max(matchCount(hits), shownN) : 0;
-      const more = Math.max(0, total - shown);
       const match: MatchLabel = matchLabel(q, hits, { mode: res.mode, floor, ignore });
+      // B11 (0.5.1): a weak answer counts only the hits over the same floor as the weak flag (a nonsense query matched
+      // "every tool" before: the ranking always returns all of them, close together)
+      const fits = (h: (typeof hits)[number]) => (res.mode === 'hybrid' && floor !== null ? (h.similarity ?? 0) >= floor : coverage(q, h, ignore) >= WEAK_COVERAGE);
+      const total = !hits.length ? 0 : match === 'strong' ? Math.max(matchCount(hits), shownN) : hits.filter((h) => !h.tool || fits(h)).length;
+      const more = Math.max(0, total - shown);
       const tie = match === 'strong' ? scopeTie(hits.slice(0, shownN)) : null;
       const next = { tool: SEARCH_TOOLS, args: { query: q, limit: Math.min(SEARCH_MAX_LIMIT, total), ...(full ? { detail: 'full' } : {}) } };
       if (match === 'none') {
@@ -433,7 +459,8 @@ export class Dispatcher {
     const count = outs.reduce((n, o) => n + (o.group.shown as number), 0);
     const hasMore = outs.some((o) => o.more > 0);
     const capped = outs.some((o) => o.total >= SEARCH_DEPTH);
-    const page: NonNullable<Draft['page']> = { count, total: hasMore ? (capped ? null : outs.reduce((n, o) => n + o.total, 0)) : count, has_more: hasMore, next_cursor: null };
+    // no cursor continues a search answer (more.next does): has_more stays false so it never points at a null cursor
+    const page: NonNullable<Draft['page']> = { count, total: hasMore ? (capped ? null : outs.reduce((n, o) => n + o.total, 0)) : count, has_more: false, next_cursor: null };
     if (!count) page.scope = batch ? { queries, limit } : { query: queries[0], limit };
     // similarity: structuredContent only (the text item, which most clients give the model, leaves it out)
     const withSimilarity = (o: (typeof outs)[number]) => ({ ...o.group, tools: (o.group.tools as Array<Record<string, unknown>>).map((t) => ({ ...t, similarity: o.similarity.get(t.name as string) ?? null })) });
@@ -484,7 +511,8 @@ export class Dispatcher {
   private async hits(ctx: RunContext, query: string, limit: number, format: 'json' | 'python', includeSchemas: boolean, v2: boolean): Promise<{ tools: SearchItem[]; totalVisible: number; mode: string }> {
     // contract 2 list tools show `where` only when the server turns list filters on
     const where = v2 && listFiltersOn(ctx);
-    const visible = visibleTools(ctx).filter((t) => t.kind !== 'composite' || ctx.mode === 'code');
+    // the listed tools only: writes a credential without tools:write cannot call are not offered (B4, 0.5.1)
+    const visible = listedTools(ctx).filter((t) => t.kind !== 'composite' || ctx.mode === 'code');
     const rowIds = ctx.bundle.build.toolRowIds;
     const allowed = new Map<string, string>();
     for (const t of visible) {
@@ -515,19 +543,46 @@ export class Dispatcher {
     // ops tools are searchable too ("neurouter" finds them all); contract 2 only finds the listed ones
     const q = query.toLowerCase();
     const words = q.match(/[a-z0-9]+/g) ?? [];
+    // B11 (0.5.1): content words only ("delete a user" matched neurouter_report on "a" and "user"); an ops tool goes
+    // first only when it covers the query better than the best API hit
+    const content = words.filter((w) => w.length > 2);
+    const bestApi = items.length ? Math.max(...items.slice(0, 3).map((h) => coverage(query, h))) : 0;
     // read_result is always available (truncated tool results point at it), so it is searchable too (contract 1)
     const searchable: OpsOp[] = v2 ? (reportEnabled(ctx) ? [REPORT] : []) : [...OPS_TOOLS.filter((o) => ctx.bundle.server.opsTools[o as OpsTool]), READ_RESULT];
     for (const op of searchable) {
       const d = opsDefinition(op);
       const hay = `${d.name} ${d.title} ${d.description}`.toLowerCase();
-      const matched = words.filter((w) => hay.includes(w)).length;
-      const hit = q.includes('neurouter') || (words.length > 0 && words.filter((w) => w.length > 3).some((w) => hay.includes(w)) && matched >= Math.min(2, words.length));
+      const hayWords = new Set(hay.match(/[a-z0-9]+/g) ?? []);
+      const matched = content.filter((w) => hayWords.has(w)).length;
+      const hit = q.includes('neurouter') || (content.length > 0 && content.filter((w) => w.length > 3).some((w) => hayWords.has(w)) && matched >= Math.min(2, content.length));
       // a strong match (most query words) ranks before the API tools, so the limit does not cut it
-      const strong = words.length >= 2 && matched >= Math.ceil(words.length * 0.6);
+      const strong = q.includes('neurouter') || (content.length >= 2 && matched >= Math.ceil(content.length * 0.6) && coverage(query, d) > bestApi);
       if (hit && items.length < limit + 8) items[strong ? 'unshift' : 'push']({ name: d.name, title: d.title, description: d.description, readOnly: Boolean(d.annotations.readOnlyHint), write: false, ...(includeSchemas && format === 'json' ? { inputSchema: d.inputSchema } : {}), ...(format === 'json' ? { args: argSignature(d.inputSchema) } : {}), ...(format === 'python' && d.pyName ? { pySignature: `ops.${op}(...)`, pyName: d.pyName } : {}), score: 0, similarity: null });
     }
     return { tools: items.slice(0, Math.max(limit, q.includes('neurouter') ? limit + 8 : limit)), totalVisible: visible.length, mode };
   }
+}
+
+/**
+ * B6 (0.5.1): the next call for a malformed `call_tool` that keeps the agent's own calls: a batch over 10 calls is
+ * split into batches of 10 (in order), and arguments written next to `arguments` (`limit`, `fields`, …) are moved into
+ * it. Null when neither applies (the caller offers a sample call).
+ */
+export function callToolRepair(args: Record<string, unknown>): Array<{ tool: string; args: Record<string, unknown> }> | null {
+  const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
+  if (Array.isArray(args.calls) && args.calls.length > BATCH_MAX && Object.keys(args).length === 1) {
+    const calls = args.calls as unknown[];
+    const head = readCallShape({ calls: calls.slice(0, BATCH_MAX) });
+    if (head.kind !== 'batch') return null;
+    const out = [];
+    for (let i = 0; i < calls.length && out.length < 3; i += BATCH_MAX) out.push({ tool: CALL_TOOL, args: { calls: calls.slice(i, i + BATCH_MAX) } });
+    return out;
+  }
+  if (typeof args.name === 'string' && args.name && isObj(args.arguments)) {
+    const extra = Object.keys(args).filter((k) => k !== 'name' && k !== 'arguments');
+    if (extra.length && !extra.some((k) => k in (args.arguments as object))) return [{ tool: CALL_TOOL, args: { name: args.name, arguments: { ...(args.arguments as object), ...Object.fromEntries(extra.map((k) => [k, args[k]])) } } }];
+  }
+  return null;
 }
 
 /** A batch answer over this many characters leaves out the data of its largest items (~16k tokens). */

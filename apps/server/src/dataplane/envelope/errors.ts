@@ -240,7 +240,44 @@ export function correctedArgs(tool: ToolDef, args: Record<string, unknown>, issu
       }
     }
   }
-  return out;
+  return checkedCorrection(tool, out, example);
+}
+
+/** The JSON type of a value as JSON Schema names it. */
+function jsonType(v: unknown): string {
+  if (v === null) return 'null';
+  if (Array.isArray(v)) return 'array';
+  if (typeof v === 'number') return Number.isInteger(v) ? 'integer' : 'number';
+  return typeof v;
+}
+
+/** Whether a value has one of a schema's simple types (no `type`: anything goes). */
+function typeFits(p: Record<string, unknown>, v: unknown): boolean {
+  const types = Array.isArray(p.type) ? (p.type as string[]) : typeof p.type === 'string' ? [p.type] : null;
+  if (!types) return true;
+  const t = jsonType(v);
+  return types.includes(t) || (t === 'integer' && types.includes('number'));
+}
+
+/**
+ * B6 (0.5.1): a corrected call is offered only when it is not bound to fail again: every required argument is there
+ * and every top-level value has its schema's type (a renamed `petId: "x"` for an integer `pet_id` is converted, or
+ * replaced by the example's value, or there is no corrected call). Null otherwise.
+ */
+function checkedCorrection(tool: ToolDef, out: Record<string, unknown>, example: Record<string, unknown>): Record<string, unknown> | null {
+  const props = propsOf(tool);
+  const req = requiredOf(tool);
+  for (const [k, v] of Object.entries(out)) {
+    const p = props[k];
+    if (!p || typeFits(p, v)) continue;
+    const t = Array.isArray(p.type) ? String((p.type as string[]).find((x) => x !== 'null') ?? '') : String(p.type ?? '');
+    if ((t === 'integer' || t === 'number') && typeof v === 'string' && v.trim() !== '' && Number.isFinite(Number(v)) && (t === 'number' || Number.isInteger(Number(v)))) out[k] = Number(v);
+    else if (t === 'string' && (typeof v === 'number' || typeof v === 'boolean')) out[k] = String(v);
+    else if (example[k] !== undefined && typeFits(p, example[k])) out[k] = example[k];
+    else if (!req.includes(k)) delete out[k];
+    else return null;
+  }
+  return req.every((r) => out[r] !== undefined) ? out : null;
 }
 
 /** Neurouter-authored message per code (≤ 200 chars; what failed, and that nothing changed when true). */
