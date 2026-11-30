@@ -155,6 +155,7 @@ export function buildApiContext(s: Services, opts: { oidcProvider?: OidcProvider
     },
     probeConnection,
     probeTools,
+    upstreamConnected: (tenantId, environmentId, userId) => s.upstreamOAuth.connected(tenantId, environmentId, userId),
     async resetMock(tenantId, environmentId, seed) {
       // the environment's shared namespace, in the store every instance reads (multi-tenancy spec §7.4)
       await s.mockStore.reset({ tenantId, environmentId, name: 'env' }, seed);

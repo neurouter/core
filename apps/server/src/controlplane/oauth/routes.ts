@@ -1,10 +1,12 @@
 import formbody from '@fastify/formbody';
+import { isSafeReturnTo } from '@neurouter/shared';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { RateLimitStore } from '../../kernel/coordination/types.js';
 import type { AuthorizationService, ConsentView } from './authorize.js';
 import { OAuthError } from './cimd.js';
 import type { OAuthClientsService } from './clients.service.js';
 import { authorizationServerMetadata } from './metadata.js';
+import { timingSafeEqualStr } from '../../kernel/lib/crypto.js';
 import { formActionSource } from './redirect-uri.js';
 import type { ConsoleSessionLookup } from './session.js';
 import type { OAuthTokensService } from './tokens.service.js';
@@ -33,6 +35,30 @@ export function errorPage(reply: FastifyReply, status: number, error: string, de
   const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Authorization error</title><style>${STYLE}</style></head>
 <body><main><h1 style="font-size:1.125rem;margin:0 0 .5rem">This app can't be authorized</h1><p>${esc(description)}</p><p class="muted">Error: <code>${esc(error)}</code>. Close this window and check your MCP client's configuration, or contact your Neurouter administrator.</p></main></body></html>`;
   return reply.status(status).header('content-type', 'text/html; charset=utf-8').headers(NO_STORE).send(html);
+}
+
+export interface ConnectView {
+  environment: { id: string; name: string; slug: string };
+  server: { name: string };
+  usernameLabel: string;
+  host: string;
+  csrfToken: string;
+  returnTo: string;
+  username?: string;
+  error?: string;
+}
+
+/** Neurouter's sign-in form for a `login_exchange` API: the password goes to the API once and is never stored. */
+export function connectPage(v: ConnectView): string {
+  const title = `Sign in to ${v.server.name || 'the API'}`;
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="referrer" content="no-referrer"><title>${esc(title)}</title><style>${STYLE}input{font:inherit;width:100%;box-sizing:border-box;padding:.45rem .6rem;margin-top:.25rem;border:1px solid #d4d4d8;border-radius:.5rem;background:inherit;color:inherit}.err{color:#dc2626}</style></head>
+<body><main><h1 style="font-size:1.125rem;margin:0 0 .5rem">${esc(title)}</h1>
+<p class="muted">Environment <strong>${esc(v.environment.name)}</strong>${v.host ? ` at <code>${esc(v.host)}</code>` : ''}. Neurouter sends your password to the API once to get an access token for your account; it does not store the password, and agents never see it.</p>
+${v.error ? `<p class="err" role="alert">${esc(v.error)}</p>` : ''}<form method="post" action="/oauth/upstream/${esc(encodeURIComponent(v.environment.id))}/connect">
+<input type="hidden" name="csrf" value="${esc(v.csrfToken)}"><input type="hidden" name="returnTo" value="${esc(v.returnTo)}">
+<label>${esc(v.usernameLabel)}<input name="username" autocomplete="username" required value="${esc(v.username ?? '')}"${v.username ? '' : ' autofocus'}></label>
+<label>Password<input name="password" type="password" autocomplete="current-password" required${v.username ? ' autofocus' : ''}></label>
+<div class="row"><button class="primary" type="submit">Sign in</button></div></form></main></body></html>`;
 }
 
 /** The consent page's CSP: no scripts; the form may post to us and follow our 302 to this request's redirect URI. */
@@ -115,6 +141,10 @@ export async function oauthRoutes(app: FastifyInstance, d: OAuthRouteDeps): Prom
     const id = str((req.query as Record<string, unknown>).request) ?? '';
     try {
       const view = await d.authorization.view(id, user);
+      // per-user upstream sign-in (login_exchange / OAuth broker): connect first, then come back to this consent
+      if (d.upstream && (await d.upstream.needsConnection(view.tenantId, view.environment.id, user.id))) {
+        return reply.headers(NO_STORE).redirect(`/oauth/upstream/${encodeURIComponent(view.environment.id)}/connect?returnTo=${encodeURIComponent(req.url)}`, 302);
+      }
       return reply.header('content-type', 'text/html; charset=utf-8').headers(NO_STORE).header('content-security-policy', consentCsp(view.redirectUri)).send(consentPage(view));
     } catch (err) {
       if (err instanceof OAuthError) return errorPage(reply, err.status, err.error, err.description);
@@ -197,14 +227,49 @@ export async function oauthRoutes(app: FastifyInstance, d: OAuthRouteDeps): Prom
 
   if (d.upstream) {
     const up = d.upstream;
+    const safeBack = (v: unknown) => (typeof v === 'string' && isSafeReturnTo(v) && !v.startsWith('/api/') ? v : '/connect');
+    const sendConnect = (reply: FastifyReply, status: number, v: ConnectView) =>
+      reply.status(status).header('content-type', 'text/html; charset=utf-8').headers(NO_STORE).header('content-security-policy', "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'").send(connectPage(v));
     app.get<{ Params: { environmentId: string }; Querystring: { returnTo?: string } }>('/oauth/upstream/:environmentId/connect', async (req, reply) => {
       const user = await d.sessions.userFromRequest(req);
       if (!user) return reply.headers(NO_STORE).redirect(d.sessions.loginUrl(req.url), 302);
       try {
+        const mode = await up.connectMode(req.params.environmentId, user);
+        if (mode.kind === 'login') return sendConnect(reply, 200, { ...mode, csrfToken: user.csrfToken, returnTo: safeBack(req.query.returnTo) });
         return reply.headers(NO_STORE).redirect(await up.authorizeUrl(req.params.environmentId, user, req.query.returnTo), 302);
       } catch (err) {
         return errorPage(reply, 400, 'connect_failed', (err as Error).message);
       }
+    });
+    await app.register(async (scope) => {
+      await scope.register(formbody, { bodyLimit: 16 * 1024 });
+      scope.post<{ Params: { environmentId: string } }>('/oauth/upstream/:environmentId/connect', async (req, reply) => {
+        const user = await d.sessions.userFromRequest(req);
+        if (!user) return errorPage(reply, 401, 'login_required', 'Your Neurouter session ended; sign in and try again.');
+        const b = (req.body ?? {}) as Record<string, unknown>;
+        const returnTo = safeBack(b.returnTo);
+        const username = (str(b.username) ?? '').trim().slice(0, 256);
+        const password = str(b.password) ?? '';
+        try {
+          const mode = await up.connectMode(req.params.environmentId, user);
+          if (mode.kind !== 'login') return errorPage(reply, 400, 'connect_failed', 'This environment does not use a sign-in form.');
+          const view: ConnectView = { ...mode, csrfToken: user.csrfToken, returnTo, username };
+          if (!str(b.csrf) || !timingSafeEqualStr(str(b.csrf)!, user.csrfToken)) return sendConnect(reply, 403, { ...view, error: 'The form expired. Please sign in again.' });
+          if (!username || !password) return sendConnect(reply, 400, { ...view, error: 'Enter both fields.' });
+          // brute-force guard: per user and environment, and per IP
+          if (d.rateLimit) {
+            const k = await d.rateLimit.take(`upstream-login:${user.id}:${mode.environment.id}`, { capacity: 5, refillPerMs: 5 / 300_000 });
+            if (!k.allowed || !(await limit(req, 'upstream-login', 20))) return sendConnect(reply, 429, { ...view, error: 'Too many attempts. Wait a few minutes and try again.' });
+          }
+          const out = await up.login(mode.environment.id, user, { username, password });
+          if (!out.ok) return sendConnect(reply, 400, { ...view, error: `Sign-in failed: ${out.rejected}` });
+          const u = new URL(returnTo, 'http://x');
+          if (u.pathname === '/connect') u.searchParams.set('connected', mode.environment.id);
+          return reply.headers(NO_STORE).redirect(`${u.pathname}${u.search}`, 303);
+        } catch (err) {
+          return errorPage(reply, 400, 'connect_failed', (err as Error).message);
+        }
+      });
     });
     app.get('/oauth/upstream/callback', async (req, reply) => {
       const location = await up.callback(req.query as Record<string, string | undefined>, await d.sessions.userFromRequest(req));

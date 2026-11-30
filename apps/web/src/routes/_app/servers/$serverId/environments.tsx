@@ -3,7 +3,7 @@ import { createFileRoute, useNavigate } from '@tanstack/react-router';
 import { useQuery } from '@tanstack/react-query';
 import * as z from 'zod';
 import { LoaderCircleIcon, PlusIcon } from 'lucide-react';
-import type { EnvironmentDetail, UpstreamAuthIn, WriteSwitchMatrix } from '@/contract';
+import { LoginExchangeConfig, type EnvironmentDetail, type LoginExchangeConfigInput, type UpstreamAuthIn, type WriteSwitchMatrix } from '@/contract';
 import { GatedButton, WithReason, useGate } from '@/components/app/gated';
 import { ConfirmDialog } from '@/components/feedback/confirm-dialog';
 import { ErrorState } from '@/components/feedback/states';
@@ -15,7 +15,7 @@ import { Label } from '@/components/ui/label';
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from '@/components/ui/sheet';
 import { Skeleton } from '@/components/ui/skeleton';
 import { Switch } from '@/components/ui/switch';
-import { environmentsQuery, needsProdConfirm, useCreateEnvironment, useDeleteEnvironment, useSetSecret, useSetToolWrite, useSetWrites, useTestEnvironment, useUpdateEnvironment, writeSwitchesQuery } from '@/features/environments/queries';
+import { environmentsQuery, loginDetectQuery, needsProdConfirm, useCreateEnvironment, useDeleteEnvironment, useSetSecret, useSetToolWrite, useSetWrites, useTestEnvironment, useUpdateEnvironment, writeSwitchesQuery } from '@/features/environments/queries';
 import { TestResultStatus } from '@/features/environments/test-result';
 import { envBadgeKind } from '@/features/servers/env-summary';
 import { ApiError } from '@/lib/api-client';
@@ -48,6 +48,8 @@ export function credentialLabel(e: Pick<EnvironmentDetail, 'auth' | 'isMock'>): 
       return `Service account · ${a.clientSecretRef}`;
     case 'oauth_passthrough':
       return 'OAuth passthrough (user token)';
+    case 'login_exchange':
+      return 'User sign-in (API login)';
   }
 }
 
@@ -249,8 +251,72 @@ export function ProdWriteConfirmDialog({ tool, env, host, onCancel, onConfirm, p
 
 /* ================================================================== environment sheet */
 
-type AuthKind = 'none' | 'header' | 'bearer' | 'oauth_passthrough';
-const AUTH_LABEL: Record<AuthKind, string> = { none: 'None', header: 'API key header', bearer: 'Bearer token', oauth_passthrough: "OAuth passthrough (the user's own token)" };
+type AuthKind = 'none' | 'header' | 'bearer' | 'oauth_passthrough' | 'login_exchange';
+const AUTH_LABEL: Record<AuthKind, string> = {
+  none: 'None',
+  header: 'API key header',
+  bearer: 'Bearer token',
+  oauth_passthrough: "OAuth passthrough (the user's own token)",
+  login_exchange: "User sign-in (each user signs in with the API's own login)",
+};
+
+/** `login_exchange`: the detected sign-in call (one click), the stored config, and an advanced JSON editor. */
+function LoginExchangeFields({ envId, value, onChange, locked }: { envId: string; value: LoginExchangeConfigInput | null; onChange: (v: LoginExchangeConfigInput | null) => void; locked: boolean }) {
+  const detect = useQuery(loginDetectQuery(envId));
+  const [advanced, setAdvanced] = useState(false);
+  const [text, setText] = useState(value ? JSON.stringify(value, null, 2) : '');
+  const [bad, setBad] = useState<string | null>(null);
+  const best = detect.data?.candidates[0] ?? null;
+  const summary = (c: LoginExchangeConfigInput) => `${c.query?.match(/\{\s*(\w+)\s*\(/)?.[1] ?? c.url ?? 'login'}${c.refresh ? ` · refresh via ${c.refresh.query?.match(/\{\s*(\w+)\s*\(/)?.[1] ?? 'refresh call'}` : ' · no refresh'}`;
+  return (
+    <div className="flex flex-col gap-2 rounded-lg border p-3 text-[13px]">
+      <p className="text-muted-foreground">Each user signs in once on Neurouter's sign-in page; Neurouter keeps only the API's token for that user. Agents never see passwords, and the API's login calls are hidden from them.</p>
+      {value ? (
+        <p>
+          Sign-in call: <span className="font-mono">{summary(value)}</span>
+        </p>
+      ) : (
+        <p className="text-amber-700 dark:text-amber-400">No sign-in call chosen yet.</p>
+      )}
+      {detect.isPending ? <p className="text-muted-foreground">Looking for the API's sign-in call…</p> : null}
+      {best && (!value || JSON.stringify(best.config) !== JSON.stringify(value)) ? (
+        <div className="flex items-center justify-between gap-2">
+          <span>
+            Detected: <span className="font-mono">{summary(best.config)}</span>
+          </span>
+          <Button size="sm" variant="outline" disabled={locked} onClick={() => { onChange(best.config); setText(JSON.stringify(best.config, null, 2)); setBad(null); }}>
+            Use
+          </Button>
+        </div>
+      ) : null}
+      {detect.data && !best && !value ? <p className="text-muted-foreground">No sign-in call was detected in this API's spec. Describe it under Advanced.</p> : null}
+      <button type="button" className="self-start text-[12.5px] underline" onClick={() => setAdvanced((x) => !x)}>
+        {advanced ? 'Hide advanced' : 'Advanced'}
+      </button>
+      {advanced ? (
+        <>
+          <textarea
+            aria-label="Sign-in configuration (JSON)"
+            className="min-h-40 rounded-md border bg-transparent p-2 font-mono text-[12px]"
+            value={text}
+            disabled={locked}
+            onChange={(e) => {
+              setText(e.target.value);
+              try {
+                const parsed = LoginExchangeConfig.safeParse(JSON.parse(e.target.value));
+                setBad(parsed.success ? null : (parsed.error.issues[0]?.message ?? 'invalid'));
+                if (parsed.success) onChange(JSON.parse(e.target.value) as LoginExchangeConfigInput);
+              } catch {
+                setBad('not valid JSON');
+              }
+            }}
+          />
+          {bad ? <p className="text-[12.5px] text-destructive">{bad}</p> : null}
+        </>
+      ) : null}
+    </div>
+  );
+}
 
 function EnvironmentSheet({ serverId, env, onClose }: { serverId: string; env: EnvironmentDetail | null; onClose: () => void }) {
   return (
@@ -270,18 +336,20 @@ function EnvironmentForm({ serverId, env, onClose }: { serverId: string; env: En
   const locked = gate.disabled || fileManaged || env.isMock;
   const a = env.auth;
   const [baseUrl, setBaseUrl] = useState(env.baseUrl);
-  const [authType, setAuthType] = useState<AuthKind>(a.type === 'header' || a.type === 'bearer' || a.type === 'oauth_passthrough' ? a.type : 'none');
+  const [authType, setAuthType] = useState<AuthKind>(a.type === 'header' || a.type === 'bearer' || a.type === 'oauth_passthrough' || a.type === 'login_exchange' ? a.type : 'none');
+  const [login, setLogin] = useState<LoginExchangeConfigInput | null>(a.type === 'login_exchange' ? a.login : null);
   const [headerName, setHeaderName] = useState(a.type === 'header' ? a.headerName : 'X-Api-Key');
   const [ref, setRef] = useState('secretRef' in a ? a.secretRef : '');
   const [secretValue, setSecretValue] = useState('');
   const [rate, setRate] = useState(String(env.limits.rateLimit.perMinute));
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const refOk = authType === 'none' || authType === 'oauth_passthrough' || /^(env:[A-Za-z_][A-Za-z0-9_]{0,127}|secret:[A-Za-z0-9][A-Za-z0-9._-]{0,127})$/.test(ref);
-  const auth = (): UpstreamAuthIn => (authType === 'none' ? { type: 'none' } : authType === 'bearer' ? { type: 'bearer', secretRef: ref } : authType === 'header' ? { type: 'header', headerName, secretRef: ref } : { type: 'oauth_passthrough', mode: 'broker', scopes: [] });
+  const refOk = authType === 'none' || authType === 'oauth_passthrough' || authType === 'login_exchange' || /^(env:[A-Za-z_][A-Za-z0-9_]{0,127}|secret:[A-Za-z0-9][A-Za-z0-9._-]{0,127})$/.test(ref);
+  const auth = (): UpstreamAuthIn => (authType === 'none' ? { type: 'none' } : authType === 'bearer' ? { type: 'bearer', secretRef: ref } : authType === 'header' ? { type: 'header', headerName, secretRef: ref } : authType === 'login_exchange' && login ? { type: 'login_exchange', login: LoginExchangeConfig.parse(login) } : { type: 'oauth_passthrough', mode: 'broker', scopes: [] });
   const save = () => {
     setError(null);
     if (!refOk) return setError('The credential must be a reference: env:NAME or secret:NAME.');
+    if (authType === 'login_exchange' && !login) return setError('Choose the sign-in call first (Use the detected one, or describe it under Advanced).');
     update.mutate(
       { id: env.id, body: { baseUrl, auth: auth(), limits: { rateLimit: { perMinute: Number(rate) || env.limits.rateLimit.perMinute, burst: env.limits.rateLimit.burst } } } },
       { onSuccess: () => notifySuccess(`${env.slug} saved`), onError: (e) => setError(e instanceof ApiError ? (e.detail ?? e.title) : 'Could not save') },
@@ -315,6 +383,15 @@ function EnvironmentForm({ serverId, env, onClose }: { serverId: string; env: En
             ))}
             {a.type === 'oauth_client_credentials' ? <p className="text-[12.5px] text-muted-foreground">Currently a service account ({a.clientId}); edit it in neurouter.yaml.</p> : null}
           </fieldset>
+        ) : null}
+        {authType === 'login_exchange' && !env.isMock ? <LoginExchangeFields envId={env.id} value={login} onChange={setLogin} locked={locked} /> : null}
+        {(a.type === 'login_exchange' || (a.type === 'oauth_passthrough' && a.connectUrl)) && authType === a.type && !env.isMock ? (
+          <p className="text-[13px]">
+            {a.connected ? 'You are signed in to this API.' : 'You are not signed in to this API yet.'}{' '}
+            <a className="underline" href={`${a.connectUrl}?returnTo=${encodeURIComponent(window.location.pathname + window.location.search)}`}>
+              {a.connected ? 'Sign in again' : 'Sign in now'}
+            </a>
+          </p>
         ) : null}
         {authType === 'header' && !env.isMock ? (
           <div className="flex flex-col gap-1.5">

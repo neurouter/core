@@ -1,5 +1,5 @@
 import type { FastifyInstance, FastifyRequest } from 'fastify';
-import { api, type ToolDef } from '@neurouter/shared';
+import { api, detectLoginExchange, LoginExchangeConfig, type ToolDef } from '@neurouter/shared';
 import { toIso } from '../../../kernel/lib/clock.js';
 import { parseJsonColumn } from '../../../kernel/lib/json.js';
 import { AppError } from '../../../kernel/lib/errors.js';
@@ -39,6 +39,12 @@ export async function environmentRoutes(app: FastifyInstance, c: ApiContext): Pr
     const e = await envsFor(req).create(s.id, req.body);
     reply.status(201);
     return detail(req, e);
+  });
+  route(app, 'environments.detectLogin', api.environments.detectLogin, async (req) => {
+    const e = await envsFor(req).get(req.params.id);
+    if (!e.build_id) return { candidates: [] };
+    const tools = await c.builds.tools(e.build_id);
+    return { candidates: detectLoginExchange(tools).map((x) => ({ loginTool: x.loginTool, refreshTool: x.refreshTool, config: LoginExchangeConfig.parse(x.config) })) };
   });
   route(app, 'environments.get', api.environments.get, async (req) => detail(req, await envsFor(req).get(req.params.id)));
   route(app, 'environments.update', api.environments.update, async (req) => {

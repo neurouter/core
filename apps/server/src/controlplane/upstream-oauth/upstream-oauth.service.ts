@@ -13,12 +13,20 @@ import type { UpstreamAuthDescriptor } from '../../kernel/runtime-config.js';
 import { pack, unpack } from '../../kernel/secrets/envelope.js';
 import type { EnvelopeService } from '../../kernel/secrets/envelope.service.js';
 import { s256 } from '../oauth/pkce.js';
+import { exchangeLogin, exchangeRefresh, LoginRejected } from './login-exchange.js';
 
 export const UPSTREAM_STATE_TTL_MS = 10 * 60_000;
 /** Refresh on use when the access token expires within this window. */
 export const REFRESH_SKEW_MS = 60_000;
 
 /** `(environmentId, userId) → access token | null` consumed by the data plane's CredentialResolver. */
+/** Auth types where each user connects their own upstream account (tokens in `upstream_tokens`). */
+export function usesPerUserConnection(auth: UpstreamAuthDescriptor | null | undefined): boolean {
+  if (!auth) return false;
+  if (auth.type === 'login_exchange') return Boolean(auth.login);
+  return auth.type === 'oauth_passthrough' && !auth.forwardInboundToken && Boolean(auth.authorizationUrl && auth.tokenUrl && auth.clientId);
+}
+
 export type UpstreamTokenSource = (tenantId: string, environmentId: string, userId: string) => Promise<string | null>;
 
 const tokenAad = (envId: string, userId: string, kind: 'access' | 'refresh') => `neurouter-core:upstream-token:${envId}:${userId}:${kind}`;
@@ -63,11 +71,78 @@ export class UpstreamOAuthService {
 
   private async environment(environmentId: string) {
     // tenant-scope: tenant-from-row (by environment id; every caller then checks the session user's membership in that tenant)
-    const e = await this.d.db.selectFrom('environments').select(['id', 'tenant_id', 'slug', 'auth', 'allow_http', 'status']).where('id', '=', environmentId).executeTakeFirst();
+    const e = await this.d.db.selectFrom('environments').select(['id', 'tenant_id', 'slug', 'name', 'base_url', 'headers', 'auth', 'allow_http', 'status']).where('id', '=', environmentId).executeTakeFirst();
     if (!e) throw AppError.notFound('Environment');
     const auth = (parseJsonColumn<UpstreamAuthDescriptor>(e.auth) ?? { type: 'none' }) as UpstreamAuthDescriptor;
-    if (auth.type !== 'oauth_passthrough' || !auth.authorizationUrl || !auth.tokenUrl || !auth.clientId) throw AppError.conflict('This environment does not use per-user OAuth (oauth_passthrough broker mode)');
-    return { ...e, auth };
+    if (!usesPerUserConnection(auth)) throw AppError.conflict('This environment does not use per-user upstream sign-in (oauth_passthrough broker or login_exchange)');
+    return { ...e, auth, upstream: { baseUrl: e.base_url, headers: parseJsonColumn<Record<string, string>>(e.headers) ?? {} } };
+  }
+
+  /** The environment of a connect request, after the viewer's membership check (another tenant's reads as unknown). */
+  private async environmentFor(environmentId: string, viewer: { id: string }) {
+    // tenant-scope: tenant-from-row (the environment's tenant, then the viewer's membership in it)
+    const owner = await this.d.db.selectFrom('environments').select('tenant_id').where('id', '=', environmentId).executeTakeFirst();
+    if (!owner || !(await this.d.isMember(owner.tenant_id, viewer.id))) throw AppError.notFound('Environment');
+    const env = await this.environment(environmentId);
+    if (env.status !== 'active') throw AppError.conflict('This environment is disabled');
+    return env;
+  }
+
+  /** How the viewer connects: the upstream AS (OAuth broker) or Neurouter's sign-in form (login_exchange). */
+  async connectMode(environmentId: string, viewer: { id: string }): Promise<{ kind: 'oauth' } | { kind: 'login'; environment: { id: string; name: string; slug: string }; server: { name: string }; usernameLabel: string; host: string }> {
+    const env = await this.environmentFor(environmentId, viewer);
+    if (env.auth.type !== 'login_exchange') return { kind: 'oauth' };
+    // tenant-scope: tenant-from-row (same environment, membership checked above)
+    const srv = await this.d.db.selectFrom('environments as e').innerJoin('servers as s', 's.id', 'e.server_id').select('s.name').where('e.id', '=', env.id).where('e.tenant_id', '=', env.tenant_id).executeTakeFirst();
+    let host = '';
+    try {
+      host = new URL(env.upstream.baseUrl).host;
+    } catch {
+      /* mock: or invalid */
+    }
+    return { kind: 'login', environment: { id: env.id, name: env.name, slug: env.slug }, server: { name: srv?.name ?? '' }, usernameLabel: env.auth.login?.usernameLabel ?? 'Username', host };
+  }
+
+  /**
+   * `login_exchange` sign-in: posts the credentials to the API's login call once, stores only the returned
+   * tokens. `rejected` carries the API's message for the form; the password is never stored or logged.
+   */
+  async login(environmentId: string, viewer: { id: string }, creds: { username: string; password: string }): Promise<{ ok: true } | { ok: false; rejected: string }> {
+    const env = await this.environmentFor(environmentId, viewer);
+    if (env.auth.type !== 'login_exchange' || !env.auth.login) throw AppError.conflict('This environment does not use login_exchange');
+    try {
+      const t = await exchangeLogin(this.d.fetch(env.allow_http === 1), env.upstream, env.auth.login, creds, this.d.clock.now());
+      await this.save(env.tenant_id, env.id, viewer.id, t, null);
+      this.d.audit.auth({ tenantId: env.tenant_id, userId: viewer.id, action: 'upstream_login.connect', reason: `environment ${env.id}` });
+      return { ok: true };
+    } catch (err) {
+      if (err instanceof LoginRejected) {
+        this.d.audit.auth({ tenantId: env.tenant_id, userId: viewer.id, action: 'upstream_login.rejected', reason: `environment ${env.id}` });
+        return { ok: false, rejected: err.message };
+      }
+      this.d.log.warn({ err: { message: (err as Error).message }, environmentId: env.id }, 'upstream login failed');
+      return { ok: false, rejected: `Sign-in could not be completed (${(err as Error).message.slice(0, 120)}). Contact your Neurouter administrator.` };
+    }
+  }
+
+  /** Whether the user has a usable upstream connection (an active token that is unexpired or refreshable). */
+  async connected(tenantId: string, environmentId: string, userId: string): Promise<boolean> {
+    const row = await this.d.db.selectFrom('upstream_tokens').select(['status', 'expires_at', 'refresh_ciphertext']).where('tenant_id', '=', tenantId).where('environment_id', '=', environmentId).where('user_id', '=', userId).executeTakeFirst();
+    if (!row || row.status !== 'active') return false;
+    return row.expires_at === null || Number(row.expires_at) > this.d.clock.now() || row.refresh_ciphertext !== null;
+  }
+
+  /** True when the environment uses per-user upstream sign-in and this user has no usable connection yet. */
+  async needsConnection(tenantId: string, environmentId: string, userId: string): Promise<boolean> {
+    // tenant-scope: tenant-from-row (filtered by the caller's resolved tenant)
+    const e = await this.d.db.selectFrom('environments').select(['auth']).where('id', '=', environmentId).where('tenant_id', '=', tenantId).executeTakeFirst();
+    if (!e || !usesPerUserConnection(parseJsonColumn<UpstreamAuthDescriptor>(e.auth))) return false;
+    return !(await this.connected(tenantId, environmentId, userId));
+  }
+
+  /** The API rejected the user's token (401 / UNAUTHENTICATED): expire it so the next call refreshes or asks to reconnect. */
+  async markStale(tenantId: string, environmentId: string, userId: string): Promise<void> {
+    await this.d.db.updateTable('upstream_tokens').set({ expires_at: this.d.clock.now(), updated_at: this.d.clock.now() }).where('tenant_id', '=', tenantId).where('environment_id', '=', environmentId).where('user_id', '=', userId).execute();
   }
 
   private async clientSecret(env: { id: string; tenant_id: string }, auth: UpstreamAuthDescriptor): Promise<string | null> {
@@ -77,11 +152,8 @@ export class UpstreamOAuthService {
   /** Starts a connection: single-use state bound to the user (10 min) + PKCE S256. Returns the upstream authorize URL. */
   async authorizeUrl(environmentId: string, viewer: { id: string }, returnTo: string | undefined): Promise<string> {
     // membership of the environment's tenant first (spec §3.5): another tenant's environment reads exactly like an unknown one
-    // tenant-scope: tenant-from-row (the environment's tenant, then the viewer's membership in it)
-    const owner = await this.d.db.selectFrom('environments').select('tenant_id').where('id', '=', environmentId).executeTakeFirst();
-    if (!owner || !(await this.d.isMember(owner.tenant_id, viewer.id))) throw AppError.notFound('Environment');
-    const env = await this.environment(environmentId);
-    if (env.status !== 'active') throw AppError.conflict('This environment is disabled');
+    const env = await this.environmentFor(environmentId, viewer);
+    if (env.auth.type !== 'oauth_passthrough' || !env.auth.authorizationUrl || !env.auth.tokenUrl || !env.auth.clientId) throw AppError.conflict('This environment does not use per-user OAuth (oauth_passthrough broker mode)');
     const state = randomToken(32);
     const verifier = randomToken(48);
     const hash = hmacSha256(this.d.pepper, state);
@@ -215,10 +287,17 @@ export class UpstreamOAuthService {
       if (!refreshToken) return 'no_refresh_token';
       const env = await this.environment(environmentId);
       try {
-        const t = await this.tokenRequest(env, env.auth, env.allow_http === 1, { grant_type: 'refresh_token', refresh_token: refreshToken });
+        const t =
+          env.auth.type === 'login_exchange' && env.auth.login
+            ? await exchangeRefresh(this.d.fetch(env.allow_http === 1), env.upstream, env.auth.login, refreshToken, this.d.clock.now())
+            : await this.tokenRequest(env, env.auth, env.allow_http === 1, { grant_type: 'refresh_token', refresh_token: refreshToken });
         await this.save(env.tenant_id, env.id, userId, t, refreshToken);
         return 'refreshed';
       } catch (err) {
+        if (err instanceof LoginRejected) {
+          await this.d.db.updateTable('upstream_tokens').set({ status: 'refresh_failed', updated_at: this.d.clock.now() }).where('id', '=', row.id).where('tenant_id', '=', tenantId).execute();
+          return 'failed';
+        }
         const code = (err as { oauthError?: string | null }).oauthError;
         if (code === 'invalid_grant' || code === 'invalid_client' || code === 'unauthorized_client') {
           await this.d.db.updateTable('upstream_tokens').set({ status: 'refresh_failed', updated_at: this.d.clock.now() }).where('id', '=', row.id).where('tenant_id', '=', tenantId).execute();

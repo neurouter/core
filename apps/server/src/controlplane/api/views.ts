@@ -242,12 +242,14 @@ export class Views {
           connectUrl: a.forwardInboundToken ? null : `${this.publicUrl}/oauth/upstream/${e.id}/connect`,
           ...state,
         };
+      case 'login_exchange':
+        return { type: 'login_exchange', login: a.login!, connected, connectUrl: `${this.publicUrl}/oauth/upstream/${e.id}/connect`, ...state };
     }
   }
 
   async credentialState(e: Env, auth: UpstreamAuthOut): Promise<'ok' | 'missing' | 'not_required'> {
     if (auth.type === 'none' || e.base_url.startsWith('mock:')) return 'not_required';
-    if (auth.type === 'oauth_passthrough') return 'ok';
+    if (auth.type === 'oauth_passthrough' || auth.type === 'login_exchange') return 'ok';
     return auth.hasSecret ? 'ok' : 'missing';
   }
 

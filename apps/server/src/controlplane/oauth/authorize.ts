@@ -43,7 +43,8 @@ export interface ConsentView {
   redirectUri: string;
   client: { name: string; id: string; idHost: string | null; verified: boolean; clientUri: string | null; localhostOnly: boolean; redirectHost: string };
   server: { slug: string; name: string };
-  environment: { slug: string; name: string; kind: 'dev' | 'qa' | 'prod' };
+  environment: { id: string; slug: string; name: string; kind: 'dev' | 'qa' | 'prod' };
+  tenantId: string;
   scopes: Array<{ name: McpOAuthScope; description: string; checked: boolean; disabled: boolean; note?: string }>;
   user: { email: string };
 }
@@ -161,7 +162,8 @@ export class AuthorizationService {
       redirectUri: params.redirect_uri,
       client: { name: client.client_name, id: client.client_id, idHost: cimd ? new URL(client.client_id).host : null, verified: cimd, clientUri: client.client_uri, localhostOnly: redirectUris.length > 0 && redirectUris.every(isLoopbackRedirect), redirectHost: hostOf(params.redirect_uri) },
       server: { slug: target.server.slug, name: target.server.name },
-      environment: { slug: target.environment.slug, name: target.environment.name, kind: target.environment.kind },
+      environment: { id: target.environment.id, slug: target.environment.slug, name: target.environment.name, kind: target.environment.kind },
+      tenantId: target.tenantId,
       scopes: (['mcp:tools', 'mcp:write', 'mcp:code'] as McpOAuthScope[]).map((name) => {
         const can = params.grantable.includes(name);
         return {

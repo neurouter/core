@@ -90,13 +90,19 @@ export class CredentialResolver {
         if (!token) return { ok: false, code: 'upstream_auth_required', connectUrl: `${ctx.publicUrl}/oauth/upstream/${ctx.environmentId}/connect` };
         return { ok: true, headers: { authorization: `Bearer ${token}` }, query: {}, required: true };
       }
+      case 'login_exchange': {
+        // per-user sign-in through the API's login call; an API key acts as its owner (ctx.userId)
+        const token = ctx.userId && this.opts.upstreamTokens ? await this.opts.upstreamTokens(ctx.tenantId, ctx.environmentId, ctx.userId) : null;
+        if (!token) return { ok: false, code: 'upstream_auth_required', connectUrl: `${ctx.publicUrl}/oauth/upstream/${ctx.environmentId}/connect` };
+        return { ok: true, headers: { [(auth.login?.headerName ?? 'authorization').toLowerCase()]: `${auth.login?.prefix ?? 'Bearer '}${token}` }, query: {}, required: true };
+      }
     }
   }
 
   /** Credential presence for environment health / console (`ok | missing | not_required`). */
   async presence(auth: UpstreamAuthDescriptor, environmentId: string, tenantId: string): Promise<'ok' | 'missing' | 'not_required'> {
     if (auth.type === 'none') return 'not_required';
-    if (auth.type === 'oauth_passthrough') return 'ok';
+    if (auth.type === 'oauth_passthrough' || auth.type === 'login_exchange') return 'ok';
     const ref = auth.type === 'header' ? (auth.header?.secret ?? auth.secret) : auth.type === 'query' ? (auth.query?.secret ?? auth.secret) : auth.type === 'oauth_client_credentials' ? auth.clientSecret : auth.secret;
     if (!ref) return 'missing';
     return (await this.secrets(ref, { tenantId, environmentId })) ? 'ok' : 'missing';

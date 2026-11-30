@@ -30,7 +30,7 @@ const SPEC_KEYS = [
   // §14.7
   'environments.list', 'environments.create', 'environments.get', 'environments.update', 'environments.delete', 'environments.setWrites',
   'environments.setToolWrite', 'environments.pinBuild', 'environments.setSecret', 'environments.deleteSecret', 'environments.test',
-  'environments.resetMock', 'environments.connectUpstream',
+  'environments.resetMock', 'environments.detectLogin', 'environments.connectUpstream',
   // §14.8
   'keys.list', 'keys.create', 'keys.update', 'keys.revoke', 'oauthClients.list', 'oauthClients.block', 'oauthClients.unblock', 'oauthGrants.list', 'oauthGrants.revoke',
   // §14.9

@@ -60,7 +60,7 @@ export type OutputSchemaMode = z.infer<typeof OutputSchemaMode>;
 export const ConfirmMode = z.enum(['none', 'elicit', 'deny_without_elicitation']);
 export type ConfirmMode = z.infer<typeof ConfirmMode>;
 
-export const UpstreamAuthType = z.enum(['none', 'bearer', 'header', 'query', 'basic', 'oauth_passthrough', 'oauth_client_credentials']);
+export const UpstreamAuthType = z.enum(['none', 'bearer', 'header', 'query', 'basic', 'oauth_passthrough', 'oauth_client_credentials', 'login_exchange']);
 export type UpstreamAuthType = z.infer<typeof UpstreamAuthType>;
 
 export const ToolKind = z.enum(['http', 'graphql', 'composite']);

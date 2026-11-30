@@ -1,6 +1,7 @@
 import * as z from 'zod';
 import { CredentialState, EnvironmentKind, HealthStatus, ConfirmMode, ManagedBy, ResourceStatus, DiscoveryMode } from '../domain/enums.js';
 import { Limits, LimitsInput } from '../config/limits.js';
+import { LoginExchangeConfig } from '../config/login-exchange.js';
 import { Policy } from '../config/policy.js';
 import { SecretName, SecretRefString } from '../config/secret-ref.js';
 import { ConfigLocation, EnvSlug, Id, IdParams, IsoDateTime, Items } from './common.js';
@@ -31,6 +32,8 @@ export const UpstreamAuthIn = z.discriminatedUnion('type', [
     scopes: z.array(z.string()).default([]),
     upstreamAudience: z.string().optional(),
   }),
+  /** Per-user sign-in through the API's own login call (no OAuth server upstream); see LoginExchangeConfig. */
+  z.object({ type: z.literal('login_exchange'), login: LoginExchangeConfig }),
 ]);
 export type UpstreamAuthIn = z.infer<typeof UpstreamAuthIn>;
 
@@ -57,6 +60,15 @@ export const UpstreamAuthOut = z.discriminatedUnion('type', [
       /** Broker: the current user's own upstream connection. */
       connected: z.boolean(),
       connectUrl: z.string().nullable(),
+    })
+    .extend(SecretState.shape),
+  z
+    .object({
+      type: z.literal('login_exchange'),
+      login: LoginExchangeConfig,
+      /** The current user's own upstream sign-in. */
+      connected: z.boolean(),
+      connectUrl: z.string(),
     })
     .extend(SecretState.shape),
 ]);
@@ -193,6 +205,11 @@ const ServerIdParams = z.object({ id: Id });
 const SecretParams = z.object({ id: Id, name: SecretName });
 const ToolWriteParams = z.object({ id: Id, toolName: z.string().min(1).max(64) });
 
+export const LoginDetectResult = z.object({
+  candidates: z.array(z.object({ loginTool: z.string(), refreshTool: z.string().nullable(), config: LoginExchangeConfig })),
+});
+export type LoginDetectResult = z.infer<typeof LoginDetectResult>;
+
 export const environmentEndpoints = {
   list: endpoint({
     method: 'GET', path: '/api/servers/:id/environments', kind: 'json', access: ['environments:read'],
@@ -245,6 +262,10 @@ export const environmentEndpoints = {
   testDraft: endpoint({
     method: 'POST', path: '/api/spec-previews/:id/test-connection', kind: 'json', access: ['servers:write'],
     summary: 'Test a base URL + credential for a spec preview (wizard)', params: IdParams, body: TestDraftBody, response: EnvTestResult,
+  }),
+  detectLogin: endpoint({
+    method: 'GET', path: '/api/environments/:id/login-detect', kind: 'json', access: ['environments:read'],
+    summary: "Sign-in calls found in the environment's build (login_exchange candidates, best first)", params: IdParams, response: LoginDetectResult,
   }),
   connectUpstream: endpoint({
     method: 'GET', path: '/oauth/upstream/:environmentId/connect', kind: 'navigation', status: 302, access: ['user'],

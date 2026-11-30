@@ -2,6 +2,7 @@ import * as z from 'zod';
 import { ContractVersion, DiscoveryMode, EnvironmentKind, ExposureMode, ConfirmMode, OutputSchemaMode, Role, SpecFormatHint } from '../domain/index.js';
 import { OPS_TOOLS } from '../mcp/tool-names.js';
 import { LimitsInput } from './limits.js';
+import { LoginExchangeConfig } from './login-exchange.js';
 import { Policy } from './policy.js';
 import { SecretRefString } from './secret-ref.js';
 
@@ -57,6 +58,8 @@ export const YamlUpstreamAuth = z.discriminatedUnion('type', [
       if (a.forwardInboundToken && !a.upstreamAudience) ctx.addIssue({ code: 'custom', path: ['upstreamAudience'], message: 'forwardInboundToken requires upstreamAudience' });
       if (!a.forwardInboundToken && !a.oauth_passthrough) ctx.addIssue({ code: 'custom', path: ['oauth_passthrough'], message: 'broker mode needs oauth_passthrough { authorizationUrl, tokenUrl, clientId, scopes }' });
     }),
+  /** Per-user sign-in through the API's own login call; each user connects once on the Connect page. */
+  z.strictObject({ type: z.literal('login_exchange'), login_exchange: LoginExchangeConfig }),
 ]);
 export type YamlUpstreamAuth = z.infer<typeof YamlUpstreamAuth>;
 

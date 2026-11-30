@@ -37,6 +37,8 @@ export function authFromApi(a: UpstreamAuthIn): UpstreamAuthDescriptor {
         ...(a.mode === 'forward_inbound' ? { forwardInboundToken: true } : {}),
         ...(a.upstreamAudience ? { upstreamAudience: a.upstreamAudience } : {}),
       };
+    case 'login_exchange':
+      return { type: 'login_exchange', login: a.login };
   }
 }
 

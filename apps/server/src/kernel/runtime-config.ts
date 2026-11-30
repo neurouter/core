@@ -10,6 +10,7 @@ import {
   type ExposureMode,
   type KillSwitchKind,
   type KillSwitchScope,
+  type LoginExchangeConfig,
   type OpsToolToggles,
   type OutputSchemaMode,
   type ServerKind,
@@ -82,6 +83,8 @@ export interface UpstreamAuthDescriptor {
   authorizationUrl?: string;
   forwardInboundToken?: boolean;
   upstreamAudience?: string;
+  /** `login_exchange`: the API's login call (per-user sign-in on the Connect page). */
+  login?: LoginExchangeConfig;
 }
 
 /** Basic YAML policy (§9.8). */

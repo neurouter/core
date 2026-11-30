@@ -77,6 +77,8 @@ export function authDescriptor(a: YamlUpstreamAuth): UpstreamAuthDescriptor {
         ...(a.forwardInboundToken ? { forwardInboundToken: true } : {}),
         ...(a.upstreamAudience ? { upstreamAudience: a.upstreamAudience } : {}),
       };
+    case 'login_exchange':
+      return { type: 'login_exchange', login: a.login_exchange };
   }
 }
 
