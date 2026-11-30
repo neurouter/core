@@ -40,7 +40,7 @@ export function useTestEnvironment(serverId?: string) {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: ({ env, draft }: { env: Pick<EnvironmentDetail, 'id' | 'baseUrl'>; draft?: { baseUrl?: string } }) => apiFetch(api.environments.test, { params: { id: env.id }, body: envTestBody(env, draft) }),
-    // a probe of the saved environment records its health: refresh the cards ("Unknown" right after a passing test, staging F7)
+    // a probe of the saved environment records its health: refresh the cards ("Unknown" right after a passing test, 0.5.0 staging)
     onSuccess: (_r, { env, draft }) => {
       if (serverId && !Object.keys(envTestBody(env, draft)).length) void qc.invalidateQueries({ queryKey: envKeys.list(serverId) });
     },

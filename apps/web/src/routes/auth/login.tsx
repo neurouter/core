@@ -43,7 +43,7 @@ export const Route = createFileRoute('/auth/login')({
 /**
  * The one-time token from what was pasted into "Console link": the bare token, or a whole link with it in the
  * fragment (`/auth/link#t=…`, what `neurouter console-link` prints) or the query (`?t=…`, `?token=…`).
- * Pasting the link used to send the whole URL as the token (staging, viewer bug 2).
+ * Pasting the link used to send the whole URL as the token (0.5.0 staging).
  */
 export function linkToken(value: string): string {
   const v = value.trim();

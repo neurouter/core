@@ -103,7 +103,7 @@ export function CommandPalette({ me, open, onOpenChange, returnFocus }: { me: Me
     <Dialog open={open} onOpenChange={(o) => (o ? onOpenChange(true) : close())}>
       <DialogContent
         showCloseButton={false}
-        // Esc or a click outside: focus goes back to the button (or element) that opened the palette (staging a11y finding)
+        // Esc or a click outside: focus goes back to the button (or element) that opened the palette (0.5.0 staging)
         finalFocus={() => {
           if (chose.current) {
             chose.current = false;

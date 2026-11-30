@@ -118,7 +118,7 @@ function WriteSwitches({ serverId, envs }: { serverId: string; envs: Environment
     setCell.mutate({ env, toolName: tool, enabled }, { onError: (e) => notifyError(e, 'Could not change the write switch') });
   };
   const m = matrix.data;
-  // nothing to enable on a server without write tools (staging P3)
+  // nothing to enable on a server without write tools (0.5.0 staging)
   const devLike = m?.tools.length ? m.environments.filter((e) => e.kind !== 'prod' && !envs.find((x) => x.id === e.id)?.isMock) : [];
   return (
     <section aria-labelledby="writes-title" className="overflow-hidden rounded-xl border bg-card">
@@ -373,7 +373,7 @@ function EnvironmentForm({ serverId, env, onClose }: { serverId: string; env: En
               Save
             </GatedButton>
           ) : null}
-          {/* tests what is in the form: an unsaved base URL is sent along (staging B3: it tested the saved URL) */}
+          {/* tests what is in the form: an unsaved base URL is sent along (0.5.0 staging: it tested the saved URL) */}
           <GatedButton cap="environments:read" demoOp="environments.test" variant="outline" disabled={test.isPending} onClick={() => test.mutate({ env, draft: { baseUrl } })}>
             {test.isPending ? <LoaderCircleIcon className="animate-spin" /> : null} Test connection
           </GatedButton>

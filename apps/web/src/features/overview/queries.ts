@@ -23,7 +23,7 @@ export const overviewQuery = (f: { serverId?: string; from?: string; to?: string
 /**
  * Calls per day split by mode (tool vs script) over `range`. Without a range the server answers its default
  * window (one day), which drew two points under a "Last 14 days" title and totals that did not match the
- * 14-day KPI next to it (staging viewer bug 9).
+ * 14-day KPI next to it (0.5.0 staging).
  */
 export const callsByModeQuery = (serverId: string | undefined, range: { from: string; to: string }) =>
   queryOptions({

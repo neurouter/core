@@ -45,7 +45,7 @@ export const Route = createFileRoute('/_app/audit')({
   component: AuditPage,
 });
 
-/** Shown when the audit writer is degraded or rejected events (0.4.0 staging F1: it had stopped silently). */
+/** Shown when the audit writer is degraded or rejected events (0.4.0 0.5.0 staging: it had stopped silently). */
 function AuditWriterWarning() {
   const st = useQuery(auditStatusQuery()).data;
   if (!st || (st.state === 'ok' && st.quarantined === 0 && st.dropped === 0)) return null;

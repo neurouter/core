@@ -23,7 +23,7 @@ const BADGE_TONE: Record<BadgeTone, string> = {
 
 export { activeNavId };
 
-/** Public documentation (staging F10: the console linked to no docs at all). */
+/** Public documentation (0.5.0 staging: the console linked to no docs at all). */
 export const DOCS_URL = 'https://neurouter.com/docs';
 
 /** Sidebar (prototype Sidebar.dc.html): mark + product + instance name + version, grouped nav with badges. */

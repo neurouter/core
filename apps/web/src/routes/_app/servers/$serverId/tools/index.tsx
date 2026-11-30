@@ -167,7 +167,7 @@ function SearchPreview({ serverId }: { serverId: string }) {
             ))}
             {res.data && !res.data.tools.length ? <li className="text-[13px] text-muted-foreground">No tool matches. Agents would report an unmet need.</li> : null}
           </ol>
-          {/* totalVisible counts the API tools; results can also hold neurouter_ helper tools ("6 searched" next to 7 results, staging P1) */}
+          {/* totalVisible counts the API tools; results can also hold neurouter_ helper tools ("6 searched" next to 7 results, 0.5.0 staging) */}
           {res.data ? (
             <span className="text-xs text-muted-foreground">
               {res.data.tools.length} {res.data.tools.length === 1 ? 'result' : 'results'} · searched {res.data.totalVisible} API tools{res.data.tools.some((t) => t.name.startsWith('neurouter_')) ? ' and the neurouter_ helper tools' : ''}

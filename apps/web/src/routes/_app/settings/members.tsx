@@ -62,7 +62,7 @@ function MembersPage() {
 type PendingChange = { member: MemberRow; kind: 'role'; role: Role } | { member: MemberRow; kind: 'status'; status: MemberRow['status'] } | { member: MemberRow; kind: 'remove' };
 
 /**
- * Changes that can lock people out ask first (0.4.0 staging F3): any change to your own role or status, removing
+ * Changes that can lock people out ask first (0.4.0 0.5.0 staging): any change to your own role or status, removing
  * yourself, and demoting, disabling or removing an owner. The server still refuses to leave no active owner (409).
  */
 export function needsConfirmation(change: PendingChange, meId: string): boolean {
@@ -156,7 +156,7 @@ function MembersTable({ orgName }: { orgName: string }) {
       id: 'actions',
       header: <span className="sr-only">Actions</span>,
       align: 'right',
-      // on phones the card lists priority columns only: the actions belong there too (0.4.0 staging F4)
+      // on phones the card lists priority columns only: the actions belong there too (0.4.0 0.5.0 staging)
       priority: 2,
       cell: (m) =>
         gate.disabled ? null : (

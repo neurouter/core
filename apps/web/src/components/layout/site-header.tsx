@@ -49,7 +49,7 @@ export function SiteHeader({ me }: { me: Me }) {
       {viewer ? (
         <span title="Viewer role: you can look at everything but not change it" className="inline-flex h-[22px] shrink-0 items-center gap-1 rounded-full border px-2 text-xs text-muted-foreground">
           <EyeIcon aria-hidden="true" className="size-3" />
-          {/* short on phones, so the page name next to it is not cut to "Conne…" (staging, 390 px) */}
+          {/* short on phones, so the page name next to it is not cut to "Conne…" (0.5.0 staging, 390 px) */}
           <span className="sm:hidden">Viewer</span>
           <span className="hidden sm:inline">Viewer · read-only</span>
         </span>

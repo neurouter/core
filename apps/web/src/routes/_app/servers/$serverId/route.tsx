@@ -58,7 +58,7 @@ function ServerLayout() {
           description={facts}
           actions={
             <>
-              {/* Connect is what a newcomer needs next: the filled primary action (staging F6) */}
+              {/* Connect is what a newcomer needs next: the filled primary action (0.5.0 staging) */}
               <Button size="lg" render={<Link to="/connect" search={{ server: s.id }} />} nativeButton={false}>
                 <PlugIcon /> Connect
               </Button>

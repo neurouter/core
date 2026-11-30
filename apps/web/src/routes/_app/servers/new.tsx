@@ -259,7 +259,7 @@ export function sourceErrorMessage(err: unknown): string {
   if (!(err instanceof ApiError)) return 'Something went wrong. Try again.';
   if (err.code === 'spec_fetch_failed') {
     const reason = err.reason ?? '';
-    // "The spec URL answered 404" says more than a generic "did not respond" (staging B7)
+    // "The spec URL answered 404" says more than a generic "did not respond" (0.5.0 staging)
     if (err.detail && (DETAIL_FIRST.has(reason) || !FETCH_MESSAGES[reason])) return reason === 'unreachable' ? `${sentence(err.detail)} Check the URL and that the Neurouter server can reach it.` : sentence(err.detail);
     return FETCH_MESSAGES[reason] ?? err.title;
   }
@@ -402,7 +402,7 @@ const STAGE_LABEL = { fetch: 'Fetch', parse: 'Parse', validate: 'Validate', norm
 
 /**
  * The compile stages as shown. A failed preview without a format never got past parsing (not JSON or YAML, or
- * not a spec), so Parse is the stage that failed; the stages after the first failure did not run (staging B1:
+ * not a spec), so Parse is the stage that failed; the stages after the first failure did not run (0.5.0 staging:
  * Parse showed "ok" and the three later stages "failed" for invalid YAML).
  */
 export function displayStages(pv: Pick<SpecPreview, 'status' | 'format' | 'stages'>): SpecPreview['stages'] {
@@ -412,7 +412,7 @@ export function displayStages(pv: Pick<SpecPreview, 'status' | 'format' | 'stage
   return pv.stages.map((st, i) => (i < failedAt ? st : i === failedAt ? { ...st, status: 'failed' as const } : { ...st, status: 'skipped' as const, durationMs: null }));
 }
 
-/** "0 errors, 1 warning, 1 info": info items are not warnings (staging B9). */
+/** "0 errors, 1 warning, 1 info": info items are not warnings (0.5.0 staging). */
 export function diagnosticsSummary(diags: SpecPreview['diagnostics']): string {
   const n = (sev: string) => diags.filter((d) => d.severity === sev).length;
   const e = n('error');
@@ -457,7 +457,7 @@ function CompileStep({ preview, onBack, onNext }: { preview: SpecPreview; onBack
   const compiling = preview.status === 'compiling';
   /**
    * Saves the fields that changed, each only when valid: a too-long name must not take the slug down with it
-   * (staging B2: one 422 dropped both and the wizard moved on). Resolves false when something is not saved;
+   * (0.5.0 staging: one 422 dropped both and the wizard moved on). Resolves false when something is not saved;
    * the typed values stay in the fields either way.
    */
   const save = async (fields: Array<'name' | 'slug'>): Promise<boolean> => {
@@ -654,7 +654,7 @@ function ToolsStep({ preview, onBack, onNext }: { preview: SpecPreview; onBack: 
   const deprecated = tools.filter((t) => !t.hidden && t.suggestedHide.some((r) => /deprecated/.test(r)));
   const visibleRows = showHidden ? tools : tools.filter((t) => !t.hidden);
   const setHidden = (sel: string[], hidden: boolean) => update.mutate({ overlayOps: sel.map((selector) => ({ op: 'set' as const, selector, field: 'hidden' as const, value: hidden })) }, { onError: (e) => notifyError(e, 'Could not update the tools') });
-  /** Checks a typed name on every change, so a correction (also a paste) clears a stale error at once (staging B8). */
+  /** Checks a typed name on every change, so a correction (also a paste) clears a stale error at once (0.5.0 staging). */
   const check = (t: SpecPreview['tools'][number], value: string) => {
     const sel = previewSelector(t);
     const problem = toolNameProblem(tools, t, value);
@@ -908,7 +908,7 @@ function EnvironmentStep({ preview, onBack, onNext }: { preview: SpecPreview; on
 
 /* ================================================================== step 5: readiness */
 
-/** The spec checks the preliminary readiness shows, with short labels (every one labelled: no raw rule keys, 0.4.0 staging F6). */
+/** The spec checks the preliminary readiness shows, with short labels (every one labelled: no raw rule keys, 0.4.0 0.5.0 staging). */
 const WIZARD_LINT: ReadonlyArray<readonly [LintRule, string]> = [
   ['description_present', 'Descriptions'],
   ['examples_present', 'Examples'],
@@ -929,7 +929,7 @@ function ReadinessStep({ preview, serverId, runId, onBack, onState }: { preview:
       const res = await apiFetch(api.servers.create, { body: { previewId: preview.id, slug: preview.slug ?? preview.suggestedSlug ?? 'imported-api', name: preview.name ?? preview.title ?? 'Imported API', environments: toEnvironmentCreate(env) } });
       const server = 'server' in res ? res.server : res;
       // the connection passed in step 4: check it once more on the real environment, so its health is
-      // recorded and the server page does not say "Unknown" right after a successful test (staging F7)
+      // recorded and the server page does not say "Unknown" right after a successful test (0.5.0 staging)
       const created = env.add && env.testedOk === env.baseUrl ? server.environments.find((e) => e.slug === env.slug && !e.isMock) : undefined;
       if (created) await apiFetch(api.environments.test, { params: { id: created.id }, body: {} }).catch(() => undefined);
       void qc.invalidateQueries({ queryKey: ['servers'] });
@@ -1064,7 +1064,7 @@ function ReadinessStep({ preview, serverId, runId, onBack, onState }: { preview:
               Review {r.suggestionsCount} fix suggestions
             </Button>
           ) : null}
-          {/* with evals unavailable (no model key, or no permission), Finish is the step's primary action (staging F5) */}
+          {/* with evals unavailable (no model key, or no permission), Finish is the step's primary action (0.5.0 staging) */}
           <Button variant={!runId && (noModel || evalGate.disabled) ? 'default' : 'outline'} size="lg" disabled={finish.isPending} onClick={() => (serverId ? void navigate({ to: '/servers/$serverId', params: { serverId }, search: { connect: 1 } }) : finish.mutate())}>
             Finish
           </Button>

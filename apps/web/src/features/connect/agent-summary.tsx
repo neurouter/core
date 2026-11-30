@@ -19,7 +19,7 @@ export interface AgentSurface {
  * What `tools/list` returns for this server and environment, derived from the connect summary, the server's
  * exposure and the ops-tool toggles the same way the server composes it (`buildSurface`, for a key that has
  * the code scope). Replaces a hard-coded "Ops tools on (begin_task, end_task, report_unmet_need, …)" that
- * listed tools contract 2 does not list (staging B11).
+ * listed tools contract 2 does not list (0.5.0 staging).
  */
 export function agentSurface(config: ConnectConfig, server: Pick<ServerDetail, 'exposure'> | undefined, env: Pick<EnvironmentDetail, 'discovery'> | undefined, ops: OpsToolRow[] | undefined): AgentSurface {
   const s = config.summary;

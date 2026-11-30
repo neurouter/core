@@ -33,7 +33,7 @@ export function ForbiddenState({ message = "You don't have access to this page."
   );
 }
 
-/** 404 / 410: the thing is not there. Retrying cannot help, so there is no Retry (staging viewer friction). */
+/** 404 / 410: the thing is not there. Retrying cannot help, so there is no Retry (0.5.0 staging). */
 export function isGoneError(error: unknown): error is ApiError {
   return error instanceof ApiError && (error.status === 404 || error.status === 410);
 }

@@ -52,7 +52,7 @@ export interface DataTableProps<T extends RowData> {
   onRowClick?: (row: T) => void;
   /**
    * With `onRowClick`: the accessible name of a per-row button that does the same, so keyboard and
-   * screen-reader users can open the row (a click handler on a `<tr>` is mouse-only; staging a11y finding).
+   * screen-reader users can open the row (a click handler on a `<tr>` is mouse-only; 0.5.0 staging).
    */
   rowActionLabel?: (row: T) => string;
   sort?: SortState & { onChange: (next: SortState) => void };

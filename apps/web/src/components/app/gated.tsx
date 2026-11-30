@@ -24,7 +24,7 @@ export function WithReason({ reason, children }: { reason: string | null; childr
 }
 
 function ReasonTooltip({ reason, children }: { reason: string; children: ReactElement }) {
-  // hover and focus open it; a tap opens it too (phones have no hover: the reason never showed, staging m41)
+  // hover and focus open it; a tap opens it too (phones have no hover: the reason never showed, 0.5.0 staging)
   const [open, setOpen] = useState(false);
   return (
     <Tooltip open={open} onOpenChange={setOpen}>
