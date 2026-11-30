@@ -14,6 +14,23 @@ export function keyName(key: string): string {
   return key;
 }
 
+/** A server or environment reference whose target was deleted since (the API sends `name: "(deleted)"` and an empty slug). */
+export function isDeletedRef(r: { slug: string; name?: string }): boolean {
+  return !r.slug || r.name === '(deleted)';
+}
+
+/**
+ * Where a tool comes from, for the Source column and the tool header: `GET /v2/orders/{id}` for an HTTP
+ * operation, `query country` / `mutation addPet` for a GraphQL root field (the server sends `method: POST`
+ * and no path for those: never render "POST null"), else the operation name.
+ */
+export function toolSource(t: { method: string | null; path: string | null; key: string }): string {
+  if (t.path) return t.method ? `${t.method} ${t.path}` : t.path;
+  const gql = t.key.match(/^graphql:(\w+)\.(.+)$/);
+  if (gql) return `${gql[1] === 'Mutation' ? 'mutation' : gql[1] === 'Subscription' ? 'subscription' : 'query'} ${gql[2]}`;
+  return keyName(t.key);
+}
+
 const words = (v: unknown) => (typeof v === 'string' && v.trim() ? v.trim().split(/\s+/).length : 0);
 const list = (v: unknown) => (Array.isArray(v) ? v.length : 0);
 

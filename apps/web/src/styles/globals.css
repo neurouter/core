@@ -210,6 +210,12 @@
   .tabular-nums {
     font-variant-numeric: tabular-nums;
   }
+  /* native selects and textareas look disabled when they are (viewers saw fully enabled-looking triage selects) */
+  select:disabled,
+  textarea:disabled {
+    cursor: not-allowed;
+    opacity: 0.55;
+  }
   a:not([class]) {
     @apply text-primary underline-offset-4 hover:underline;
   }

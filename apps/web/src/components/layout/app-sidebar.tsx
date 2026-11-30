@@ -1,8 +1,9 @@
 import { Link, useRouterState } from '@tanstack/react-router';
+import { BookOpenIcon } from 'lucide-react';
 import { useQuery } from '@tanstack/react-query';
 import type { Me } from '@/contract';
 import {
-  Sidebar, SidebarContent, SidebarGroup, SidebarGroupContent, SidebarGroupLabel, SidebarHeader, SidebarMenu, SidebarMenuBadge,
+  Sidebar, SidebarContent, SidebarFooter, SidebarGroup, SidebarGroupContent, SidebarGroupLabel, SidebarHeader, SidebarMenu, SidebarMenuBadge,
   SidebarMenuButton, SidebarMenuItem, SidebarRail, useSidebar,
 } from '@/components/ui/sidebar';
 import { activeNavId, buildNav, type BadgeTone } from '@/app/nav';
@@ -21,6 +22,9 @@ const BADGE_TONE: Record<BadgeTone, string> = {
 };
 
 export { activeNavId };
+
+/** Public documentation (0.5.0 staging: the console linked to no docs at all). */
+export const DOCS_URL = 'https://neurouter.com/docs';
 
 /** Sidebar (prototype Sidebar.dc.html): mark + product + instance name + version, grouped nav with badges. */
 export function AppSidebar({ me }: { me: Me }) {
@@ -78,6 +82,17 @@ export function AppSidebar({ me }: { me: Me }) {
             </SidebarGroup>
           ))}
         </SidebarContent>
+        <SidebarFooter>
+          <SidebarMenu>
+            <SidebarMenuItem>
+              <SidebarMenuButton tooltip="Docs" render={<a href={DOCS_URL} target="_blank" rel="noreferrer" />}>
+                <BookOpenIcon />
+                <span>Docs</span>
+                <span className="sr-only"> (opens in a new tab)</span>
+              </SidebarMenuButton>
+            </SidebarMenuItem>
+          </SidebarMenu>
+        </SidebarFooter>
       </nav>
       <SidebarRail />
     </Sidebar>

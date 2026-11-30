@@ -24,7 +24,7 @@ import { runQuery } from '@/features/evals/queries';
 import { BAND_LABEL } from '@/features/readiness/score';
 import { ModeRecommendation } from '@/features/readiness/mode-recommendation';
 import { ScoreRing } from '@/features/readiness/score-ring';
-import { slugify } from '@/features/servers/slug';
+import { isValidSlug, slugify } from '@/features/servers/slug';
 import { useMe } from '@/hooks/use-me';
 import { ApiError, apiFetch } from '@/lib/api-client';
 import { formatDuration, formatNumber } from '@/lib/format';
@@ -39,7 +39,7 @@ const search = z.object({
   step: z.enum(STEPS).optional().catch(undefined),
   draft: z.string().optional().catch(undefined),
   tab: z.enum(['url', 'upload', 'paste', 'graphql']).optional().catch(undefined),
-  sample: z.coerce.string().optional().catch(undefined),
+  sample: z.coerce.number().optional().catch(undefined),
   /** Created server and its quick-eval run (step 5), so a refresh resumes. */
   server: z.string().optional().catch(undefined),
   run: z.string().optional().catch(undefined),
@@ -62,7 +62,17 @@ const draftQuery = (id: string) => ({
 });
 
 /** Wizard environment draft, kept in sessionStorage per preview (the API has no place for it before the server exists). */
-type EnvDraft = { add: boolean; slug: string; kind: 'dev' | 'qa' | 'prod'; baseUrl: string; authType: 'none' | 'header' | 'bearer' | 'oauth_passthrough'; headerName: string; secretRef: string };
+type EnvDraft = {
+  add: boolean;
+  slug: string;
+  kind: 'dev' | 'qa' | 'prod';
+  baseUrl: string;
+  authType: 'none' | 'header' | 'bearer' | 'oauth_passthrough';
+  headerName: string;
+  secretRef: string;
+  /** The base URL whose Test connection passed in this step. */
+  testedOk?: string;
+};
 const envKey = (draft: string) => `neurouter-console-wizard-env-${draft}`;
 const DEFAULT_ENV: EnvDraft = { add: false, slug: 'dev', kind: 'dev', baseUrl: '', authType: 'header', headerName: 'X-Api-Key', secretRef: '' };
 
@@ -119,6 +129,7 @@ function ImportWizard() {
     const pv = preview.data;
     if (!pv) return STEP_LABEL[st][1];
     if (st === 'source') return pv.format ? `${specFormatLabel(pv.format)} ${pv.kind === 'graphql' ? 'schema' : 'file'}` : STEP_LABEL.source[1];
+    if (st === 'compile' && pv.status === 'failed') return 'Failed';
     if (st === 'compile' && pv.status === 'ready') return `${pv.operationCount} operations, ${pv.diagnostics.filter((d) => d.severity === 'error').length} errors`;
     if (st === 'tools' && idx > 2) return `${pv.tools.filter((t) => !t.hidden).length} exposed, ${pv.counts.hiddenByDefault} hidden`;
     return STEP_LABEL[st][1];
@@ -231,7 +242,7 @@ function StepFooter({ step, onBack, next }: { step: number; onBack?: () => void;
 
 const FETCH_MESSAGES: Record<string, string> = {
   unreachable: 'The URL did not respond. Check that it is reachable from the Neurouter server.',
-  too_large: 'The spec is larger than 10 MB.',
+  too_large: 'The spec is too large to import.',
   not_a_spec: 'The URL returned something that is not an OpenAPI 3.x or GraphQL document.',
   blocked_host: 'That host is blocked: private networks and cloud metadata addresses are not allowed.',
   unauthorized: 'The GraphQL endpoint refused the request (401/403). Add an Authorization header and try again.',
@@ -239,12 +250,30 @@ const FETCH_MESSAGES: Record<string, string> = {
   not_graphql: 'The URL did not answer like a GraphQL endpoint. Check the URL (usually it ends in /graphql).',
 };
 
+/** Reasons whose server `detail` says what actually happened (an HTTP status, a size, a network error): shown as is. */
+const DETAIL_FIRST = new Set(['unreachable', 'too_large', 'upstream_status']);
+
+const sentence = (s: string) => (/[.!?]$/.test(s.trim()) ? s.trim() : `${s.trim()}.`);
+
 export function sourceErrorMessage(err: unknown): string {
   if (!(err instanceof ApiError)) return 'Something went wrong. Try again.';
-  if (err.code === 'spec_fetch_failed') return FETCH_MESSAGES[err.reason ?? ''] ?? err.detail ?? err.title;
+  if (err.code === 'spec_fetch_failed') {
+    const reason = err.reason ?? '';
+    // "The spec URL answered 404" says more than a generic "did not respond" (0.5.0 staging)
+    if (err.detail && (DETAIL_FIRST.has(reason) || !FETCH_MESSAGES[reason])) return reason === 'unreachable' ? `${sentence(err.detail)} Check the URL and that the Neurouter server can reach it.` : sentence(err.detail);
+    return FETCH_MESSAGES[reason] ?? err.title;
+  }
   if (err.code === 'spec_unsupported') return err.detail ?? 'Unsupported spec. Swagger 2.0 must be converted to OpenAPI 3.x first.';
   if (err.isDemoReadOnly) return err.detail ?? 'The demo imports the sample spec only.';
+  const diags = diagnosticsOf(err);
+  if (diags.length) return [err.detail ?? err.title, ...diags.slice(0, 3).map((d) => d.message)].map(sentence).join(' ');
   return err.detail ?? err.title;
+}
+
+/** The `diagnostics` problem extension (422 spec_invalid) with a message each. */
+function diagnosticsOf(err: ApiError): { message: string }[] {
+  const d = err.extensions.diagnostics;
+  return Array.isArray(d) ? d.filter((x): x is { message: string } => !!x && typeof (x as { message?: unknown }).message === 'string') : [];
 }
 
 function SourceStep({ onCompiled }: { onCompiled: (previewId: string) => void }) {
@@ -371,6 +400,39 @@ function useDraftUpdate(previewId: string) {
 
 const STAGE_LABEL = { fetch: 'Fetch', parse: 'Parse', validate: 'Validate', normalize: 'Normalize', generate: 'Generate tools' } as const;
 
+/**
+ * The compile stages as shown. A failed preview without a format never got past parsing (not JSON or YAML, or
+ * not a spec), so Parse is the stage that failed; the stages after the first failure did not run (0.5.0 staging:
+ * Parse showed "ok" and the three later stages "failed" for invalid YAML).
+ */
+export function displayStages(pv: Pick<SpecPreview, 'status' | 'format' | 'stages'>): SpecPreview['stages'] {
+  if (pv.status !== 'failed') return pv.stages;
+  const failedAt = pv.format === null ? pv.stages.findIndex((st) => st.name === 'parse') : pv.stages.findIndex((st) => st.status === 'failed');
+  if (failedAt < 0) return pv.stages;
+  return pv.stages.map((st, i) => (i < failedAt ? st : i === failedAt ? { ...st, status: 'failed' as const } : { ...st, status: 'skipped' as const, durationMs: null }));
+}
+
+/** "0 errors, 1 warning, 1 info": info items are not warnings (0.5.0 staging). */
+export function diagnosticsSummary(diags: SpecPreview['diagnostics']): string {
+  const n = (sev: string) => diags.filter((d) => d.severity === sev).length;
+  const e = n('error');
+  const w = n('warning');
+  const i = n('info');
+  return [`${e} ${e === 1 ? 'error' : 'errors'}`, `${w} ${w === 1 ? 'warning' : 'warnings'}`, ...(i ? [`${i} info`] : [])].join(', ');
+}
+
+/** The wizard's name and slug checks (the limits of `SpecPreviewUpdate`), before anything is sent. */
+export function nameProblem(name: string): string | null {
+  if (!name.trim()) return 'Enter a server name.';
+  if (name.length > 100) return `Use at most 100 characters (this one has ${name.length}).`;
+  return null;
+}
+export function slugProblem(slug: string): string | null {
+  return isValidSlug(slug) ? null : 'Use 3–40 lowercase letters, digits and dashes, starting with a letter.';
+}
+
+const SEVERITY_ORDER = { error: 0, warning: 1, info: 2 } as const;
+
 function CompileStep({ preview, onBack, onNext }: { preview: SpecPreview; onBack: () => void; onNext: () => void }) {
   const update = useDraftUpdate(preview.id);
   const [nameEdit, setName] = useState<string | null>(null);
@@ -378,7 +440,9 @@ function CompileStep({ preview, onBack, onNext }: { preview: SpecPreview; onBack
   // prefilled from info.title once the compile is done (spec §9.2)
   const name = nameEdit ?? preview.name ?? preview.title ?? '';
   const slug = slugEdit ?? preview.slug ?? preview.suggestedSlug ?? (preview.title ? slugify(preview.title) : '');
+  const [nameError, setNameError] = useState<string | null>(null);
   const [slugError, setSlugError] = useState<string | null>(null);
+  const [saveError, setSaveError] = useState<string | null>(null);
   const [slow, setSlow] = useState(false);
   const qc = useQueryClient();
   useEffect(() => {
@@ -387,11 +451,52 @@ function CompileStep({ preview, onBack, onNext }: { preview: SpecPreview; onBack
     return () => clearTimeout(t);
   }, [preview.status]);
   const errors = preview.diagnostics.filter((d) => d.severity === 'error');
-  const warnings = preview.diagnostics.filter((d) => d.severity !== 'error');
+  const diagnostics = [...preview.diagnostics].sort((a, b) => SEVERITY_ORDER[a.severity] - SEVERITY_ORDER[b.severity]);
   const ready = preview.status === 'ready';
-  const save = () => {
-    setSlugError(null);
-    update.mutate({ name, slug }, { onError: (err) => setSlugError(err instanceof ApiError ? (err.fieldErrors[0]?.message ?? err.detail ?? err.title) : 'Could not save') });
+  const failed = preview.status === 'failed';
+  const compiling = preview.status === 'compiling';
+  /**
+   * Saves the fields that changed, each only when valid: a too-long name must not take the slug down with it
+   * (0.5.0 staging: one 422 dropped both and the wizard moved on). Resolves false when something is not saved;
+   * the typed values stay in the fields either way.
+   */
+  const save = async (fields: Array<'name' | 'slug'>): Promise<boolean> => {
+    const body: { name?: string; slug?: string } = {};
+    let ok = true;
+    if (fields.includes('name')) {
+      const p = nameProblem(name);
+      setNameError(p);
+      if (p) ok = false;
+      else if (name !== (preview.name ?? preview.title)) body.name = name;
+    }
+    if (fields.includes('slug')) {
+      const p = slugProblem(slug);
+      setSlugError(p);
+      if (p) ok = false;
+      else if (slug !== preview.slug) body.slug = slug;
+    }
+    if (body.name === undefined && body.slug === undefined) return ok;
+    setSaveError(null);
+    try {
+      await update.mutateAsync(body);
+      return ok;
+    } catch (err) {
+      const fe = err instanceof ApiError ? err.fieldErrors : [];
+      const onName = fe.find((f) => f.path[0] === 'name');
+      const onSlug = fe.find((f) => f.path[0] === 'slug');
+      if (onName) setNameError(onName.message);
+      if (onSlug) setSlugError(onSlug.message);
+      if (!onName && !onSlug) {
+        const msg = err instanceof ApiError ? (err.detail ?? err.title) : 'Could not save the name and slug.';
+        // 409 "a server named … already exists" has no field: it is about the slug
+        if (err instanceof ApiError && err.status === 409 && body.slug !== undefined) setSlugError(msg);
+        else setSaveError(msg);
+      }
+      return false;
+    }
+  };
+  const next = async () => {
+    if (await save(['name', 'slug'])) onNext();
   };
   const cancel = useMutation({
     mutationFn: () => apiFetch(api.specs.cancelPreview, { params: { id: preview.id } }),
@@ -400,21 +505,23 @@ function CompileStep({ preview, onBack, onNext }: { preview: SpecPreview; onBack
       onBack();
     },
   });
-  const blocked = errors.length > 0 || preview.status === 'failed';
+  const blocked = errors.length > 0 || failed;
+  const title = compiling ? 'Compiling…' : failed ? 'Compile failed' : blocked ? 'The spec has errors' : 'Compiled';
+  const description = preview.format ? <SpecKindBadge format={preview.format} detail={`${preview.operationCount} operations`} /> : compiling ? 'Fetching and parsing the spec.' : 'Neurouter could not read this as an OpenAPI 3.x or GraphQL spec.';
   return (
     <>
-      <StepBody title={ready ? (blocked ? 'The spec has errors' : 'Compiled') : 'Compiling…'} description={preview.format ? <SpecKindBadge format={preview.format} detail={`${preview.operationCount} operations`} /> : 'Fetching and parsing the spec.'} errors={blocked ? ['Fix the spec and re-upload it. Errors are listed below.'] : undefined}>
+      <StepBody title={title} description={description} errors={blocked && !compiling ? [errors.length ? 'Fix the spec, then go back and import it again. The errors are listed below.' : 'The spec could not be compiled. Go back and import a corrected spec.'] : undefined}>
         <ol aria-label="Compile stages" className="flex flex-wrap gap-2" aria-live="polite">
-          {preview.stages.map((st) => (
-            <li key={st.name} className="flex items-center gap-1.5 rounded-full border px-3 py-1 text-[13px]">
+          {displayStages(preview).map((st) => (
+            <li key={st.name} className={cn('flex items-center gap-1.5 rounded-full border px-3 py-1 text-[13px]', st.status === 'skipped' && 'text-muted-foreground')}>
               {st.status === 'ok' ? <CheckIcon aria-hidden="true" className="size-3.5 text-success" /> : st.status === 'running' ? <LoaderCircleIcon aria-hidden="true" className="size-3.5 animate-spin text-primary" /> : st.status === 'failed' ? <XIcon aria-hidden="true" className="size-3.5 text-destructive" /> : <CircleDashedIcon aria-hidden="true" className="size-3.5 text-muted-foreground" />}
               {STAGE_LABEL[st.name]}
-              <span className="sr-only">: {st.status}</span>
-              {st.durationMs !== null ? <span className="text-xs text-muted-foreground">{formatDuration(st.durationMs)}</span> : null}
+              <span className="sr-only">: {st.status === 'skipped' ? 'not run' : st.status}</span>
+              {st.durationMs !== null && st.status !== 'skipped' ? <span className="text-xs text-muted-foreground">{formatDuration(st.durationMs)}</span> : null}
             </li>
           ))}
         </ol>
-        {!ready && slow ? (
+        {compiling && slow ? (
           <div className="flex items-center gap-3 text-[13.5px] text-muted-foreground">
             Large specs take a while.
             <Button variant="outline" size="sm" onClick={() => cancel.mutate()}>
@@ -440,47 +547,82 @@ function CompileStep({ preview, onBack, onNext }: { preview: SpecPreview; onBack
             <div className="grid max-w-2xl gap-3 sm:grid-cols-2">
               <div className="flex flex-col gap-1.5">
                 <Label htmlFor="srv-name">Server name</Label>
-                <Input id="srv-name" value={name} onChange={(e) => setName(e.target.value)} onBlur={save} />
+                <Input
+                  id="srv-name"
+                  value={name}
+                  onChange={(e) => {
+                    setName(e.target.value);
+                    if (nameError) setNameError(nameProblem(e.target.value));
+                  }}
+                  onBlur={() => void save(['name'])}
+                  aria-invalid={nameError ? true : undefined}
+                  aria-describedby={nameError ? 'name-error' : undefined}
+                />
+                {nameError ? (
+                  <p id="name-error" className="text-[12.5px] text-destructive">
+                    {nameError}
+                  </p>
+                ) : null}
               </div>
               <div className="flex flex-col gap-1.5">
                 <Label htmlFor="srv-slug">Slug</Label>
-                <Input id="srv-slug" value={slug} onChange={(e) => setSlug(slugify(e.target.value, false))} onBlur={save} aria-invalid={slugError ? true : undefined} aria-describedby="slug-help" className="font-mono" />
+                <Input
+                  id="srv-slug"
+                  value={slug}
+                  onChange={(e) => {
+                    const v = slugify(e.target.value, false);
+                    setSlug(v);
+                    if (slugError) setSlugError(slugProblem(v));
+                  }}
+                  onBlur={() => void save(['slug'])}
+                  aria-invalid={slugError ? true : undefined}
+                  aria-describedby="slug-help"
+                  className="font-mono"
+                />
                 <p id="slug-help" className={cn('text-[12.5px]', slugError ? 'text-destructive' : 'text-muted-foreground')}>
                   {slugError ?? 'Used in the MCP URL (/mcp/<slug>/<environment>). It cannot change later.'}
                 </p>
               </div>
+              {saveError ? (
+                <p role="alert" className="text-[13px] text-destructive sm:col-span-2">
+                  {saveError}
+                </p>
+              ) : null}
             </div>
-            <section aria-labelledby="diag-title" className="flex flex-col gap-2">
-              <h2 id="diag-title" className="text-base font-semibold">
-                Diagnostics <span className="text-sm font-normal text-muted-foreground">({errors.length} errors, {warnings.length} warnings)</span>
-              </h2>
-              {preview.diagnostics.length === 0 ? <p className="text-[13.5px] text-muted-foreground">No issues found.</p> : null}
-              <ul className="flex flex-col gap-2">
-                {[...errors, ...warnings].map((d, i) => (
-                  <li key={i} className="rounded-xl border p-3">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <Pill tone={d.severity === 'error' ? 'err' : d.severity === 'warning' ? 'warn' : 'muted'}>{d.severity}</Pill>
-                      <span className="text-[13.5px]">{d.message}</span>
-                      {d.pointer ? <code className="font-mono text-xs text-muted-foreground">{d.pointer}</code> : null}
-                    </div>
-                    {d.excerpt ? (
-                      <details className="mt-2">
-                        <summary className="cursor-pointer text-[13px] text-primary">View in spec</summary>
-                        <CodeView code={d.excerpt} lang="yaml" className="mt-2" label={`Spec excerpt at ${d.pointer ?? ''}`} />
-                      </details>
-                    ) : null}
-                  </li>
-                ))}
-              </ul>
-            </section>
           </>
+        ) : null}
+        {ready || failed ? (
+          <section aria-labelledby="diag-title" className="flex flex-col gap-2">
+            <h2 id="diag-title" className="text-base font-semibold">
+              Diagnostics <span className="text-sm font-normal text-muted-foreground">({diagnosticsSummary(preview.diagnostics)})</span>
+            </h2>
+            {preview.diagnostics.length === 0 ? <p className="text-[13.5px] text-muted-foreground">{failed ? 'The compiler gave no details.' : 'No issues found.'}</p> : null}
+            <ul className="flex flex-col gap-2">
+              {diagnostics.map((d, i) => (
+                <li key={i} className="rounded-xl border p-3">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Pill tone={d.severity === 'error' ? 'err' : d.severity === 'warning' ? 'warn' : 'muted'}>{d.severity}</Pill>
+                    <span className="min-w-0 text-[13.5px] [overflow-wrap:anywhere]">{d.message}</span>
+                    {d.pointer ? <code className="font-mono text-xs text-muted-foreground">{d.pointer}</code> : null}
+                  </div>
+                  {d.excerpt ? (
+                    <details className="mt-2">
+                      <summary className="cursor-pointer text-[13px] text-primary">View in spec</summary>
+                      <CodeView code={d.excerpt} lang="yaml" className="mt-2" label={`Spec excerpt at ${d.pointer ?? ''}`} />
+                    </details>
+                  ) : null}
+                </li>
+              ))}
+            </ul>
+          </section>
         ) : null}
       </StepBody>
       <StepFooter
         step={2}
         onBack={() => cancel.mutate()}
         next={
-          <Button size="lg" onClick={onNext} disabled={!ready || blocked}>
+          <Button size="lg" onClick={() => void next()} disabled={!ready || blocked}>
+            {update.isPending ? <LoaderCircleIcon className="animate-spin" /> : null}
             Next: Tools
           </Button>
         }
@@ -493,6 +635,14 @@ function CompileStep({ preview, onBack, onNext }: { preview: SpecPreview; onBack
 
 export const previewSelector = (t: SpecPreview['tools'][number]) => (t.field ? `graphql:${t.field}` : `${t.method} ${t.path}`);
 
+/** Why a wizard tool name is not usable, or null (the original name of the tool always is). */
+export function toolNameProblem(tools: SpecPreview['tools'], t: SpecPreview['tools'][number], value: string): string | null {
+  if (value === t.name) return null;
+  if (!/^[a-z][a-z0-9_]{0,63}$/.test(value)) return 'Use snake_case: lowercase letters, digits and underscores';
+  if (tools.some((x) => x !== t && x.name === value)) return `${value} is already used by another tool`;
+  return null;
+}
+
 function ToolsStep({ preview, onBack, onNext }: { preview: SpecPreview; onBack: () => void; onNext: () => void }) {
   const update = useDraftUpdate(preview.id);
   const [showHidden, setShowHidden] = useState(true);
@@ -504,17 +654,24 @@ function ToolsStep({ preview, onBack, onNext }: { preview: SpecPreview; onBack: 
   const deprecated = tools.filter((t) => !t.hidden && t.suggestedHide.some((r) => /deprecated/.test(r)));
   const visibleRows = showHidden ? tools : tools.filter((t) => !t.hidden);
   const setHidden = (sel: string[], hidden: boolean) => update.mutate({ overlayOps: sel.map((selector) => ({ op: 'set' as const, selector, field: 'hidden' as const, value: hidden })) }, { onError: (e) => notifyError(e, 'Could not update the tools') });
-  const rename = (t: SpecPreview['tools'][number], value: string) => {
+  /** Checks a typed name on every change, so a correction (also a paste) clears a stale error at once (0.5.0 staging). */
+  const check = (t: SpecPreview['tools'][number], value: string) => {
     const sel = previewSelector(t);
-    if (value === t.name) return;
-    if (!/^[a-z][a-z0-9_]{0,63}$/.test(value)) return setNameErrors((e) => ({ ...e, [sel]: 'Use snake_case: lowercase letters, digits and underscores' }));
-    if (tools.some((x) => x !== t && x.name === value)) return setNameErrors((e) => ({ ...e, [sel]: `${value} is already used by another tool` }));
+    const problem = toolNameProblem(tools, t, value);
     setNameErrors((e) => {
-      const n = { ...e };
-      delete n[sel];
-      return n;
+      if (!problem) {
+        if (!(sel in e)) return e;
+        const n = { ...e };
+        delete n[sel];
+        return n;
+      }
+      return e[sel] === problem ? e : { ...e, [sel]: problem };
     });
-    update.mutate({ overlayOps: [{ op: 'set', selector: sel, field: 'name', value }] });
+    return problem;
+  };
+  const rename = (t: SpecPreview['tools'][number], value: string) => {
+    if (check(t, value) || value === t.name) return;
+    update.mutate({ overlayOps: [{ op: 'set', selector: previewSelector(t), field: 'name', value }] }, { onError: (e) => notifyError(e, 'Could not rename the tool') });
   };
   const qualTone = { ok: 'ok', short: 'warn', none: 'err' } as const;
   return (
@@ -573,7 +730,11 @@ function ToolsStep({ preview, onBack, onNext }: { preview: SpecPreview; onBack: 
                       <div className="flex flex-col gap-0.5">
                         <Input
                           value={names[sel] ?? t.name}
-                          onChange={(e) => setNames((n) => ({ ...n, [sel]: e.target.value }))}
+                          onChange={(e) => {
+                            const v = e.target.value;
+                            setNames((n) => ({ ...n, [sel]: v }));
+                            check(t, v);
+                          }}
                           onBlur={(e) => rename(t, e.target.value)}
                           aria-label={`Tool name for ${t.method ? `${t.method} ${t.path}` : t.field}`}
                           aria-invalid={err ? true : undefined}
@@ -629,7 +790,10 @@ function ToolsStep({ preview, onBack, onNext }: { preview: SpecPreview; onBack: 
 function EnvironmentStep({ preview, onBack, onNext }: { preview: SpecPreview; onBack: () => void; onNext: () => void }) {
   const [env, setEnv] = useState<EnvDraft>(() => loadEnvDraft(preview));
   useEffect(() => writeStorage(envKey(preview.id), JSON.stringify(env)), [env, preview.id]);
-  const test = useMutation({ mutationFn: () => apiFetch(api.environments.testDraft, { params: { id: preview.id }, body: { baseUrl: env.baseUrl, auth: toEnvironmentCreate({ ...env, add: true })[0]!.auth } }) });
+  const test = useMutation({
+    mutationFn: (draft: EnvDraft) => apiFetch(api.environments.testDraft, { params: { id: preview.id }, body: { baseUrl: draft.baseUrl, auth: toEnvironmentCreate({ ...draft, add: true })[0]!.auth } }),
+    onSuccess: (r, draft) => setEnv((e) => ({ ...e, testedOk: r.ok && e.baseUrl === draft.baseUrl ? draft.baseUrl : undefined })),
+  });
   const refOk = env.authType === 'none' || env.authType === 'oauth_passthrough' || /^(env:[A-Za-z_][A-Za-z0-9_]{0,127}|secret:[A-Za-z0-9][A-Za-z0-9._-]{0,127})$/.test(env.secretRef);
   const urlOk = /^https?:\/\/.+/.test(env.baseUrl);
   const problems = env.add ? [...(!urlOk ? ['Enter the base URL (http or https).'] : []), ...(!refOk ? ['The credential must be a reference: env:NAME or secret:NAME. Literal secrets are not stored.'] : [])] : [];
@@ -701,7 +865,7 @@ function EnvironmentStep({ preview, onBack, onNext }: { preview: SpecPreview; on
               </div>
             ) : null}
             <div className="flex flex-wrap items-center gap-2">
-              <Button variant="outline" disabled={!urlOk || !refOk || test.isPending} onClick={() => test.mutate()}>
+              <Button variant="outline" disabled={!urlOk || !refOk || test.isPending} onClick={() => test.mutate(env)}>
                 {test.isPending ? <LoaderCircleIcon className="animate-spin" /> : null} Test connection
               </Button>
               {test.data ? (
@@ -744,7 +908,7 @@ function EnvironmentStep({ preview, onBack, onNext }: { preview: SpecPreview; on
 
 /* ================================================================== step 5: readiness */
 
-/** The spec checks the preliminary readiness shows, with short labels (every one labelled: no raw rule keys, 0.4.0 staging F6). */
+/** The spec checks the preliminary readiness shows, with short labels (every one labelled: no raw rule keys, 0.4.0 0.5.0 staging). */
 const WIZARD_LINT: ReadonlyArray<readonly [LintRule, string]> = [
   ['description_present', 'Descriptions'],
   ['examples_present', 'Examples'],
@@ -763,8 +927,13 @@ function ReadinessStep({ preview, serverId, runId, onBack, onState }: { preview:
     mutationFn: async () => {
       if (serverId) return serverId;
       const res = await apiFetch(api.servers.create, { body: { previewId: preview.id, slug: preview.slug ?? preview.suggestedSlug ?? 'imported-api', name: preview.name ?? preview.title ?? 'Imported API', environments: toEnvironmentCreate(env) } });
+      const server = 'server' in res ? res.server : res;
+      // the connection passed in step 4: check it once more on the real environment, so its health is
+      // recorded and the server page does not say "Unknown" right after a successful test (0.5.0 staging)
+      const created = env.add && env.testedOk === env.baseUrl ? server.environments.find((e) => e.slug === env.slug && !e.isMock) : undefined;
+      if (created) await apiFetch(api.environments.test, { params: { id: created.id }, body: {} }).catch(() => undefined);
       void qc.invalidateQueries({ queryKey: ['servers'] });
-      return 'server' in res ? res.server.id : res.id;
+      return server.id;
     },
   });
   const startRun = useMutation({
@@ -778,7 +947,7 @@ function ReadinessStep({ preview, serverId, runId, onBack, onState }: { preview:
   });
   const finish = useMutation({
     mutationFn: () => createServer.mutateAsync(),
-    onSuccess: (id) => void navigate({ to: '/servers/$serverId', params: { serverId: id }, search: { connect: '1' } }),
+    onSuccess: (id) => void navigate({ to: '/servers/$serverId', params: { serverId: id }, search: { connect: 1 } }),
     onError: (e) => notifyError(e, 'Could not create the server'),
   });
   const run = useQuery({ ...runQuery(runId ?? ''), enabled: !!runId });
@@ -886,7 +1055,7 @@ function ReadinessStep({ preview, serverId, runId, onBack, onState }: { preview:
         ) : null}
         <div className="flex flex-wrap gap-2.5">
           {!runId ? (
-            <GatedButton cap="evals:run" demoOp="evals.createRun" size="lg" disabled={noModel || startRun.isPending} disabledReason={noModel ? 'Add a model provider key in Settings › Models first' : null} onClick={() => startRun.mutate()}>
+            <GatedButton cap="evals:run" demoOp="evals.createRun" size="lg" variant={noModel || evalGate.disabled ? 'outline' : 'default'} disabled={noModel || startRun.isPending} disabledReason={noModel ? 'Add a model provider key in Settings › Models first' : null} onClick={() => startRun.mutate()}>
               {startRun.isPending ? <LoaderCircleIcon className="animate-spin" /> : null}
               Run a quick eval (12 tasks · 1 model · tool + code)
             </GatedButton>
@@ -895,7 +1064,8 @@ function ReadinessStep({ preview, serverId, runId, onBack, onState }: { preview:
               Review {r.suggestionsCount} fix suggestions
             </Button>
           ) : null}
-          <Button variant="outline" size="lg" disabled={finish.isPending} onClick={() => (serverId ? void navigate({ to: '/servers/$serverId', params: { serverId }, search: { connect: '1' } }) : finish.mutate())}>
+          {/* with evals unavailable (no model key, or no permission), Finish is the step's primary action (0.5.0 staging) */}
+          <Button variant={!runId && (noModel || evalGate.disabled) ? 'default' : 'outline'} size="lg" disabled={finish.isPending} onClick={() => (serverId ? void navigate({ to: '/servers/$serverId', params: { serverId }, search: { connect: 1 } }) : finish.mutate())}>
             Finish
           </Button>
         </div>

@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState, type RefObject } from 'react';
 import { useNavigate } from '@tanstack/react-router';
 import { useQuery } from '@tanstack/react-query';
 import { CornerDownLeftIcon, ListTreeIcon, SearchIcon, ServerIcon, WrenchIcon, ZapIcon } from 'lucide-react';
@@ -32,8 +32,10 @@ export function usePaletteShortcut(onOpen: () => void): void {
  * ⌘K palette (spec §5.4): pages, servers, tools (`server › tool`, `tools.searchAll` debounced
  * 200 ms), recent tasks by id or goal, and actions. WAI-ARIA combobox + listbox.
  */
-export function CommandPalette({ me, open, onOpenChange }: { me: Me; open: boolean; onOpenChange: (o: boolean) => void }) {
+export function CommandPalette({ me, open, onOpenChange, returnFocus }: { me: Me; open: boolean; onOpenChange: (o: boolean) => void; returnFocus?: RefObject<HTMLElement | null> }) {
   const navigate = useNavigate();
+  /** Set when a result was chosen: the route change moves focus to the new page, not back to the trigger. */
+  const chose = useRef(false);
   const id = useId();
   const [q, setQ] = useState('');
   const [active, setActive] = useState(0);
@@ -67,6 +69,7 @@ export function CommandPalette({ me, open, onOpenChange }: { me: Me; open: boole
   }
 
   function choose(it: PaletteItem) {
+    chose.current = true;
     close();
     if (it.kind === 'page') void navigate({ to: it.to });
     else if (it.kind === 'server') void navigate({ to: '/servers/$serverId', params: { serverId: it.serverId } });
@@ -98,7 +101,18 @@ export function CommandPalette({ me, open, onOpenChange }: { me: Me; open: boole
 
   return (
     <Dialog open={open} onOpenChange={(o) => (o ? onOpenChange(true) : close())}>
-      <DialogContent showCloseButton={false} className="top-[12vh] translate-y-0 gap-0 overflow-hidden p-0 sm:max-w-xl">
+      <DialogContent
+        showCloseButton={false}
+        // Esc or a click outside: focus goes back to the button (or element) that opened the palette (0.5.0 staging)
+        finalFocus={() => {
+          if (chose.current) {
+            chose.current = false;
+            return false;
+          }
+          const el = returnFocus?.current;
+          return el && el.isConnected ? el : true;
+        }}
+        className="top-[12vh] translate-y-0 gap-0 overflow-hidden p-0 sm:max-w-xl">
         <DialogTitle className="sr-only">Search</DialogTitle>
         <DialogDescription className="sr-only">Type to search pages, servers, tools and tasks. Use the arrow keys to move and Enter to open.</DialogDescription>
         <div className="flex items-center gap-2 border-b px-3">

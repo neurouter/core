@@ -118,7 +118,8 @@ function WriteSwitches({ serverId, envs }: { serverId: string; envs: Environment
     setCell.mutate({ env, toolName: tool, enabled }, { onError: (e) => notifyError(e, 'Could not change the write switch') });
   };
   const m = matrix.data;
-  const devLike = m?.environments.filter((e) => e.kind !== 'prod' && !envs.find((x) => x.id === e.id)?.isMock) ?? [];
+  // nothing to enable on a server without write tools (0.5.0 staging)
+  const devLike = m?.tools.length ? m.environments.filter((e) => e.kind !== 'prod' && !envs.find((x) => x.id === e.id)?.isMock) : [];
   return (
     <section aria-labelledby="writes-title" className="overflow-hidden rounded-xl border bg-card">
       <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1 px-5 py-4">
@@ -261,7 +262,7 @@ function EnvironmentSheet({ serverId, env, onClose }: { serverId: string; env: E
 
 function EnvironmentForm({ serverId, env, onClose }: { serverId: string; env: EnvironmentDetail; onClose: () => void }) {
   const update = useUpdateEnvironment(serverId);
-  const test = useTestEnvironment();
+  const test = useTestEnvironment(serverId);
   const del = useDeleteEnvironment(serverId);
   const secret = useSetSecret(serverId);
   const gate = useGate('environments:write');
@@ -372,13 +373,20 @@ function EnvironmentForm({ serverId, env, onClose }: { serverId: string; env: En
               Save
             </GatedButton>
           ) : null}
-          <GatedButton cap="environments:read" demoOp="environments.test" variant="outline" disabled={test.isPending} onClick={() => test.mutate(env.id)}>
+          {/* tests what is in the form: an unsaved base URL is sent along (0.5.0 staging: it tested the saved URL) */}
+          <GatedButton cap="environments:read" demoOp="environments.test" variant="outline" disabled={test.isPending} onClick={() => test.mutate({ env, draft: { baseUrl } })}>
             {test.isPending ? <LoaderCircleIcon className="animate-spin" /> : null} Test connection
           </GatedButton>
           {test.data ? (
             <span role="status" className={cn('text-[13px]', test.data.ok ? 'text-success' : 'text-destructive')}>
               {test.data.ok ? `OK in ${formatDuration(test.data.latencyMs)}` : 'Failed'}
               {test.data.detail ? ` · ${test.data.detail}` : ''}
+              {test.variables && test.variables.draft?.baseUrl?.trim() !== env.baseUrl ? <span className="text-muted-foreground"> · unsaved URL</span> : null}
+            </span>
+          ) : null}
+          {test.isError ? (
+            <span role="status" className="text-[13px] text-destructive">
+              {test.error instanceof ApiError ? (test.error.detail ?? test.error.title) : 'Could not run the test'}
             </span>
           ) : null}
         </div>

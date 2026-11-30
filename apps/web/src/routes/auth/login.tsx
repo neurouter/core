@@ -16,7 +16,7 @@ import { ApiError, apiFetch } from '@/lib/api-client';
 import { browserNavigation } from '@/lib/navigation';
 import { isSafeReturnTo } from '@/lib/permissions';
 
-const LoginErrorCode = z.enum(['access_denied', 'no_account', 'disabled', 'idp_error', 'session_expired', 'link_expired']);
+const LoginErrorCode = z.enum(['access_denied', 'no_account', 'disabled', 'idp_error', 'session_expired', 'signed_out', 'link_expired']);
 
 const searchSchema = z.object({
   returnTo: z.string().optional().catch(undefined),
@@ -31,6 +31,7 @@ export const LOGIN_ERRORS: Record<z.infer<typeof LoginErrorCode>, string> = {
   disabled: 'Your account is disabled.',
   idp_error: 'Sign-in failed at the identity provider. Try again.',
   session_expired: 'Your session expired. Sign in again to continue.',
+  signed_out: 'You signed out. Sign in again to continue.',
   link_expired: 'This sign-in link has expired or was already used. Run neurouter console-link for a new one.',
 };
 
@@ -38,6 +39,26 @@ export const Route = createFileRoute('/auth/login')({
   validateSearch: searchSchema,
   component: LoginPage,
 });
+
+/**
+ * The one-time token from what was pasted into "Console link": the bare token, or a whole link with it in the
+ * fragment (`/auth/link#t=…`, what `neurouter console-link` prints) or the query (`?t=…`, `?token=…`).
+ * Pasting the link used to send the whole URL as the token (0.5.0 staging).
+ */
+export function linkToken(value: string): string {
+  const v = value.trim();
+  if (!/^https?:\/\/|^\//.test(v) && !/[?#]/.test(v)) return v;
+  try {
+    const u = new URL(v, window.location.origin);
+    for (const params of [new URLSearchParams(u.hash.slice(1)), u.searchParams]) {
+      const t = params.get('t') ?? params.get('token');
+      if (t) return t.trim();
+    }
+  } catch {
+    // not a URL: send it as is
+  }
+  return v;
+}
 
 /** Converts an absolute same-origin href into a path; anything unsafe falls back to "/". */
 export function safeReturnPath(returnTo: string | undefined, origin = window.location.origin): string {
@@ -60,8 +81,7 @@ function LoginPage() {
     setLinkError(null);
     setBusy(true);
     try {
-      const t = value.includes('token=') ? (new URL(value, window.location.origin).searchParams.get('token') ?? value) : value.trim();
-      await apiFetch(api.auth.link, { body: { token: t } });
+      await apiFetch(api.auth.link, { body: { token: linkToken(value) } });
       browserNavigation.assign(target);
     } catch (err) {
       setLinkError(err instanceof ApiError ? (err.detail ?? err.title) : 'Sign-in failed');
@@ -110,7 +130,7 @@ function LoginPage() {
                 <p className="text-[13px] text-muted-foreground">
                   Run <code className="rounded bg-muted px-1 font-mono text-[12.5px]">neurouter console-link</code> on the server and paste the link or its token.
                 </p>
-                <Input id="console-link" required autoComplete="off" value={link} onChange={(e) => setLink(e.target.value)} placeholder="https://…/auth/login?token=…" aria-invalid={linkError ? true : undefined} aria-describedby={linkError ? 'link-error' : undefined} />
+                <Input id="console-link" required autoComplete="off" value={link} onChange={(e) => setLink(e.target.value)} placeholder="https://…/auth/link#t=…" aria-invalid={linkError ? true : undefined} aria-describedby={linkError ? 'link-error' : undefined} />
                 {linkError ? (
                   <p id="link-error" role="alert" className="text-sm text-destructive">
                     {linkError}

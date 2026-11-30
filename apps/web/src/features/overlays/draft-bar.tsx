@@ -30,7 +30,7 @@ export function OverlayDraftBar({ serverId }: { serverId: string }) {
       <GatedButton cap="overlays:write" variant="outline" size="lg" className="bg-card" disabled={discard.isPending} onClick={() => discard.mutate(undefined, { onSuccess: () => notifySuccess('Draft discarded') })}>
         Discard
       </GatedButton>
-      <GatedButton cap="overlays:write" demoOp="overlays.updateDraft" size="lg" render={<Link to="/servers/$serverId/overlay" params={{ serverId }} search={{ publish: '1' }} />} nativeButton={false}>
+      <GatedButton cap="overlays:write" demoOp="overlays.updateDraft" size="lg" render={<Link to="/servers/$serverId/overlay" params={{ serverId }} search={{ publish: 1 }} />} nativeButton={false}>
         Review &amp; publish
       </GatedButton>
     </div>

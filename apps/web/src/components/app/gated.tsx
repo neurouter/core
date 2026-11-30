@@ -1,4 +1,4 @@
-import type { ComponentProps, ReactElement } from 'react';
+import { useState, type ComponentProps, type ReactElement } from 'react';
 import type { Capability } from '@/contract';
 import { Button } from '@/components/ui/button';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
@@ -20,10 +20,16 @@ export function useGate(cap: Capability, demoOp?: string): { disabled: boolean; 
 /** Wraps a control with a tooltip that says why it is disabled. */
 export function WithReason({ reason, children }: { reason: string | null; children: ReactElement }) {
   if (!reason) return children;
+  return <ReasonTooltip reason={reason}>{children}</ReasonTooltip>;
+}
+
+function ReasonTooltip({ reason, children }: { reason: string; children: ReactElement }) {
+  // hover and focus open it; a tap opens it too (phones have no hover: the reason never showed, 0.5.0 staging)
+  const [open, setOpen] = useState(false);
   return (
-    <Tooltip>
-      {/* a disabled button swallows pointer events; the span carries the tooltip and stays focusable */}
-      <TooltipTrigger render={<span tabIndex={0} className="inline-flex rounded-lg outline-none focus-visible:ring-2 focus-visible:ring-ring" aria-label={reason} />}>{children}</TooltipTrigger>
+    <Tooltip open={open} onOpenChange={setOpen}>
+      {/* a disabled button lets pointer events through (pointer-events: none); the span carries the tooltip and stays focusable */}
+      <TooltipTrigger render={<span tabIndex={0} className="inline-flex rounded-lg outline-none focus-visible:ring-2 focus-visible:ring-ring" aria-label={reason} onClick={() => setOpen(true)} />}>{children}</TooltipTrigger>
       <TooltipContent>{reason}</TooltipContent>
     </Tooltip>
   );

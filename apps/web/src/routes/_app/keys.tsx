@@ -18,7 +18,7 @@ import { useGate } from '@/components/app/gated';
 import { formatDate, formatRelative } from '@/lib/format';
 import { notifyError, notifySuccess } from '@/lib/notify';
 
-const search = z.object({ create: z.coerce.string().optional().catch(undefined), tab: z.enum(['keys', 'oauth']).optional().catch(undefined), server: z.string().optional().catch(undefined), env: z.string().optional().catch(undefined) });
+const search = z.object({ create: z.coerce.number().optional().catch(undefined), tab: z.enum(['keys', 'oauth']).optional().catch(undefined), server: z.string().optional().catch(undefined), env: z.string().optional().catch(undefined) });
 
 import { CreateKeyDialog } from '@/features/keys/create-key-dialog';
 
@@ -56,7 +56,7 @@ function KeysPage() {
         title="API keys"
         description="Each key is bound to one server and one environment. Writes follow that environment's write switches."
         actions={
-          <GatedButton cap="keys:manage" onClick={() => void navigate({ search: (p) => ({ ...p, create: '1' }) })}>
+          <GatedButton cap="keys:manage" onClick={() => void navigate({ search: (p) => ({ ...p, create: 1 }) })}>
             <PlusIcon /> Create API key
           </GatedButton>
         }

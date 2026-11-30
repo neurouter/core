@@ -6,6 +6,7 @@ import { createQueryClient } from '@/app/query-client';
 import { createAppRouter } from '@/app/router';
 import { toast } from '@/components/ui/toast';
 import { getDisplayPrefs } from '@/lib/display-prefs';
+import { signedOutSinceTabStart } from '@/lib/signed-out';
 import { consumeOrgParam } from '@/lib/tenant';
 import './styles/globals.css';
 
@@ -31,7 +32,7 @@ consumeOrgParam(); // `?org=<slug>` deep link: kept for this tab, stripped from 
 const queryClient = createQueryClient({
   onUnauthorized: () => {
     const returnTo = window.location.pathname + window.location.search;
-    void router.navigate({ to: '/auth/login', search: { returnTo, error: 'session_expired' } });
+    void router.navigate({ to: '/auth/login', search: { returnTo, error: signedOutSinceTabStart() ? 'signed_out' : 'session_expired' } });
   },
   onMutationForbidden: (err) =>
     err.isDemoReadOnly

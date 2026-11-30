@@ -23,7 +23,7 @@ import { overlayDownloadUrl } from '@/lib/download';
 import { formatRelative, plural } from '@/lib/format';
 import { notifyError, notifySuccess } from '@/lib/notify';
 
-const search = z.object({ publish: z.coerce.string().optional().catch(undefined), compare: z.coerce.number().optional().catch(undefined) });
+const search = z.object({ publish: z.coerce.number().optional().catch(undefined), compare: z.coerce.number().optional().catch(undefined) });
 
 export const Route = createFileRoute('/_app/servers/$serverId/overlay')({
   validateSearch: search,
@@ -77,7 +77,7 @@ function OverlayPage() {
         <GatedButton cap="overlays:write" variant="outline" disabled={!n || discard.isPending} onClick={() => discard.mutate(undefined, { onSuccess: () => notifySuccess('Draft discarded'), onError: (e) => notifyError(e) })}>
           Discard draft
         </GatedButton>
-        <GatedButton cap="overlays:write" disabled={!n || draft.data?.fileManaged} disabledReason={draft.data?.fileManaged ? 'The overlay is file-managed: download it and commit instead' : null} onClick={() => void navigate({ search: (p) => ({ ...p, publish: '1' }) })}>
+        <GatedButton cap="overlays:write" disabled={!n || draft.data?.fileManaged} disabledReason={draft.data?.fileManaged ? 'The overlay is file-managed: download it and commit instead' : null} onClick={() => void navigate({ search: (p) => ({ ...p, publish: 1 }) })}>
           Publish
         </GatedButton>
       </div>
@@ -122,11 +122,11 @@ function OverlayPage() {
           {diff.data ? <DiffView layout={layout} oldText={diff.data.fromYaml} newText={diff.data.toYaml} labels={[`v${draft.data?.basedOnRev ?? '–'} (published)`, 'Draft']} /> : <Skeleton className="h-64" />}
         </section>
       </div>
-      <section aria-labelledby="versions-title" className="flex flex-col gap-2 rounded-xl border bg-card">
+      <section aria-labelledby="versions-title" className="flex min-w-0 flex-col gap-2 rounded-xl border bg-card">
         <h2 id="versions-title" className="px-4 pt-4 text-base font-semibold">
           Versions
         </h2>
-        <div className="overflow-x-auto">
+        <div className="relative overflow-x-auto">
           <table className="w-full text-[13.5px]">
             <thead>
               <tr className="bg-muted/50 text-left text-muted-foreground">

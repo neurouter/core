@@ -18,6 +18,8 @@ import { fetchIssueMarkdown, issueQuery, useTriageIssue } from '@/features/inbox
 import { CallDetailView } from '@/features/tasks/components';
 import { toolsQuery } from '@/features/tools/queries';
 import { formatRelative } from '@/lib/format';
+import { JsonViewer } from '@/components/code/json-viewer';
+import { isDeletedRef } from '@/components/app/labels';
 import { notifyError, notifySuccess } from '@/lib/notify';
 
 export const Route = createFileRoute('/_app/inbox/issues/$issueId')({
@@ -32,20 +34,30 @@ function IssuePage() {
   const triage = useTriageIssue(issueId);
   const gate = useGate('inbox:triage');
   const [note, setNote] = useState<string | null>(null);
-  const tools = useQuery({ ...toolsQuery(issue.data?.server.id ?? '', {}), enabled: !!issue.data });
+  const tools = useQuery({ ...toolsQuery(issue.data?.server.id ?? '', {}), enabled: !!issue.data && !isDeletedRef(issue.data.server) });
   const fixes = useQuery({ ...suggestionSearchQuery({ serverId: issue.data?.server.id, toolName: issue.data?.tool }), enabled: !!issue.data });
   useSetCrumbs([{ label: 'Inbox', to: '/inbox' }, { label: 'Issues', to: '/inbox?tab=issues' }, { label: issue.data?.tool ?? issueId }]);
   if (issue.isPending) return <PageSkeleton />;
   if (issue.isError) return <ErrorState error={issue.error} onRetry={() => void issue.refetch()} />;
   const i = issue.data;
   const toolId = tools.data?.items.find((t) => t.name === i.tool)?.id;
+  // the server and environment of an issue can be deleted since: the API sends "(deleted)" and an empty slug
+  const serverGone = isDeletedRef(i.server);
+  const envGone = isDeletedRef(i.environment);
   return (
     <div className="flex flex-col gap-5">
       <PageHeader
         title={i.problem}
         description={
           <span className="flex flex-wrap items-center gap-2">
-            <span className="font-mono">{i.tool}</span> · {i.server.name} · <EnvBadge slug={i.environment.slug} kind={i.environment.kind} /> · reported {formatRelative(i.createdAt)}
+            <span className="font-mono">{i.tool}</span> · {serverGone ? <span className="italic">Deleted server</span> : i.server.name}
+            {envGone ? null : (
+              <>
+                {' '}
+                · <EnvBadge slug={i.environment.slug} kind={i.environment.kind} />
+              </>
+            )}{' '}
+            · reported {formatRelative(i.createdAt)}
           </span>
         }
         actions={
@@ -60,7 +72,13 @@ function IssuePage() {
         <div className="flex min-w-0 flex-col gap-4">
           <section className="flex flex-col gap-2 rounded-xl border bg-card p-4">
             <h2 className="text-base font-semibold">Evidence</h2>
-            <p className="text-[13.5px] whitespace-pre-wrap">{typeof i.evidence === 'string' ? i.evidence : JSON.stringify(i.evidence, null, 2)}</p>
+            {i.evidence === null || i.evidence === undefined || i.evidence === '' ? (
+              <p className="text-[13.5px] text-muted-foreground">The agent attached no evidence.</p>
+            ) : typeof i.evidence === 'string' ? (
+              <p className="text-[13.5px] whitespace-pre-wrap [overflow-wrap:anywhere]">{i.evidence}</p>
+            ) : (
+              <JsonViewer value={i.evidence} label="Evidence" />
+            )}
           </section>
           {i.failingCall ? (
             <section className="flex flex-col gap-2 rounded-xl border bg-card p-4">
@@ -75,6 +93,7 @@ function IssuePage() {
             <label htmlFor="issue-status" className="text-[13px] font-medium">
               Status
             </label>
+            {gate.reason ? <span className="text-[12.5px] text-muted-foreground">{gate.reason}</span> : null}
             <select id="issue-status" value={i.status} disabled={gate.disabled} onChange={(e) => triage.mutate({ status: e.target.value as IssueRow['status'] }, { onSuccess: () => notifySuccess('Status changed'), onError: (err) => notifyError(err) })} className="h-9 rounded-lg border bg-background px-2 text-sm">
               {(Object.keys(ISSUE_STATUS) as IssueRow['status'][]).map((s) => (
                 <option key={s} value={s}>

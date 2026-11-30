@@ -22,7 +22,7 @@ import { specDownloadUrl } from '@/lib/download';
 import { formatBytes, formatRelative } from '@/lib/format';
 import { notifyError, notifySuccess } from '@/lib/notify';
 
-const search = z.object({ reimport: z.coerce.string().optional().catch(undefined), rev: z.string().optional().catch(undefined) });
+const search = z.object({ reimport: z.coerce.number().optional().catch(undefined), rev: z.string().optional().catch(undefined) });
 
 export const Route = createFileRoute('/_app/servers/$serverId/spec')({
   validateSearch: search,
@@ -89,7 +89,7 @@ function SpecPage() {
             <DownloadIcon /> Download spec
           </Button>
         ) : null}
-        <GatedButton cap="servers:write" onClick={() => void navigate({ search: (p) => ({ ...p, reimport: '1' }) })}>
+        <GatedButton cap="servers:write" onClick={() => void navigate({ search: (p) => ({ ...p, reimport: 1 }) })}>
           <RefreshCwIcon /> Re-import
         </GatedButton>
       </div>

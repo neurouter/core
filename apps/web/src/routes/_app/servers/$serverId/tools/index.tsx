@@ -5,7 +5,7 @@ import * as z from 'zod';
 import { CircleIcon, SearchIcon, WrenchIcon } from 'lucide-react';
 import type { ToolRow } from '@/contract';
 import { useGate } from '@/components/app/gated';
-import { keyName } from '@/components/app/labels';
+import { keyName, toolSource } from '@/components/app/labels';
 import { DataTable, type ColumnSpec } from '@/components/data-table/data-table';
 import { EmptyState } from '@/components/feedback/states';
 import { SearchInput } from '@/components/filters/search-input';
@@ -63,7 +63,7 @@ function ToolsPage() {
         </div>
       ),
     },
-    { id: 'source', header: 'Source', cell: (t) => <span className="font-mono text-[12.5px] whitespace-nowrap text-muted-foreground">{t.method ? `${t.method} ${t.path}` : keyName(t.key)}</span> },
+    { id: 'source', header: 'Source', cell: (t) => <span className="font-mono text-[12.5px] whitespace-nowrap text-muted-foreground">{toolSource(t)}</span> },
     { id: 'kind', header: 'Kind', priority: 1, cell: (t) => <WriteBadge write={t.write} /> },
     { id: 'visible', header: 'Visible', priority: 2, cell: (t) => (t.hidden ? <Pill tone="muted">hidden</Pill> : <span className="text-[13px]">visible</span>) },
     {
@@ -155,7 +155,7 @@ function SearchPreview({ serverId }: { serverId: string }) {
           <label htmlFor="st-q" className="text-[13px] font-medium">
             What an agent asks
           </label>
-          <Input id="st-q" autoFocus placeholder="refund an order" value={q} onChange={(e) => setQ(e.target.value)} />
+          <Input id="st-q" autoFocus placeholder="e.g. find a record by its id" value={q} onChange={(e) => setQ(e.target.value)} />
           <ol aria-live="polite" className="flex flex-col gap-1">
             {res.data?.tools.map((t, i) => (
               <li key={t.name} className="flex items-center gap-2 text-[13px]">
@@ -167,7 +167,12 @@ function SearchPreview({ serverId }: { serverId: string }) {
             ))}
             {res.data && !res.data.tools.length ? <li className="text-[13px] text-muted-foreground">No tool matches. Agents would report an unmet need.</li> : null}
           </ol>
-          {res.data ? <span className="text-xs text-muted-foreground">{res.data.totalVisible} visible tools searched</span> : null}
+          {/* totalVisible counts the API tools; results can also hold neurouter_ helper tools ("6 searched" next to 7 results, 0.5.0 staging) */}
+          {res.data ? (
+            <span className="text-xs text-muted-foreground">
+              {res.data.tools.length} {res.data.tools.length === 1 ? 'result' : 'results'} · searched {res.data.totalVisible} API tools{res.data.tools.some((t) => t.name.startsWith('neurouter_')) ? ' and the neurouter_ helper tools' : ''}
+            </span>
+          ) : null}
         </div>
       </PopoverContent>
     </Popover>
