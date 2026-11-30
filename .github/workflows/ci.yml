@@ -26,17 +26,18 @@ jobs:
       - run: npm ls --all > /dev/null
       - run: npm run lint
       - run: npm run typecheck
-      # Node 24 occasionally aborts the whole test process with a V8 fatal check (`jit_page.has_value()`,
-      # SIGTRAP, exit code 133) that is not caused by a test. Retry the suite once for that exit code
-      # only; every other failure (test failures are exit code 1) fails the job on the first run.
-      - name: npm test (one retry on a V8 abort, exit code 133)
+      # Node 24 occasionally kills the whole test process natively, not because of a test: a V8 fatal check
+      # (`jit_page.has_value()`, SIGTRAP, exit code 133) or a glibc heap abort (`corrupted size vs. prev_size`,
+      # SIGABRT, exit code 134). Retry the suite once for those two exit codes only; every other failure
+      # (test failures are exit code 1) fails the job on the first run.
+      - name: npm test (one retry on a native abort, exit code 133 or 134)
         shell: bash
         run: |
           set +e
           npm test
           code=$?
-          if [ "$code" -eq 133 ]; then
-            echo "::warning title=V8 abort::npm test exited with 133 (V8 fatal check, SIGTRAP) on Node $(node --version); retrying once"
+          if [ "$code" -eq 133 ] || [ "$code" -eq 134 ]; then
+            echo "::warning title=Native abort::npm test exited with $code (133 SIGTRAP: V8 fatal check, 134 SIGABRT) on Node $(node --version); retrying once"
             npm test
             code=$?
           fi
