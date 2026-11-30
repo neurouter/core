@@ -53,6 +53,8 @@ describe('console GraphQL endpoint import (specs.preview { graphqlEndpoint })', 
     process.env.GQL_TOKEN = 'Bearer t0ken'; // env:NAME references read the process env (like upstream credentials)
     const up = async (input: string | URL | Request, init: RequestInit = {}): Promise<Response> => {
       upstream.push({ url: String(input), method: init.method ?? 'GET', headers: new Headers(init.headers), body: String(init.body ?? '') });
+      // a server that only answers on its endpoint path (like a GraphQL route on a larger app)
+      if (String(input).startsWith('https://route.test') && new URL(String(input)).pathname !== '/api/graphql') return new Response('{"message":"Route not found"}', { status: 404, headers: { 'content-type': 'application/json' } });
       return new Response('{"data":{"entity0":{"id":"1","name":"one"}}}', { status: 200, headers: { 'content-type': 'application/json' } });
     };
     t = await createTestContext({}, { outboundFetch: fake as never, upstreamFetch: up as never });
@@ -109,6 +111,23 @@ describe('console GraphQL endpoint import (specs.preview { graphqlEndpoint })', 
     // and the mock answers on the same path
     const m = await callTool('gql-path', 'mock', 'entity0', { id: '1' });
     expect(m.isError, JSON.stringify(m.content)).toBeFalsy();
+  });
+
+  it('a base URL that is already the full endpoint is not given the endpoint path twice, and Test connection probes the URL calls use', async () => {
+    const p = await draftOf(await preview({ graphqlEndpoint: 'https://route.test/api/graphql' }));
+    const created = await t.json(t.admin, { method: 'POST', url: '/api/servers', payload: { previewId: p.id, slug: 'gql-full', name: 'Full URL GraphQL', environments: [{ slug: 'next', kind: 'dev', baseUrl: 'https://route.test/api/graphql', auth: { type: 'none' } }] } }, 201);
+    const r = await callTool('gql-full', 'next', 'entity0', { id: '1' });
+    expect(r.isError, JSON.stringify(r.content)).toBeFalsy();
+    expect(upstream.at(-1)).toMatchObject({ url: 'https://route.test/api/graphql', method: 'POST' });
+    const next = created.environments.find((e: { slug: string }) => e.slug === 'next');
+    const ok = await t.json(t.admin, { method: 'POST', url: `/api/environments/${next.id}/test`, payload: {} });
+    expect(ok).toMatchObject({ ok: true, status: 200 });
+    expect(upstream.at(-1)).toMatchObject({ url: 'https://route.test/api/graphql', method: 'POST' });
+    // a base URL that sends calls to a path with no GraphQL route fails the test, and says where calls go
+    const bad = await t.json(t.admin, { method: 'POST', url: `/api/servers/${created.id}/environments`, payload: { slug: 'wrong', kind: 'dev', baseUrl: 'https://route.test/v2', auth: { type: 'none' } } }, 201);
+    const fail = await t.json(t.admin, { method: 'POST', url: `/api/environments/${bad.id}/test`, payload: {} });
+    expect(fail).toMatchObject({ ok: false, status: 404 });
+    expect(fail.detail).toContain('https://route.test/v2/api/graphql');
   });
 
   it('an explicit graphql.endpointPath wins over the endpoint URL path', async () => {

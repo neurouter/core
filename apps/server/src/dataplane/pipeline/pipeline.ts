@@ -1,4 +1,5 @@
 import { GRAPHQL_ACCEPT, MOCK_PAGING_HEADER, shapeResponse, wrapStructured } from '@neurouter/compiler';
+import { graphqlCallUrl } from './graphql-url.js';
 import {
   META_CALL_ID,
   META_DRY_RUN,
@@ -566,8 +567,7 @@ export class Pipeline {
         }
         step('routing', 'pass', env.baseUrl);
         if (tool.binding.type === 'graphql') {
-          const base = new URL(env.baseUrl);
-          const url = new URL(base.origin + base.pathname.replace(/\/$/, '') + (tool.binding.endpointPath ?? ''));
+          const url = graphqlCallUrl(env.baseUrl, tool.binding.endpointPath);
           if (!hostAllowed(url, env.allowedHosts)) throw new RequestBuildError(`host ${url.host} is not in allowedHosts`, 'host_not_allowed');
           urlTemplate = url.pathname;
           const variables = Object.fromEntries(tool.binding.variables.map((v) => [v.name, specArgs[v.arg]]).filter(([, v]) => v !== undefined));

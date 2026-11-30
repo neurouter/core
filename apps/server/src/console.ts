@@ -1,3 +1,4 @@
+import { GRAPHQL_ACCEPT } from '@neurouter/compiler';
 import type { FastifyInstance } from 'fastify';
 import type { ToolDef } from '@neurouter/shared';
 import type { Services } from './deps.js';
@@ -14,6 +15,7 @@ import { probeVerdict } from './controlplane/environments/probe.js';
 import { apiPlugin } from './controlplane/api/plugin.js';
 import type { ConsolePorts } from './controlplane/api/ports.js';
 import { Views } from './controlplane/api/views.js';
+import { graphqlCallUrl } from './dataplane/pipeline/graphql-url.js';
 
 /**
  * Console wiring (composition root, like `deps.ts`): builds the control plane's ApiContext and the
@@ -97,6 +99,15 @@ export function buildApiContext(s: Services, opts: { oidcProvider?: OidcProvider
         if (env.isMock) return { ok: true, latencyMs: 0, credential: 'not_required' };
         const t0 = s.clock.now();
         try {
+          const gql = bundle.build.tools.find((t) => t.binding.type === 'graphql');
+          if (gql && gql.binding.type === 'graphql') {
+            // probe the URL tool calls post to, with a request every GraphQL server answers: a 404 there means calls will 404 too
+            const url = graphqlCallUrl(env.baseUrl, gql.binding.endpointPath);
+            const res = await s.upstreamFetchFor(env.allowHttp)(url.href, { method: 'POST', headers: { accept: GRAPHQL_ACCEPT, 'content-type': 'application/json' }, body: '{"query":"{ __typename }"}', signal: AbortSignal.timeout(5000) });
+            const ok = res.status < 500 && res.status !== 404 && res.status !== 405;
+            // the probe sends no credential, so a 401/403 here proves the endpoint exists, not that the key is wrong
+            return { ok, latencyMs: s.clock.now() - t0, status: res.status, credential, ...(ok ? {} : { detail: `No GraphQL endpoint at ${url.href} (HTTP ${res.status}). Tool calls post there: set the base URL to the endpoint URL.` }) };
+          }
           const res = await s.upstreamFetchFor(env.allowHttp)(env.baseUrl, { method: 'HEAD', signal: AbortSignal.timeout(5000) });
           const v = probeVerdict(env.baseUrl, res.status);
           return { ok: v.ok, latencyMs: s.clock.now() - t0, status: res.status, credential: credential === 'missing' ? 'missing' : res.status === 401 || res.status === 403 ? 'rejected' : credential, detail: v.detail };
