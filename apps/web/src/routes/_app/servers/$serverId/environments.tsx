@@ -16,11 +16,11 @@ import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from '
 import { Skeleton } from '@/components/ui/skeleton';
 import { Switch } from '@/components/ui/switch';
 import { environmentsQuery, needsProdConfirm, useCreateEnvironment, useDeleteEnvironment, useSetSecret, useSetToolWrite, useSetWrites, useTestEnvironment, useUpdateEnvironment, writeSwitchesQuery } from '@/features/environments/queries';
+import { TestResultStatus } from '@/features/environments/test-result';
 import { envBadgeKind } from '@/features/servers/env-summary';
 import { ApiError } from '@/lib/api-client';
-import { formatDuration, formatRelative } from '@/lib/format';
+import { formatRelative } from '@/lib/format';
 import { notifyError, notifySuccess } from '@/lib/notify';
-import { cn } from '@/lib/utils';
 
 const search = z.object({ env: z.string().optional().catch(undefined) });
 
@@ -378,11 +378,9 @@ function EnvironmentForm({ serverId, env, onClose }: { serverId: string; env: En
             {test.isPending ? <LoaderCircleIcon className="animate-spin" /> : null} Test connection
           </GatedButton>
           {test.data ? (
-            <span role="status" className={cn('text-[13px]', test.data.ok ? 'text-success' : 'text-destructive')}>
-              {test.data.ok ? `OK in ${formatDuration(test.data.latencyMs)}` : 'Failed'}
-              {test.data.detail ? ` · ${test.data.detail}` : ''}
+            <TestResultStatus result={test.data} okLabel="OK" failLabel="Failed" className="text-[13px]">
               {test.variables && test.variables.draft?.baseUrl?.trim() !== env.baseUrl ? <span className="text-muted-foreground"> · unsaved URL</span> : null}
-            </span>
+            </TestResultStatus>
           ) : null}
           {test.isError ? (
             <span role="status" className="text-[13px] text-destructive">

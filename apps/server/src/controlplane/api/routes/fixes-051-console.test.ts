@@ -2,7 +2,6 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { FastifyRequest } from 'fastify';
 import { createTestContext, importPetstore, type TestContext } from '../../../test/fakes/app-context.js';
 import { pgliteKysely } from '../../../test/fakes/pglite.js';
-import { probeVerdict } from '../../environments/probe.js';
 import { toProblem } from '../problem.js';
 
 const req = { id: 'r1', raw: { url: '/api/servers/x' }, url: '/api/servers/x' } as unknown as FastifyRequest;
@@ -53,25 +52,20 @@ describe('0.5.1 console API fixes', () => {
     }
   });
 
-  it('Test connection: OK only for 2xx/3xx/401/403/405, says what was probed, and can test the unsaved base URL', () => {
-    for (const s of [200, 204, 301, 401, 403, 405]) expect(probeVerdict('https://x.test/api', s).ok, String(s)).toBe(true);
-    for (const s of [400, 404, 410, 500, 502]) expect(probeVerdict('https://x.test/api', s).ok, String(s)).toBe(false);
-    expect(probeVerdict('https://x.test/api', 404).detail).toMatch(/^HEAD https:\/\/x\.test\/api answered 404/);
-  });
-
   it('Test connection on an environment: honest status, and baseUrl in the body tests the form value', async () => {
     const env = await t.json(t.admin, { method: 'POST', url: `/api/servers/${serverId}/environments`, payload: { slug: 'dev', kind: 'dev', baseUrl: 'https://petstore3.swagger.io/api/v3', auth: { type: 'none' } } }, 201);
     status = 404;
     const saved = await t.json(t.admin, { method: 'POST', url: `/api/environments/${env.id}/test`, payload: {} }, 200);
-    expect(saved).toMatchObject({ ok: false, status: 404 });
-    expect(saved.detail).toContain('HEAD https://petstore3.swagger.io/api/v3 answered 404');
+    // 0.5.2: the probe is a real read operation of the spec (verdicts: environments/probe.test.ts)
+    expect(saved).toMatchObject({ ok: false, outcome: 'fail', status: 404 });
+    expect(saved.detail).toContain('GET https://petstore3.swagger.io/api/v3/store/inventory (getInventory) answered 404');
     status = 200;
     probes.length = 0;
     const draft = await t.json(t.admin, { method: 'POST', url: `/api/environments/${env.id}/test`, payload: { baseUrl: 'https://petstore3.swagger.io/wrong-path' } }, 200);
-    expect(probes).toEqual(['HEAD https://petstore3.swagger.io/wrong-path']);
+    expect(probes).toEqual(['GET https://petstore3.swagger.io/wrong-path/store/inventory']);
     expect(draft).toMatchObject({ ok: false, status: 404 });
     const good = await t.json(t.admin, { method: 'POST', url: `/api/environments/${env.id}/test`, payload: { baseUrl: 'https://petstore3.swagger.io/api/v3' } }, 200);
-    expect(good).toMatchObject({ ok: true, status: 200 });
+    expect(good).toMatchObject({ ok: true, outcome: 'ok', status: 200 });
     // a test of an unsaved URL is not the environment's health
     const after = await t.json(t.admin, { url: `/api/environments/${env.id}` }, 200);
     expect(JSON.stringify(after.health ?? {})).not.toContain('wrong-path');

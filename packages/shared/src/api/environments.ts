@@ -166,7 +166,13 @@ export const EnvTestBody = z.object({ toolName: z.string().min(1).optional(), ar
 export type EnvTestBody = z.infer<typeof EnvTestBody>;
 
 export const EnvTestResult = z.object({
+  /** Reachable / the test call succeeded. True for a `warning` outcome too (older clients show it as OK). */
   ok: z.boolean(),
+  /**
+   * 0.5.2: `warning` = reachable, but the probe could not show that tool calls will work (a REST base URL whose root
+   * answers 404 when the build has no read operation to try). Absent from servers before 0.5.2: use `ok`.
+   */
+  outcome: z.enum(['ok', 'warning', 'fail']).optional(),
   latencyMs: z.number().int().nullable(),
   status: z.number().int().optional(),
   credential: z.enum(['ok', 'missing', 'rejected', 'not_required']),

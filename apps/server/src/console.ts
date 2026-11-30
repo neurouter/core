@@ -13,11 +13,12 @@ import { socialProvidersFromEnv, type SocialProvider, type SocialProviderId } fr
 import { enabledAuthProviders } from './kernel/config/env.js';
 import { SessionService } from './controlplane/auth/sessions.js';
 import { embedderView, type ApiContext } from './controlplane/api/context.js';
-import { graphqlProbeVerdict, probeVerdict } from './controlplane/environments/probe.js';
+import { graphqlProbeVerdict, operationProbeVerdict, probeVerdict } from './controlplane/environments/probe.js';
 import { apiPlugin } from './controlplane/api/plugin.js';
-import type { ConsolePorts } from './controlplane/api/ports.js';
+import type { ConnectionProbe, ConsolePorts } from './controlplane/api/ports.js';
 import { Views } from './controlplane/api/views.js';
 import { graphqlCallUrl } from './dataplane/pipeline/graphql-url.js';
+import { probeOperation, probeRequest } from './dataplane/http/probe-request.js';
 
 /**
  * Console wiring (composition root, like `deps.ts`): builds the control plane's ApiContext and the
@@ -84,6 +85,44 @@ export function buildApiContext(s: Services, opts: { oidcProvider?: OidcProvider
     return b;
   };
 
+  /**
+   * "Test connection" without a tool (0.5.2). GraphQL: a POST of `{ __typename }` to the call URL. REST: a GET of a
+   * real read operation (`probeOperation`) at the URL a call to it uses (`probeRequest` = the pipeline's request
+   * builder); a build with none falls back to a HEAD of the base URL, where a 404 is only a warning.
+   */
+  const probeTools = (tools: readonly ToolDef[]): ToolDef[] => {
+    const gql = tools.find((t) => t.binding.type === 'graphql');
+    const op = gql ? null : probeOperation(tools);
+    return gql ? [gql] : op ? [op] : [];
+  };
+  const probeConnection = async (baseUrl: string, all: readonly ToolDef[], allowHttp: boolean): Promise<ConnectionProbe> => {
+    const t0 = s.clock.now();
+    const tools = probeTools(all);
+    try {
+      const gql = tools.find((t) => t.binding.type === 'graphql');
+      if (gql && gql.binding.type === 'graphql') {
+        // probe the URL tool calls post to, with a request every GraphQL server answers: a 404 there means calls will 404 too
+        const url = graphqlCallUrl(baseUrl, gql.binding.endpointPath);
+        const res = await s.upstreamFetchFor(allowHttp)(url.href, { method: 'POST', headers: { accept: GRAPHQL_ACCEPT, 'content-type': 'application/json' }, body: '{"query":"{ __typename }"}', signal: AbortSignal.timeout(5000) });
+        await res.body?.cancel().catch(() => undefined);
+        return { ...graphqlProbeVerdict(url.href, res.status), latencyMs: s.clock.now() - t0, status: res.status };
+      }
+      const op = probeOperation(tools);
+      if (op) {
+        const req = probeRequest(op, baseUrl, s.version);
+        const res = await s.upstreamFetchFor(allowHttp)(req.url.href, { method: 'GET', headers: req.headers, signal: AbortSignal.timeout(5000) });
+        await res.body?.cancel().catch(() => undefined);
+        const name = 'operationId' in op.sourceRef && op.sourceRef.operationId ? op.sourceRef.operationId : op.name;
+        return { ...operationProbeVerdict(req.url.href, res.status, name, { baseUrl, pathTemplate: op.binding.pathTemplate }), latencyMs: s.clock.now() - t0, status: res.status };
+      }
+      const res = await s.upstreamFetchFor(allowHttp)(baseUrl, { method: 'HEAD', signal: AbortSignal.timeout(5000) });
+      await res.body?.cancel().catch(() => undefined);
+      return { ...probeVerdict(baseUrl, res.status), latencyMs: s.clock.now() - t0, status: res.status };
+    } catch (err) {
+      return { ok: false, outcome: 'fail', latencyMs: null, detail: (err as Error).message.slice(0, 300) };
+    }
+  };
+
   const ports: ConsolePorts = {
     async searchTools(tenantId, environmentId, q, format, limit, userId) {
       const ctx = adminCtx(await bundleOf(tenantId, environmentId), userId);
@@ -101,33 +140,20 @@ export function buildApiContext(s: Services, opts: { oidcProvider?: OidcProvider
       const env = !toolName && baseUrlOverride ? { ...bundle.environment, baseUrl: baseUrlOverride, isMock: baseUrlOverride.startsWith('mock:') } : bundle.environment;
       const credential = await s.credentials.presence(env.auth, env.id, tenantId);
       if (!toolName) {
-        if (env.isMock) return { ok: true, latencyMs: 0, credential: 'not_required' };
-        const t0 = s.clock.now();
-        try {
-          const gql = bundle.build.tools.find((t) => t.binding.type === 'graphql');
-          if (gql && gql.binding.type === 'graphql') {
-            // probe the URL tool calls post to, with a request every GraphQL server answers: a 404 there means calls will 404 too
-            const url = graphqlCallUrl(env.baseUrl, gql.binding.endpointPath);
-            const res = await s.upstreamFetchFor(env.allowHttp)(url.href, { method: 'POST', headers: { accept: GRAPHQL_ACCEPT, 'content-type': 'application/json' }, body: '{"query":"{ __typename }"}', signal: AbortSignal.timeout(5000) });
-            const v = graphqlProbeVerdict(url.href, res.status);
-            // the probe sends no credential, so a 401/403 here proves the endpoint exists, not that the key is wrong
-            return { ok: v.ok, latencyMs: s.clock.now() - t0, status: res.status, credential, detail: v.detail };
-          }
-          const res = await s.upstreamFetchFor(env.allowHttp)(env.baseUrl, { method: 'HEAD', signal: AbortSignal.timeout(5000) });
-          const v = probeVerdict(env.baseUrl, res.status);
-          return { ok: v.ok, latencyMs: s.clock.now() - t0, status: res.status, credential: credential === 'missing' ? 'missing' : res.status === 401 || res.status === 403 ? 'rejected' : credential, detail: v.detail };
-        } catch (err) {
-          return { ok: false, latencyMs: null, credential, detail: (err as Error).message.slice(0, 300) };
-        }
+        if (env.isMock) return { ok: true, outcome: 'ok', latencyMs: 0, credential: 'not_required' };
+        // the probe sends no credential: a 401/403 proves the API is there, never that the configured key is wrong
+        return { ...(await probeConnection(env.baseUrl, bundle.build.tools, env.allowHttp)), credential };
       }
       const tool = bundle.build.tools.find((t) => t.name === toolName && !t.hidden);
-      if (!tool) return { ok: false, latencyMs: null, credential, detail: `Unknown tool ${toolName}` };
-      if (tool.risk.write) return { ok: false, latencyMs: null, credential, detail: 'Test calls are limited to read tools' };
+      if (!tool) return { ok: false, outcome: 'fail', latencyMs: null, credential, detail: `Unknown tool ${toolName}` };
+      if (tool.risk.write) return { ok: false, outcome: 'fail', latencyMs: null, credential, detail: 'Test calls are limited to read tools' };
       const t0 = s.clock.now();
       const out = await s.pipeline.invoke(adminCtx(bundle, userId), toolName, args ?? {});
       const status = out.error?.code === 'upstream_auth' ? 'rejected' : credential;
-      return { ok: out.ok, latencyMs: s.clock.now() - t0, credential: status, ...(out.ok ? { result: out.value } : { detail: out.error?.message ?? out.status }) };
+      return { ok: out.ok, outcome: out.ok ? 'ok' : 'fail', latencyMs: s.clock.now() - t0, credential: status, ...(out.ok ? { result: out.value } : { detail: out.error?.message ?? out.status }) };
     },
+    probeConnection,
+    probeTools,
     async resetMock(tenantId, environmentId, seed) {
       // the environment's shared namespace, in the store every instance reads (multi-tenancy spec §7.4)
       await s.mockStore.reset({ tenantId, environmentId, name: 'env' }, seed);
