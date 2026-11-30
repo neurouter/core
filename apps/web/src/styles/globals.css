@@ -237,3 +237,13 @@
 .dark .shiki-token {
   color: var(--shiki-dark) !important;
 }
+
+/* The floating "Report an issue" link (components/feedback/report-issue-button.tsx) sits above sticky bottom
+   action bars (lib/bottom-bar.ts publishes the space they take) and is hidden while a modal dialog or the mobile nav
+   sheet is open, so it never covers their buttons. */
+[data-slot='report-issue'] {
+  bottom: calc(var(--bottom-bar-h, 0px) + 1rem);
+}
+body:has([data-slot='dialog-overlay'], [data-slot='alert-dialog-overlay'], [data-slot='sheet-overlay']) [data-slot='report-issue'] {
+  display: none;
+}

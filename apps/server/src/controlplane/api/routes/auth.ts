@@ -1,6 +1,7 @@
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { api, capabilitiesFor, isSafeReturnTo, type Me } from '@neurouter/shared';
 import { AppError } from '../../../kernel/lib/errors.js';
+import { issueUrlOf } from '../../../kernel/config/env.js';
 import { newId } from '../../../kernel/lib/ids.js';
 import { loadConsoleUser, type ConsoleUser } from '../../../kernel/principal.js';
 import { clientMeta, requireUser } from '../../auth/guards.js';
@@ -122,6 +123,7 @@ export async function authRoutes(app: FastifyInstance, c: ApiContext): Promise<v
     localLink: c.config.localLink,
     demoReadOnly: c.config.env.NEUROUTER_DEMO_READ_ONLY,
     orgName: (req.tenantCtx ? await c.settings.get('orgName', req.tenantCtx.tenant.id) : null) ?? c.config.env.ORG_NAME,
+    issueUrl: issueUrlOf(c.config.env),
     features: { tenancy: { multi: c.tenancy.multi }, ...(await c.features()) },
   }));
 

@@ -22,6 +22,23 @@ const opt = <T extends z.ZodType>(s: T) => z.preprocess((v) => (v === '' ? undef
 
 export const MASTER_KEY_BYTES = 32;
 
+/** Default NEUROUTER_ISSUE_URL: new issue in the public repository. */
+export const DEFAULT_ISSUE_URL = 'https://github.com/neurouter/core/issues/new';
+
+function isHttpUrl(s: string): boolean {
+  try {
+    const u = new URL(s);
+    return (u.protocol === 'https:' || u.protocol === 'http:') && u.hostname !== '';
+  } catch {
+    return false;
+  }
+}
+
+/** NEUROUTER_ISSUE_URL as the console sees it (`AuthConfig.issueUrl`): null when `off`. */
+export function issueUrlOf(env: { NEUROUTER_ISSUE_URL: string }): string | null {
+  return env.NEUROUTER_ISSUE_URL === 'off' ? null : env.NEUROUTER_ISSUE_URL;
+}
+
 /** Parses `"k1:<base64 32B>[,k2:<base64 32B>]"`. Throws with a readable message. */
 export function parseMasterKeys(value: string): Map<string, Buffer> {
   const out = new Map<string, Buffer>();
@@ -69,6 +86,19 @@ export const EnvFields = z
     LOG_LEVEL: z.enum(['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent']).default('info'),
     LOG_PRETTY: zBool.default(false),
     ORG_NAME: z.string().default('Neurouter'),
+    /**
+     * Target of the console's "Report an issue" button (a GitHub new-issue URL; the console appends a prefilled
+     * `title` and `body`). An http(s) URL, or `off` to hide the button.
+     */
+    NEUROUTER_ISSUE_URL: z.preprocess(
+      (v) => {
+        if (v === undefined || v === null) return DEFAULT_ISSUE_URL;
+        if (typeof v !== 'string') return v;
+        const s = v.trim();
+        return s === '' ? DEFAULT_ISSUE_URL : s.toLowerCase() === 'off' ? 'off' : s;
+      },
+      z.string().refine((s) => s === 'off' || isHttpUrl(s), 'NEUROUTER_ISSUE_URL must be an http(s) URL or "off"'),
+    ),
 
     DATABASE_URL: z.string().min(1).default('sqlite:./data/neurouter.db'),
     /** Optional separate DB for audit, sessions and metric rollups. Defaults to DATABASE_URL. */

@@ -3,6 +3,7 @@ import { useQuery } from '@tanstack/react-query';
 import { GatedButton } from '@/components/app/gated';
 import { draftQuery, useDiscardDraft } from '@/features/tools/queries';
 import { environmentsQuery } from '@/features/environments/queries';
+import { bottomBarRef } from '@/lib/bottom-bar';
 import { plural } from '@/lib/format';
 import { notifySuccess } from '@/lib/notify';
 
@@ -20,7 +21,7 @@ export function OverlayDraftBar({ serverId }: { serverId: string }) {
   const pins = envs.data?.items.filter((e) => e.kind !== 'prod' && !e.isMock).map((e) => e.slug) ?? ['dev', 'qa'];
   const prod = envs.data?.items.some((e) => e.kind === 'prod');
   return (
-    <div role="region" aria-label="Unpublished overlay changes" className="sticky bottom-0 z-[5] -mx-4 mt-auto flex flex-wrap items-center gap-3 border-t border-brand-border bg-brand-muted px-4 py-3 md:-mx-8 md:px-8">
+    <div role="region" aria-label="Unpublished overlay changes" ref={bottomBarRef} data-bottom-bar className="sticky bottom-0 z-[5] -mx-4 mt-auto flex flex-wrap items-center gap-3 border-t border-brand-border bg-brand-muted px-4 py-3 md:-mx-8 md:px-8">
       <span className="font-semibold" aria-live="polite">
         {plural(n, 'unpublished change')}
       </span>

@@ -196,6 +196,9 @@ Local dev uses SQLite (no Docker). Production uses Postgres with pgvector.
   (source in `deploy/helm/neurouter-core`; executor as a sidecar, or a separate Deployment with a deny-all
   egress NetworkPolicy, recommended for production). Model provider keys: `openai.existingSecret`,
   `anthropic.existingSecret`, `gemini.existingSecret`.
+- Console "Report an issue" button: `NEUROUTER_ISSUE_URL` (Helm `issueUrl`) sets its target, default
+  `https://github.com/neurouter/core/issues/new`; `off` hides it. The prefill carries only the version, the page's
+  route template (`/servers/:id/tools`) and the browser, never names, slugs, ids or query strings.
 - Cloud Run demo: `deploy/cloudrun/setup.sh` and `deploy/cloudrun/deploy.sh` (reviewed and run by a human).
 
 Console sign-in (Google, GitHub, Microsoft, any OIDC provider, one-time links): [docs/sign-in.md](docs/sign-in.md).

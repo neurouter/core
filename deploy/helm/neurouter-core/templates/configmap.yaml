@@ -9,6 +9,9 @@ data:
   PUBLIC_URL: {{ .Values.publicUrl | quote }}
   ORG_NAME: {{ .Values.orgName | quote }}
   LOG_LEVEL: {{ .Values.logLevel | quote }}
+  {{- with .Values.issueUrl }}
+  NEUROUTER_ISSUE_URL: {{ . | quote }}
+  {{- end }}
   TRUST_PROXY: "true"
   SERVE_WEB: "true"
   DB_POOL_MAX: {{ .Values.database.poolMax | quote }}
