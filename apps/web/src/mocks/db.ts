@@ -336,7 +336,8 @@ export function toolRow(s: ServerState, t: ToolSeed, withDraft = false): ToolRow
     title: name.replaceAll('_', ' ').replace(/^./, (c) => c.toUpperCase()),
     summary: description.split(/(?<=\.)\s/)[0] ?? '',
     kind: t.field ? 'graphql' : 'http',
-    method: t.method ?? null,
+    // like the server: a GraphQL tool is a POST to the endpoint, with no path of its own
+    method: t.method ?? (t.field ? 'POST' : null),
     path: t.path ?? null,
     key,
     write: !!t.write,

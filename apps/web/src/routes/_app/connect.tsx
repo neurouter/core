@@ -11,7 +11,7 @@ import { AgentSummary } from '@/features/connect/agent-summary';
 import { ClientSnippet } from '@/features/connect/client-snippet';
 import { environmentsQuery } from '@/features/environments/queries';
 import { keysQuery } from '@/features/keys/queries';
-import { connectQuery, serversQuery } from '@/features/servers/queries';
+import { connectQuery, opsToolsQuery, serverQuery, serversQuery } from '@/features/servers/queries';
 import { CreateKeyDialog } from '@/features/keys/create-key-dialog';
 
 const search = z.object({
@@ -38,17 +38,19 @@ function ConnectPage() {
   const eid = f.env ?? envs.data?.items.find((e) => e.kind === 'dev' && !e.isMock)?.id ?? envs.data?.items[0]?.id;
   const cfg = useQuery({ ...connectQuery(sid, eid), enabled: !!sid && !!eid });
   const keys = useQuery({ ...keysQuery({ serverId: sid, status: 'active' }), enabled: !!sid });
+  const server = useQuery({ ...serverQuery(sid), enabled: !!sid });
+  const ops = useQuery({ ...opsToolsQuery(sid), enabled: !!sid });
   const envKeys = keys.data?.items.filter((k) => k.environment.id === eid) ?? [];
   const set = (p: Partial<z.infer<typeof search>>) => void navigate({ search: (prev) => ({ ...prev, ...p }), replace: true });
   return (
     <>
       <PageHeader title="Connect a client" description="Add a Neurouter server to Claude Code, Cursor, VS Code or any MCP client." />
       <div className="flex flex-wrap gap-3">
-        <div className="flex flex-col gap-1.5">
+        <div className="flex min-w-0 max-w-full flex-col gap-1.5">
           <label htmlFor="c-server" className="text-sm font-medium">
             Server
           </label>
-          <select id="c-server" className="h-9 min-w-52 rounded-lg border bg-background px-2 text-sm" value={sid} onChange={(e) => set({ server: e.target.value, env: undefined })}>
+          <select id="c-server" className="h-9 w-full max-w-full min-w-0 truncate rounded-lg border bg-background px-2 text-sm sm:w-auto sm:min-w-52 sm:max-w-md" value={sid} onChange={(e) => set({ server: e.target.value, env: undefined })}>
             {servers.data?.items.map((s) => (
               <option key={s.id} value={s.id}>
                 {s.name}
@@ -103,7 +105,7 @@ function ConnectPage() {
           </section>
           <section className="flex flex-col gap-2 rounded-xl border bg-card p-5">
             <h2 className="text-base font-semibold">What agents will see</h2>
-            <AgentSummary config={cfg.data} />
+            <AgentSummary config={cfg.data} server={server.data} env={envs.data?.items.find((e) => e.id === eid)} ops={ops.data?.items} />
           </section>
         </div>
       ) : null}
