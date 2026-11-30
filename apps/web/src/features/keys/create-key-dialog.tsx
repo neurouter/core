@@ -125,8 +125,10 @@ export function CreateKeyDialog({ defaults, onClose }: { defaults: { server?: st
               <Checkbox checked={write} onCheckedChange={(v) => setWrite(!!v)} /> Write tools (only those enabled in {env?.slug ?? 'the environment'})
             </label>
             <label className="inline-flex items-center gap-2 text-[13.5px]">
-              <Checkbox checked={code} disabled={codeOff} onCheckedChange={(v) => setCode(!!v)} /> Code mode (run_script)
-              {codeOff ? <span className="text-muted-foreground">: {codeOffReason}</span> : null}
+              <Checkbox checked={code} disabled={codeOff} onCheckedChange={(v) => setCode(!!v)} />
+              <span>
+                Code mode (run_script){codeOff ? <span className="text-muted-foreground">: {codeOffReason}</span> : null}
+              </span>
             </label>
           </fieldset>
           <div className="flex flex-col gap-1.5">
