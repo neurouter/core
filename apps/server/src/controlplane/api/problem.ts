@@ -66,6 +66,8 @@ export function toProblem(err: unknown, req: FastifyRequest): { problem: Problem
   if (isResponseSerializationError(err)) {
     return { problem: buildProblem('internal', req, 'The server produced an invalid response'), headers: {}, log: 'error' };
   }
+  // backstop (0.5.1): Postgres refusing a malformed uuid (22P02) is a missing row, not a server failure
+  if (isMalformedUuid(err)) return { problem: buildProblem('not_found', req, 'Not found: the id is not valid'), headers: {}, log: 'none' };
   const fe = err as Partial<FastifyError> | undefined;
   const status = typeof fe?.statusCode === 'number' ? fe.statusCode : 500;
   if (status >= 400 && status < 500) {
@@ -74,6 +76,12 @@ export function toProblem(err: unknown, req: FastifyRequest): { problem: Problem
   }
   // never leak internal error messages
   return { problem: buildProblem('internal', req, 'Something went wrong'), headers: {}, log: 'error' };
+}
+
+/** Postgres `invalid_text_representation` for a uuid value (`invalid input syntax for type uuid: "x"`). */
+export function isMalformedUuid(err: unknown): boolean {
+  const e = err as { code?: unknown; message?: unknown } | null;
+  return Boolean(e && e.code === '22P02' && typeof e.message === 'string' && /type uuid/i.test(e.message));
 }
 
 export function sendProblem(reply: FastifyReply, problem: Problem, headers: Record<string, string> = {}): FastifyReply {

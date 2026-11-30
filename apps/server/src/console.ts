@@ -10,6 +10,7 @@ import { LoginService } from './controlplane/auth/login.js';
 import { OpenIdClientProvider, type OidcProvider } from './controlplane/auth/oidc.js';
 import { SessionService } from './controlplane/auth/sessions.js';
 import { embedderView, type ApiContext } from './controlplane/api/context.js';
+import { probeVerdict } from './controlplane/environments/probe.js';
 import { apiPlugin } from './controlplane/api/plugin.js';
 import type { ConsolePorts } from './controlplane/api/ports.js';
 import { Views } from './controlplane/api/views.js';
@@ -87,16 +88,18 @@ export function buildApiContext(s: Services, opts: { oidcProvider?: OidcProvider
       const ctx = adminCtx(await bundleOf(tenantId, environmentId), userId);
       return apiToolEntry(ctx, tool) as unknown as Record<string, unknown>;
     },
-    async testEnvironment(tenantId, environmentId, toolName, args, userId) {
+    async testEnvironment(tenantId, environmentId, toolName, args, userId, baseUrlOverride) {
       const bundle = await bundleOf(tenantId, environmentId);
-      const env = bundle.environment;
+      // the editor's unsaved base URL (0.5.1), else the saved one; tool test calls always use the saved environment
+      const env = !toolName && baseUrlOverride ? { ...bundle.environment, baseUrl: baseUrlOverride, isMock: baseUrlOverride.startsWith('mock:') } : bundle.environment;
       const credential = await s.credentials.presence(env.auth, env.id, tenantId);
       if (!toolName) {
         if (env.isMock) return { ok: true, latencyMs: 0, credential: 'not_required' };
         const t0 = s.clock.now();
         try {
           const res = await s.upstreamFetchFor(env.allowHttp)(env.baseUrl, { method: 'HEAD', signal: AbortSignal.timeout(5000) });
-          return { ok: res.status < 500, latencyMs: s.clock.now() - t0, status: res.status, credential: credential === 'missing' ? 'missing' : res.status === 401 || res.status === 403 ? 'rejected' : credential };
+          const v = probeVerdict(env.baseUrl, res.status);
+          return { ok: v.ok, latencyMs: s.clock.now() - t0, status: res.status, credential: credential === 'missing' ? 'missing' : res.status === 401 || res.status === 403 ? 'rejected' : credential, detail: v.detail };
         } catch (err) {
           return { ok: false, latencyMs: null, credential, detail: (err as Error).message.slice(0, 300) };
         }

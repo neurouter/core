@@ -9,7 +9,8 @@ import vm from 'node:vm';
  *   the marker `{"$redacted": "<rule name>"}`;
  * - regex rules (strings only): a whole-string match → marker; a partial match → inline
  *   `[REDACTED:<rule name>]`;
- * - rules apply in `order`, first match wins per value;
+ * - key rules apply in `order`, first match wins per key; regex rules all apply in `order` to a string (free text such
+ *   as script code or an agent's report can hold several secrets of different kinds);
  * - shape limits: strings 4 KB, arrays 200 items, depth 16.
  */
 export interface RedactionRuleDef {
@@ -30,15 +31,22 @@ export const MAX_ARRAY_ITEMS = 200;
 export const MAX_DEPTH = 16;
 export const PARAMS_TEXT_MAX = 16 * 1024;
 
+const SECRET_NAMES = ['[Pp]ass(?:word|wd)?', 'PASS(?:WORD|WD)?', '[Pp]wd', 'PWD', '[Pp]w', 'PW', '[Ss]ecret', 'SECRET', '[Tt]oken', 'TOKEN', '[Aa]pi[-_]?[Kk]ey', 'API[-_]?KEY', '[Aa]ccess[-_]?[Kk]ey', 'ACCESS[-_]?KEY', '[Pp]rivate[-_]?[Kk]ey', 'PRIVATE[-_]?KEY', '[Cc]lient[-_]?[Ss]ecret', 'CLIENT[-_]?SECRET'];
+/** `name = value` / `name: value` / `"name": "value"` for a secret-looking name: matches the value only (lookbehind). */
+const SECRET_ASSIGNMENT = `(?<=(?<![A-Za-z])(?:${SECRET_NAMES.join('|')})["']?\\s{0,3}[:=]\\s{0,3})(?:"[^"\\n]{1,200}"|'[^'\\n]{1,200}'|[^\\s"',;&)}\\]]{1,200})`;
+
 /** Built-in rules (seeded into `redaction_rules`; can be disabled but not deleted). */
 export const BUILTIN_RULES: ReadonlyArray<Omit<RedactionRuleDef, 'id'>> = [
   { name: 'sensitive-key', type: 'key', pattern: '(pass(word)?|secret|token|api[-_]?key|authorization|auth|cookie|session|private[-_]?key|client[-_]?secret|credential|ssn|card(number)?|cvv|iban)', replacement: '', enabled: true, order: 10, builtin: true },
   { name: 'jwt', type: 'regex', pattern: 'eyJ[\\w-]+\\.[\\w-]+\\.[\\w-]*', replacement: '', enabled: true, order: 20, builtin: true },
   { name: 'bearer-token', type: 'regex', pattern: 'Bearer\\s+\\S+', replacement: '', enabled: true, order: 30, builtin: true },
+  // a secret assigned in free text (`password="…"`, `api_key: …`, `"token": "…"`): the value, the name stays
+  { name: 'secret-assignment', type: 'regex', pattern: SECRET_ASSIGNMENT, replacement: '', enabled: true, order: 35, builtin: true },
   { name: 'pem-block', type: 'regex', pattern: '-----BEGIN [A-Z ]+-----[\\s\\S]*?-----END [A-Z ]+-----', replacement: '', enabled: true, order: 40, builtin: true },
   { name: 'aws-access-key', type: 'regex', pattern: 'AKIA[0-9A-Z]{16}', replacement: '', enabled: true, order: 50, builtin: true },
   { name: 'github-token', type: 'regex', pattern: 'gh[pousr]_[A-Za-z0-9]{36,}', replacement: '', enabled: true, order: 60, builtin: true },
   { name: 'slack-token', type: 'regex', pattern: 'xox[abprs]-[A-Za-z0-9-]{10,}', replacement: '', enabled: true, order: 70, builtin: true },
+  { name: 'api-secret-key', type: 'regex', pattern: '\\b(?:[sr]k_(?:live|test)_[A-Za-z0-9]{8,}|sk-(?:ant-|proj-)?[A-Za-z0-9_-]{20,})', replacement: '', enabled: true, order: 75, builtin: true },
   { name: 'neurouter-token', type: 'regex', pattern: 'nrk_(live|at|rt)_[A-Za-z0-9_]+', replacement: '', enabled: true, order: 80, builtin: true },
   { name: 'credit-card', type: 'regex', pattern: '\\b(?:\\d[ -]?){12,18}\\d\\b', replacement: '', enabled: true, order: 90, builtin: true },
   { name: 'email', type: 'regex', pattern: '[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}', replacement: '', enabled: false, order: 100, builtin: true },
@@ -118,22 +126,24 @@ export class Redactor {
   }
 
   private redactString(s: string, path: string[], matches: RedactionMatch[]): unknown {
+    let out = s;
     for (const rule of this.valueRules) {
       rule.re.lastIndex = 0;
       let hit = false;
       let whole = false;
-      const replaced = s.replace(rule.re, (m: string) => {
+      const current = out;
+      const replaced = current.replace(rule.re, (m: string) => {
         if (rule.accept && !rule.accept(m)) return m;
         hit = true;
-        if (m.length === s.length) whole = true;
+        if (m.length === current.length) whole = true;
         return rule.def.replacement || `[REDACTED:${rule.def.name}]`;
       });
-      if (hit) {
-        matches.push({ path, ruleId: rule.def.id });
-        return whole ? this.marker(rule.def) : truncate(replaced);
-      }
+      if (!hit) continue;
+      matches.push({ path, ruleId: rule.def.id });
+      if (whole) return this.marker(rule.def);
+      out = replaced;
     }
-    return truncate(s);
+    return truncate(out);
   }
 
   private walk(v: unknown, path: string[], depth: number, matches: RedactionMatch[]): unknown {

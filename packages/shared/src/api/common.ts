@@ -177,8 +177,8 @@ export type ClientInfo = z.infer<typeof ClientInfo>;
 export const ForbiddenReason = z.enum(['csrf', 'demo_read_only', 'capability', 'no_tenant', 'instance_setting', 'invite_email_mismatch', 'tenant_suspended']);
 export type ForbiddenReason = z.infer<typeof ForbiddenReason>;
 
-/** `spec_fetch_failed` reasons (problem extension `reason`). */
-export const SpecFetchFailReason = z.enum(['unreachable', 'too_large', 'not_a_spec', 'blocked_host']);
+/** `spec_fetch_failed` reasons (problem extension `reason`; `upstream_status`: the URL answered a non-2xx `status`). */
+export const SpecFetchFailReason = z.enum(['unreachable', 'upstream_status', 'too_large', 'not_a_spec', 'blocked_host', 'unauthorized', 'introspection_disabled', 'not_graphql']);
 export type SpecFetchFailReason = z.infer<typeof SpecFetchFailReason>;
 
 /** Extensions of `config_managed` problems. */

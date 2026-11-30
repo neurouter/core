@@ -1,6 +1,7 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest, RouteShorthandOptions } from 'fastify';
 import type { ZodTypeProvider } from 'fastify-type-provider-zod';
 import type { EndpointBody, EndpointDef, EndpointParams, EndpointQuery, EndpointResponse } from '@neurouter/shared';
+import { AppError } from '../../kernel/lib/errors.js';
 
 declare module 'fastify' {
   interface FastifyContextConfig {
@@ -36,11 +37,14 @@ export function registerEndpoint<D extends EndpointDef>(
   if (def.query) schema.querystring = def.query;
   if (def.body) schema.body = def.body;
   if (def.response && def.kind === 'json') schema.response = { [def.status]: def.response };
+  const ids = idParamsOf(def.path);
+  const preHandler = ids.length ? [idGuard(ids), ...(opts.preHandler ? (Array.isArray(opts.preHandler) ? opts.preHandler : [opts.preHandler]) : [])] : opts.preHandler;
   app.withTypeProvider<ZodTypeProvider>().route({
     method: def.method,
     url: def.path,
     schema,
     ...opts,
+    ...(preHandler ? { preHandler } : {}),
     // the contract's access levels drive the coarse auth gate (installWebAuth) before validation
     config: { ...((opts.config as object | undefined) ?? {}), access: def.access, tenant: def.tenant !== false },
     handler: async (req, reply) => {
@@ -52,6 +56,32 @@ export function registerEndpoint<D extends EndpointDef>(
       return out;
     },
   });
+}
+
+/** Path parameters that hold row ids (UUIDs); others (`:name`, `:toolName`, `:tenant`) are names. */
+const ID_PARAMS = new Set(['id', 'auditId', 'groupId', 'reportId', 'taskRunId']);
+/** Routes whose `:id` is not a row id (model providers are addressed by kind-derived ids). */
+const NON_UUID_ID_ROUTES = [/^\/api\/settings\/model-providers\//];
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export function idParamsOf(path: string): string[] {
+  if (NON_UUID_ID_ROUTES.some((re) => re.test(path))) return [];
+  return [...path.matchAll(/:([A-Za-z]+)/g)].map((m) => m[1]!).filter((n) => ID_PARAMS.has(n));
+}
+
+/**
+ * A malformed id (not a UUID: a typo'd deep link, a slug) is a 404 like an unknown one (0.5.1). Without this check
+ * Postgres failed the lookup's uuid cast and the console showed "Internal server error". Runs after the auth gate
+ * (preValidation), so permissions are still checked first.
+ */
+function idGuard(names: string[]) {
+  return async (req: FastifyRequest): Promise<void> => {
+    const params = (req.params ?? {}) as Record<string, unknown>;
+    for (const n of names) {
+      const v = params[n];
+      if (typeof v === 'string' && !UUID.test(v)) throw new AppError('not_found', `No such ${n === 'id' ? 'resource' : n.replace(/Id$/, '')}: ${v.slice(0, 64)} is not a valid id`, { extensions: { reason: 'malformed_id' } });
+    }
+  };
 }
 
 /** Registers a contract endpoint by registry key (`servers.get`), tagging the route with its key. */

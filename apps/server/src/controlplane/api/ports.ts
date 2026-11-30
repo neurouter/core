@@ -10,7 +10,8 @@ export interface ConsolePorts {
   /** The exact `tools/list` entry for a tool in an environment (null env = a neutral dev context). */
   agentEntry(tenantId: string, tool: ToolDef, environmentId: string | null, userId: string): Promise<Record<string, unknown>>;
   /** Health probe (no tool) or one read-tool call through the full pipeline (`via: console`). */
-  testEnvironment(tenantId: string, environmentId: string, toolName: string | undefined, args: Record<string, unknown> | undefined, userId: string): Promise<{ ok: boolean; latencyMs: number | null; status?: number; credential: 'ok' | 'missing' | 'rejected' | 'not_required'; detail?: string; result?: unknown }>;
+  /** `baseUrl`: probe this (unsaved) base URL instead of the saved one (no tool only). */
+  testEnvironment(tenantId: string, environmentId: string, toolName: string | undefined, args: Record<string, unknown> | undefined, userId: string, baseUrl?: string): Promise<{ ok: boolean; latencyMs: number | null; status?: number; credential: 'ok' | 'missing' | 'rejected' | 'not_required'; detail?: string; result?: unknown }>;
   /** Mock environments: drop the environment's shared mock state (reseeded on next use, with `seed` if given). */
   resetMock(tenantId: string, environmentId: string, seed?: number): Promise<void>;
   /** Mock sample for a tool (overlay preview): runs the tool against a scratch mock namespace. */

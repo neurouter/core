@@ -52,6 +52,11 @@ export interface ScriptApiOptions {
   example?: (t: ToolDef) => Record<string, unknown> | null;
   /** destructive tools outside prod need the confirm token of their dry run */
   confirmTokens?: boolean;
+  /**
+   * Keyword arguments a function takes beyond the API's own (the server's contract-2 `cursor` / `limit` / `fields`),
+   * appended as optional parameters (`name: type = None`) to the signature, the docstring and the type check.
+   */
+  extraParams?: (t: ToolDef) => Array<{ py: string; type: string; doc: string }>;
 }
 
 /** A JSON value as a Python literal. */
@@ -196,7 +201,7 @@ export function scriptApi(tools: ToolDef[], ns: string, opts: ScriptApiOptions =
   const reg = new TypeRegistry(opts.maxTypedDicts ?? MAX_TYPED_DICTS);
   const isList = opts.isList ?? defaultIsList;
   const shown = tools.filter((t) => !t.hidden && t.kind !== 'composite');
-  const parts = shown.map((t) => ({ t, p: functionParts(t, reg, { snake: true }), list: isList(t) }));
+  const parts = shown.map((t) => ({ t, p: withExtraParams(functionParts(t, reg, { snake: true }), opts.extraParams?.(t) ?? []), list: isList(t) }));
   // item types for `.pages()` (registered before the module text is rendered)
   const itemType = new Map<string, string>();
   for (const { t, list } of parts) {
@@ -254,6 +259,13 @@ export function scriptApi(tools: ToolDef[], ns: string, opts: ScriptApiOptions =
     '',
   ].join('\n');
   return { stubs, typeStubs, signatures, docs };
+}
+
+/** The function's parts with extra optional keyword parameters (names it already has are skipped). */
+function withExtraParams(p: FunctionParts, extra: Array<{ py: string; type: string; doc: string }>): FunctionParts {
+  const have = new Set(p.params.map((x) => x.py));
+  const add = extra.filter((x) => !have.has(x.py)).map((x) => ({ py: x.py, arg: x.py, type: x.type, required: false, default: 'None', schema: { description: x.doc } as JsonSchema }));
+  return add.length ? { ...p, params: [...p.params, ...add] } : p;
 }
 
 /** Declarations shared by every namespace (Page, Result, the ToolError names, ops). */

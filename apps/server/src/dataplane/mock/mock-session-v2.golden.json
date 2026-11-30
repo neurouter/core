@@ -1298,37 +1298,37 @@
    "ns": "env",
    "req": "GET /orders",
    "status": 200,
-   "sha": "b190bbe75860d9a9"
+   "sha": "363b41ecc9871234"
   },
   {
    "ns": "env",
    "req": "GET /orders {\"limit\":\"5\",\"cursor\":\"5\"}",
    "status": 200,
-   "sha": "1238c2e6aa46b5a3"
+   "sha": "881cfcc18480938d"
   },
   {
    "ns": "env",
    "req": "GET /orders?status=all",
    "status": 200,
-   "sha": "b190bbe75860d9a9"
+   "sha": "363b41ecc9871234"
   },
   {
    "ns": "env",
    "req": "GET /orders {\"status\":\"open,closed,available,sold\"}",
    "status": 200,
-   "sha": "4d4979b201aa56d9"
+   "sha": "80a7ada753671fe5"
   },
   {
    "ns": "env",
    "req": "GET /orders?customerId=all",
    "status": 200,
-   "sha": "b190bbe75860d9a9"
+   "sha": "363b41ecc9871234"
   },
   {
    "ns": "env",
    "req": "GET /orders {\"customerId\":\"open,closed,available,sold\"}",
    "status": 200,
-   "sha": "4d4979b201aa56d9"
+   "sha": "80a7ada753671fe5"
   },
   {
    "ns": "env",
@@ -1352,13 +1352,13 @@
    "ns": "env",
    "req": "GET /customers",
    "status": 200,
-   "sha": "6d37a0b96bf33f72"
+   "sha": "a778fd135b45685f"
   },
   {
    "ns": "env",
    "req": "GET /customers {\"limit\":\"5\",\"cursor\":\"5\"}",
    "status": 200,
-   "sha": "2902a11f7007564a"
+   "sha": "70121b903a61eb86"
   },
   {
    "ns": "env",
@@ -1418,13 +1418,13 @@
    "ns": "env",
    "req": "GET /orders {\"per_page\":\"100\",\"limit\":\"100\"}",
    "status": 200,
-   "sha": "4acca4467c317c5e"
+   "sha": "9ac1d25b9021fbc6"
   },
   {
    "ns": "env",
    "req": "GET /customers {\"per_page\":\"100\",\"limit\":\"100\"}",
    "status": 200,
-   "sha": "04e19d7e29f24193"
+   "sha": "7818660b5372d961"
   },
   {
    "ns": "env",
