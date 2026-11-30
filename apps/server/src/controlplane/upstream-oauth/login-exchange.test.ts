@@ -80,6 +80,8 @@ describe('login_exchange upstream sign-in', () => {
     expect(await svc.login('e1', { id: 'u1' }, { username: 'vlad', password: 'right' })).toEqual({ ok: true });
     expect(calls[0]!.url).toBe('https://api.test/api/graphql');
     expect(calls[0]!.headers['x-client']).toBe('nr');
+    // a wildcard in Accept: some GraphQL servers answer 406 to application/json alone
+    expect(calls[0]!.headers.accept).toContain('*/*');
     expect(calls[0]!.body.variables).toEqual({ username: 'vlad', password: 'right' });
     const row = await dbs.main.db.selectFrom('upstream_tokens').selectAll().executeTakeFirstOrThrow();
     // encrypted, and the password is stored nowhere
