@@ -376,7 +376,7 @@ export function createServices(input: ServiceInputs) {
     else logger.error({ err: r.error, mode }, 'code-mode executor failed to start; code mode is unavailable');
     await executorHealth.check();
   };
-  const scripts = new ScriptRunner({ db, executor: () => executor, pipeline, ops, tracker, audit, pages, metrics, now, log: logger, healthy: () => executorHealth.healthy, confirms, cursors, redactor: () => redactionRules!.redactor() });
+  const scripts = new ScriptRunner({ db, executor: () => executor, pipeline, ops, tracker, audit, pages, metrics, now, log: logger, healthy: () => executorHealth.healthy, confirms, cursors, redactor: () => redactionRules!.redactor(), ...(ext.quotas ? { quotas: ext.quotas, tenantRef: (id: string) => tenancy.byId(id) } : {}) });
   const argValidator = new ArgValidator();
   const dispatcher = new Dispatcher({
     pipeline,

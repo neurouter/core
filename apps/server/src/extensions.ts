@@ -17,7 +17,8 @@
  * `eval_run`. 0.5.2: `auth.onNoMembership` (a signed-in user without an organization; feature `auth.noMembership`)
  * and the built-in Google, GitHub and Microsoft sign-in providers (feature `auth.providers`, docs/sign-in.md).
  * `EXTENSION_FEATURES` lists what this core wires, for feature detection.
- * Declared with core defaults and wired later: the `script_start` and `mock_write` quota ops (P3),
+ * 0.5.2 also wires the `script_start` quota op (before a code-mode script runs; feature `quotas.script_start`).
+ * Declared with core defaults and wired later: the `mock_write` quota op (P3),
  * `netPolicy` (per-tenant upstream policy; needs tenant-aware upstream fetchers, P2/P3),
  * `identityProviders` (P2).
  */
@@ -42,7 +43,7 @@ export { DEFAULT_QUOTAS } from './kernel/quotas/quotas.js';
  * Capabilities this core wires, for feature detection by a hosted build (an extension refuses to start, or
  * falls back, when one it relies on is missing). Additive: names are never reused with another meaning.
  */
-export const EXTENSION_FEATURES = ['database.poolFactory', 'background.detached', 'quotas.tool_call', 'quotas.create', 'quotas.eval_run', 'auth.providers', 'auth.noMembership'] as const;
+export const EXTENSION_FEATURES = ['database.poolFactory', 'background.detached', 'quotas.tool_call', 'quotas.create', 'quotas.eval_run', 'quotas.script_start', 'auth.providers', 'auth.noMembership'] as const;
 export type ExtensionFeature = (typeof EXTENSION_FEATURES)[number];
 
 export interface UsageEvent {

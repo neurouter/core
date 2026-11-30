@@ -14,6 +14,8 @@ import type { ResultPages } from '../shaping/result-pages.js';
 import type { TaskTracker } from '../tasks/tracker.js';
 import type { RunContext } from '../pipeline/context.js';
 import { errorResult } from '../pipeline/errors.js';
+import type { QuotaEnforcer } from '../../kernel/quotas/quotas.js';
+import type { TenantRef } from '../../kernel/tenancy/types.js';
 import { errorDraft, okDraft, type ArgIssue, type Draft, type ErrorSpec } from '../envelope/draft.js';
 import { errorInfoFor } from '../envelope/render.js';
 import { closestNames } from '../envelope/relations.js';
@@ -79,6 +81,9 @@ export interface RunScriptDeps {
   cursors?: CursorCodec;
   /** the tenant's redaction rules: secrets in the stored script code (`script_runs.code`) are redacted like audit params */
   redactor?: () => Promise<Redactor>;
+  /** Quota hook (`extensions.quotas`, spec §6.2): `script_start` is checked before a script runs. Absent = no check. */
+  quotas?: QuotaEnforcer;
+  tenantRef?: (tenantId: string) => Promise<TenantRef | null>;
 }
 
 /** What contract-2 code mode is given per run: module stubs, the prelude and the type-check declarations. */
@@ -263,7 +268,7 @@ export class ScriptRunner {
     const mode = args.mode === 'dry_run' ? 'dry_run' : 'execute';
     const inputs = args.inputs && typeof args.inputs === 'object' && !Array.isArray(args.inputs) ? (args.inputs as Record<string, unknown>) : {};
     const callAs = opts.callAs ?? { name: 'run_script', args };
-    const early = (message: string, code_: 'script_rejected' | 'executor_unavailable' | 'executor_busy', spec: Partial<ErrorSpec> = {}, extra: { retryAfterMs?: number } = {}): ScriptReply => ({
+    const early = (message: string, code_: 'script_rejected' | 'executor_unavailable' | 'executor_busy' | 'quota_exceeded', spec: Partial<ErrorSpec> = {}, extra: { retryAfterMs?: number } = {}): ScriptReply => ({
       result: errorResult(message, null, code_, extra),
       draft: errorDraft({ code: code_, message, name: callAs.name, args: callAs.args, next: [], ...(extra.retryAfterMs !== undefined ? { retryAfterMs: extra.retryAfterMs } : {}), ...spec }),
     });
@@ -271,6 +276,18 @@ export class ScriptRunner {
     if (Buffer.byteLength(code, 'utf8') > 16 * 1024) return early('Script larger than 16 KiB', 'script_rejected', { code: 'too_large', text: 'The script is larger than 16 KiB; nothing was run.' });
     const executor = this.d.executor();
     if (!executor || !(opts.allowWithoutScope ? this.d.healthy() && ctx.bundle.codeModeEnabled && !killSwitchFor(ctx, null, ['code_mode', 'all']) : codeModeAvailable(ctx, this.d.healthy()))) return early('Code mode is not available in this environment.', 'executor_unavailable', { text: 'Code mode is not available in this environment; call the API tools directly. Nothing was run.' });
+
+    // quotas (extensions.quotas, spec §6.2): `script_start`, before anything runs; a denial is a `quota_exceeded`
+    // tool error like the pipeline's `tool_call` denial (nothing was run)
+    if (this.d.quotas) {
+      const tenant = ctx.tenant ?? (await this.d.tenantRef?.(ctx.tenantId)) ?? null;
+      const q = tenant ? await this.d.quotas.check(tenant, { kind: 'script_start' }) : null;
+      if (q && !q.allowed) {
+        const secs = q.retryAfterMs !== undefined ? Math.max(1, Math.ceil(q.retryAfterMs / 1000)) : null;
+        const message = `${q.message}${q.upgradeUrl ? ` See ${q.upgradeUrl}` : ''}`;
+        return early(message, 'quota_exceeded', { text: `${message} The script was not run.${secs !== null ? ` Retry after ${secs}s.` : ''}`, retry: secs !== null ? 'after_wait' : 'no', next: [] }, q.retryAfterMs !== undefined ? { retryAfterMs: q.retryAfterMs } : {});
+      }
+    }
 
     // per-principal concurrency (≤ 2), wait ≤ 5 s
     const key = ctx.credentialKey;

@@ -44,6 +44,17 @@ These settings apply to every provider:
 
 The client secrets are gateway-internal variables, so an `env:` secret reference can never read them.
 
+### Generic OIDC provider (`OIDC_*`): `email_verified`
+
+Since 0.5.2, an ID token or userinfo response **without** an `email_verified` claim counts as unverified, and the
+sign-in is refused with `email_not_verified`. Before 0.5.2, a missing claim counted as verified. Some identity
+providers let users put any address in `email`; Microsoft's multi-tenant endpoint is one example.
+
+If your IdP never sends `email_verified` and only issues addresses its admins control (for example a
+single-tenant enterprise IdP), set `OIDC_ASSUME_EMAIL_VERIFIED=true`. It applies only to the `OIDC_*` provider,
+and an explicit `email_verified: false` is always refused. Don't set it for an issuer that serves many tenants
+or lets users choose their email.
+
 ## Routes and callback URLs
 
 | Provider | Start | Callback (register this redirect URI) |

@@ -25,6 +25,8 @@ export interface LoginConfig {
   allowedEmailDomains: readonly string[];
   /** An email with a pending invite may sign in outside `allowedEmailDomains` (multi-tenancy spec §2.4). */
   invited?: (email: string) => Promise<boolean>;
+  /** OIDC_* provider only: treat a missing `email_verified` claim as verified (OIDC_ASSUME_EMAIL_VERIFIED; default false). */
+  assumeEmailVerified?: boolean;
 }
 
 /** A console sign-in provider: the OIDC_* provider or a built-in social one. */
@@ -174,13 +176,16 @@ export class LoginService {
     const sub = typeof claims.sub === 'string' ? claims.sub : null;
     const email = typeof claims.email === 'string' ? claims.email.trim().toLowerCase() : null;
     if (!sub || !email) return fail('access_denied', 'missing_sub_or_email');
-    const verified = claims.email_verified === undefined ? true : claims.email_verified === true || claims.email_verified === 'true';
-    if (!verified) return fail('access_denied', 'email_not_verified');
+    // a missing `email_verified` is unverified (0.5.2): some IdPs (Microsoft's `common` endpoint) let users put any
+    // address in `email`. OIDC_ASSUME_EMAIL_VERIFIED=true is the operator's explicit opt-out for an IdP that
+    // never sends the claim and only issues addresses it controls (e.g. a single-tenant enterprise IdP).
+    const verified = claims.email_verified === true || claims.email_verified === 'true' || (claims.email_verified === undefined && this.cfg.assumeEmailVerified === true);
+    if (!verified) return fail('email_not_verified', claims.email_verified === undefined ? 'email_verified_missing' : 'email_not_verified');
     if (!(await this.emailAllowed(email))) return fail('domain_not_allowed', 'email_domain_not_allowed');
     const name = typeof claims.name === 'string' && claims.name.trim() ? claims.name.trim().slice(0, 200) : email.split('@')[0]!;
     const user = await this.users.upsertOidc({ email, name, issuer: this.provider!.issuer, subject: sub, role: roleFromClaims(claims, this.cfg) });
     if (user.status !== 'active') return fail('disabled', 'user_disabled', user.id);
-    this.audit.auth({ tenantId: user.tenant_id, userId: user.id, action: 'auth.login', reason: 'oidc', ip: meta.ip ?? null, userAgent: meta.userAgent ?? null });
+    this.audit.auth({ tenantId: await this.auditTenant(user.id), userId: user.id, action: 'auth.login', reason: 'oidc', ip: meta.ip ?? null, userAgent: meta.userAgent ?? null });
     return { ok: true, userId: user.id, returnTo: row.return_to, idToken, provider: 'oidc' };
   }
 
@@ -208,8 +213,29 @@ export class LoginService {
     // social providers carry no group claims: OIDC_DEFAULT_ROLE (the bootstrap email is owner, UsersService)
     const user = await this.users.upsertOidc({ email, name, issuer: ident.issuer, subject: ident.subject, role: this.cfg.defaultRole, provider: id });
     if (user.status !== 'active') return fail('disabled', 'user_disabled', user.id);
-    this.audit.auth({ tenantId: user.tenant_id, userId: user.id, action: 'auth.login', reason: id, ip: meta.ip ?? null, userAgent: meta.userAgent ?? null });
+    this.audit.auth({ tenantId: await this.auditTenant(user.id), userId: user.id, action: 'auth.login', reason: id, ip: meta.ip ?? null, userAgent: meta.userAgent ?? null });
     return { ok: true, userId: user.id, returnTo: row.return_to, idToken: null, provider: id };
+  }
+
+  /**
+   * The organization a sign-in is audited under: the one the console opens first (the user's oldest active
+   * membership, as `pickConsoleTenant` falls back to), or none for a user without a membership. Never the
+   * deprecated `users.tenant_id` home column: a first sign-in on a multi-organization deployment must not land
+   * in another organization's audit log.
+   */
+  private async auditTenant(userId: string): Promise<string | null> {
+    // tenant-scope: user-scope
+    const m = await this.db
+      .selectFrom('memberships as m')
+      .innerJoin('tenants as t', 't.id', 'm.tenant_id')
+      .select('t.id')
+      .where('m.user_id', '=', userId)
+      .where('m.status', '=', 'active')
+      .where('t.status', 'not in', ['deleted', 'pending_deletion'])
+      .orderBy('m.created_at', 'asc')
+      .orderBy('t.slug', 'asc')
+      .executeTakeFirst();
+    return m?.id ?? null;
   }
 
   private async emailAllowed(email: string): Promise<boolean> {

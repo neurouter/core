@@ -1,4 +1,6 @@
+import { DEFAULT_TENANT_ID } from '@neurouter/shared';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { INSTANCE_SCOPE_ID } from '../../kernel/tenancy/index.js';
 import { createTestContext, type TestContext } from '../../test/fakes/app-context.js';
 import { createFakeIdp, type FakeIdp, type Grant } from '../../test/fakes/idp.js';
 import { LoginService, roleFromClaims, type LoginFlow } from './login.js';
@@ -42,7 +44,7 @@ describe('OIDC login (single provider, 0.5.1 routes)', () => {
   it('maps roles from groups; default viewer; bootstrap email is admin', async () => {
     expect(roleFromClaims({ groups: ['platform-admins'] }, { groupsClaim: 'groups', adminGroups: ['platform-admins'], defaultRole: 'viewer' })).toBe('admin');
     for (const [email, groups, role] of [['ann@acme.dev', ['platform-admins'], 'admin'], ['bob@acme.dev', [], 'viewer'], ['boss@acme.dev', [], 'admin']] as const) {
-      const { provider, login } = svc({ sub: email, email, groups });
+      const { provider, login } = svc({ sub: email, email, email_verified: true, groups });
       const { binding } = await login.start('/servers');
       const out = await login.finish(new URL(`${CB}?code=x&state=${provider.lastState}`), { provider: 'oidc', legacy: true, binding });
       expect(out.ok).toBe(true);
@@ -53,7 +55,7 @@ describe('OIDC login (single provider, 0.5.1 routes)', () => {
   });
 
   it('enforces allowed domains and single-use state', async () => {
-    const { provider, login } = svc({ sub: 'x', email: 'eve@evil.dev' }, ['acme.dev']);
+    const { provider, login } = svc({ sub: 'x', email: 'eve@evil.dev', email_verified: true }, ['acme.dev']);
     const { binding } = await login.start(undefined);
     const url = new URL(`${CB}?code=x&state=${provider.lastState}`);
     const flow: LoginFlow = { provider: 'oidc', legacy: true, binding };
@@ -61,8 +63,27 @@ describe('OIDC login (single provider, 0.5.1 routes)', () => {
     expect(await login.finish(url, flow)).toMatchObject({ ok: false, reason: 'unknown_state' });
   });
 
+  it('a missing email_verified claim is unverified (OIDC_ASSUME_EMAIL_VERIFIED opts out)', async () => {
+    const s = t.s.services;
+    const finish = async (claims: Record<string, unknown>, assume = false) => {
+      const provider = fakeProvider(claims);
+      const login = new LoginService(s.dbs.main.db, s.clock, s.envelope, s.users, s.audit, { ...cfg(), assumeEmailVerified: assume }, provider);
+      const { binding } = await login.start('/');
+      return login.finish(new URL(`${CB}?code=x&state=${provider.lastState}`), { provider: 'oidc', legacy: true, binding });
+    };
+    expect(await finish({ sub: 'mv-1', email: 'boss@acme.dev' })).toMatchObject({ ok: false, error: 'email_not_verified', reason: 'email_verified_missing' });
+    expect(await finish({ sub: 'mv-2', email: 'boss@acme.dev', email_verified: false })).toMatchObject({ ok: false, error: 'email_not_verified', reason: 'email_not_verified' });
+    expect(await finish({ sub: 'mv-3', email: 'boss@acme.dev', email_verified: 'false' })).toMatchObject({ ok: false, error: 'email_not_verified' });
+    const ids = await s.dbs.main.db.selectFrom('user_identities').select('subject').where('subject', 'in', ['mv-1', 'mv-2', 'mv-3']).execute();
+    expect(ids).toEqual([]);
+    expect(await finish({ sub: 'mv-4', email: 'mv4@acme.dev', email_verified: 'true' })).toMatchObject({ ok: true });
+    expect(await finish({ sub: 'mv-5', email: 'mv5@acme.dev' }, true)).toMatchObject({ ok: true });
+    // the opt-out never overrides an explicit false
+    expect(await finish({ sub: 'mv-6', email: 'mv6@acme.dev', email_verified: false }, true)).toMatchObject({ ok: false, error: 'email_not_verified' });
+  });
+
   it('the state is bound to the browser that started the sign-in', async () => {
-    const { provider, login } = svc({ sub: 'b', email: 'bob@acme.dev' });
+    const { provider, login } = svc({ sub: 'b', email: 'bob@acme.dev', email_verified: true });
     await login.start('/');
     const url = new URL(`${CB}?code=x&state=${provider.lastState}`);
     expect(await login.finish(url, { provider: 'oidc', legacy: true, binding: LoginService.newBinding() })).toMatchObject({ ok: false, reason: 'browser_mismatch' });
@@ -71,7 +92,7 @@ describe('OIDC login (single provider, 0.5.1 routes)', () => {
   });
 
   it('keeps one binding per browser across parallel sign-ins (two tabs)', async () => {
-    const { provider, login } = svc({ sub: 'c', email: 'cat@acme.dev' });
+    const { provider, login } = svc({ sub: 'c', email: 'cat@acme.dev', email_verified: true });
     const a = await login.start('/a');
     const stateA = provider.lastState;
     const b = await login.start('/b', { provider: 'oidc', legacy: true, binding: a.binding });
@@ -198,6 +219,23 @@ describe('Google, GitHub and Microsoft sign-in (mocked providers)', () => {
     expect(iss.out).toMatchObject({ ok: false, error: 'idp_error' });
     expect(!iss.out.ok && iss.out.reason).toMatch(/issuer does not match its tenant/);
     expect(await userByEmail('z@acme.dev')).toBeUndefined();
+  });
+
+  it('auth.login is audited under the organization the user lands in, or none (never the deprecated home column)', async () => {
+    const audit = async (userId: string) => {
+      await t.s.services.auditStore.flush();
+      return t.s.services.dbs.audit.db.selectFrom('audit_log').select(['tenant_id', 'status']).where('action', '=', 'auth.login').where('user_id', '=', userId).orderBy('seq', 'desc').executeTakeFirstOrThrow();
+    };
+    const member = await run(svc(), 'google', { claims: { sub: 'g-aud-1', email: 'aud1@acme.dev', email_verified: true } });
+    expect(member.out.ok).toBe(true);
+    const m = await t.s.services.dbs.main.db.selectFrom('memberships').select('tenant_id').where('user_id', '=', member.out.ok ? member.out.userId : '').executeTakeFirstOrThrow();
+    expect(await audit(member.out.ok ? member.out.userId : '')).toEqual({ tenant_id: m.tenant_id, status: 'ok' });
+    // no active membership: the row carries no organization (the instance scope, not the default organization)
+    await t.s.services.dbs.main.db.updateTable('memberships').set({ status: 'disabled' }).where('user_id', '=', member.out.ok ? member.out.userId : '').execute();
+    const again = await run(svc(), 'google', { claims: { sub: 'g-aud-1', email: 'aud1@acme.dev', email_verified: true } });
+    expect(again.out.ok).toBe(true);
+    expect(await audit(again.out.ok ? again.out.userId : '')).toEqual({ tenant_id: INSTANCE_SCOPE_ID, status: 'ok' });
+    expect(INSTANCE_SCOPE_ID).not.toBe(DEFAULT_TENANT_ID);
   });
 
   it('an expired state is refused', async () => {
