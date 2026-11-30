@@ -61,7 +61,7 @@ export function ReadinessCard({ serverId, readiness, runs, compact = false }: { 
         <ScoreBreakdown items={readiness.breakdown} compact={compact} />
         {!prelim ? <ModeRecommendation mode={readiness.recommendedMode} text={readiness.recommendation} compact={compact} className="mt-1.5" /> : null}
         {prelim && !compact ? (
-          <Link to="/evals" search={{ server: serverId, new: '1' }} className="mt-1 text-[13px] font-medium text-primary hover:underline">
+          <Link to="/evals" search={{ server: serverId, new: 1 }} className="mt-1 text-[13px] font-medium text-primary hover:underline">
             Run your first eval
           </Link>
         ) : null}

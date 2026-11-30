@@ -12,15 +12,61 @@ export interface EvalTask {
   assertions: Assertion[];
   referenceCalls: ReferenceCall[];
   seedState?: Record<string, unknown> | null;
+  /** Per-attempt limit overrides (0.3.3): win over the suite's and the run defaults. */
+  limits?: EvalLimitsOverride | null;
   tags: string[];
   enabled: boolean;
 }
 
-/** Portable suite file for git and CI (§15.2 step 5). */
+/** Per-attempt limit overrides of a suite or a task (see `RunLimits`). */
+export interface EvalLimitsOverride {
+  maxTurns?: number;
+  maxToolCalls?: number;
+  maxTotalTokens?: number;
+  wallMs?: number;
+}
+
+/** Calibration of one task: its own reference solution run through its assertions in the mock. */
+export interface TaskCalibration {
+  key: string;
+  /** `passed`: the reference passes; `rejected`: it does not (task not run); `flagged`: a model run disagrees (human review). */
+  status: 'passed' | 'rejected' | 'flagged';
+  reasons: string[];
+  /** Ground-truth preview (truncated JSON of the reference outcomes). */
+  groundTruth?: string;
+}
+
+/** Calibration gate result, stored with the suite (§ calibration). */
+export interface SuiteCalibration {
+  at: string;
+  mockDataVersion: number;
+  passed: number;
+  rejected: number;
+  flagged: number;
+  /** `--calibrate-with <model>`: the model that ran one tool-mode pass. */
+  model?: string | null;
+  tasks: TaskCalibration[];
+}
+
+/**
+ * Portable suite file for git and CI (§15.2 step 5). Version 2 (0.2.2): outcome-based assertions
+ * (`answer_contains.from`, required-only `called.args`, derived soft budgets), a mock data version
+ * and the calibration result. Version 1 files (0.2.1) load as mock data version 1; `migrateSuite`
+ * converts them.
+ */
 export interface SuiteFile {
-  version: 1;
+  version: 1 | 2;
   server: string;
   generatedFrom: { buildHash?: string | null; model?: string | null; promptVersion?: string | null; seed?: number | null } | null;
+  /** Mock data version the suite's prompts and ground truth refer to (1 = 0.2.1 data; default 1 for version-1 files, else 2). */
+  mockDataVersion?: number;
+  calibration?: SuiteCalibration | null;
+  /** Tasks per tag/resource cluster (generation). */
+  coverage?: Record<string, number>;
+  /** `migrateSuite`: what changed, per task key. */
+  migration?: { from: string; at: string; notes: Record<string, string[]> } | null;
+  /** Per-attempt limit overrides for every task (0.3.3); a task's own `limits` win. */
+  limits?: EvalLimitsOverride | null;
   tasks: EvalTask[];
 }
 
@@ -84,6 +130,20 @@ export interface AttemptRun {
   transcript: TranscriptItem[];
   /** `_meta["dev.neurouter/task-id"]` seen on tool results (the Neurouter task the attempt ran in). */
   neurouterTaskId: string | null;
+  /** Whether the server offered begin/end task framing (`neurouter_begin_task` listed; false on contract 2). Absent on records before 0.2.2 (= true). */
+  framingAvailable?: boolean;
+  /** JSON size of the tools/list the agent got (sent with every turn). */
+  toolsListBytes?: number;
+  /** LLM calls retried after a rate limit or a transient error (0.3.5; absent: none). */
+  llmRetries?: LlmRetry[];
+}
+
+/** One retried LLM call of an attempt: the turn it was for, why, the error and the backoff wait. */
+export interface LlmRetry {
+  turn: number;
+  kind: 'rate_limit' | 'transient';
+  error: string;
+  waitMs: number;
 }
 
 /** AttemptRun + the audit-log view of the calls: what the checker consumes. */
@@ -95,21 +155,55 @@ export interface AssertionResult {
   assertion: Assertion;
   passed: boolean;
   detail: string;
+  /** answer_contains: how the expected value was found (`judge`: the equivalence judge ruled it stated). */
+  matchedBy?: 'literal' | 'normalized' | 'judge';
+  /** max_calls: over the soft budget (efficiency) without failing. */
+  overBudget?: boolean;
+  /** answer_contains: the expected values came from the ground truth (not a literal hint). */
+  groundTruth?: boolean;
+  /** called / not_called / max_calls: failed as written, passed by an equivalence rule (B9 path, ambiguous waiver). */
+  waived?: string;
+}
+
+/** LLM usage of judge calls (rubric judge + answer-equivalence judge). */
+export interface JudgeUsage {
+  calls: number;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
 }
 
 export interface JudgeResult {
   score: number;
   verdict: 'pass' | 'fail';
   reasons: string[];
+  /** Ambiguous tasks: how the agent handled the ambiguity (a clarifying question, an explicit assumption, neither). */
+  path?: 'asked' | 'assumed' | 'neither';
+  /** Ambiguous tasks: the stated assumption contradicts the prompt, or the results reported are inconsistent with it. */
+  contradicts?: boolean;
+  /** The verdict was set by the ambiguous-task policy (`assumed_read_only`: explicit assumption, no writes), not the judge's own. */
+  policy?: 'assumed_read_only';
+}
+
+/** Every judge call behind a verdict (borderline verdicts are voted: up to 3 calls, majority). */
+export interface JudgeVotes {
+  rubric?: JudgeResult[];
+  /** answer-equivalence judge: one map (assertion index → ruling) per call */
+  equivalence?: Array<Record<number, { equivalent: boolean; reason: string }>>;
 }
 
 export interface CheckResult {
   passed: boolean;
   results: AssertionResult[];
+  judgeVotes?: JudgeVotes;
   /** null when the task has no `framing` assertion. */
   framingPassed: boolean | null;
   judge: JudgeResult | null;
   failureCause: FailureCause | null;
+  /** Upstream API calls (see budget.ts) and the task's budget (null without a max_calls assertion). */
+  upstreamCalls: number;
+  callBudget: number | null;
+  overBudget: boolean;
 }
 
 /** One `(task, model, mode, attempt)` result (`eval_task_runs` row). */
@@ -146,6 +240,36 @@ export interface TaskRunResult {
   error: string | null;
   transcript: TranscriptItem[];
   calls: ObservedCall[];
+  /** Upstream API calls (0.2.2; older results: absent). */
+  upstreamCalls?: number;
+  callBudget?: number | null;
+  /** Passed (or failed) while over the soft call budget. */
+  overBudget?: boolean;
+  /** Judge LLM usage for this attempt. */
+  judgeUsage?: JudgeUsage | null;
+  /** All judge calls behind the verdicts (voting on borderline ones). */
+  judgeVotes?: JudgeVotes | null;
+  toolsListBytes?: number;
+  /** The attempt's effective limits (defaults < run < suite < task overrides; 0.3.3, absent before). */
+  limits?: { maxTurns: number; maxToolCalls: number; maxTotalTokens: number; wallMs: number };
+  /** LLM calls retried within the attempt (0.3.5; absent: none). */
+  llmRetries?: LlmRetry[];
+  /** Round trips of the attempt (absent on results stored before 0.4.2; see `tripsOf`). */
+  trips?: AttemptTrips;
+  /** The tool-call budget the agent was told (`eval` announces it by default; null: not announced). */
+  announcedBudget?: number | null;
+}
+
+/**
+ * Round trips of an attempt, reported before tokens: what an interface change saves first. `mcpCalls`: every MCP tool
+ * call the agent made (framing, search and ops tools included; a script counts once). `llmTurns`: model calls.
+ * `searchCalls`: `search_tools` calls. `budgetHit`: the attempt ended at its tool-call limit (`max_tool_calls`).
+ */
+export interface AttemptTrips {
+  mcpCalls: number;
+  llmTurns: number;
+  searchCalls: number;
+  budgetHit: boolean;
 }
 
 export interface ReadinessComponent {
@@ -177,6 +301,12 @@ export interface CellScore {
   flakyTasks: number;
   attempts: number;
   excludedFallback: number;
+  /** Attempts the model provider refused (policy filter): excluded from scoring. */
+  excludedRefusals?: number;
+  /** Counted attempts over their soft call budget. */
+  overBudget?: number;
+  /** Mean tools/list size the agent got (bytes; resent with every turn). */
+  avgToolsListBytes?: number | null;
   best: boolean;
 }
 
@@ -190,6 +320,25 @@ export interface ReadinessScore {
   cells: CellScore[];
   /** Components of the headline cell. */
   breakdown: ReadinessComponent[];
+  /** The run stopped early (`--max-run-tokens`): scores cover only the attempts that ran. */
+  incomplete?: { reason: string; attemptsRun: number; attemptsPlanned: number } | null;
+  /** LLM usage of the fix-suggestion step after the run (0.3.4, B3), stored with the run's score. */
+  suggestUsage?: SuggestUsage | null;
+}
+
+/**
+ * Fix-suggestion LLM usage (B3): `model` = the model the suggester called; tokens as for attempts (input = uncached +
+ * cache writes). `budgetTokens`: what `--max-run-tokens` left for it (null: no cap); `skipped`: calls not made because
+ * they could have crossed it (those suggestions use the deterministic text).
+ */
+export interface SuggestUsage {
+  model: string | null;
+  calls: number;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  skipped: number;
+  budgetTokens: number | null;
 }
 
 /* ------------------------------------------------------------------ generator I/O */
@@ -209,8 +358,12 @@ export interface GenTool {
   key?: string;
   /** Group for sampling large APIs (first tag). */
   group?: string;
+  /** Pinned in the overlay (topic weighting). */
+  pinned?: boolean;
   /** HTTP path template (links the tool to mock sample resources). */
   path?: string;
+  /** HTTP method (equivalent-tool detection). */
+  method?: string;
 }
 
 export interface GeneratorCategoryInput {
@@ -227,6 +380,10 @@ export interface GeneratorCategoryInput {
   seed: number;
   /** Validation errors of the previous attempt (regeneration round). */
   previousErrors?: string[];
+  /** One topic (tag/resource cluster) per task to write, sampled by importance (topic balance). */
+  topics?: string[];
+  /** Prompts already accepted (avoid near-duplicates). */
+  existingPrompts?: string[];
 }
 
 /** Wire format of one generated task (`GeneratedTasks.tasks[]`, snake_case as in §15.2). */
@@ -236,7 +393,8 @@ export interface GeneratedTask {
   prompt: string;
   rubric: string;
   assertions: Assertion[];
-  reference_calls: ReferenceCall[];
+  reference_calls: Array<ReferenceCall & { required_args?: string[]; alternatives?: Array<string | { tool: string }> }>;
   seed_state?: Record<string, unknown> | null;
   tags?: string[];
+  topic?: string;
 }

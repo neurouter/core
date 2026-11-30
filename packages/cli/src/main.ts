@@ -84,6 +84,17 @@ export function buildProgram(): Command {
     .option('--transcript-max-chars <n>', 'with --transcripts: trim each transcript item (text, tool result) to n characters (default: untrimmed)')
     .option('--suggest', 'print fix suggestions', false)
     .option('--embeddings', 'enable local search embeddings', false)
+    .option('--contract <1|2>', 'with --spec: the agent contract of the server eval creates (default: NEUROUTER_NEW_SERVER_CONTRACT, i.e. 2); recorded in the report as run.contract')
+    .option('--max-run-tokens <n>', 'hard token cap for the run (agent + judge tokens): every attempt in flight reserves its per-attempt token limit, an attempt starts only while the cap still covers it; otherwise the run stops and is marked incomplete')
+    .option('--concurrency <n>', 'attempts run at once', '4')
+    .option('--no-announce-budget', 'do not tell agents their tool-call budget; by default each attempt is told it and it is enforced (the suite\'s or task\'s limits.maxToolCalls, else the reference path\'s calls + 2, + 1 per paged reference call, at least 3; begin/end task framing calls do not count)')
+    .option('--no-calibrate', 'with --suite: skip the calibration gate (each task\'s reference solution through its own assertions)')
+    .option('--calibrate-with <model>', 'calibration: also run one tool-mode pass with this model and flag tasks whose answers disagree with the ground truth (for review; not dropped)')
+    .option('--calibrate-only', 'calibrate the suite (--suite or --generate) and exit (1 when a task is rejected); with --save-suite, write it with the calibration')
+    .option('--migrate-suite <file>', 'convert a 0.2.1 suite file to the outcome-based model (0.2.2), calibrate it, and write it to --save-suite (default <file>.v2.json)')
+    .option('--regrade <transcripts>', 'with --suite: re-grade recorded attempts (an --transcripts file) with this grader; no agent runs; --out writes the rows')
+    .option('--judge-model <model>', 'with --regrade: model for new judge and answer-equivalence calls (default: none, recorded verdicts only)')
+    .option('--max-judge-tokens <n>', 'with --regrade: cap for judge tokens', '300000')
     .action(async (o) => (await import('./commands/eval.js')).cmdEval(o));
 
   const keys = program.command('keys').description('Crypto keys and API keys');
@@ -99,6 +110,7 @@ export function buildProgram(): Command {
     .option('--scopes <list>', 'tools:read,tools:write,code:run', 'tools:read,code:run')
     .option('--name <name>', 'key name', 'cli')
     .option('--tenant <slug>', 'organization slug (default: the default organization)')
+    .option('--owner <email>', 'owner of the key: an owner or admin of the organization (default: its oldest owner, else admin)')
     .option('--data <dir>', 'data directory', './.neurouter')
     .action(async (o) => (await serveCmd()).cmdKeysCreate(o));
   return program;

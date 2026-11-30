@@ -1,6 +1,6 @@
 {
   "name": "@neurouter/compiler",
-  "version": "0.2.1",
+  "version": "0.5.2",
   "description": "Neurouter compiler: OpenAPI/GraphQL specs to MCP tool models, overlays and mocks",
   "keywords": [
     "mcp",
@@ -43,8 +43,9 @@
     "prepack": "node ../../scripts/prepack.mjs"
   },
   "dependencies": {
-    "@neurouter/shared": "0.2.1",
+    "@neurouter/shared": "0.5.2",
     "@scalar/openapi-parser": "0.29.28",
+    "ajv": "8.20.0",
     "yaml": "2.9.1",
     "graphql": "17.1.0",
     "@faker-js/faker": "10.6.0",

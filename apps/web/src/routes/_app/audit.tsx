@@ -2,8 +2,8 @@ import { useState } from 'react';
 import { Link, createFileRoute, useNavigate } from '@tanstack/react-router';
 import { useQuery } from '@tanstack/react-query';
 import * as z from 'zod';
-import { DownloadIcon, FileTextIcon, ShieldCheckIcon } from 'lucide-react';
-import type { AuditDecision, AuditRow } from '@/contract';
+import { AlertTriangleIcon, DownloadIcon, FileTextIcon, ShieldCheckIcon } from 'lucide-react';
+import type { AuditDecision, AuditRow, AuditWriterStatus } from '@/contract';
 import { guard } from '@/app/route-guards';
 import { GatedButton } from '@/components/app/gated';
 import { JsonViewer } from '@/components/code/json-viewer';
@@ -16,10 +16,11 @@ import { Toolbar } from '@/components/layout/section';
 import { PageHeader } from '@/components/layout/page-header';
 import { rememberedServer } from '@/components/layout/server-switcher';
 import { AuditStatusText, DecisionBadge, EnvBadge, ModeBadge } from '@/components/status/status';
+import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from '@/components/ui/sheet';
 import { Skeleton } from '@/components/ui/skeleton';
-import { auditEventQuery, auditQuery, useVerifyAudit } from '@/features/audit/queries';
+import { auditEventQuery, auditQuery, auditStatusQuery, useVerifyAudit } from '@/features/audit/queries';
 import { environmentsQuery } from '@/features/environments/queries';
 import { PolicyTrail } from '@/features/tasks/components';
 import { useCursorStack } from '@/hooks/use-cursor-stack';
@@ -43,6 +44,33 @@ export const Route = createFileRoute('/_app/audit')({
   staticData: { crumbs: ['Audit log'] },
   component: AuditPage,
 });
+
+/** Shown when the audit writer is degraded or rejected events (0.4.0 0.5.0 staging: it had stopped silently). */
+function AuditWriterWarning() {
+  const st = useQuery(auditStatusQuery()).data;
+  if (!st || (st.state === 'ok' && st.quarantined === 0 && st.dropped === 0)) return null;
+  return (
+    <Alert variant={st.state === 'degraded' ? 'destructive' : 'default'} role="alert" aria-label="Audit writer status">
+      <AlertTriangleIcon />
+      <AlertTitle>{writerTitle(st)}</AlertTitle>
+      <AlertDescription>{writerDetail(st)}</AlertDescription>
+    </Alert>
+  );
+}
+
+function writerTitle(st: AuditWriterStatus): string {
+  if (st.reason === 'write_failing') return 'Audit events are not being written';
+  if (st.reason === 'backlog') return 'The audit log is falling behind';
+  return 'Some audit events could not be written';
+}
+
+function writerDetail(st: AuditWriterStatus): string {
+  const lost = [st.quarantined ? `${st.quarantined.toLocaleString()} rejected by the database (logged as audit.write_failed events)` : '', st.dropped ? `${st.dropped.toLocaleString()} dropped because the queue was full` : ''].filter(Boolean).join('; ');
+  const queue = `${st.queueDepth.toLocaleString()} of ${st.queueMax.toLocaleString()} events are waiting in this server's memory`;
+  if (st.reason === 'write_failing') return `Writes have been failing since ${formatRelative(st.failingSince)}. ${queue} and are lost if it restarts. Check the database and the server logs.${lost ? ` Since start: ${lost}.` : ''}`;
+  if (st.reason === 'backlog') return `${queue}.${lost ? ` Since start: ${lost}.` : ''}`;
+  return `Since this server started: ${lost}. The other events are recorded and the chain is intact.`;
+}
 
 const BLOCKED: AuditDecision[] = ['denied_acl', 'denied_policy', 'denied_rate_limit', 'denied_read_only', 'denied_disabled', 'denied_confirmation'];
 
@@ -98,6 +126,7 @@ function AuditPage() {
           </>
         }
       />
+      <AuditWriterWarning />
       <Toolbar>
         <SearchInput label="Search the audit log" placeholder="Search tools, actions, arguments" value={f.q} onChange={(q) => set({ q })} className="w-64" />
         <Segmented label="Decision" size="sm" value={f.decision ?? 'all'} onChange={(v) => set({ decision: v === 'all' ? undefined : v })} options={[{ value: 'all', label: 'All' }, { value: 'blocked', label: 'Blocked' }, { value: 'dry_run', label: 'Dry run' }, { value: 'confirmed', label: 'Confirmed' }]} />
@@ -123,6 +152,7 @@ function AuditPage() {
         getRowId={(r) => r.id}
         activeRowId={f.event ?? null}
         onRowClick={(r) => set({ event: r.id })}
+        rowActionLabel={(r) => `Details: ${r.tool ?? r.action ?? r.kind}, ${formatDateTime(r.ts)}`}
         empty={<EmptyState icon={FileTextIcon} title="No events match" />}
       />
       <CursorPager page={cursors.page} hasPrev={cursors.hasPrev} hasNext={!!list.data?.nextCursor} onPrev={cursors.prev} onNext={() => list.data?.nextCursor && cursors.next(list.data.nextCursor)} />

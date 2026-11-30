@@ -55,6 +55,7 @@ export class Metrics {
   readonly llmTokens: Counter<'model' | 'kind'>;
   readonly auditQueueDepth: Gauge;
   readonly auditDropped: Counter;
+  readonly auditQuarantined: Counter;
   readonly auditFlush: Histogram;
   readonly authFailures: Counter<'method' | 'reason'>;
   readonly embeddingStatus: Gauge<'status'>;
@@ -86,6 +87,7 @@ export class Metrics {
     this.llmTokens = new Counter({ name: 'neurouter_llm_tokens_total', help: 'LLM tokens used by evals', labelNames: ['model', 'kind'], registers });
     this.auditQueueDepth = new Gauge({ name: 'neurouter_audit_queue_depth', help: 'Audit events waiting to be written', registers });
     this.auditDropped = new Counter({ name: 'neurouter_audit_dropped_total', help: 'Audit events dropped (queue full)', registers });
+    this.auditQuarantined = new Counter({ name: 'neurouter_audit_write_failed_total', help: 'Audit events the database rejected, recorded as audit.write_failed instead', registers });
     this.auditFlush = new Histogram({ name: 'neurouter_audit_flush_seconds', help: 'Audit batch flush time', buckets: [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5], registers });
     this.authFailures = new Counter({ name: 'neurouter_auth_failures_total', help: 'Authentication failures', labelNames: ['method', 'reason'], registers });
     this.embeddingStatus = new Gauge({ name: 'neurouter_embedding_model_ready', help: '1 when the embedding model is ready', labelNames: ['status'], registers });

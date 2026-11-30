@@ -9,11 +9,12 @@ export { parseOverlay, selectorLine, type ParsedOverlay } from './overlay/parse.
 export { applyOverlay, matchesSelector, selectorClass, compositeTool, type ApplyResult } from './overlay/apply.js';
 export { applyOverlayPatch, diffOverlays, OverlayPatchError, type PatchResult } from './overlay/patch.js';
 export { parsePath, formatPath, getAll, deleteAt, replaceAt, includePaths, flattenAt, validatePaths, PathSyntaxError, type PathSeg } from './overlay/paths.js';
-export { shapeResponse, shapeOutputSchema, wrapStructured, clipToFit, REDACTED_VALUE, type ShapeResult, type ShapeOptions, type TruncationInfo } from './shape.js';
-export { generateStubs, generateOpsStub, pySignatureFor, pyArgMap, pascalCase, MAX_TYPED_DICTS, type StubOptions } from './stubs.js';
+export { shapeResponse, shapeOutputSchema, wrapStructured, clipToFit, fitJsonChars, cutJsonText, REDACTED_VALUE, type ShapeResult, type ShapeOptions, type TruncationInfo } from './shape.js';
+export { generateStubs, generateOpsStub, pySignatureFor, pyArgMap, pyNameMap, pascalCase, MAX_TYPED_DICTS, type StubOptions, type PyArgOptions } from './stubs.js';
+export { scriptApi, scriptPrelude, scriptCommonTypeStubs, generateOpsStubV2, scriptErrorType, scriptErrorClass, pyCallText, pyValue, firstSentence, docstringV2, NR_HOST_STUBS, SCRIPT_ERROR_CLASSES, type ScriptApi, type ScriptApiOptions } from './script-api.js';
 export { lint, LINT_WEIGHTS, type LintOptions } from './lint.js';
 export { diffSpecs, type SpecChangeSummary, type OpRef } from './diff.js';
-export { buildMockModel, type MockModel, type OpenApiMockModel, type GraphqlMockModel, type MockOperation, type MockResource, type MockOpKind } from './mock/model.js';
+export { buildMockModel, objectProps, scalarTypeOf, type MockModel, type OpenApiMockModel, type GraphqlMockModel, type MockOperation, type MockResource, type MockOpKind } from './mock/model.js';
 export {
   MockStore,
   MemoryMockStateStore,
@@ -22,6 +23,7 @@ export {
   defaultScopeValue,
   newItem,
   seedItems,
+  seedItemsFor,
   collectionSeed,
   scopeKeyOf,
   collectionKeyOf,
@@ -40,9 +42,10 @@ export {
   type MockScope,
   type MockStateStore,
 } from './mock/store.js';
-export { handleMockRequest, type MockRequest, type MockResponse } from './mock/handler.js';
+export { handleMockRequest, applyListQuery, MOCK_PAGING_HEADER, type MockRequest, type MockResponse } from './mock/handler.js';
 export { handleGraphqlMock } from './mock/graphql.js';
-export { generateValue, seededFaker, hashSeed, stringFits, exampleFits } from './mock/generate.js';
+export { applySeedState, planSeedState, seedStateCollections, SeedStateError, SEED_STATE_SETTINGS, type SeedPlanEntry } from './mock/seed-state.js';
+export { generateValue, seededFaker, hashSeed, stringFits, exampleFits, mockDataVersionOf, withMockDataVersion, MOCK_DATA_VERSION, mockScaleOf, withMockScale, mockScaleSegment, normalizeMockScale, scaledCount, MOCK_SCALE_MAX, MOCK_SCALE_PAGE_MAX, type MockDataVersion, type MockScale } from './mock/generate.js';
 export { sha256Hex, jcsHash } from './util.js';
 
 import type { MockStore } from './mock/store.js';
@@ -50,3 +53,4 @@ import type { MockStore } from './mock/store.js';
 export function resetNamespace(store: MockStore, namespace: string, seed?: number): void {
   store.resetNamespace(namespace, seed);
 }
+export { checkExamples, describeTool, synthesizeExample, exampleProblems, leadSentences, relatedTools, hasMoreWithoutCursor, proseEnums, enumInProse, firstSentenceProblem, destructiveProblem, type CheckedExample, type DescribeOptions } from './describe.js';

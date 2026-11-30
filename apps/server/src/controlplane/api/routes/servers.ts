@@ -1,7 +1,8 @@
+import { mcpUrl, resourceMetadataUrl } from '../../../kernel/lib/mcp-url.js';
 import { gunzipSync } from 'node:zlib';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { compile, diffSpecs, parseOverlay, applyOverlayPatch, type CompileResult } from '@neurouter/compiler';
-import { api, OPS_TOOLS, parseSecretRef, SAMPLE_SPEC_URL, OPS_VISIBILITY, readinessBand, type ConnectConfig, type EnvironmentCreate, type OpsTool, type SpecPreview, type SpecSourceIn, type ToolDef } from '@neurouter/shared';
+import { api, OPS_TOOLS, parseSecretRef, SAMPLE_SPEC_URL, OPS_VISIBILITY, readinessBand, type ConnectConfig, type EnvironmentCreate, type OpsTool, type PreviewEnvironmentHint, type SpecPreview, type SpecSourceIn, type ToolDef } from '@neurouter/shared';
 import { toIso } from '../../../kernel/lib/clock.js';
 import { AppError } from '../../../kernel/lib/errors.js';
 import { newId } from '../../../kernel/lib/ids.js';
@@ -11,6 +12,7 @@ import { unindexBuildTools } from '../../../kernel/db/tools-fts.js';
 import { CONFIG_CHANGED, environmentRuntime, parseExposure, parseOpsTools } from '../../../kernel/runtime-config.js';
 import { requireTenant, requireUser, tenantOf } from '../../auth/guards.js';
 import { assertEnvRefsAllowed } from '../env-refs.js';
+import { assertCreateQuota } from '../quotas.js';
 import { envRefDenialMessage } from '../../../kernel/secrets/env-refs.js';
 import type { TenantRef } from '../../../kernel/tenancy/types.js';
 import { assertConsoleManaged, assertWithinCodeCap, EnvironmentsService } from '../../environments/environments.service.js';
@@ -90,19 +92,25 @@ async function compileBytes(bytes: Uint8Array, slug: string, format?: string, gr
   return compile({ spec: { bytes, ...(format ? { format: format as never } : {}), ...(graphql ? { graphql } : {}) }, ...(overlay ? { overlay } : {}), namespace: slug.replace(/-/g, '_') });
 }
 
-export function connectConfig(c: ApiContext, s: { slug: string; name: string; exposure: unknown }, e: Parameters<typeof environmentRuntime>[0], listedTools: number, codeMode: boolean): ConnectConfig {
-  const url = `${c.config.publicUrl}/mcp/${s.slug}/${e.slug}`;
+/** The tenant segment of the request's MCP URLs: the tenant slug on a multi-tenant deployment, else none (spec §3.2). */
+export function mcpTenantOf(c: ApiContext, req: FastifyRequest): string | null {
+  return c.tenancy.multi ? requireTenant(req).tenant.slug : null;
+}
+
+export function connectConfig(c: ApiContext, s: { slug: string; name: string; exposure: unknown }, e: Parameters<typeof environmentRuntime>[0], listedTools: number, codeMode: boolean, tenantSlug: string | null = null): ConnectConfig {
+  const url = mcpUrl(c.config.publicUrl, s.slug, e.slug, tenantSlug);
   const rt = environmentRuntime(e);
   const exposure = parseExposure(s.exposure);
   const name = `${s.slug}-${e.slug}`;
   const header = 'Authorization: Bearer <NEUROUTER_API_KEY>';
   const codeHeader = `${header}" --header "X-Neurouter-Exposure: code`;
-  const jsonCfg = (extra: Record<string, string> = {}) => JSON.stringify({ mcpServers: { [name]: { url, headers: { Authorization: 'Bearer ${NEUROUTER_API_KEY}', ...extra } } } }, null, 2);
-  const vscode = (extra: Record<string, string> = {}) => JSON.stringify({ servers: { [name]: { type: 'http', url, headers: { Authorization: 'Bearer ${input:neurouter-key}', ...extra } } } }, null, 2);
+  // Cursor interpolates environment variables in url/headers as ${env:NAME} (a bare ${NAME} is sent as is)
+  const jsonCfg = (extra: Record<string, string> = {}) => JSON.stringify({ mcpServers: { [name]: { url, headers: { Authorization: 'Bearer ${env:NEUROUTER_API_KEY}', ...extra } } } }, null, 2);
+  const vscode = (extra: Record<string, string> = {}) => JSON.stringify({ inputs: [{ type: 'promptString', id: 'neurouter-key', description: 'Neurouter API key', password: true }], servers: { [name]: { type: 'http', url, headers: { Authorization: 'Bearer ${input:neurouter-key}', ...extra } } } }, null, 2);
   const curl = (extra = '') => `curl -s ${url} -H "${header}" -H "Content-Type: application/json" -H "Accept: application/json, text/event-stream"${extra} -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'`;
   return {
     mcpUrl: url,
-    resourceMetadataUrl: `${c.config.publicUrl}/.well-known/oauth-protected-resource/mcp/${s.slug}/${e.slug}`,
+    resourceMetadataUrl: resourceMetadataUrl(c.config.publicUrl, s.slug, e.slug, tenantSlug),
     environment: { id: e.id, slug: e.slug, kind: e.kind },
     auth: { apiKey: true, oauth: true, externalAs: c.config.externalAs ? { issuer: c.config.externalAs.issuer } : null },
     summary: { exposure: exposure.mode, discovery: exposure.discovery, listedTools, codeMode, writesEnabled: rt.writes.enabled },
@@ -129,7 +137,36 @@ interface PreviewState {
   /** Set when the spec came from introspecting a live endpoint. */
   graphqlEndpoint?: GraphqlEndpointSource;
   overlayYaml: string;
-  result: Omit<SpecPreview, 'id' | 'expiresAt' | 'name' | 'slug' | 'overlayDraftYaml'>;
+  /** Prefill for the wizard's environment step (absent on previews stored before 0.4.0). */
+  environmentHint?: PreviewEnvironmentHint | null;
+  /** The tools the wizard's Test connection probes (0.5.2): kept so a test does not compile the spec again. */
+  probeTools?: ToolDef[];
+  result: Omit<SpecPreview, 'id' | 'expiresAt' | 'name' | 'slug' | 'overlayDraftYaml' | 'environmentHint'>;
+}
+
+/**
+ * The real upstream as far as the import knows it (`SpecPreview.environmentHint`): the introspected
+ * GraphQL endpoint (origin + endpointPath, and the header it was introspected with: a reference is
+ * offered as is, a literal value only by its header name), else an absolute, untemplated OpenAPI
+ * `servers[0].url`.
+ */
+export function environmentHintOf(endpoint: GraphqlEndpointSource | null, headers: ReadonlyArray<{ name: string; value: string }>, endpointPath: string | undefined, serverUrl: string | null): PreviewEnvironmentHint | null {
+  if (endpoint) {
+    const literal = headers[0];
+    const auth: PreviewEnvironmentHint['auth'] = endpoint.headerRef
+      ? { type: 'header', headerName: endpoint.headerRef.name, secretRef: endpoint.headerRef.secretRef }
+      : literal
+        ? { type: /^authorization$/i.test(literal.name) && /^bearer\s/i.test(literal.value) ? 'bearer' : 'header', headerName: literal.name, secretRef: null }
+        : null;
+    return { source: 'graphql_endpoint', baseUrl: new URL(endpoint.url).origin, endpointPath: endpointPath ?? '/graphql', auth };
+  }
+  if (!serverUrl || !/^https?:\/\/[^/]/i.test(serverUrl) || serverUrl.includes('{')) return null;
+  try {
+    const u = new URL(serverUrl);
+    return { source: 'openapi_servers', baseUrl: (u.origin + u.pathname).replace(/\/+$/, ''), endpointPath: null, auth: null };
+  } catch {
+    return null;
+  }
 }
 
 function previewFrom(r: CompileResult, slug: string | null, ms: number, diff: SpecPreview['diff']): PreviewState['result'] {
@@ -194,6 +231,8 @@ export async function serverRoutes(app: FastifyInstance, c: ApiContext): Promise
   route(app, 'servers.create', api.servers.create, async (req, reply) => {
     const u = requireUser(req);
     const body = req.body;
+    await assertCreateQuota(c, req, 'server');
+    if (body.environments?.some((e) => e.slug !== 'mock')) await assertCreateQuota(c, req, 'environment');
     const cap = await c.settings.get('codeLimitsCap');
     for (const [i, e] of (body.environments ?? []).entries()) {
       assertWithinCodeCap(e.limits, cap);
@@ -275,7 +314,7 @@ export async function serverRoutes(app: FastifyInstance, c: ApiContext): Promise
     if (!e) throw AppError.notFound('Environment');
     const b = await v.buildById(e.build_id);
     const exec = c.ports.executorStatus();
-    return connectConfig(c, s, e, b?.visible_count ?? 0, exec.ok && environmentRuntime(e).codeMode);
+    return connectConfig(c, s, e, b?.visible_count ?? 0, exec.ok && environmentRuntime(e).codeMode, mcpTenantOf(c, req));
   });
 
   /* ---------------------------------------------------------------- ops tools */
@@ -359,19 +398,21 @@ export async function serverRoutes(app: FastifyInstance, c: ApiContext): Promise
     return reply.header('content-type', r.content_type ?? (ext === 'json' ? 'application/json' : 'text/plain; charset=utf-8')).header('content-disposition', `attachment; filename="spec-rev${r.rev}.${ext}"`).send(gunzipSync(r.content));
   });
 
-  const toolsOfRevision = async (revId: string): Promise<ToolDef[]> => {
-    // tenant-scope: child-of-scoped (spec revision of a tenant-scoped server)
-    const b = await db.selectFrom('builds').select('id').where('spec_revision_id', '=', revId).where('status', '=', 'ok').orderBy('created_at', 'desc').limit(1).executeTakeFirst();
+  /** Tool definitions of a spec revision's newest good build; another tenant's revision reads as not found (§4.8). */
+  const toolsOfRevision = async (tenantId: string, revId: string): Promise<ToolDef[]> => {
+    const rev = await db.selectFrom('spec_revisions').select('id').where('id', '=', revId).where('tenant_id', '=', tenantId).executeTakeFirst();
+    if (!rev) throw AppError.notFound('Spec revision');
+    const b = await db.selectFrom('builds').select('id').where('tenant_id', '=', tenantId).where('spec_revision_id', '=', rev.id).where('status', '=', 'ok').orderBy('created_at', 'desc').limit(1).executeTakeFirst();
     return b ? (await v.buildTools(b.id)).map((t) => t.def) : [];
   };
   route(app, 'specs.diff', api.specs.diff, async (req) => {
-    const [a, b] = await Promise.all([toolsOfRevision(req.query.against), toolsOfRevision(req.params.id)]);
+    const [a, b] = await Promise.all([toolsOfRevision(tenantOf(req), req.query.against), toolsOfRevision(tenantOf(req), req.params.id)]);
     const d = diffSpecs(a, b, []);
     return d as never;
   });
 
   /* ---------------------------------------------------------------- spec previews */
-  const previewOut = (id: string, expiresAt: number, st: PreviewState): SpecPreview => ({ id, expiresAt: toIso(expiresAt), name: st.name, slug: st.slug, overlayDraftYaml: st.overlayYaml, ...st.result });
+  const previewOut = (id: string, expiresAt: number, st: PreviewState): SpecPreview => ({ id, expiresAt: toIso(expiresAt), name: st.name, slug: st.slug, overlayDraftYaml: st.overlayYaml, environmentHint: st.environmentHint ?? null, ...st.result });
   const previewRow = async (req: FastifyRequest, id: string) => {
     const p = await db.selectFrom('spec_previews').selectAll().where('id', '=', id).where('tenant_id', '=', tenantOf(req)).executeTakeFirst();
     if (!p || p.expires_at <= c.clock.now()) throw AppError.notFound('Spec preview');
@@ -385,9 +426,12 @@ export async function serverRoutes(app: FastifyInstance, c: ApiContext): Promise
     const started = c.clock.now();
     const source = body.source;
     const endpoint: GraphqlEndpointSource | null = 'graphqlEndpoint' in source ? { url: source.graphqlEndpoint, ...(source.headerRef ? { headerRef: source.headerRef } : {}) } : null;
-    const src = endpoint ? await introspectEndpoint(c, requireTenant(req).tenant, endpoint, 'headers' in source ? source.headers : []) : await specBytes(c, source as SpecSourceIn);
+    const headers = 'headers' in source ? (source.headers ?? []) : [];
+    const src = endpoint ? await introspectEndpoint(c, requireTenant(req).tenant, endpoint, headers) : await specBytes(c, source as SpecSourceIn);
     const format = endpoint ? 'graphql-introspection' : body.format;
-    const r = await compileBytes(src.bytes, 'preview', format, body.graphql);
+    // tool calls go where the schema came from: the endpoint URL's path, unless graphql.endpointPath is set
+    const graphql = endpoint && !body.graphql?.endpointPath ? { ...body.graphql, endpointPath: new URL(endpoint.url).pathname } : body.graphql;
+    const r = await compileBytes(src.bytes, 'preview', format, graphql);
     let diff: SpecPreview['diff'] = null;
     if (body.serverId) {
       const s = await serverOr404(c, req, body.serverId);
@@ -397,7 +441,8 @@ export async function serverRoutes(app: FastifyInstance, c: ApiContext): Promise
     // an introspection result carries no API title: name the draft after the endpoint's host
     const title = endpoint && (!r.title || r.title === 'GraphQL API') ? `${new URL(endpoint.url).hostname} GraphQL` : r.title;
     const slug = slugify(title || '');
-    const st: PreviewState = { name: title || null, slug, ...(format ? { format } : {}), ...(endpoint ? { graphqlEndpoint: endpoint } : {}), ...(body.graphql ? { graphql: body.graphql } : {}), overlayYaml: '', result: previewFrom(r, slug, c.clock.now() - started, diff) };
+    const environmentHint = environmentHintOf(endpoint, headers, graphql?.endpointPath, r.serverUrl);
+    const st: PreviewState = { name: title || null, slug, ...(format ? { format } : {}), ...(endpoint ? { graphqlEndpoint: endpoint } : {}), ...(graphql ? { graphql } : {}), overlayYaml: '', environmentHint, probeTools: c.ports.probeTools(r.tools), result: previewFrom(r, slug, c.clock.now() - started, diff) };
     const id = newId();
     const expires = c.clock.now() + PREVIEW_TTL_MS;
     await db.insertInto('spec_previews').values({ id, tenant_id: tenantOf(req), server_id: body.serverId ?? null, status: st.result.status, content: Buffer.from(src.bytes), source_url: src.sourceUrl, state: toJsonColumn(st), created_by: u.id, created_at: c.clock.now(), expires_at: expires }).execute();
@@ -432,6 +477,7 @@ export async function serverRoutes(app: FastifyInstance, c: ApiContext): Promise
       const t0 = c.clock.now();
       const r = await compileBytes(p.content!, st.slug ?? 'preview', st.format, st.graphql, st.overlayYaml || undefined);
       st.result = previewFrom(r, st.result.suggestedSlug, c.clock.now() - t0, st.result.diff);
+      st.probeTools = c.ports.probeTools(r.tools);
     }
     await db.updateTable('spec_previews').where('tenant_id', '=', tenantOf(req)).set({ state: toJsonColumn(st), status: st.result.status }).where('id', '=', p.id).execute();
     return previewOut(p.id, p.expires_at, st);

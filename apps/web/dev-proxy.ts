@@ -4,6 +4,12 @@ import type { ProxyOptions } from 'vite';
 export const PROXIED_PREFIXES = ['/api', '/mcp', '/oauth', '/.well-known', '/metrics', '/public'] as const;
 
 /**
+ * Backend routes under the SPA's `/auth/*` (Vite regex keys): sign-in provider start and callback,
+ * `/auth/login/<provider>` and `/auth/callback/<provider>`. `/auth/login` itself stays the SPA page.
+ */
+export const PROXIED_PATTERNS = ['^/auth/(login|callback)/[a-z]+'] as const;
+
+/**
  * Vite dev proxy from NEUROUTER_DEV_API_URL (no hardcoded hosts or ports). Throws a readable
  * error when the variable is missing or invalid.
  */
@@ -27,7 +33,7 @@ export function buildDevProxy(target: string | undefined): Record<string, ProxyO
     xfwd: true,
     ws: false,
   };
-  return Object.fromEntries(PROXIED_PREFIXES.map((p) => [p, { ...options }]));
+  return Object.fromEntries([...PROXIED_PREFIXES, ...PROXIED_PATTERNS].map((p) => [p, { ...options }]));
 }
 
 /** Optional NEUROUTER_WEB_DEV_PORT; undefined lets Vite pick its default. */

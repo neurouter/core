@@ -1,4 +1,5 @@
-import { GRAPHQL_ACCEPT, shapeResponse, wrapStructured } from '@neurouter/compiler';
+import { GRAPHQL_ACCEPT, MOCK_PAGING_HEADER, shapeResponse, wrapStructured } from '@neurouter/compiler';
+import { graphqlCallUrl } from './graphql-url.js';
 import {
   META_CALL_ID,
   META_DRY_RUN,
@@ -20,6 +21,8 @@ import {
 } from '@neurouter/shared';
 import type { AuditRecorder } from '../../kernel/audit/recorder.js';
 import type { AuditEventInput } from '../../kernel/audit/types.js';
+import type { QuotaEnforcer, QuotaOp } from '../../kernel/quotas/quotas.js';
+import type { TenantRef } from '../../kernel/tenancy/types.js';
 import { hashCanonical } from '../../kernel/lib/jcs.js';
 import { newId } from '../../kernel/lib/ids.js';
 import type { Metrics } from '../../kernel/observability/metrics.js';
@@ -27,13 +30,27 @@ import type { CredentialResolver } from '../http/credentials.js';
 import { InvokeError, type HttpInvoker, type MockUpstream, type UpstreamResponse } from '../http/invoker.js';
 import { buildHttpRequest, RequestBuildError, toSpecArgs, applyArgTransforms, hostAllowed } from '../http/request-builder.js';
 import type { RateLimiter } from '../rate-limit/limiter.js';
+import { sleepFor, takePaced, type PaceBudget } from '../rate-limit/pacer.js';
+import { UPSTREAM_RETRY, upstreamRetryAfterMs } from '../http/upstream-backoff.js';
 import type { ResultPages } from '../shaping/result-pages.js';
-import { scanUntrusted, UNTRUSTED_PREFIX } from '../shaping/sanitize.js';
+import { looksLikeInjection, scanUntrusted, UNTRUSTED_PREFIX } from '../shaping/sanitize.js';
+import { errorDraft, okDraft, type Draft, type ErrorSpec } from '../envelope/draft.js';
+import { clippedView, isListTool, listView, untrustedPaths, type ListPaging } from '../envelope/page.js';
+import { CursorError, isNeurouterCursor, type CursorBinding, type CursorCodec, type CursorPayload } from '../paging/cursor.js';
+import { projectFields } from '../paging/fields.js';
+import { joinHints } from '../envelope/hint.js';
+import { checkFields, fitList, listMarks, sizeMaximum, type FieldsCheck, type ListFit } from '../paging/fit.js';
+import { applyWhere, listFiltersOn, pageFilter, whereHint, type Where, type WhereResult } from '../paging/where.js';
+import { BUDGET } from '../envelope/types.js';
+import { applyPosition, boundArgs, itemsOf, nextSignals, pagingPlan, splitArgs, type NextSignals, type PagingPlan } from '../paging/plan.js';
+import { nounOf, pathId } from '../envelope/relations.js';
+import { NO_RESULT, v1Result } from '../envelope/v1.js';
 import type { TaskTracker } from '../tasks/tracker.js';
 import type { ArgValidator } from './arg-validate.js';
 import { principalUserId, traceIdOf, type RunContext } from './context.js';
 import { errorResult, type ErrorEvents } from './errors.js';
 import { evaluatePolicies } from './policy.js';
+import { readBackView, writePlan, type ConfirmProblem, type ConfirmTokens, type WritePlan } from './confirm-token.js';
 
 export interface PolicyStep {
   step: PolicyStepName;
@@ -41,12 +58,8 @@ export interface PolicyStep {
   detail?: string;
 }
 
-export interface McpToolResult {
-  content: Array<{ type: 'text'; text: string }>;
-  structuredContent?: Record<string, unknown>;
-  isError?: boolean;
-  _meta?: Record<string, unknown>;
-}
+import type { McpToolResult } from '../envelope/v1.js';
+export type { McpToolResult };
 
 export interface PlannedChange {
   tool: string;
@@ -71,6 +84,10 @@ export interface InvokeOptions {
   signal?: AbortSignal;
   /** Collect planned writes (dry-run scripts). */
   planned?: PlannedChange[];
+  /** contract 2, scripts (`ops.pages`): start at this upstream page position */
+  position?: CursorPayload;
+  /** Inner script calls: wait for a rate-limit token within this budget instead of failing at once (0.3.3, R1). */
+  pace?: PaceBudget | null;
 }
 
 export interface ToolOutcome {
@@ -87,6 +104,10 @@ export interface ToolOutcome {
   /** MRTR `input_required` result for a pending prod confirmation. */
   inputRequired?: unknown;
   tool?: ToolDef;
+  /** The same outcome in contract-neutral form (rendered as the contract-2 envelope). */
+  draft: Draft;
+  /** contract 2, list tools: where the upstream's next page starts (scripts page with it) */
+  paging?: { more: boolean; next: Exclude<CursorPayload, { k: 'r' }> | null };
 }
 
 export interface PipelineDeps {
@@ -101,8 +122,18 @@ export interface PipelineDeps {
   errors: ErrorEvents;
   metrics?: Metrics;
   now: () => number;
+  /** Rate-limit pacing waits (tests: a fake clock). Default: an abortable timer. */
+  sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
   publicUrl: string;
   version: string;
+  /** contract 2: signs and checks `page.next_cursor` (absent: no cursors) */
+  cursors?: CursorCodec;
+  /** contract 2: confirm tokens for destructive writes outside prod (D5; absent: no token gate) */
+  confirms?: ConfirmTokens;
+  /** Quota hook (`extensions.quotas`, spec §6.2): checked after the rate limits. Absent = no check (core allows everything). */
+  quotas?: QuotaEnforcer;
+  /** The tenant of a call whose context does not carry it (`RunContext.tenant`), for the quota check. */
+  tenantRef?: (tenantId: string) => Promise<TenantRef | null>;
   /** Records usage + traffic examples after a successful call (post-commit; never fails the call). */
   onSuccess?: (ctx: RunContext, tool: ToolDef, args: Record<string, unknown>) => void;
   log: { warn: (o: object, m: string) => void };
@@ -153,6 +184,12 @@ export function writeEnabled(ctx: RunContext, tool: ToolDef): boolean {
   const w = ctx.bundle.environment.writes;
   if (!w.enabled) return false;
   return w.tools === null || w.tools.includes(tool.name);
+}
+
+/** The quota path of a call: eval traffic (any path) is `eval`; console calls count as `direct`. */
+export function quotaVia(ctx: RunContext): Extract<QuotaOp, { kind: 'tool_call' }>['via'] {
+  if (ctx.origin === 'eval' || ctx.via === 'eval') return 'eval';
+  return ctx.via === 'script' || ctx.via === 'call_tool' ? ctx.via : 'direct';
 }
 
 /**
@@ -231,21 +268,24 @@ export class Pipeline {
       if (tool) this.d.tracker.remember(ctx.taskId, { tool: tool.name, tags: tool.tags, ok: status === 'ok' && !blocked });
     };
 
-    const fail = async (decision: AuditDecision, status: AuditStatus, code: ErrorCode, message: string, detail: Record<string, unknown>, extra: { retryAfterMs?: number; nextTools?: string[]; audit?: Partial<AuditEventInput>; unknown?: boolean; meta?: Record<string, unknown> } = {}): Promise<ToolOutcome> => {
+    const fail = async (decision: AuditDecision, status: AuditStatus, code: ErrorCode, message: string, detail: Record<string, unknown>, extra: { retryAfterMs?: number; nextTools?: string[]; audit?: Partial<AuditEventInput>; unknown?: boolean; meta?: Record<string, unknown>; spec?: Partial<ErrorSpec>; data?: unknown } = {}): Promise<ToolOutcome> => {
       let errorId: string | null = null;
       try {
-        errorId = await this.d.errors.record({ tenantId: ctx.tenantId, taskId: ctx.taskId, auditId, toolName: tool?.name ?? name, code, detail: { tool: tool?.name ?? name, environment: ctx.environment.slug, ...detail } });
+        errorId = await this.d.errors.record({ tenantId: ctx.tenantId, taskId: ctx.taskId, auditId, toolName: tool?.name ?? name, code, detail: { tool: tool?.name ?? name, environment: ctx.environment.slug, ...detail }, scope: { serverId: ctx.server.id, environmentId: ctx.environment.id, credentialKey: ctx.credentialKey } });
       } catch (err) {
         this.d.log.warn({ err }, 'error event not recorded');
       }
       record(decision, status, { errorCode: code, errorMessage: message.slice(0, 1000), errorId, decisionReason: code, ...(extra.audit ?? {}) });
       const r = errorResult(message, errorId, code, { ...(extra.retryAfterMs !== undefined ? { retryAfterMs: extra.retryAfterMs } : {}), ...(extra.nextTools ? { nextTools: extra.nextTools } : {}), meta: { ...metaBase(), ...(extra.meta ?? {}) } });
-      return { ok: false, unknown: extra.unknown ?? false, decision, status, result: r, error: { code, message, errorId }, auditId, ...(tool ? { tool } : {}) };
+      const spec: ErrorSpec = { code, message, errorId, ...(extra.retryAfterMs !== undefined ? { retryAfterMs: extra.retryAfterMs } : {}), tool, name, args: rawArgs, ...(extra.spec ?? {}) };
+      const draft = errorDraft(spec, { meta: metaBase(), ...(extra.data !== undefined ? { data: extra.data } : {}) });
+      return { ok: false, unknown: extra.unknown ?? false, decision, status, result: r, error: { code, message, errorId }, auditId, draft, ...(tool ? { tool } : {}) };
     };
 
     // 0 audit admission (fail closed, not audited)
     if (!this.d.audit.canAccept()) {
-      return { ok: false, unknown: false, decision: 'denied_disabled', status: 'blocked', result: errorResult('Audit unavailable: tool calls are refused until audit logging recovers. Retry shortly.', null, 'audit_unavailable'), error: { code: 'audit_unavailable', message: 'Audit unavailable', errorId: null }, auditId };
+      const message = 'Audit unavailable: tool calls are refused until audit logging recovers. Retry shortly.';
+      return { ok: false, unknown: false, decision: 'denied_disabled', status: 'blocked', result: errorResult(message, null, 'audit_unavailable'), error: { code: 'audit_unavailable', message: 'Audit unavailable', errorId: null }, auditId, draft: errorDraft({ code: 'audit_unavailable', message: `${message} Nothing was called.`, name, args: rawArgs }) };
     }
 
     // 1 resolve (hidden / out-of-profile = unknown; identical responses, §18.3)
@@ -286,12 +326,59 @@ export class Pipeline {
     }
     step('read_only', tool.risk.write ? 'pass' : 'skip');
 
-    // 5 arguments: overlay defaults, ajv against the input schema (compiled per defHash)
-    args = applyArgTransforms(tool, rawArgs);
+    // 5 arguments. Contract 2 first takes out its own (cursor, limit, fields; contract-v2 §2.1, D6) and checks them;
+    // then overlay defaults and ajv against the upstream input schema (compiled per defHash)
+    const plan: PagingPlan | null = ctx.contract === 2 && tool.kind !== 'composite' ? pagingPlan(tool) : null;
+    const own = plan && ctx.via !== 'script' ? splitArgs(plan, rawArgs, { where: listFiltersOn(ctx) }) : null;
+    const extraArgs: Record<string, unknown> = {};
+    if (own?.cursor !== undefined && plan?.names.cursor) extraArgs[plan.names.cursor] = own.cursor;
+    if (own?.fields && plan) extraArgs[plan.names.fields] = own.fields;
+    const agentArgs = own ? own.upstream : rawArgs;
+    if (own?.issues.length) {
+      step('arguments', 'fail', own.issues.map((i) => i.path).join(', '));
+      const bad = new Set(own.issues.map((i) => i.path.slice(1)));
+      return fail('allowed', 'invalid_args', 'invalid_args', `Invalid arguments for ${tool.name}: ${own.issues.map((i) => `${i.path.slice(1)} ${i.message}`).join('; ')}`, { errors: own.issues.map((i) => i.message).join('; ') }, { spec: { issues: own.issues, next: [{ tool: tool.name, args: Object.fromEntries(Object.entries(rawArgs).filter(([k]) => !bad.has(k))) }] } });
+    }
+    let position: CursorPayload | null = opts.position ?? null;
+    if (own?.cursor !== undefined && plan) {
+      const cursorArg = plan.names.cursor!;
+      const first = Object.fromEntries(Object.entries(rawArgs).filter(([k]) => k !== cursorArg));
+      if (isNeurouterCursor(own.cursor) && this.d.cursors) {
+        const binding = this.cursorBinding(ctx, tool, rawArgs, plan);
+        try {
+          position = this.d.cursors.decode(own.cursor, binding);
+        } catch (err) {
+          const problem = err instanceof CursorError ? err.problem : 'malformed';
+          step('arguments', 'fail', `cursor ${problem}`);
+          // other query arguments than the cursor's: continuing it keeps the cursor (its own arguments, this projection)
+          const bound = problem === 'mismatch' ? this.d.cursors.boundArgs(own.cursor, binding) : null;
+          if (bound) {
+            const keep = { ...bound, ...(own.fields ? { [plan.names.fields]: own.fields } : {}), [cursorArg]: own.cursor };
+            const changed = [...new Set([...Object.keys(bound), ...Object.keys(binding.args)])].filter((k) => JSON.stringify(bound[k]) !== JSON.stringify(binding.args[k]));
+            const why = `was issued for other arguments (${changed.join(', ').slice(0, 60)})`;
+            return fail('allowed', 'invalid_args', 'invalid_args', `The cursor ${why}; ${tool.name} was not called.`, { errors: 'cursor mismatch' }, { spec: { text: `The cursor ${why}; nothing was called. Continue it with its arguments (error.next[0]), or start the new query on page 1.`, issues: [{ path: `/${cursorArg}`, keyword: 'cursor', params: {}, message: why }], next: [{ tool: tool.name, args: keep }, { tool: tool.name, args: first }] } });
+          }
+          const why = problem === 'expired' ? 'expired (cursors last 1 hour)' : problem === 'mismatch' ? 'belongs to another tool, other arguments or another credential, or was altered' : 'is not a page.next_cursor';
+          return fail('allowed', 'invalid_args', 'invalid_args', `The cursor ${why}; ${tool.name} was not called.`, { errors: `cursor ${problem}` }, { spec: { text: `The cursor ${why}; nothing was called. Repeat the first call, or pass the same other arguments.`, issues: [{ path: `/${cursorArg}`, keyword: 'cursor', params: {}, message: why }], next: [{ tool: tool.name, args: first }] } });
+        }
+      } else if (plan.cursor) agentArgs[plan.cursor.arg] = own.cursor; // an upstream cursor value (from data): passed through
+      else {
+        step('arguments', 'fail', 'cursor');
+        return fail('allowed', 'invalid_args', 'invalid_args', `${tool.name} has no upstream cursor; pass page.next_cursor as ${cursorArg}.`, { errors: 'cursor' }, { spec: { issues: [{ path: `/${cursorArg}`, keyword: 'cursor', params: {}, message: 'is not a page.next_cursor' }], next: [{ tool: tool.name, args: first }] } });
+      }
+    }
+    // `where` without a page size: the largest page the API allows, so the filter scans as many items as one call can
+    let whereLimit: number | undefined;
+    if (own?.where && plan) {
+      const given = agentLimitOf(plan, rawArgs);
+      if (given === undefined && plan.size && agentArgs[plan.size.arg] === undefined) agentArgs[plan.size.arg] = sizeMaximum(tool, plan);
+      whereLimit = given ?? (plan.size ? Number(agentArgs[plan.size.arg]) || undefined : undefined);
+    }
+    args = applyArgTransforms(tool, agentArgs);
     const check = this.d.args.check(tool.defHash, tool.inputSchema, args);
     if (!check.ok) {
       step('arguments', 'fail', check.errors.slice(0, 3).join('; '));
-      return fail('allowed', 'invalid_args', 'invalid_args', `Invalid arguments for ${tool.name}:\n- ${check.errors.join('\n- ')}`, { errors: check.errors.join('; '), schema: JSON.stringify(tool.inputSchema).slice(0, 1500) });
+      return fail('allowed', 'invalid_args', 'invalid_args', `Invalid arguments for ${tool.name}:\n- ${check.errors.join('\n- ')}`, { errors: check.errors.join('; '), schema: JSON.stringify(tool.inputSchema).slice(0, 1500) }, { spec: { issues: check.issues, ...(own ? { args: agentArgs, extraArgs } : {}) } });
     }
     step('arguments', 'pass');
 
@@ -303,22 +390,66 @@ export class Pipeline {
     }
     step('policy', 'pass');
 
-    // 7 rate limits (principal, principal × tool)
+    // 7 rate limits (principal, principal × tool); an eval reference session computes ground truth (harness work,
+    // not agent traffic: a long-workflow reference script walks every item) and is not throttled. The built-in mock
+    // environment has no gateway rate limit unless its limits (or the key) set one (0.3.3). Inner script calls wait
+    // for a token within the script's budget (pacing) before they fail.
     const lim = ctx.bundle.environment.limits;
-    const principalLimit = ctx.principal.type === 'api_key' && ctx.principal.rateLimit ? ctx.principal.rateLimit : lim.rateLimit;
-    const rl = await this.d.limiter.take(this.d.limiter.checksFor({ environmentId: ctx.environment.id, credentialKey: ctx.credentialKey, tool: tool.name, principalLimit, toolLimit: lim.toolRateLimit }));
+    const keyLimit = ctx.principal.type === 'api_key' && ctx.principal.rateLimit ? ctx.principal.rateLimit : null;
+    const principalLimit = keyLimit ?? lim.rateLimit;
+    const unlimitedMock = ctx.bundle.environment.isMock && !keyLimit && !lim.rateLimit && !lim.toolRateLimit;
+    const rl = ctx.fullObjects || unlimitedMock
+      ? { allowed: true as const, waitedMs: 0 }
+      : await takePaced(this.d.limiter, this.d.limiter.checksFor({ environmentId: ctx.environment.id, credentialKey: ctx.credentialKey, tool: tool.name, principalLimit, toolLimit: lim.toolRateLimit }), { budget: opts.pace, now: this.d.now, sleep: this.d.sleep ?? sleepFor, ...(opts.signal ? { signal: opts.signal } : {}) });
     if (!rl.allowed) {
       step('rate_limit', 'fail', rl.scope);
       const secs = Math.max(1, Math.ceil(rl.retryAfterMs / 1000));
       this.d.metrics?.rateLimited(rl.scope);
-      return fail('denied_rate_limit', 'blocked', 'rate_limited', `Rate limit exceeded for ${tool.name}; retry after ${secs}s.`, { retryAfterSec: secs, scopeDetail: ` (${rl.scope})` }, { retryAfterMs: rl.retryAfterMs });
+      const paced = 'pacing' in rl && rl.pacing && rl.pacing.reason !== 'cancelled' ? rl.pacing : null;
+      const why = paced ? ` Waiting does not fit this script (${paced.reason === 'wall_time' ? `${(paced.roomMs / 1000).toFixed(1)}s of wall time left` : `max wait ${Math.round((opts.pace?.maxWaitMs ?? 0) / 1000)}s per call`}).` : '';
+      const out = await fail('denied_rate_limit', 'blocked', 'rate_limited', `Rate limit exceeded for ${tool.name}; retry after ${secs}s.${why}`, { retryAfterSec: secs, scopeDetail: ` (${rl.scope})` }, { retryAfterMs: rl.retryAfterMs });
+      out.draft.left = { calls: 0 };
+      return out;
     }
-    step('rate_limit', 'pass');
+    step('rate_limit', 'pass', rl.waitedMs ? `paced ${rl.waitedMs} ms` : undefined);
+
+    // 7b quotas (extensions.quotas, spec §6.2): a denial fails like a rate limit (audit `denied_rate_limit`, the
+    // decision's code as reason) with the tool error `quota_exceeded`; the trail step is `rate_limit` (`quota:<code>`)
+    if (this.d.quotas) {
+      const tenant = ctx.tenant ?? (await this.d.tenantRef?.(ctx.tenantId)) ?? null;
+      const q = tenant ? await this.d.quotas.check(tenant, { kind: 'tool_call', via: quotaVia(ctx) }) : null;
+      if (q && !q.allowed) {
+        step('rate_limit', 'fail', `quota:${q.code}${q.meter ? ` ${q.meter}` : ''}`);
+        const secs = q.retryAfterMs !== undefined ? Math.max(1, Math.ceil(q.retryAfterMs / 1000)) : null;
+        const message = `${q.message}${q.upgradeUrl ? ` See ${q.upgradeUrl}` : ''}`;
+        const detail = { message: q.message, quotaCode: q.code, retryHint: secs !== null ? ` Retry after ${secs}s.` : ' Retrying will not help until the limit changes.', upgradeHint: q.upgradeUrl ? ` Details: ${q.upgradeUrl}` : '', ...(secs !== null ? { retryAfterSec: secs } : {}) };
+        const data = { quota: { code: q.code, ...(q.meter ? { meter: q.meter } : {}), ...(q.upgradeUrl ? { upgradeUrl: q.upgradeUrl } : {}) } };
+        const out = await fail('denied_rate_limit', 'blocked', 'quota_exceeded', message, detail, { ...(q.retryAfterMs !== undefined ? { retryAfterMs: q.retryAfterMs } : {}), audit: { decisionReason: q.code }, spec: { retry: q.retryAfterMs !== undefined ? 'after_wait' : 'no' }, data });
+        return out;
+      }
+    }
+    // contract 2 (§2.4): `state.left.calls` once a rate-limit bucket is down to 20%
+    const left = rl.left && rl.left.calls <= rl.left.capacity * 0.2 ? { calls: rl.left.calls } : undefined;
 
     const argsHash = argsHashOf(tool.name, args);
     // confirmation applies wherever the environment asks for it (prod: always; `none` is invalid there)
     const confirmMode = ctx.bundle.environment.writes.confirm;
     const wouldConfirm = tool.risk.write && confirmMode !== 'none';
+
+    // contract 2 (D5): the call without its own arguments, the base of confirm tokens and next calls
+    const confirmName = plan?.names.confirm ?? null;
+    const bound = Object.fromEntries(Object.entries(rawArgs).filter(([k]) => k !== confirmName && k !== plan?.names.dryRun && rawArgs[k] !== undefined));
+    const tokenGate = ctx.contract === 2 && tool.risk.write && tool.risk.destructive && confirmMode === 'none' && this.d.confirms !== undefined;
+    const binding = { tenantId: ctx.tenantId, environmentId: ctx.environment.id, credentialKey: ctx.credentialKey, tool: tool.name, args: bound };
+
+    // 8a contract 2: `dry_run: true` returns the plan; outside prod a destructive tool's plan carries the confirmed call
+    if (own?.dryRun && tool.risk.write) {
+      step('dry_run', 'pass', 'dry_run argument');
+      const p = await this.labelled(ctx, tool, agentArgs, writePlan(tool, agentArgs));
+      const value = { plan: p, ...(tokenGate && confirmName ? { next: { tool: tool.name, args: { ...bound, [confirmName]: this.d.confirms!.mint(binding) } } } : {}) };
+      record('dry_run', 'ok', { output: value });
+      return { ok: true, unknown: false, decision: 'dry_run', status: 'ok', value, result: v1Result(compactJson(value), value, { ...metaBase(), [META_DRY_RUN]: true }), auditId, tool, draft: okDraft(value, { flags: ['dry_run'], write: true, meta: metaBase() }) };
+    }
 
     // 8 dry-run short-circuit
     if (ctx.dryRun && tool.risk.write) {
@@ -327,11 +458,34 @@ export class Pipeline {
       opts.planned?.push(planned);
       const value = { dry_run: true, planned: { tool: planned.tool, method: planned.method, path: planned.path, arguments: planned.arguments } };
       record('dry_run', 'ok', { output: value });
-      return { ok: true, unknown: false, decision: 'dry_run', status: 'ok', value, result: { content: [{ type: 'text', text: compactJson(value) }], structuredContent: value, _meta: { ...metaBase(), [META_DRY_RUN]: true } }, auditId, tool };
+      return { ok: true, unknown: false, decision: 'dry_run', status: 'ok', value, result: v1Result(compactJson(value), value, { ...metaBase(), [META_DRY_RUN]: true }), auditId, tool, draft: okDraft(value, { flags: ['dry_run'], meta: metaBase() }) };
     }
     step('dry_run', 'skip');
 
-    // 9 write confirmation on prod (§9.7)
+    // 9a contract 2 (D5), outside prod: a destructive call needs a confirm token from its own plan; script runs
+    // need the call in the plan approved with a token (run_script answers the token round itself)
+    const confirmationRequired = async (problem: ConfirmProblem | 'script' | null): Promise<ToolOutcome> => {
+      const p = problem === 'script' ? writePlan(tool!, agentArgs) : await this.labelled(ctx, tool!, agentArgs, writePlan(tool!, agentArgs));
+      const why = problem === 'expired' ? 'The confirm token expired (5 minutes). ' : problem === 'used' ? 'The confirm token was already used. ' : problem === 'mismatch' || problem === 'malformed' ? 'The confirm token is for another call. ' : '';
+      const script = problem === 'script';
+      const token = script ? null : this.d.confirms!.mint(binding);
+      step('confirm', 'fail', script ? 'not in the confirmed plan' : problem ? `token ${problem}` : 'confirm token required');
+      record('dry_run', 'ok', { output: { plan: p }, decisionReason: 'confirmation_required' });
+      const text = `${why}${tool!.name} is destructive${p.reversible ? '' : ' and irreversible'}; nothing changed yet. ${script ? 'Dry-run the script, then run it with the confirm token.' : 'Repeat with the confirm token to execute.'}`;
+      const next = script ? [] : [{ tool: tool!.name, args: { ...bound, [confirmName ?? 'confirm']: token } }];
+      return { ok: false, unknown: false, decision: 'dry_run', status: 'blocked', result: errorResult(text, null, 'confirmation_declined'), error: { code: 'confirmation_declined', message: text, errorId: null }, auditId, tool: tool!, draft: errorDraft({ code: 'confirmation_required', message: text, text, tool, name, args: rawArgs, next }, { data: { plan: p }, flags: ['dry_run'], write: true, meta: metaBase() }) };
+    };
+    if (tokenGate && ctx.via === 'script' && !ctx.dryRun) {
+      if (!ctx.approvedPlan?.has(`${tool.name}|${argsHash}`)) return confirmationRequired('script');
+      step('confirm', 'pass', 'confirmed plan');
+    } else if (tokenGate && ctx.via !== 'script' && !ctx.dryRun) {
+      if (!own?.confirm) return confirmationRequired(null);
+      const problem = await this.d.confirms!.spend(own.confirm, binding);
+      if (problem) return confirmationRequired(problem);
+      step('confirm', 'pass', 'confirm token');
+    }
+
+    // 9 write confirmation on prod (§9.7); contract-2 confirm tokens are never accepted here (D5)
     let decision: AuditDecision = 'allowed';
     if (wouldConfirm) {
       if (ctx.via === 'script' && ctx.approvedPlan) {
@@ -342,11 +496,11 @@ export class Pipeline {
         decision = 'confirmed';
         step('confirm', 'pass', 'approved plan');
       } else {
-        const msg = this.confirmMessage(ctx, tool, args);
+        const msg = ctx.contract === 2 ? this.confirmMessageV2(ctx, tool, args) : this.confirmMessage(ctx, tool, args);
         const out = opts.confirmer ? await opts.confirmer.confirm({ tool, args, argsHash, message: msg }) : ({ status: 'unsupported' } as const);
         if (out.status === 'pending') {
           step('confirm', 'skip', 'elicitation sent');
-          return { ok: false, unknown: false, decision: 'allowed', status: 'ok', result: { content: [] }, auditId, inputRequired: out.result, tool };
+          return { ok: false, unknown: false, decision: 'allowed', status: 'ok', result: NO_RESULT, auditId, inputRequired: out.result, tool, draft: errorDraft({ code: 'confirmation_required', message: 'Waiting for the user to confirm.', tool, name, args: rawArgs }) };
         }
         if (out.status === 'unsupported') {
           step('confirm', 'fail', 'unsupported');
@@ -355,9 +509,14 @@ export class Pipeline {
             // elicit: hand back the planned change (not executed) so the user can review and run it elsewhere
             const planned = this.plannedChange(tool, args, true, argsHash);
             const change = { tool: planned.tool, method: planned.method, path: planned.path, arguments: planned.arguments };
-            return fail('denied_confirmation', 'blocked', 'confirmation_unsupported', `Not executed: this client cannot ask the user to confirm writes in ${where}. Planned change (nothing was changed): ${planned.method} ${planned.path} ${compactJson(planned.arguments).slice(0, 2000)}. Show it to the user; they can approve it from a client with MCP elicitation support.`, {}, { meta: { [META_PLANNED_CHANGES]: [change] }, audit: { output: { planned: [change] } } });
+            return fail('denied_confirmation', 'blocked', 'confirmation_unsupported', `Not executed: this client cannot ask the user to confirm writes in ${where}. Planned change (nothing was changed): ${planned.method} ${planned.path} ${compactJson(planned.arguments).slice(0, 2000)}. Show it to the user; they can approve it from a client with MCP elicitation support.`, {}, {
+              meta: { [META_PLANNED_CHANGES]: [change] },
+              audit: { output: { planned: [change] } },
+              spec: { text: `${tool.name} needs your user's approval in ${where} and this client cannot ask; nothing changed. Show data.plan to the user.`, ...(ctx.contract === 2 && ctx.bundle.server.opsTools.end_task ? { next: [{ tool: 'neurouter_report', args: { kind: 'blocked', text: `needs approval for ${tool.name} in ${where}` } }] } : {}) },
+              data: { plan: ctx.contract === 2 ? await this.labelled(ctx, tool, agentArgs, writePlan(tool, agentArgs)) : { tool: change.tool, method: change.method, path: change.path, args: change.arguments } },
+            });
           }
-          return fail('denied_confirmation', 'blocked', 'confirmation_unsupported', `This client cannot ask the user to confirm writes in ${where}; ${tool.name} was not called.`, {});
+          return fail('denied_confirmation', 'blocked', 'confirmation_unsupported', `This client cannot ask the user to confirm writes in ${where}; ${tool.name} was not called.`, {}, { spec: { text: `This client cannot ask the user to confirm writes in ${where}; ${tool.name} was not called. Nothing changed.` } });
         }
         if (out.status === 'declined') {
           step('confirm', 'fail', 'declined');
@@ -368,6 +527,12 @@ export class Pipeline {
       }
     } else step('confirm', 'skip');
 
+    // contract 2: the rest of a list Neurouter cut is served from the stored result (no upstream call)
+    if (position?.k === 'r') return this.storedPage(ctx, tool, rawArgs, agentArgs, position, plan!, own?.fields, { record, fail, metaBase, step, decision });
+
+    // contract 2, overlay readBack: the target as it is before the write (read through the pipeline, its own audit row)
+    const before = tool.risk.write && tool.readBack && !ctx.dryRun ? await this.readBack(ctx, tool, agentArgs) : null;
+
     // 10–11 routing, credentials, request build, invoke
     if (tool.kind === 'composite') {
       step('routing', 'fail', 'composite');
@@ -376,11 +541,17 @@ export class Pipeline {
     let upstream: UpstreamResponse;
     const env = ctx.bundle.environment;
     const specArgs = toSpecArgs(tool, args);
+    // contract 2: the page a cursor points at (upstream cursor, page, offset or Link query)
+    let extraQuery: Record<string, string | string[]> = {};
+    if (position && plan) extraQuery = applyPosition(tool, plan, specArgs, position).extraQuery;
     let urlTemplate = '';
+    // 0.3.3: a read retries a 429/503 that says when (bounded; within a script's wall time); writes never retry.
+    // `limits.upstreamConcurrency` caps in-flight upstream calls of the environment.
+    const upstreamOpts = { retry: tool.risk.write ? null : { ...UPSTREAM_RETRY, ...(opts.pace ? { deadline: opts.pace.deadline } : {}) }, maxConcurrent: lim.upstreamConcurrency ?? null };
     try {
       if (env.isMock) {
         step('routing', 'pass', 'mock');
-        upstream = await this.callMock(ctx, tool, specArgs);
+        upstream = await this.callMock(ctx, tool, specArgs, extraQuery);
       } else {
         const cred = await this.d.credentials.resolve(env.auth, {
           tenantId: ctx.tenantId,
@@ -396,20 +567,19 @@ export class Pipeline {
         }
         step('routing', 'pass', env.baseUrl);
         if (tool.binding.type === 'graphql') {
-          const base = new URL(env.baseUrl);
-          const url = new URL(base.origin + base.pathname.replace(/\/$/, '') + (tool.binding.endpointPath ?? ''));
+          const url = graphqlCallUrl(env.baseUrl, tool.binding.endpointPath);
           if (!hostAllowed(url, env.allowedHosts)) throw new RequestBuildError(`host ${url.host} is not in allowedHosts`, 'host_not_allowed');
           urlTemplate = url.pathname;
           const variables = Object.fromEntries(tool.binding.variables.map((v) => [v.name, specArgs[v.arg]]).filter(([, v]) => v !== undefined));
           const body = JSON.stringify({ query: tool.binding.document, variables });
-          upstream = await this.traced(ctx, tool.name, (trace) => this.d.http.invoke(env.id, { method: 'POST', url, urlTemplate, headers: { accept: GRAPHQL_ACCEPT, 'content-type': 'application/json', 'user-agent': `neurouter/${this.d.version}`, ...lower(env.headers), ...cred.headers, ...trace }, body }, { timeoutMs: lim.timeoutMs, maxBytes: lim.maxResponseBytes, allowHttp: env.allowHttp, ...(opts.signal ? { signal: opts.signal } : {}) }));
+          upstream = await this.traced(ctx, tool.name, (trace) => this.d.http.invoke(env.id, { method: 'POST', url, urlTemplate, headers: { accept: GRAPHQL_ACCEPT, 'content-type': 'application/json', 'user-agent': `neurouter/${this.d.version}`, ...lower(env.headers), ...cred.headers, ...trace }, body }, { timeoutMs: lim.timeoutMs, maxBytes: lim.maxResponseBytes, allowHttp: env.allowHttp, ...upstreamOpts, ...(opts.signal ? { signal: opts.signal } : {}) }));
         } else {
-          const req = buildHttpRequest(tool, specArgs, { baseUrl: env.baseUrl, headers: env.headers, allowedHosts: env.allowedHosts, credentials: cred }, this.d.version);
+          const req = buildHttpRequest(tool, specArgs, { baseUrl: env.baseUrl, headers: env.headers, allowedHosts: env.allowedHosts, credentials: cred, extraQuery }, this.d.version);
           urlTemplate = req.urlTemplate;
-          upstream = await this.traced(ctx, tool.name, (trace) => this.d.http.invoke(env.id, { ...req, headers: { ...req.headers, ...trace } }, { timeoutMs: lim.timeoutMs, maxBytes: lim.maxResponseBytes, allowHttp: env.allowHttp, ...(opts.signal ? { signal: opts.signal } : {}) }));
+          upstream = await this.traced(ctx, tool.name, (trace) => this.d.http.invoke(env.id, { ...req, headers: { ...req.headers, ...trace } }, { timeoutMs: lim.timeoutMs, maxBytes: lim.maxResponseBytes, allowHttp: env.allowHttp, ...upstreamOpts, ...(opts.signal ? { signal: opts.signal } : {}) }));
         }
       }
-      step('upstream', 'pass', String(upstream.status));
+      step('upstream', 'pass', upstream.retries ? `${upstream.status} after ${upstream.retries} retr${upstream.retries === 1 ? 'y' : 'ies'} (${upstream.retryWaitMs} ms)` : String(upstream.status));
     } catch (err) {
       if (err instanceof RequestBuildError) {
         step('routing', 'fail', err.code);
@@ -420,7 +590,7 @@ export class Pipeline {
       step('upstream', 'fail', ie.kind);
       if (ie.kind === 'cancelled') {
         record(decision, 'cancelled', { errorCode: 'cancelled' });
-        return { ok: false, unknown: false, decision, status: 'cancelled', result: errorResult('Cancelled', null, 'upstream_error'), auditId, tool };
+        return { ok: false, unknown: false, decision, status: 'cancelled', result: errorResult('Cancelled', null, 'upstream_error'), auditId, tool, draft: errorDraft({ code: 'unavailable', message: 'The call was cancelled.', retry: 'yes', tool, name, args: rawArgs }) };
       }
       if (ie.kind === 'timeout') return fail(decision, 'timeout', 'timeout', `The API did not answer within ${lim.timeoutMs} ms.`, { timeoutMs: lim.timeoutMs });
       if (ie.kind === 'response_too_large') return fail(decision, 'upstream_error', 'response_too_large', `The API response exceeded ${lim.maxResponseBytes} bytes.`, { maxBytes: lim.maxResponseBytes });
@@ -433,13 +603,14 @@ export class Pipeline {
     const st = upstream.status;
     if (st < 200 || st >= 300 || (tool.binding.type === 'http' && tool.binding.successStatuses.length && !tool.binding.successStatuses.includes(st) && st >= 300)) {
       const excerpt = compactJson(upstream.body).slice(0, 1024);
-      const retryAfterMs = upstream.headers['retry-after'] ? Math.max(0, Number(upstream.headers['retry-after']) * 1000) || undefined : undefined;
-      const a = { audit: upstreamMeta };
+      const retryAfterMs = upstreamRetryAfterMs(st, upstream.headers, this.d.now()) || undefined;
+      const a = { audit: upstreamMeta, spec: { upstream: { status: st, body: upstream.body } } };
       if (st === 401 || st === 403) return fail(decision, 'tool_error', 'upstream_auth', `The API answered ${st} for ${tool.name}.`, { status: st }, a);
       if (st === 404) return fail(decision, 'tool_error', 'upstream_not_found', `The API answered 404 for ${tool.name}: ${excerpt}`, { status: st }, a);
       if (st === 409) return fail(decision, 'tool_error', 'upstream_conflict', `The API reported a conflict: ${excerpt}`, { detail: excerpt }, a);
       if (st === 400 || st === 422) return fail(decision, 'tool_error', 'upstream_validation', `The API rejected the request: ${excerpt}`, { detail: excerpt }, a);
-      if (st === 429) return fail(decision, 'tool_error', 'upstream_rate_limited', 'The API answered 429 (rate limited).', { retryAfterSec: retryAfterMs ? Math.ceil(retryAfterMs / 1000) : 60 }, { ...a, ...(retryAfterMs ? { retryAfterMs } : {}) });
+      // 429, and a 503 that says when to come back: rate_limited with the wait (a write was not retried; a read was, within bounds)
+      if (st === 429 || (st === 503 && retryAfterMs)) return fail(decision, 'tool_error', 'upstream_rate_limited', `The API answered ${st} (rate limited).`, { retryAfterSec: retryAfterMs ? Math.ceil(retryAfterMs / 1000) : 60 }, { ...a, ...(retryAfterMs ? { retryAfterMs } : {}) });
       if (st >= 500) return fail(decision, 'upstream_error', 'upstream_error', `The API failed with ${st}: ${excerpt}`, { detail: `${st} ${excerpt.slice(0, 200)}` }, a);
       return fail(decision, 'tool_error', 'upstream_validation', `The API answered ${st}: ${excerpt}`, { detail: excerpt }, a);
     }
@@ -447,7 +618,7 @@ export class Pipeline {
     const meta: Record<string, unknown> = metaBase();
     if (tool.binding.type === 'graphql' && body && typeof body === 'object') {
       const g = body as { data?: Record<string, unknown> | null; errors?: Array<{ message?: string }> };
-      if (g.errors?.length && !g.data) return fail(decision, 'tool_error', 'upstream_validation', `GraphQL errors: ${g.errors.map((e) => e.message).join('; ').slice(0, 800)}`, { detail: g.errors.map((e) => e.message).join('; ').slice(0, 800) }, { audit: upstreamMeta });
+      if (g.errors?.length && !g.data) return fail(decision, 'tool_error', 'upstream_validation', `GraphQL errors: ${g.errors.map((e) => e.message).join('; ').slice(0, 800)}`, { detail: g.errors.map((e) => e.message).join('; ').slice(0, 800) }, { audit: upstreamMeta, spec: { upstream: { status: upstream.status, body: g.errors.map((e) => e.message).join('; ') } } });
       if (g.errors?.length) meta[META_GRAPHQL_ERRORS] = g.errors.map((e) => e.message ?? '');
       let v: unknown = g.data ?? null;
       for (const p of tool.binding.resultPath) v = v && typeof v === 'object' ? (v as Record<string, unknown>)[p] : undefined;
@@ -455,11 +626,30 @@ export class Pipeline {
     }
     let value: unknown = body;
     let text: string;
-    let shaped;
+    let shaped: ReturnType<typeof shapeResponse> | undefined;
+    let listFit: ListFitNotes | null = null;
+    let fieldsNote: (FieldsCheck & { fellBack: boolean }) | null = null;
+    // contract 2: where the upstream's next page starts (read from the raw body, before shaping drops keys)
+    const signals = plan?.list ? nextSignals(plan, specArgs, body, upstream.headers, env.isMock ? MOCK_BASE : env.baseUrl, sizeDefault(tool, plan)) : null;
     try {
       // scripts get whole (shaped) values: no maxItems/maxBytes on inner calls; the script reduces the data
       // and run_script's result-size limit bounds what it returns. Tool-mode results keep both limits.
-      shaped = shapeResponse(body, tool.shaping, ctx.via === 'script' ? { limits: false } : { maxBytes: 64 * 1024 });
+      // Contract 2 `fields` replaces the overlay `include` (the default set) and is applied after shaping, on the
+      // agent-visible names; a projection gets the whole 64 KB tool-mode budget.
+      // eval reference calls (ground truth) get full objects: the overlay's default projection is the agent's default, not the truth (B7)
+      const shaping = ctx.fullObjects && tool.shaping?.include ? { ...tool.shaping, include: undefined } : tool.shaping;
+      if (own && plan?.list) {
+        // contract 2, tool mode: lists are fitted without silent cuts (the agent's limit, 64 KB or the overlay maxBytes with a 24 KB floor, nested values before items)
+        // with `where` and no limit, the matched items are what the agent asked for: the raised page size is its limit
+        const agentLimit = agentLimitOf(plan, rawArgs) ?? whereLimit;
+        const r = this.shapeList(body, shaping, own.fields, agentLimit, own.where);
+        shaped = r.shaped;
+        listFit = r.fit ? { fit: r.fit, full: r.full, fields: r.fields, filter: r.filter, agentLimit, shaping: { ...(shaping?.maxItems !== undefined ? { maxItems: shaping.maxItems } : {}), ...(shaping?.maxBytes !== undefined ? { maxBytes: shaping.maxBytes } : {}) } } : null;
+      } else if (own?.fields) {
+        const r = this.shapeFields(body, tool, own.fields, false, shaping);
+        shaped = r;
+        fieldsNote = r.check;
+      } else shaped = shapeResponse(body, shaping, ctx.via === 'script' ? { limits: false } : { maxBytes: 64 * 1024 });
       value = shaped.value;
       if (shaped.truncated) {
         const handle = await this.d.pages.store(ctx.tenantId, ctx.credentialKey, shaped.full);
@@ -487,6 +677,15 @@ export class Pipeline {
     if (Object.keys(keep).length) meta[META_UPSTREAM_HEADERS] = keep;
     if (upstream.headers['retry-after']) meta[META_RETRY_AFTER_MS] = Number(upstream.headers['retry-after']) * 1000;
 
+    // contract 2, overlay readBack: data = {before, after, response} (the values an agent verifies), wrote = the label
+    let wroteLabel: string | undefined;
+    if (before) {
+      const after = await this.readBack(ctx, tool, agentArgs);
+      const keys = Object.keys(before.values);
+      value = { before: before.values, after: after ? Object.fromEntries(keys.map((k) => [k, after.values[k] ?? null])) : null, response: value };
+      wroteLabel = (after ?? before).label;
+    }
+
     // 13 record
     record(decision, 'ok', { ...upstreamMeta, output: value });
     try {
@@ -495,7 +694,159 @@ export class Pipeline {
       this.d.log.warn({ err }, 'post-call hook failed');
     }
     void urlTemplate;
-    return { ok: true, unknown: false, decision, status: 'ok', value, result: { content: [{ type: 'text', text }], structuredContent: wrapStructured(value), _meta: meta }, auditId, tool };
+    const handle = (meta[META_RESULT_HANDLE] as string | undefined) ?? null;
+    const draft = this.successDraft(ctx, tool, rawArgs, value, shaped?.truncated, { signals, handle, plan, listFit, fieldsNote }, upstream.headers, decision, metaBase(), wroteLabel);
+    if (left) draft.left = left;
+    return { ok: true, unknown: false, decision, status: 'ok', value, result: v1Result(text, wrapStructured(value), meta), auditId, tool, draft, ...(signals ? { paging: { more: signals.more, next: signals.next } } : {}) };
+  }
+
+  /** What a contract-2 cursor of this call is bound to: the agent's query arguments (`boundArgs`: no cursor, no `fields`). */
+  private cursorBinding(ctx: RunContext, tool: ToolDef, rawArgs: Record<string, unknown>, plan: PagingPlan): CursorBinding {
+    return { tenantId: ctx.tenantId, credentialKey: ctx.credentialKey, tool: tool.name, args: boundArgs(tool, plan, rawArgs), contract: 2 };
+  }
+
+  /** The encoder for `page.next_cursor` of this call (null without a codec or outside contract 2). */
+  private cursorEncoder(ctx: RunContext, tool: ToolDef, rawArgs: Record<string, unknown>, plan: PagingPlan | null): (p: CursorPayload) => string | null {
+    const codec = this.d.cursors;
+    if (!codec || !plan?.names.cursor || ctx.contract !== 2) return () => null;
+    const binding = this.cursorBinding(ctx, tool, rawArgs, plan);
+    return (p) => codec.encode(p, binding);
+  }
+
+  /**
+   * Shaping with a `fields` projection: shaped without `include` or limits, projected, then cut to the limits. `check`:
+   * paths that match nothing are named; when none matches, the default shaping is returned instead of `{}`.
+   */
+  private shapeFields(body: unknown, tool: ToolDef, fields: string[], list: boolean, shaping: ToolDef['shaping'] = tool.shaping): ReturnType<typeof shapeResponse> & { check: (FieldsCheck & { fellBack: boolean }) | null } {
+    const { include: _i, maxItems, maxBytes, ...rest } = shaping ?? {};
+    const base = shapeResponse(body, rest, { limits: false });
+    const c = checkFields(fields, base.value, list);
+    if (c.missing.length && c.missing.length === c.fields.length) return { ...shapeResponse(body, shaping, { maxBytes: 64 * 1024 }), check: { ...c, fellBack: true } };
+    const projected = projectFields(base.value, c.fields, list);
+    return { ...shapeResponse(projected, { ...(maxItems !== undefined ? { maxItems } : {}), maxBytes: Math.max(maxBytes ?? 0, 64 * 1024) }, { maxBytes: 64 * 1024 }), check: c.missing.length ? { ...c, fellBack: false } : null };
+  }
+
+  /**
+   * Contract 2, tool mode, list tools: include/exclude/flatten/redact (and `fields`, read per item), then `fitList`: the
+   * agent's limit over the overlay maxItems (up to the ceiling), a byte budget of 64 KB (or the overlay maxBytes, raised
+   * to at least 24 KB), large nested values left out before items. `shaped.truncated` is set only when items were cut (the stored rest pages on).
+   * `where` filters first, on the items as the agent sees them (shaping without the default projection), so the counts
+   * are of whole items and a field the response does not show by default can still be filtered on.
+   */
+  private shapeList(body: unknown, shaping: ToolDef['shaping'], fields: string[] | undefined, agentLimit: number | undefined, where?: Where): { shaped: ReturnType<typeof shapeResponse>; fit: ListFit | null; full: unknown; fields: (FieldsCheck & { fellBack: boolean }) | null; filter: WhereResult | null } {
+    const { maxItems, maxBytes, ...rest } = shaping ?? {};
+    let filter: WhereResult | null = null;
+    if (where) {
+      const { include: _w, ...view } = rest;
+      filter = applyWhere(body, shapeResponse(body, view, { limits: false }).value, where);
+      if (filter) body = filter.body;
+    }
+    let full: unknown;
+    let projected = false;
+    let check: (FieldsCheck & { fellBack: boolean }) | null = null;
+    if (fields?.length) {
+      const { include: _i, ...noInclude } = rest;
+      const base = shapeResponse(body, noInclude, { limits: false }).value;
+      const c = checkFields(fields, base, true);
+      if (c.missing.length && c.missing.length === c.fields.length) {
+        // no item has any of the fields: the default fields, and say so (not a list of empty objects)
+        full = shapeResponse(body, rest, { limits: false }).value;
+        check = { ...c, fellBack: true };
+      } else {
+        full = projectFields(base, c.fields, true);
+        projected = true;
+        if (c.missing.length) check = { ...c, fellBack: false };
+      }
+    } else full = shapeResponse(body, rest, { limits: false }).value;
+    const fit = fitList(full, { ...(maxItems !== undefined ? { maxItems } : {}), ...(maxBytes !== undefined ? { maxBytes } : {}), ...(agentLimit !== undefined ? { agentLimit } : {}), projected });
+    if (!fit) return { shaped: shapeResponse(full, { ...(maxItems !== undefined ? { maxItems } : {}), ...(maxBytes !== undefined ? { maxBytes } : {}) }, { maxBytes: 64 * 1024 }), fit: null, full, fields: check, filter };
+    const truncated = fit.cutBy ? { totalItems: fit.total, returnedItems: fit.shown, totalBytes: fit.totalBytes, returnedBytes: fit.returnedBytes } : undefined;
+    return { shaped: { value: fit.value, full, ...(truncated ? { truncated } : {}) }, fit, full, fields: check, filter };
+  }
+
+  /**
+   * Contract 2: the next part of a list Neurouter cut, from the stored result (`r` cursor). Same policy steps as an
+   * upstream call up to here (ACL, policies, rate limit); the items are cut to the tool's limits again, and the
+   * page after the stored ones is the upstream's next page.
+   */
+  private async storedPage(
+    ctx: RunContext,
+    tool: ToolDef,
+    rawArgs: Record<string, unknown>,
+    agentArgs: Record<string, unknown>,
+    pos: Extract<CursorPayload, { k: 'r' }>,
+    plan: PagingPlan,
+    fields: string[] | undefined,
+    h: { record: (d: AuditDecision, s: AuditStatus, extra?: Partial<AuditEventInput>) => void; fail: (decision: AuditDecision, status: AuditStatus, code: ErrorCode, message: string, detail: Record<string, unknown>, extra?: { spec?: Partial<ErrorSpec> }) => Promise<ToolOutcome>; metaBase: () => Record<string, unknown>; step: (s: PolicyStepName, r: PolicyStepResult, detail?: string) => void; decision: AuditDecision },
+  ): Promise<ToolOutcome> {
+    const full = await this.d.pages.load(ctx.tenantId, ctx.credentialKey, pos.h);
+    const list = itemsOf(full);
+    if (full === null || !list) {
+      h.step('routing', 'fail', 'result page expired');
+      const first = Object.fromEntries(Object.entries(rawArgs).filter(([k]) => k !== plan.names.cursor));
+      return h.fail(h.decision, 'invalid_args', 'invalid_args', `The cursor's stored page expired; ${tool.name} was not called.`, { errors: 'result page expired' }, { spec: { text: 'The stored pages behind this cursor expired (1 hour); nothing was called. Repeat the first call.', next: [{ tool: tool.name, args: first }] } });
+    }
+    h.step('routing', 'pass', 'result page');
+    const rest = list.slice(pos.n);
+    const cut = Array.isArray(full) ? rest : Object.fromEntries(Object.entries(full as Record<string, unknown>).map(([k, v]) => [k, v === list ? rest : v]));
+    // `fields` is not bound into the cursor (B5): this page's projection applies to the stored items
+    const remainder = fields?.length ? projectFields(cut, fields, true) : cut;
+    const { maxItems, maxBytes } = tool.shaping ?? {};
+    // the rest of a stored list is fitted like the first part (agent limit, byte budget, nested values first)
+    const agentLimit = agentLimitOf(plan, rawArgs);
+    const fit = fitList(remainder, { ...(maxItems !== undefined ? { maxItems } : {}), ...(maxBytes !== undefined ? { maxBytes } : {}), ...(agentLimit !== undefined ? { agentLimit } : {}), projected: Boolean(fields?.length) });
+    const shaped: ReturnType<typeof shapeResponse> = fit
+      ? { value: fit.value, full: remainder, ...(fit.cutBy ? { truncated: { totalItems: fit.total, returnedItems: fit.shown, totalBytes: fit.totalBytes, returnedBytes: fit.returnedBytes } } : {}) }
+      : shapeResponse(remainder, { ...(maxItems !== undefined ? { maxItems } : {}), ...(maxBytes !== undefined ? { maxBytes: fields ? Math.max(maxBytes, 64 * 1024) : maxBytes } : {}) }, { maxBytes: 64 * 1024 });
+    h.step('response', 'pass', 'result page');
+    h.record(h.decision, 'ok', { output: shaped.value, decisionReason: 'result_page' });
+    const meta = h.metaBase();
+    const paging: ListPaging = {
+      encode: this.cursorEncoder(ctx, tool, rawArgs, plan),
+      signals: null,
+      handle: pos.h,
+      stored: { offset: pos.n, length: list.length, total: pos.t ?? null, then: pos.then ?? null },
+      own: [plan.names.cursor, plan.names.fields].filter((x): x is string => Boolean(x)),
+    };
+    const v = listView(tool, agentArgs, shaped.value, shaped.truncated, paging);
+    const marks = fit ? listMarks({ tool, plan, args: rawArgs, fit, full: remainder, page: v.page, signals: null, ...(agentLimit !== undefined ? { agentLimit } : {}), shaping: { ...(maxItems !== undefined ? { maxItems } : {}), ...(maxBytes !== undefined ? { maxBytes } : {}) }, stored: true }) : null;
+    const hint = joinHints([...(marks?.hints ?? []), v.hint], BUDGET.hintChars);
+    const draft = okDraft(shaped.value, { page: v.page, truncated: marks?.truncated ?? v.truncated, ...(hint ? { hint } : {}), meta });
+    return { ok: true, unknown: false, decision: h.decision, status: 'ok', value: shaped.value, result: v1Result(compactJson(shaped.value), wrapStructured(shaped.value), meta), auditId: String(meta[META_CALL_ID]), tool, draft };
+  }
+
+  /** Contract-neutral success: `page` on list tools, `truncated` for clipped objects, flags for instruction-like text, `wrote` after writes. */
+  private successDraft(ctx: RunContext, tool: ToolDef, args: Record<string, unknown>, value: unknown, cut: Parameters<typeof listView>[3], p: { signals: NextSignals | null; handle: string | null; plan: PagingPlan | null; listFit?: ListFitNotes | null; fieldsNote?: (FieldsCheck & { fellBack: boolean }) | null }, headers: Record<string, string>, decision: AuditDecision, meta: Record<string, unknown>, wroteLabel?: string): Draft {
+    void headers;
+    const extra: Omit<Draft, 'ok' | 'data'> = { meta };
+    const own = p.plan ? [p.plan.names.cursor, p.plan.names.fields, p.plan.names.where].filter((x): x is string => Boolean(x)) : [];
+    const w = p.listFit?.filter ?? null;
+    if (isListTool(tool, value) || w) {
+      const more = p.signals?.more ?? false;
+      const v = listView(tool, args, value, cut, { encode: this.cursorEncoder(ctx, tool, args, p.plan), signals: p.signals, handle: p.handle, own, ...(w ? { filter: pageFilter(w, more) } : {}) });
+      extra.page = v.page;
+      extra.truncated = v.truncated;
+      // contract 2, tool mode: every cut is marked (truncated + one call for the rest), fields that match nothing are named
+      const f = p.listFit;
+      const marks = f && p.plan ? listMarks({ tool, plan: p.plan, args, fit: f.fit, full: f.full, page: v.page, signals: p.signals, ...(f.agentLimit !== undefined ? { agentLimit: f.agentLimit } : {}), shaping: f.shaping, fields: f.fields }) : null;
+      if (marks?.truncated) extra.truncated = marks.truncated;
+      const hint = joinHints([...(w ? [whereHint(w, more)] : []), ...(marks?.hints ?? []), v.hint], BUDGET.hintChars);
+      if (hint) extra.hint = hint;
+    } else {
+      if (cut) extra.truncated = clippedView(cut, tool, args, p.plan?.names.fields ?? 'fields', p.handle);
+      const n = p.fieldsNote;
+      if (n) extra.hint = joinHints([n.fellBack ? `fields: none of ${n.missing.slice(0, 4).join(', ')} exists; showing the default fields. Fields: ${n.available.slice(0, 8).join(', ')}.` : `fields: ${n.missing.slice(0, 4).join(', ')} not found. Fields: ${n.available.slice(0, 8).join(', ')}.`], BUDGET.hintChars);
+    }
+    const flagged = untrustedPaths(value, looksLikeInjection);
+    if (flagged.length) {
+      extra.flags = ['instruction_like_text'];
+      extra.flagPaths = flagged;
+    }
+    if (tool.risk.write && decision !== 'dry_run') {
+      const id = pathId(tool, args)?.value ?? (value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>).id : undefined);
+      extra.wrote = wroteLabel ? `${tool.name} → ${wroteLabel}`.slice(0, 120) : `${tool.name} → ${nounOf(tool)}${id !== undefined && id !== null && typeof id !== 'object' ? ` ${String(id).slice(0, 60)}` : ''}`;
+    }
+    return okDraft(value, extra);
   }
 
   /**
@@ -515,6 +866,37 @@ export class Pipeline {
     return { tool: tool.name, method, path, arguments: args, wouldConfirm, argsHash };
   }
 
+  /**
+   * Contract 2, overlay `readBack` (tool mode): reads the write's target with the declared read tool (same required
+   * arguments) through the pipeline. Null when not configured, in scripts, or when the read fails.
+   */
+  private async readBack(ctx: RunContext, tool: ToolDef, args: Record<string, unknown>): Promise<{ label: string; values: Record<string, unknown> } | null> {
+    const rb = tool.readBack;
+    if (!rb || ctx.contract !== 2 || ctx.via === 'script') return null;
+    const r = ctx.bundle.build.tools.find((x) => x.name === rb.tool);
+    if (!r || r.risk.write) return null;
+    const a: Record<string, unknown> = {};
+    for (const k of Array.isArray(r.inputSchema.required) ? (r.inputSchema.required as string[]) : []) {
+      if (args[k] === undefined) return null;
+      a[k] = args[k];
+    }
+    const out = await this.invoke(ctx, r.name, a);
+    if (!out.ok || !out.value || typeof out.value !== 'object') return null;
+    return readBackView(tool, args, out.value, rb.label);
+  }
+
+  /** A write plan with the target's human label and current values (overlay readBack, contract 2). */
+  private async labelled(ctx: RunContext, tool: ToolDef, args: Record<string, unknown>, p: WritePlan): Promise<WritePlan> {
+    const rb = await this.readBack(ctx, tool, args);
+    return rb ? { ...p, target: rb.label, before: rb.values } : p;
+  }
+
+  /** Contract 2: the prod approval prompt also says what the write does and whether it can be undone. */
+  confirmMessageV2(ctx: RunContext, tool: ToolDef, args: Record<string, unknown>): string {
+    const p = writePlan(tool, args);
+    return `${this.confirmMessage(ctx, tool, args)}\nEffect: ${p.effect}${p.target ? ` (${p.target})` : ''}\n${p.reversible ? 'Can be undone.' : 'Irreversible.'}`;
+  }
+
   confirmMessage(ctx: RunContext, tool: ToolDef, args: Record<string, unknown>): string {
     const p = this.plannedChange(tool, args, true, '');
     const summary = Object.entries(args)
@@ -524,7 +906,7 @@ export class Pipeline {
     return `Allow ${ctx.client.name ?? 'this agent'} to ${tool.title || tool.name} in ${envLabel(ctx)}?\n${p.method} ${p.path}\n${summary}`;
   }
 
-  private async callMock(ctx: RunContext, tool: ToolDef, specArgs: Record<string, unknown>): Promise<UpstreamResponse> {
+  private async callMock(ctx: RunContext, tool: ToolDef, specArgs: Record<string, unknown>, extraQuery: Record<string, string | string[]> = {}): Promise<UpstreamResponse> {
     // bound to the authenticated request: its tenant, its environment, `env` unless an eval namespace was accepted (G13)
     const ns = { tenantId: ctx.tenantId, environmentId: ctx.environment.id, name: ctx.mockNamespace ?? 'env' };
     const started = this.d.now();
@@ -534,7 +916,7 @@ export class Pipeline {
     let body: unknown;
     const headers: Record<string, string> = {};
     if (tool.binding.type === 'http') {
-      const req = buildHttpRequest(tool, specArgs, { baseUrl: 'http://mock.invalid', headers: {}, allowedHosts: ['mock.invalid'], credentials: { headers: {}, query: {} } }, this.d.version);
+      const req = buildHttpRequest(tool, specArgs, { baseUrl: MOCK_BASE, headers: {}, allowedHosts: ['mock.invalid'], credentials: { headers: {}, query: {} }, extraQuery }, this.d.version);
       method = req.method;
       path = req.url.pathname;
       query = {};
@@ -544,6 +926,8 @@ export class Pipeline {
       }
       body = req.body !== undefined ? JSON.parse(req.body) : undefined;
       Object.assign(headers, req.headers);
+      // contract 2 follows the mock's next-page tokens, so they must be real ones
+      if (ctx.contract === 2) headers[MOCK_PAGING_HEADER] = 'tokens';
     } else if (tool.binding.type === 'graphql') {
       path = tool.binding.endpointPath ?? '/graphql';
       body = { query: tool.binding.document, variables: Object.fromEntries(tool.binding.variables.map((v) => [v.name, specArgs[v.arg]]).filter(([, v]) => v !== undefined)) };
@@ -552,6 +936,33 @@ export class Pipeline {
     const json = res.body === undefined ? '' : JSON.stringify(res.body);
     return { status: res.status, body: res.body ?? null, bytes: Buffer.byteLength(json ?? ''), headers: Object.fromEntries(Object.entries(res.headers ?? {}).filter(([k]) => /^(link|retry-after|x-ratelimit-.*)$/i.test(k)).map(([k, v]) => [k.toLowerCase(), v])), latencyMs: this.d.now() - started };
   }
+}
+
+/** The base URL the in-process mock is addressed with (Link URLs from the mock resolve against it). */
+const MOCK_BASE = 'http://mock.invalid';
+
+/** The default page size of a tool's upstream page-size argument (page/offset arithmetic). */
+/** What the success draft needs to mark a fitted list (contract 2, tool mode). */
+interface ListFitNotes {
+  fit: ListFit;
+  full: unknown;
+  fields: (FieldsCheck & { fellBack: boolean }) | null;
+  /** what `where` kept (null without one) */
+  filter: WhereResult | null;
+  agentLimit?: number;
+  shaping: { maxItems?: number; maxBytes?: number };
+}
+
+/** The agent's own `limit` (contract-2 name) on a list call, when it is a positive integer. */
+function agentLimitOf(plan: PagingPlan, args: Record<string, unknown>): number | undefined {
+  const v = (plan.names.limit ? args[plan.names.limit] : undefined) ?? (plan.size ? args[plan.size.arg] : undefined);
+  return typeof v === 'number' && Number.isInteger(v) && v > 0 ? v : undefined;
+}
+
+function sizeDefault(tool: ToolDef, plan: PagingPlan): number | undefined {
+  if (!plan.size) return undefined;
+  const p = (tool.inputSchema.properties as Record<string, { default?: unknown }> | undefined)?.[plan.size.arg];
+  return typeof p?.default === 'number' ? p.default : undefined;
 }
 
 /** `PROD` for production environments (the confirmation prompts say so loudly), else the environment slug. */

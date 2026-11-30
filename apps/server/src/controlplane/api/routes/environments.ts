@@ -1,6 +1,7 @@
 import type { FastifyInstance, FastifyRequest } from 'fastify';
-import { api } from '@neurouter/shared';
+import { api, type ToolDef } from '@neurouter/shared';
 import { toIso } from '../../../kernel/lib/clock.js';
+import { parseJsonColumn } from '../../../kernel/lib/json.js';
 import { AppError } from '../../../kernel/lib/errors.js';
 import { environmentRuntime } from '../../../kernel/runtime-config.js';
 import { requireUser, tenantOf } from '../../auth/guards.js';
@@ -9,6 +10,7 @@ import type { ApiContext } from '../context.js';
 import { route } from '../routes.js';
 import { serverOr404 } from './servers.js';
 import { assertEnvRefsAllowed } from '../env-refs.js';
+import { assertCreateQuota } from '../quotas.js';
 
 /** `environments.*`, `writeSwitches.get` (§14.7, §14.15). */
 export async function environmentRoutes(app: FastifyInstance, c: ApiContext): Promise<void> {
@@ -33,6 +35,7 @@ export async function environmentRoutes(app: FastifyInstance, c: ApiContext): Pr
     const s = await serverOr404(c, req, req.params.id);
     assertWithinCodeCap(req.body.limits, await c.settings.get('codeLimitsCap'));
     await assertEnvRefsAllowed(c.envRefs, req, req.body.auth, ['auth']);
+    await assertCreateQuota(c, req, 'environment');
     const e = await envsFor(req).create(s.id, req.body);
     reply.status(201);
     return detail(req, e);
@@ -71,9 +74,11 @@ export async function environmentRoutes(app: FastifyInstance, c: ApiContext): Pr
   route(app, 'environments.test', api.environments.test, async (req) => {
     const u = requireUser(req);
     const e = await envsFor(req).get(req.params.id);
-    if (u.anonymous && !e.base_url.startsWith('mock:')) throw new AppError('forbidden', 'The public demo only tests mock environments', { extensions: { reason: 'demo_read_only' } });
-    const out = await c.ports.testEnvironment(e.tenant_id, e.id, req.body.toolName, req.body.arguments, u.id);
-    if (!req.body.toolName) await envsFor(req).recordHealth(e.id, { status: out.ok ? 'up' : 'down', latencyMs: out.latencyMs, error: out.ok ? null : (out.detail ?? null) });
+    const draftUrl = req.body.toolName ? undefined : req.body.baseUrl;
+    if (u.anonymous && !(draftUrl ?? e.base_url).startsWith('mock:')) throw new AppError('forbidden', 'The public demo only tests mock environments', { extensions: { reason: 'demo_read_only' } });
+    const out = await c.ports.testEnvironment(e.tenant_id, e.id, req.body.toolName, req.body.arguments, u.id, draftUrl);
+    // the health of the environment is its saved URL's: a test of an unsaved one is not recorded
+    if (!req.body.toolName && (draftUrl === undefined || draftUrl === e.base_url)) await envsFor(req).recordHealth(e.id, { status: out.ok ? 'up' : 'down', latencyMs: out.latencyMs, error: out.ok ? null : (out.detail ?? null) });
     return out;
   });
   route(app, 'environments.resetMock', api.environments.resetMock, async (req) => {
@@ -82,26 +87,19 @@ export async function environmentRoutes(app: FastifyInstance, c: ApiContext): Pr
     await c.ports.resetMock(e.tenant_id, e.id, req.body.seed);
   });
   route(app, 'environments.testDraft', api.environments.testDraft, async (req) => {
-    const p = await db.selectFrom('spec_previews').select(['id', 'expires_at']).where('id', '=', req.params.id).where('tenant_id', '=', tenantOf(req)).executeTakeFirst();
+    const p = await db.selectFrom('spec_previews').select(['id', 'expires_at', 'state']).where('id', '=', req.params.id).where('tenant_id', '=', tenantOf(req)).executeTakeFirst();
     if (!p || p.expires_at <= c.clock.now()) throw AppError.notFound('Spec preview');
-    if (req.body.baseUrl === 'mock:') return { ok: true, latencyMs: 0, credential: 'not_required' as const };
+    if (req.body.baseUrl === 'mock:') return { ok: true, outcome: 'ok' as const, latencyMs: 0, credential: 'not_required' as const };
     const u = requireUser(req);
     if (u.anonymous) throw new AppError('forbidden', 'The public demo only tests mock environments', { extensions: { reason: 'demo_read_only' } });
     const a = req.body.auth;
     const ref = 'secretRef' in a ? a.secretRef : 'clientSecretRef' in a ? a.clientSecretRef : undefined;
     // env presence only through the tenant's env-ref gate: no oracle on gateway-internal variables (G12)
     const credential = a.type === 'none' ? 'not_required' : ref?.startsWith('env:') ? ((await c.envRefs.read(tenantOf(req), ref.slice(4))) ? 'ok' : 'missing') : 'missing';
-    const t0 = c.clock.now();
-    try {
-      const { createSafeFetch } = await import('../../../kernel/lib/net/safe-fetch.js');
-      const { upstreamPolicy, proxyOptions } = await import('../../../kernel/lib/net/policy.js');
-      const f = createSafeFetch({ policy: upstreamPolicy(c.config, true), ...proxyOptions(c.config), maxBytes: 64 * 1024, timeoutMs: 5000 });
-      const res = await f(req.body.baseUrl, { method: 'HEAD' });
-      await f.close();
-      return { ok: res.status < 500, latencyMs: c.clock.now() - t0, status: res.status, credential: credential as 'ok' | 'missing' | 'not_required' };
-    } catch (err) {
-      return { ok: false, latencyMs: null, credential: credential as 'ok' | 'missing' | 'not_required', detail: (err as Error).message.slice(0, 300) };
-    }
+    // the same probe as a saved environment's (0.5.2: a real read operation of the spec), on the tools the preview kept
+    const tools = parseJsonColumn<{ probeTools?: ToolDef[] }>(p.state)?.probeTools ?? [];
+    const out = await c.ports.probeConnection(req.body.baseUrl, tools, true);
+    return { ...out, credential: credential as 'ok' | 'missing' | 'not_required' };
   });
 
   route(app, 'writeSwitches.get', api.writeSwitches.get, async (req) => {

@@ -5,6 +5,7 @@
   "properties": {
     "replicaCount": { "type": "integer", "minimum": 1 },
     "publicUrl": { "type": "string", "pattern": "^https://[^/]+(/.*[^/])?$" },
+    "issueUrl": { "type": "string", "pattern": "^(|off|https?://.+)$" },
     "migrations": { "type": "object", "properties": { "mode": { "enum": ["onStart", "job"] } } },
     "database": {
       "type": "object",

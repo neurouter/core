@@ -9,6 +9,9 @@ data:
   PUBLIC_URL: {{ .Values.publicUrl | quote }}
   ORG_NAME: {{ .Values.orgName | quote }}
   LOG_LEVEL: {{ .Values.logLevel | quote }}
+  {{- with .Values.issueUrl }}
+  NEUROUTER_ISSUE_URL: {{ . | quote }}
+  {{- end }}
   TRUST_PROXY: "true"
   SERVE_WEB: "true"
   DB_POOL_MAX: {{ .Values.database.poolMax | quote }}
@@ -25,6 +28,19 @@ data:
   OIDC_ADMIN_GROUPS: {{ .Values.oidc.adminGroups | quote }}
   OIDC_DEFAULT_ROLE: {{ .Values.oidc.defaultRole | default "viewer" | quote }}
   OIDC_ALLOWED_EMAIL_DOMAINS: {{ .Values.oidc.allowedEmailDomains | quote }}
+  {{- with .Values.auth.providers }}
+  AUTH_PROVIDERS: {{ . | quote }}
+  {{- end }}
+  {{- with .Values.auth.googleClientId }}
+  GOOGLE_CLIENT_ID: {{ . | quote }}
+  {{- end }}
+  {{- with .Values.auth.githubClientId }}
+  GITHUB_CLIENT_ID: {{ . | quote }}
+  {{- end }}
+  {{- with .Values.auth.microsoftClientId }}
+  MICROSOFT_CLIENT_ID: {{ . | quote }}
+  MICROSOFT_TENANT: {{ $.Values.auth.microsoftTenant | default "common" | quote }}
+  {{- end }}
   {{- with .Values.oidc.bootstrapAdminEmail }}
   BOOTSTRAP_ADMIN_EMAIL: {{ . | quote }}
   {{- end }}

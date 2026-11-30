@@ -1,6 +1,7 @@
 import { Link, Outlet, createRootRouteWithContext } from '@tanstack/react-router';
 import { FileQuestionIcon } from 'lucide-react';
 import type { RouterContext } from '@/app/route-guards';
+import { ReportIssueButton } from '@/components/feedback/report-issue-button';
 import { EmptyState } from '@/components/feedback/states';
 import { Button } from '@/components/ui/button';
 
@@ -12,7 +13,16 @@ export function NotFound() {
   );
 }
 
+function RootLayout() {
+  return (
+    <>
+      <Outlet />
+      <ReportIssueButton />
+    </>
+  );
+}
+
 export const Route = createRootRouteWithContext<RouterContext>()({
-  component: Outlet,
+  component: RootLayout,
   notFoundComponent: NotFound,
 });

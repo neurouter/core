@@ -4,17 +4,34 @@ import type { ToolDef } from '@neurouter/shared';
  * Data-plane functions the console uses, injected by the composition root (`deps.ts`) so the
  * control plane never imports the data plane (A1).
  */
+/** One Test connection probe (no credential is sent). */
+export interface ConnectionProbe {
+  ok: boolean;
+  outcome: 'ok' | 'warning' | 'fail';
+  latencyMs: number | null;
+  status?: number;
+  detail: string;
+}
+
 export interface ConsolePorts {
-  /** `search_tools` as an admin principal on one environment (default: the server's mock/dev env). */
-  searchTools(tenantId: string, environmentId: string, q: string, format: 'json' | 'python', limit: number): Promise<{ tools: Array<Record<string, unknown>>; totalVisible: number; hint?: string; mode?: string }>;
+  /** `search_tools` as the signed-in user (`userId`, a users.id) on one environment (default: the server's mock/dev env). */
+  searchTools(tenantId: string, environmentId: string, q: string, format: 'json' | 'python', limit: number, userId: string): Promise<{ tools: Array<Record<string, unknown>>; totalVisible: number; hint?: string; mode?: string }>;
   /** The exact `tools/list` entry for a tool in an environment (null env = a neutral dev context). */
-  agentEntry(tenantId: string, tool: ToolDef, environmentId: string | null): Promise<Record<string, unknown>>;
+  agentEntry(tenantId: string, tool: ToolDef, environmentId: string | null, userId: string): Promise<Record<string, unknown>>;
   /** Health probe (no tool) or one read-tool call through the full pipeline (`via: console`). */
-  testEnvironment(tenantId: string, environmentId: string, toolName: string | undefined, args: Record<string, unknown> | undefined, userId: string): Promise<{ ok: boolean; latencyMs: number | null; status?: number; credential: 'ok' | 'missing' | 'rejected' | 'not_required'; detail?: string; result?: unknown }>;
+  /** `baseUrl`: probe this (unsaved) base URL instead of the saved one (no tool only). */
+  testEnvironment(tenantId: string, environmentId: string, toolName: string | undefined, args: Record<string, unknown> | undefined, userId: string, baseUrl?: string): Promise<{ ok: boolean; outcome: 'ok' | 'warning' | 'fail'; latencyMs: number | null; status?: number; credential: 'ok' | 'missing' | 'rejected' | 'not_required'; detail?: string; result?: unknown }>;
+  /**
+   * "Test connection" of a base URL against a compiled tool list (the wizard's unsaved environment): the same probe
+   * as `testEnvironment` without a tool (REST: a real read operation, else HEAD of the base URL; GraphQL: the call URL).
+   */
+  probeConnection(baseUrl: string, tools: readonly ToolDef[], allowHttp: boolean): Promise<ConnectionProbe>;
+  /** The tools `probeConnection` would use from a tool list (a spec preview keeps them; empty = HEAD of the base URL). */
+  probeTools(tools: readonly ToolDef[]): ToolDef[];
   /** Mock environments: drop the environment's shared mock state (reseeded on next use, with `seed` if given). */
   resetMock(tenantId: string, environmentId: string, seed?: number): Promise<void>;
   /** Mock sample for a tool (overlay preview): runs the tool against a scratch mock namespace. */
-  mockSample(tenantId: string, environmentId: string, tool: ToolDef): Promise<unknown>;
+  mockSample(tenantId: string, environmentId: string, tool: ToolDef, userId: string): Promise<unknown>;
   executorStatus(): { mode: 'embedded' | 'remote' | 'local' | 'off'; ok: boolean; montyVersion: string | null; poolMax: number; busy: number; detail?: string | null };
   /** Whether the user has connected an upstream account (oauth_passthrough broker). */
   upstreamConnected?(tenantId: string, environmentId: string, userId: string): Promise<boolean>;

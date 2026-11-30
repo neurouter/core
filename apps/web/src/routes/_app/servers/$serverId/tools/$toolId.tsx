@@ -6,7 +6,7 @@ import { PlusIcon, Trash2Icon } from 'lucide-react';
 import type { OverlayPatchOp, OverlayToolEntry, ToolDetail } from '@/contract';
 import { GatedButton, useGate } from '@/components/app/gated';
 import { ButtonTabs } from '@/components/app/link-tabs';
-import { describeChange, keyName, runLabel } from '@/components/app/labels';
+import { describeChange, keyName, runLabel, toolSource } from '@/components/app/labels';
 import { CodeView } from '@/components/code/code-view';
 import { DiffView } from '@/components/code/diff-view';
 import { JsonViewer } from '@/components/code/json-viewer';
@@ -86,7 +86,7 @@ function ToolPage() {
         description={
           <span className="flex flex-wrap items-center gap-2.5">
             <WriteBadge write={t.write} />
-            <span className="font-mono text-[12.5px]">{t.method ? `${t.method} ${t.path}` : keyName(t.key)}</span>
+            <span className="font-mono text-[12.5px]">{toolSource(t)}</span>
             {t.deprecated ? <Pill tone="warn">deprecated</Pill> : null}
           </span>
         }

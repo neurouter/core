@@ -1,19 +1,21 @@
-import type { TenantResolver } from '../../kernel/tenancy/types.js';
+import type { TenantRef, TenantResolver } from '../../kernel/tenancy/types.js';
 import { Readable } from 'node:stream';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { createMcpHandler, inputRequired, inputResponse, ProtocolError, Server, type McpHttpHandler, type McpRequestContext, type ServerContext, type ServerEventBus } from '@modelcontextprotocol/server';
-import { HEADER_BUILD, HEADER_EXPOSURE, HEADER_MOCK_STATE, META_TASK_ID } from '@neurouter/shared';
+import { CONTRACT_VERSIONS, HEADER_BUILD, HEADER_CONTRACT, HEADER_EXPOSURE, HEADER_MOCK_STATE, HEADER_REFERENCE, META_CONTRACT, META_TASK_ID, type ContractVersion } from '@neurouter/shared';
 import type { AuditRecorder } from '../../kernel/audit/recorder.js';
 import { newId } from '../../kernel/lib/ids.js';
 import type { Keyring } from '../../kernel/secrets/keyring.js';
-import type { RuntimeBundle, RuntimeConfigSource } from '../../kernel/runtime-config.js';
+import { contractSetting, outputSchemaSetting, type RuntimeBundle, type RuntimeConfigSource } from '../../kernel/runtime-config.js';
 import type { McpAuthenticator } from '../auth/authenticate.js';
 import type { MockNamespaceBinder } from '../mock/namespace.js';
 import { originOf, RC_KEY, traceIdOf, type ClientInfo, type Principal, type RunContext, type TrafficOrigin } from '../pipeline/context.js';
 import type { Confirmer, ConfirmOutcome, Pipeline } from '../pipeline/pipeline.js';
 import type { TaskTracker } from '../tasks/tracker.js';
 import { startCallTrace } from '../../kernel/observability/tracing.js';
-import { bearerChallenge, protectedResourceMetadata } from './challenge.js';
+import { bearerChallenge, mcpUrl, protectedResourceMetadata } from './challenge.js';
+
+type McpParams = { tenant?: string; server: string; env: string };
 import type { Dispatcher } from './dispatch.js';
 import { InflightCalls, inspectJsonRpc, LegacyClientInfo } from './inflight.js';
 import { originAllowed } from './origin.js';
@@ -42,16 +44,14 @@ export interface McpRouteDeps {
   /** Pinned-by-usage tools per environment (top-N by 7-day calls, §9.4). */
   usagePinned?: (environmentId: string) => string[];
   nativeSearchClients?: () => string[];
-  /** Per-tool outputSchema in tools/list (default none). */
-  outputSchema?: 'none' | 'typed';
   externalIssuer?: string | null;
   keepAliveMs?: number;
   now: () => number;
   onAuthFailure?: (reason: string, method: 'api_key' | 'oauth' | 'external') => void;
   inflight?: InflightCalls;
   legacyClients?: LegacyClientInfo;
-  /** Request → tenant (spec §3.2). */
-  tenancy: Pick<TenantResolver, 'forMcp'>;
+  /** Request → tenant (spec §3.2); `multi` registers the `/mcp/{tenant}/{server}/{env}` routes and their PRM. */
+  tenancy: Pick<TenantResolver, 'forMcp' | 'multi'>;
   /** `NEUROUTER_MAINTENANCE`: 503 on every MCP request. */
   maintenance?: () => boolean;
   /** Accepts the eval mock-state header only when bound to this tenant/environment/run (G13). */
@@ -61,6 +61,8 @@ export interface McpRouteDeps {
 /** What the HTTP layer hands the SDK factory (per HTTP request). */
 interface RequestCtx {
   bundle: RuntimeBundle;
+  /** The tenant the resolver picked for the URL (`RunContext.tenant`). */
+  tenant: TenantRef;
   principal: Principal;
   credentialKey: string;
   origin: TrafficOrigin;
@@ -70,6 +72,31 @@ interface RequestCtx {
   legacyClient: { name: string | null; version: string | null; protocolVersion: string | null; capabilities?: Record<string, unknown> | null } | null;
   mockNamespace?: string;
   exposureOverride?: 'tools' | 'code';
+  /** eval reference session (`X-Neurouter-Reference: 1`, eval keys only): full objects */
+  fullObjects?: boolean;
+  /** `X-Neurouter-Contract` (contract negotiation) */
+  contractHeader?: string;
+  /** client capabilities of a 2026-07-28 request envelope, seen before the SDK (negotiation in the factory) */
+  envelopeCaps?: Record<string, unknown> | null;
+  /** `Mcp-Session-Id` (contract 2 infers one task per session, D1) */
+  sessionId?: string;
+}
+
+/**
+ * Contract negotiation (contract-v2 §1): the client capability `experimental["dev.neurouter/contract"] =
+ * {"versions":[2,1]}`, else the `X-Neurouter-Contract` header (`2` or `2,1`), picks the highest version both
+ * sides support; neither (or nothing in common) → the environment/server setting.
+ */
+export function negotiateContract(b: Pick<RuntimeBundle, 'server' | 'environment'>, caps: Record<string, unknown> | null | undefined, headerValue: string | undefined): ContractVersion {
+  const exp = caps?.experimental && typeof caps.experimental === 'object' ? (caps.experimental as Record<string, unknown>)[META_CONTRACT] : undefined;
+  const fromCaps = exp && typeof exp === 'object' && Array.isArray((exp as { versions?: unknown }).versions) ? ((exp as { versions: unknown[] }).versions as unknown[]) : null;
+  const fromHeader = headerValue ? headerValue.split(',').map((x) => Number(x.trim())) : null;
+  for (const offered of [fromCaps, fromHeader]) {
+    if (!offered) continue;
+    const common = CONTRACT_VERSIONS.filter((v) => offered.includes(v));
+    if (common.length) return common[0]!;
+  }
+  return contractSetting(b);
 }
 
 function header(req: FastifyRequest, name: string): string | undefined {
@@ -100,6 +127,7 @@ async function runContext(d: McpRouteDeps, rc: RequestCtx, c: ServerContext, ser
   const metaTask = typeof meta[META_TASK_ID] === 'string' ? (meta[META_TASK_ID] as string) : null;
   const tp = typeof meta.traceparent === 'string' ? meta.traceparent : rc.traceparent;
   const p = rc.principal;
+  const contract = negotiateContract(b, client.caps ?? rc.envelopeCaps, rc.contractHeader);
   const owner = {
     tenantId: b.tenantId,
     serverId: b.server.id,
@@ -113,10 +141,13 @@ async function runContext(d: McpRouteDeps, rc: RequestCtx, c: ServerContext, ser
     oauthClientId: p.type === 'user' ? p.oauthClientId : null,
     traceId: traceIdOf(tp),
     origin: rc.origin,
+    // contract 2 (D1): tasks are inferred per (credential, client, MCP session) with the idle gap
+    ...(contract === 2 && rc.sessionId ? { sessionKey: rc.sessionId.slice(0, 200) } : {}),
   };
   const task = await d.tracker.resolve(owner, metaTask, { create: createTask });
   return {
     tenantId: b.tenantId,
+    tenant: rc.tenant,
     server: { id: b.server.id, slug: b.server.slug },
     environment: { id: b.environment.id, slug: b.environment.slug, kind: b.environment.kind },
     principal: p,
@@ -134,6 +165,9 @@ async function runContext(d: McpRouteDeps, rc: RequestCtx, c: ServerContext, ser
     requestId: newId(),
     ...(rc.mockNamespace ? { mockNamespace: rc.mockNamespace } : {}),
     ...(rc.exposureOverride ? { exposureOverride: rc.exposureOverride } : {}),
+    ...(rc.fullObjects ? { fullObjects: true } : {}),
+    contract,
+    outputSchema: outputSchemaSetting(b),
   };
 }
 
@@ -197,11 +231,14 @@ export function buildServerFactory(d: McpRouteDeps) {
       userAgent: rc.userAgent,
       requestId: newId(),
       ...(rc.exposureOverride ? { exposureOverride: rc.exposureOverride } : {}),
+      contract: negotiateContract(b, rc.legacyClient?.capabilities ?? rc.envelopeCaps, rc.contractHeader),
+      outputSchema: outputSchemaSetting(b),
     };
-    const surfaceOpts = { executorHealthy: d.executorHealthy(), usagePinned: d.usagePinned?.(b.environment.id) ?? [], nativeSearchClients: d.nativeSearchClients?.() ?? [], outputSchema: d.outputSchema ?? 'none' };
+    const surfaceOpts = { executorHealthy: d.executorHealthy(), usagePinned: d.usagePinned?.(b.environment.id) ?? [], nativeSearchClients: d.nativeSearchClients?.() ?? [], typedIssues: d.dispatcher.typedIssues };
     const provisionalSurface = buildSurface(provisional, surfaceOpts);
+    // contract 2 reports the active version in serverInfo._meta (contract-v2 §1); contract 1 keeps the 0.2.x serverInfo
     const server = new Server(
-      { name: `neurouter-${b.server.slug}`, title: `${b.server.name} via Neurouter`, version: d.version },
+      { name: `neurouter-${b.server.slug}`, title: `${b.server.name} via Neurouter`, version: d.version, ...(provisional.contract === 2 ? { _meta: { [META_CONTRACT]: 2 } } : {}) } as never,
       { capabilities: { tools: { listChanged: true } }, instructions: instructions(provisional, provisionalSurface), cacheHints: { 'tools/list': { ttlMs: 60_000, cacheScope: 'private' } } } as never,
     );
     server.setRequestHandler('tools/list', async (_req, c) => {
@@ -229,6 +266,7 @@ export function buildServerFactory(d: McpRouteDeps) {
         const confirmer = makeConfirmer(d, ctx, c as ServerContext);
         const signal = (c as unknown as { mcpReq: { signal?: AbortSignal } }).mcpReq.signal;
         const out = await d.dispatcher.call(ctx, req.params.name, (req.params.arguments ?? {}) as Record<string, unknown>, surface, confirmer, signal);
+        // contract 1 only: contract 2 answers unknown tools with an envelope
         if (out.kind === 'unknown') {
           error = 'unknown_tool';
           throw new ProtocolError(-32602, out.message);
@@ -263,31 +301,37 @@ export async function mcpRoutes(app: FastifyInstance, d: McpRouteDeps): Promise<
   const callHandler = createMcpHandler(factory, { ...common, responseMode: 'sse' });
   const defaultHandler = createMcpHandler(factory, { ...common, responseMode: 'auto' });
 
-  app.get<{ Params: { server: string; env: string } }>('/.well-known/oauth-protected-resource/mcp/:server/:env', async (req, reply) =>
-    reply.header('cache-control', 'public, max-age=3600').header('access-control-allow-origin', '*').send(protectedResourceMetadata(d.publicUrl, req.params.server, req.params.env, d.externalIssuer)),
-  );
+  const prm = async (req: FastifyRequest<{ Params: McpParams }>, reply: FastifyReply) =>
+    reply.header('cache-control', 'public, max-age=3600').header('access-control-allow-origin', '*').send(protectedResourceMetadata(d.publicUrl, req.params.server, req.params.env, d.externalIssuer, req.params.tenant ?? null));
+  app.get<{ Params: McpParams }>('/.well-known/oauth-protected-resource/mcp/:server/:env', prm);
+  // the tenant's own resource URI (spec §3.2, D5): only on a multi-tenant deployment
+  if (d.tenancy.multi) app.get<{ Params: McpParams }>('/.well-known/oauth-protected-resource/mcp/:tenant/:server/:env', prm);
 
   await app.register(async (scope) => {
     scope.removeAllContentTypeParsers();
     scope.addContentTypeParser('*', { parseAs: 'string', bodyLimit: 4 * 1024 * 1024 }, (_req, body, done) => done(null, body));
 
-    const handle = async (req: FastifyRequest<{ Params: { server: string; env: string } }>, reply: FastifyReply) => {
+    const handle = async (req: FastifyRequest<{ Params: McpParams }>, reply: FastifyReply) => {
       const { server: serverSlug, env: envSlug } = req.params;
+      const tenantSlug = req.params.tenant ?? null;
       if (!originAllowed(header(req, 'origin'), d.publicUrl, d.allowedOrigins)) {
         return reply.status(403).type('application/json').send({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Origin not allowed' } });
       }
-      const challenge = (error?: 'invalid_token' | 'insufficient_scope') => bearerChallenge(d.publicUrl, serverSlug, envSlug, error);
+      const challenge = (error?: 'invalid_token' | 'insufficient_scope') => bearerChallenge(d.publicUrl, serverSlug, envSlug, error, undefined, tenantSlug);
       const authz = header(req, 'authorization');
       // maintenance window (spec §11 M3): no MCP traffic while the database is being moved
       if (d.maintenance?.()) return reply.status(503).header('retry-after', '120').type('application/json').send({ error: 'maintenance', error_description: 'Neurouter is in maintenance; retry shortly' });
-      // the tenant comes from the resolver (legacy 2-segment route: the deployment's default tenant), never a constant (spec §3.2)
-      const tenant = await d.tenancy.forMcp({ tenantSlug: null, serverSlug, envSlug });
+      // the tenant comes from the URL through the resolver (legacy 2-segment route: the deployment's legacy tenant), never a constant (spec §3.2);
+      // deleted tenants and tenants pending deletion read as unknown
+      const found = await d.tenancy.forMcp({ tenantSlug, serverSlug, envSlug });
+      const tenant = found && found.status !== 'deleted' && found.status !== 'pending_deletion' ? found : null;
       const bundle = tenant ? await d.runtime.get(tenant.id, serverSlug, envSlug) : null;
       if (!bundle) {
         if (!authz) return reply.status(401).header('www-authenticate', challenge()).type('application/json').send({ error: 'unauthorized', error_description: 'Authentication required' });
-        return reply.status(404).type('application/json').send({ error: 'not_found' });
+        return reply.status(404).type('application/json').send({ error: 'not_found', error_description: `No MCP endpoint for server "${serverSlug.slice(0, 64)}" and environment "${envSlug.slice(0, 64)}". Copy the URL from the console's Connect page: a key works only on the endpoint it was made for.` });
       }
-      const resourceUri = `${d.publicUrl}/mcp/${serverSlug}/${envSlug}`;
+      // the canonical resource: the tenant's current slug (an alias URL authenticates against it)
+      const resourceUri = mcpUrl(d.publicUrl, serverSlug, envSlug, tenantSlug === null ? null : tenant!.slug);
       const auth = await d.authenticator.authenticate(authz, { tenantId: bundle.tenantId, serverId: bundle.server.id, environmentId: bundle.environment.id, resourceUri }, { ip: req.ip });
       if (!auth.ok) {
         d.onAuthFailure?.(auth.reason, /^bearer\s+nrk_at_/i.test(authz ?? '') ? 'oauth' : /^bearer\s+nrk_/i.test(authz ?? '') ? 'api_key' : 'external');
@@ -296,8 +340,9 @@ export async function mcpRoutes(app: FastifyInstance, d: McpRouteDeps): Promise<
           .status(status)
           .header('www-authenticate', challenge(auth.error === 'missing_token' ? undefined : auth.error))
           .type('application/json')
-          .send({ error: auth.error === 'missing_token' ? 'unauthorized' : auth.error, error_description: auth.error === 'missing_token' ? 'Authentication required' : 'The access token is invalid or not permitted' });
+          .send({ error: auth.error === 'missing_token' ? 'unauthorized' : auth.error, error_description: auth.error === 'missing_token' ? 'Authentication required' : `The access token is invalid or not permitted${authWhy(auth.reason)}` });
       }
+      if (tenant!.status === 'suspended') return reply.status(403).type('application/json').send({ error: 'tenant_suspended', error_description: 'This organization is suspended' });
       if (bundle.environment.status !== 'active' || bundle.server.status !== 'active') return reply.status(503).type('application/json').send({ error: 'environment_disabled' });
 
       const ua = header(req, 'user-agent');
@@ -317,6 +362,7 @@ export async function mcpRoutes(app: FastifyInstance, d: McpRouteDeps): Promise<
       if (!effective) return reply.status(404).type('application/json').send({ error: 'build_not_found' });
       const rc: RequestCtx = {
         bundle: effective,
+        tenant: tenant!,
         principal: auth.principal,
         credentialKey: auth.credentialKey,
         origin,
@@ -326,6 +372,10 @@ export async function mcpRoutes(app: FastifyInstance, d: McpRouteDeps): Promise<
         legacyClient: legacyClients.get(auth.credentialKey, sessionId),
         ...(mockNs !== 'env' ? { mockNamespace: mockNs } : {}),
         ...(exp === 'tools' || exp === 'code' ? { exposureOverride: exp } : {}),
+        ...(isEval && header(req, HEADER_REFERENCE) === '1' ? { fullObjects: true } : {}),
+        ...(header(req, HEADER_CONTRACT) ? { contractHeader: header(req, HEADER_CONTRACT)!.slice(0, 20) } : {}),
+        ...(rpc.envelopeCaps ? { envelopeCaps: rpc.envelopeCaps } : {}),
+        ...(sessionId ? { sessionId } : {}),
       };
       const abort = new AbortController();
       const releases = rpc.calls.map((id) => inflight.register(auth.credentialKey, id, abort));
@@ -364,6 +414,33 @@ export async function mcpRoutes(app: FastifyInstance, d: McpRouteDeps): Promise<
     scope.post('/mcp/:server/:env', handle);
     scope.get('/mcp/:server/:env', handle);
     scope.delete('/mcp/:server/:env', handle);
+    if (d.tenancy.multi) {
+      scope.post('/mcp/:tenant/:server/:env', handle);
+      scope.get('/mcp/:tenant/:server/:env', handle);
+      scope.delete('/mcp/:tenant/:server/:env', handle);
+    }
   });
   return { handlers: [callHandler, defaultHandler] };
+}
+
+/**
+ * Why an API key was refused (0.5.1), for the reasons that are only known once the key's secret matched (so they
+ * tell its holder nothing new); other failures stay generic.
+ */
+export function authWhy(reason: string): string {
+  switch (reason) {
+    case 'api key revoked':
+      return ': this API key was revoked; create a new one in the console.';
+    case 'api key expired':
+      return ': this API key has expired; create a new one in the console.';
+    case 'api key bound to another environment':
+      return ': this API key is for another server or environment; use the MCP URL shown when it was created.';
+    case 'owner disabled':
+      return ": this API key's owner is disabled.";
+    case 'unknown api key':
+    case 'malformed api key':
+      return ': unknown API key (check that it was copied whole).';
+    default:
+      return '';
+  }
 }

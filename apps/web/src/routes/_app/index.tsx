@@ -18,6 +18,7 @@ import { serversQuery } from '@/features/servers/queries';
 import { useMe } from '@/hooks/use-me';
 import { formatNumber, formatPercent, formatRelative } from '@/lib/format';
 import { can } from '@/lib/permissions';
+import { orgName } from '@/lib/tenant';
 
 export const Route = createFileRoute('/_app/')({
   beforeLoad: guard(['servers:read']),
@@ -54,7 +55,7 @@ function EmptyOverview() {
             {[
               { icon: LinkIcon, title: 'Paste a URL', text: 'Fetch an openapi.yaml or a GraphQL endpoint.', search: { tab: 'url' as const } },
               { icon: FileUpIcon, title: 'Upload a file', text: '.yaml, .json, .graphql up to 10 MB.', search: { tab: 'upload' as const } },
-              { icon: SparklesIcon, title: 'Try the sample', text: 'Acme Orders API (fictional), on the built-in mock.', search: { tab: 'url' as const, sample: '1' } },
+              { icon: SparklesIcon, title: 'Try the sample', text: 'Acme Orders API (fictional), on the built-in mock.', search: { tab: 'url' as const, sample: 1 } },
             ].map((t) => (
               <Link key={t.title} to="/servers/new" search={t.search} className="flex flex-col gap-1 rounded-xl border bg-card p-4 outline-none hover:border-primary focus-visible:ring-2 focus-visible:ring-ring">
                 <t.icon aria-hidden="true" className="size-5 text-primary" />
@@ -104,7 +105,7 @@ function Dashboard() {
     <>
       <PageHeader
         title="Overview"
-        description={`${me.instance.name} · last 7 days`}
+        description={`${orgName(me)} · last 7 days`}
         actions={
           <GatedButton cap="servers:write" demoOp="specs.preview" render={<Link to="/servers/new" />} nativeButton={false}>
             <FileUpIcon /> Import a spec
@@ -132,9 +133,10 @@ function Dashboard() {
             All servers
           </Link>
         </div>
-        <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
+        {/* grid-cols-1 (minmax(0, 1fr)): an implicit auto column grows to a long server name and the page scrolls sideways at 390 px (staging) */}
+        <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
           {servers.data?.items.map((s) => (
-            <Link key={s.id} to="/servers/$serverId" params={{ serverId: s.id }} className="flex flex-col gap-2.5 rounded-xl border bg-card p-4 outline-none hover:border-primary/60 focus-visible:ring-2 focus-visible:ring-ring">
+            <Link key={s.id} to="/servers/$serverId" params={{ serverId: s.id }} className="flex min-w-0 flex-col gap-2.5 rounded-xl border bg-card p-4 outline-none hover:border-primary/60 focus-visible:ring-2 focus-visible:ring-ring">
               <div className="flex items-start gap-2">
                 <div className="flex min-w-0 flex-1 flex-col gap-1">
                   <span className="truncate font-semibold">{s.name}</span>
@@ -170,6 +172,8 @@ function Dashboard() {
           </div>
           {!needs.data ? (
             <Skeleton className="h-24" />
+          ) : !needs.data.items.some((g) => g.status === 'open' || g.status === 'planned') && !issues.data?.items.length ? (
+            <p className="py-2 text-[13.5px] text-muted-foreground">Nothing needs attention: no open unmet needs or issues.</p>
           ) : (
             <ul className="flex flex-col divide-y">
               {needs.data.items
@@ -232,6 +236,7 @@ function Dashboard() {
             All runs
           </Link>
         </div>
+        {runs.data && !runs.data.items.length ? <p className="py-2 text-[13.5px] text-muted-foreground">No eval runs yet.</p> : null}
         <ul className="flex flex-col divide-y">
           {runs.data?.items.slice(0, 3).map((r) => (
             <li key={r.id} className="flex flex-wrap items-center gap-2.5 py-2 text-[13.5px]">
@@ -248,7 +253,7 @@ function Dashboard() {
       </section>
       <p className="text-xs text-muted-foreground">
         <ClipboardPasteIcon aria-hidden="true" className="mr-1 inline size-3" />
-        Counts cover the local retention window (30 days).
+        Tasks, tool calls and error rate cover the last 7 days. Records are kept for 30 days.
       </p>
     </>
   );

@@ -7,7 +7,7 @@ export type PaletteItem =
   | { kind: 'server'; id: string; label: string; hint: string; serverId: string }
   | { kind: 'tool'; id: string; label: string; hint: string; serverId: string; toolId: string }
   | { kind: 'task'; id: string; label: string; hint: string; taskId: string }
-  | { kind: 'action'; id: string; label: string; hint: string; to: string; search?: Record<string, string> };
+  | { kind: 'action'; id: string; label: string; hint: string; to: string; search?: Record<string, string | number> };
 
 const norm = (s: string) => s.toLowerCase().normalize('NFKD');
 
@@ -30,8 +30,8 @@ export function matchPages(groups: readonly NavGroupView[], q: string, limit = 8
 export function matchActions(q: string, can: { import: boolean; evals: boolean; keys: boolean }): PaletteItem[] {
   const all: PaletteItem[] = [];
   if (can.import) all.push({ kind: 'action', id: 'action:import', label: 'Import a spec', hint: 'Action', to: '/servers/new' });
-  if (can.evals) all.push({ kind: 'action', id: 'action:eval', label: 'New eval run', hint: 'Action', to: '/evals', search: { new: '1' } });
-  if (can.keys) all.push({ kind: 'action', id: 'action:key', label: 'Create API key', hint: 'Action', to: '/keys', search: { create: '1' } });
+  if (can.evals) all.push({ kind: 'action', id: 'action:eval', label: 'New eval run', hint: 'Action', to: '/evals', search: { new: 1 } });
+  if (can.keys) all.push({ kind: 'action', id: 'action:key', label: 'Create API key', hint: 'Action', to: '/keys', search: { create: 1 } });
   return q.trim() ? all.filter((a) => matches(a.label, q)) : all;
 }
 

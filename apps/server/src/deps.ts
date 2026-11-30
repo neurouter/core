@@ -1,4 +1,5 @@
 import type { Logger } from 'pino';
+import { EvalArgsTap } from './kernel/audit/eval-args-tap.js';
 import { LocalExecutor, parseExecutorUrl, SocketExecutor, spawnEmbeddedExecutor, type EmbeddedExecutor, type Executor } from '@neurouter/executor';
 import { AuditRecorder } from './kernel/audit/recorder.js';
 import { SqlAuditStore, type AuditStore } from './kernel/audit/store.js';
@@ -22,6 +23,8 @@ import { DbRuntimeConfigSource } from './kernel/runtime-config.js';
 import { BuiltinSecretProvider } from './kernel/secrets/builtin.provider.js';
 import { EnvelopeService } from './kernel/secrets/envelope.service.js';
 import { EnvKeyring } from './kernel/secrets/keyring.js';
+import { CursorCodec } from './dataplane/paging/cursor.js';
+import { ConfirmTokens } from './dataplane/pipeline/confirm-token.js';
 import { NamedSecrets } from './kernel/secrets/named-secrets.js';
 import { SETTING_DEFAULTS, SettingsService } from './kernel/settings/settings.service.js';
 import { EnvRefGate } from './kernel/secrets/env-refs.js';
@@ -47,6 +50,7 @@ import { ScriptRunner } from './dataplane/code/run-script.js';
 import { Dispatcher } from './dataplane/mcp/dispatch.js';
 import { CoordinationEventBus } from './dataplane/mcp/event-bus.js';
 import { disabledEmbedder, WorkerEmbedder, type Embedder } from './dataplane/search/embedder.js';
+import { weakSimilarityFloor } from './dataplane/search/model-profiles.js';
 import { SearchIndexer } from './dataplane/search/indexer.js';
 import { KeywordIndex } from './dataplane/search/keyword-index.js';
 import { ToolSearchService } from './dataplane/search/search.service.js';
@@ -58,9 +62,10 @@ import { createGraphqlIntrospector, createSpecFetcher } from './controlplane/ser
 import { ConfigSync } from './controlplane/config-sync/reconcile.js';
 import { ApiKeysService } from './controlplane/keys/api-keys.service.js';
 import { UsersService } from './controlplane/users/users.service.js';
+import { InvitesService } from './controlplane/members/invites.service.js';
 import { ExecutorHealth } from './dataplane/code/executor-health.js';
 import { EvalsService } from './controlplane/evals/evals.service.js';
-import { MemoryMockStateStore, sampleEntities, type GraphqlMockModel, type MockStateStore, type OpenApiMockModel } from '@neurouter/compiler';
+import { applySeedState, MemoryMockStateStore, sampleEntities, seedStateCollections, SeedStateError, type GraphqlMockModel, type MockStateStore, type OpenApiMockModel } from '@neurouter/compiler';
 import { AuthorizationService } from './controlplane/oauth/authorize.js';
 import { CimdResolver } from './controlplane/oauth/cimd.js';
 import { OAuthClientsService } from './controlplane/oauth/clients.service.js';
@@ -83,6 +88,8 @@ export interface ServiceInputs {
   archive?: ArchiveStore | null;
   defaultMetrics?: boolean;
   embedder?: Embedder;
+  /** `search_tools` weak-match similarity floor override (tests with a fake embedder); default from the embedder config. */
+  weakSimilarity?: number | null;
   /** Executor override (tests: LocalExecutor or a fake). null = code mode off. */
   executor?: Executor | null;
   /** OTel logs provider override for the audit sink (tests). */
@@ -181,7 +188,7 @@ export function createServices(input: ServiceInputs) {
   };
   const archive = input.archive !== undefined ? input.archive : createArchiveStore(config.env.AUDIT_ARCHIVE_URL);
   const postCommit: Array<(rows: readonly CommittedAuditRow[]) => void> = [];
-  const auditStore: AuditStore =
+  const auditStoreRaw: AuditStore =
     input.auditStore ??
     new SqlAuditStore(dbs.audit.db, dbs.audit.dialect, {
       clock,
@@ -206,8 +213,16 @@ export function createServices(input: ServiceInputs) {
           }
         }
       },
-      hooks: { queueDepth: (n) => metrics.auditQueueDepth.set(n), dropped: () => metrics.auditDropped.inc(), flushed: (sec) => metrics.auditFlush.observe(sec) },
+      hooks: { queueDepth: (n) => metrics.auditQueueDepth.set(n), dropped: () => metrics.auditDropped.inc(), flushed: (sec) => metrics.auditFlush.observe(sec), quarantined: () => metrics.auditQuarantined.inc() },
     });
+  // eval-only clear arguments (the audit log keeps them redacted): captured for watched eval keys, never persisted
+  const evalArgs = new EvalArgsTap();
+  const auditStore: AuditStore = auditStoreRaw;
+  const recordAudit = auditStore.record.bind(auditStore);
+  auditStore.record = (e) => {
+    evalArgs.capture(e);
+    return recordAudit(e);
+  };
   const audit = new AuditRecorder(auditStore, clock, logger);
   redactionRules = new RedactionRulesService(db, clock, audit, coord);
   const envelope = new EnvelopeService(db, keyring, clock);
@@ -274,7 +289,7 @@ export function createServices(input: ServiceInputs) {
       : disabledEmbedder(config.env.EMBEDDINGS_MODEL, config.env.EMBEDDINGS_DIMS));
   const vectorIndex = createVectorIndex(db, dbs.main.dialect);
   indexer = new SearchIndexer({ db, embedder, vectors: vectorIndex, clock, coord, log: logger });
-  const search = new ToolSearchService(db, new KeywordIndex(db, dbs.main.dialect), vectorIndex, embedder, logger);
+  const search = new ToolSearchService(db, new KeywordIndex(db, dbs.main.dialect), vectorIndex, embedder, logger, { weakSimilarity: input.weakSimilarity !== undefined ? input.weakSimilarity : weakSimilarityFloor(config.env.EMBEDDINGS_MODEL, config.env.EMBEDDINGS_DTYPE, config.env.EMBEDDINGS_WEAK_SIMILARITY) });
 
   /* ---------------------------------------------------------------- data plane */
   const runtime = new DbRuntimeConfigSource(db, clock, coord, { codeModeEnabled: (tenantId) => settings.get('codeModeEnabled', tenantId), codeLimitsCap: () => settings.get('codeLimitsCap') });
@@ -305,6 +320,8 @@ export function createServices(input: ServiceInputs) {
     now,
   });
   const http = new HttpInvoker(upstreamFetchFor, now);
+  const confirms = new ConfirmTokens(db, keyring, now);
+  const cursors = CursorCodec.fromKeyring(keyring, now);
   const pipeline = new Pipeline({
     audit,
     tracker,
@@ -320,6 +337,10 @@ export function createServices(input: ServiceInputs) {
     publicUrl: config.publicUrl,
     version: input.version,
     log: logger,
+    cursors,
+    confirms,
+    // quotas (spec §6.2): only an extension's enforcer is consulted on the hot path (the core default allows everything)
+    ...(ext.quotas ? { quotas: ext.quotas, tenantRef: (id: string) => tenancy.byId(id) } : {}),
     onSuccess: (ctx, tool, args) => void recordTrafficExample(db, ctx.bundle.server.id, ctx.tenantId, tool.name, args, ctx.bundle.build.hash).catch(() => {}),
   });
   const ops = new OpsTools({
@@ -355,18 +376,33 @@ export function createServices(input: ServiceInputs) {
     else logger.error({ err: r.error, mode }, 'code-mode executor failed to start; code mode is unavailable');
     await executorHealth.check();
   };
-  const scripts = new ScriptRunner({ db, executor: () => executor, pipeline, ops, tracker, audit, pages, metrics, now, log: logger, healthy: () => executorHealth.healthy });
+  const scripts = new ScriptRunner({ db, executor: () => executor, pipeline, ops, tracker, audit, pages, metrics, now, log: logger, healthy: () => executorHealth.healthy, confirms, cursors, redactor: () => redactionRules!.redactor(), ...(ext.quotas ? { quotas: ext.quotas, tenantRef: (id: string) => tenancy.byId(id) } : {}) });
   const argValidator = new ArgValidator();
-  const dispatcher = new Dispatcher({ pipeline, ops, scripts, search, tracker, audit, args: argValidator, now });
+  const dispatcher = new Dispatcher({
+    pipeline,
+    ops,
+    scripts,
+    search,
+    tracker,
+    audit,
+    args: argValidator,
+    errors,
+    now,
+    log: logger,
+    onToolsChanged: () => bus.publish({ kind: 'tools_list_changed' } as never),
+    // contract-2 envelopes that fail their own schema or budgets are bugs: fail loudly in tests, log in production
+    strictEnvelopes: config.env.NODE_ENV === 'test',
+  });
 
   /* ---------------------------------------------------------------- control plane */
   const builds = new BuildsService(db, dbs.main.dialect, clock, coord, { onBuild: () => indexer?.kick() });
-  const servers = new ServersService(db, clock, coord, builds, audit);
+  const servers = new ServersService(db, clock, coord, builds, audit, config.env.NEUROUTER_NEW_SERVER_CONTRACT);
   const fetchSpec = createSpecFetcher(outboundFetch);
   const introspectGraphql = createGraphqlIntrospector(outboundFetch);
   const configSync = new ConfigSync({ db, clock, coord, servers, settings, audit, fetchSpec, tenant: async () => (await tenancy.defaultTenant())?.id ?? null });
   const apiKeys = new ApiKeysService(db, clock, config.hashPepper, audit, coord);
-  const users = new UsersService(db, clock, audit, config, async () => (await tenancy.defaultTenant())?.id ?? null);
+  const users = new UsersService(db, clock, audit, config, async () => (await tenancy.defaultTenant())?.id ?? null, !tenancy.multi);
+  const invites = new InvitesService({ db, clock, audit, users, tenancy, pepper: config.hashPepper, publicUrl: config.publicUrl });
 
   /* ---------------------------------------------------------------- MCP OAuth 2.1 AS + upstream OAuth broker (§13.3, §13.5) */
   const oauthClients = new OAuthClientsService(db, clock, new CimdResolver(outboundFetch, now), settings, config.hashPepper, audit, coord);
@@ -395,13 +431,21 @@ export function createServices(input: ServiceInputs) {
     env: config.env as unknown as Record<string, string | undefined>,
     modelKeys,
     tenancy,
+    quotas,
     defaultModel: config.env.NEUROUTER_EVAL_MODEL,
     metrics,
     log: logger,
     onProgress: (tenantId, runId, done, total) => void coord.publish('events.eval', { tenantId, runId, done, total }).catch(() => {}),
     ports: {
+      evalArgs,
       baseUrl: () => localUrl.value,
       resetMock: (ns) => mockStore.reset(ns),
+      seedMock: async (ns, seedState) => {
+        if (!seedStateCollections(seedState).length) return;
+        const m = await mockModelFor(ns.tenantId, ns.environmentId);
+        if (!m) throw new SeedStateError('seed_state needs an OpenAPI mock environment');
+        await applySeedState(m, mockStore, ns, seedState);
+      },
       mockSamples: async (ns, n) => {
         const m = await mockModelFor(ns.tenantId, ns.environmentId);
         if (!m) return {};
@@ -428,11 +472,13 @@ export function createServices(input: ServiceInputs) {
     executorHealth.stop();
     indexer?.close();
     await embedder.close().catch(() => {});
+    // SIGTERM (Cloud Run revision replacement: ~10 s to SIGKILL): write what is queued before waiting on jobs
+    await auditStore.flush(3_000).catch((err: unknown) => logger.error({ err }, 'audit flush on shutdown failed'));
     await jobs.idle();
     if (embedded) await embedded.close().catch(() => {});
     else if (executor && input.executor === undefined) await executor.close().catch(() => {});
     for (const c of closers) await c();
-    await auditStore.close(10_000).catch((err: unknown) => logger.error({ err }, 'audit flush on shutdown failed'));
+    await auditStore.close(5_000).catch((err: unknown) => logger.error({ err }, 'audit flush on shutdown failed'));
   };
 
   return {
@@ -442,7 +488,7 @@ export function createServices(input: ServiceInputs) {
     outboundFetch, upstreamFetchFor, embedder, vectorIndex, indexer: indexer!, search,
     runtime, bus, limiter, authenticator, tracker, errors, pages, mock, mockStore, mockNamespaces, credentials, http, pipeline, ops, scripts, dispatcher,
     executor: () => executor, executorHealth, startExecutor,
-    builds, servers, fetchSpec, introspectGraphql, configSync, apiKeys, users,
+    builds, servers, fetchSpec, introspectGraphql, configSync, apiKeys, users, invites,
     oauthClients, oauthTokens, authorization, consoleSessions, upstreamOAuth,
     evals, localUrl,
     shutdown,
@@ -457,7 +503,7 @@ export async function initServices(s: Services): Promise<void> {
   if (!(await s.settings.get('installId'))) await s.settings.setIfAbsent('installId', newId());
   const parts = await s.auditStore.maintainPartitions();
   for (const f of parts.failed) s.logger.warn({ partition: f.name, error: f.error }, 'audit partition could not be created');
-  await s.users.ensureBootstrapAdmin();
+  await s.users.ensureBootstrapAdminOnBoot();
   await s.startExecutor();
 }
 

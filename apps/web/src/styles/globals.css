@@ -210,6 +210,12 @@
   .tabular-nums {
     font-variant-numeric: tabular-nums;
   }
+  /* native selects and textareas look disabled when they are (viewers saw fully enabled-looking triage selects) */
+  select:disabled,
+  textarea:disabled {
+    cursor: not-allowed;
+    opacity: 0.55;
+  }
   a:not([class]) {
     @apply text-primary underline-offset-4 hover:underline;
   }
@@ -230,4 +236,14 @@
 /* shiki dual themes: tokens carry the light colour and --shiki-dark (components/code/code-view.tsx) */
 .dark .shiki-token {
   color: var(--shiki-dark) !important;
+}
+
+/* The floating "Report an issue" link (components/feedback/report-issue-button.tsx) sits above sticky bottom
+   action bars (lib/bottom-bar.ts publishes the space they take) and is hidden while a modal dialog or the mobile nav
+   sheet is open, so it never covers their buttons. */
+[data-slot='report-issue'] {
+  bottom: calc(var(--bottom-bar-h, 0px) + 1rem);
+}
+body:has([data-slot='dialog-overlay'], [data-slot='alert-dialog-overlay'], [data-slot='sheet-overlay']) [data-slot='report-issue'] {
+  display: none;
 }

@@ -1,4 +1,4 @@
-import { tenantOf } from '../../auth/guards.js';
+import { requireUser, tenantOf } from '../../auth/guards.js';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { generateStubs, parseOverlay } from '@neurouter/compiler';
 import { api, type OverlayToolEntry, type ToolDef } from '@neurouter/shared';
@@ -33,9 +33,9 @@ export async function viewEnvironment(c: ApiContext, tenantId: string, serverId:
   return (envs.find((e) => e.build_id === buildId && e.slug === 'mock') ?? envs.find((e) => e.build_id === buildId) ?? null)?.id ?? null;
 }
 
-export async function agentView(c: ApiContext, tenantId: string, serverSlug: string, serverId: string, buildId: string, tool: ToolDef): Promise<{ mcp: Record<string, unknown>; python: string }> {
+export async function agentView(c: ApiContext, tenantId: string, serverSlug: string, serverId: string, buildId: string, tool: ToolDef, userId: string): Promise<{ mcp: Record<string, unknown>; python: string }> {
   const envId = await viewEnvironment(c, tenantId, serverId, buildId);
-  const mcp = await c.ports.agentEntry(tenantId, tool, envId).catch(() => ({ name: tool.name, title: tool.title, description: tool.description, inputSchema: tool.inputSchema }));
+  const mcp = await c.ports.agentEntry(tenantId, tool, envId, userId).catch(() => ({ name: tool.name, title: tool.title, description: tool.description, inputSchema: tool.inputSchema }));
   return { mcp, python: tool.hidden ? '' : generateStubs([tool], serverSlug.replace(/-/g, '_')) };
 }
 
@@ -124,7 +124,7 @@ export async function toolRoutes(app: FastifyInstance, c: ApiContext): Promise<v
       sourceRef: t.sourceRef as Record<string, unknown>,
       overlayApplied: t.overlayApplied,
       overlayEntry: await overlayEntryFor(c, tenantOf(req), s.id, t.key),
-      agentView: await agentView(c, tenantOf(req), s.slug, s.id, r.build_id, t),
+      agentView: await agentView(c, tenantOf(req), s.slug, s.id, r.build_id, t, requireUser(req).id),
       defHash: t.defHash,
     };
   });
@@ -134,7 +134,7 @@ export async function toolRoutes(app: FastifyInstance, c: ApiContext): Promise<v
     const envs = await c.servers.environments(s.id);
     const env = (req.query.environmentId ? envs.find((e) => e.id === req.query.environmentId) : null) ?? envs.find((e) => e.slug === 'mock') ?? envs[0];
     if (!env) throw AppError.notFound('Environment');
-    const res = await c.ports.searchTools(tenantOf(req), env.id, req.query.q, req.query.format ?? 'json', req.query.limit ?? 8);
+    const res = await c.ports.searchTools(tenantOf(req), env.id, req.query.q, req.query.format ?? 'json', req.query.limit ?? 8, requireUser(req).id);
     return {
       tools: res.tools.map((t) => ({ name: String(t.name), title: String(t.title ?? ''), description: String(t.description ?? ''), readOnly: Boolean(t.readOnly), write: Boolean(t.write), ...(t.inputSchema ? { inputSchema: t.inputSchema as Record<string, unknown> } : {}), ...(t.pySignature ? { pySignature: String(t.pySignature) } : {}), score: Number(t.score ?? 0) })),
       totalVisible: res.totalVisible,
@@ -147,8 +147,8 @@ export async function toolRoutes(app: FastifyInstance, c: ApiContext): Promise<v
     const r = await toolOr404(req, req.params.id);
     const s = await serverOr404(c, req, r.server_id);
     const other = await db.selectFrom('tools').where('tenant_id', '=', tenantOf(req)).select(['def', 'build_id']).where('build_id', '=', req.query.against).where('key', '=', r.t.key).executeTakeFirst();
-    const before = other ? await agentView(c, tenantOf(req), s.slug, s.id, other.build_id, parseJsonColumn<ToolDef>(other.def)!) : null;
-    const after = await agentView(c, tenantOf(req), s.slug, s.id, r.build_id, r.t);
+    const before = other ? await agentView(c, tenantOf(req), s.slug, s.id, other.build_id, parseJsonColumn<ToolDef>(other.def)!, requireUser(req).id) : null;
+    const after = await agentView(c, tenantOf(req), s.slug, s.id, r.build_id, r.t, requireUser(req).id);
     const changed: string[] = [];
     if (before) {
       for (const k of new Set([...Object.keys(before.mcp), ...Object.keys(after.mcp)])) if (JSON.stringify(before.mcp[k]) !== JSON.stringify(after.mcp[k])) changed.push(k);

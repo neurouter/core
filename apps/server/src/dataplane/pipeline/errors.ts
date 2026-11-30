@@ -1,6 +1,6 @@
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import type { Kysely } from 'kysely';
-import { ERROR_CATALOG, fillTemplate, META_ERROR_ID, META_NEXT_TOOLS, META_RETRY_AFTER_MS, type ErrorCode } from '@neurouter/shared';
+import { ERROR_CATALOG, fillTemplate, type ErrorCode } from '@neurouter/shared';
 import type { MainDB } from '../../kernel/db/schema.js';
 import { toJsonColumn } from '../../kernel/lib/json.js';
 
@@ -16,13 +16,6 @@ export const newErrorId = (): string => `err_${base62(24, 16)}`;
 
 export const ERROR_EVENT_TTL_MS = 7 * 86_400_000;
 
-/** Hints at the moment of need (§11.3). */
-export function hintsFor(code: ErrorCode): string[] {
-  const out = ['neurouter_explain_error'];
-  if (['not_permitted', 'writes_disabled', 'unknown_tool', 'upstream_auth'].includes(code)) out.push('neurouter_whoami');
-  return out;
-}
-
 export interface ErrorEventInput {
   tenantId: string;
   taskId: string | null;
@@ -30,7 +23,20 @@ export interface ErrorEventInput {
   toolName: string | null;
   code: ErrorCode;
   detail: Record<string, unknown>;
+  /** who may explain it: the server, environment and credential of the failed call (like result handles) */
+  scope?: ErrorScope;
 }
+
+/** The caller an error id belongs to. */
+export interface ErrorScope {
+  serverId: string;
+  environmentId: string;
+  credentialKey: string;
+}
+
+/** Stored in `detail` (no column): a hash of the scope, never returned. */
+const SCOPE_KEY = '$scope';
+const scopeHash = (s: ErrorScope): string => createHash('sha256').update(`${s.serverId}|${s.environmentId}|${s.credentialKey}`).digest('base64url').slice(0, 22);
 
 /** `error_events` rows (§7.2): what `neurouter_explain_error` explains. Detail must already be redacted. */
 export class ErrorEvents {
@@ -44,15 +50,21 @@ export class ErrorEvents {
     const t = this.now();
     await this.db
       .insertInto('error_events')
-      .values({ error_id: errorId, tenant_id: e.tenantId, task_id: e.taskId, audit_id: e.auditId, tool_name: e.toolName, code: e.code, detail: toJsonColumn(e.detail), created_at: t, expires_at: t + ERROR_EVENT_TTL_MS })
+      .values({ error_id: errorId, tenant_id: e.tenantId, task_id: e.taskId, audit_id: e.auditId, tool_name: e.toolName, code: e.code, detail: toJsonColumn(e.scope ? { ...e.detail, [SCOPE_KEY]: scopeHash(e.scope) } : e.detail), created_at: t, expires_at: t + ERROR_EVENT_TTL_MS })
       .execute();
     return errorId;
   }
 
-  async get(tenantId: string, errorId: string): Promise<{ code: ErrorCode; detail: Record<string, unknown>; toolName: string | null; auditId: string | null; taskId: string | null } | null> {
+  /**
+   * The error, for its own caller only: an id recorded with a scope is unknown to another server, environment or
+   * credential of the tenant (the same answer as an expired one).
+   */
+  async get(tenantId: string, errorId: string, scope?: ErrorScope): Promise<{ code: ErrorCode; detail: Record<string, unknown>; toolName: string | null; auditId: string | null; taskId: string | null } | null> {
     const r = await this.db.selectFrom('error_events').selectAll().where('error_id', '=', errorId).where('tenant_id', '=', tenantId).executeTakeFirst();
     if (!r || r.expires_at <= this.now()) return null;
-    const detail = typeof r.detail === 'string' ? (JSON.parse(r.detail) as Record<string, unknown>) : (r.detail as unknown as Record<string, unknown>);
+    const stored = typeof r.detail === 'string' ? (JSON.parse(r.detail) as Record<string, unknown>) : (r.detail as unknown as Record<string, unknown>);
+    const { [SCOPE_KEY]: owner, ...detail } = stored;
+    if (scope && typeof owner === 'string' && owner !== scopeHash(scope)) return null;
     return { code: r.code as ErrorCode, detail, toolName: r.tool_name, auditId: r.audit_id, taskId: r.task_id };
   }
 }
@@ -63,19 +75,4 @@ export function explain(code: ErrorCode, detail: Record<string, unknown>): { cod
   return { code, title: c.title, explanation: fillTemplate(c.explanation, detail), how_to_fix: fillTemplate(c.howToFix, detail) };
 }
 
-export interface ToolErrorResult {
-  content: Array<{ type: 'text'; text: string }>;
-  isError: true;
-  structuredContent?: Record<string, unknown>;
-  _meta: Record<string, unknown>;
-}
-
-/** MCP error result (`isError: true`, not a JSON-RPC error) carrying error_id + next-tools (§9.6, §11.3). */
-export function errorResult(message: string, errorId: string | null, code: ErrorCode, extra: { retryAfterMs?: number; nextTools?: string[]; meta?: Record<string, unknown> } = {}): ToolErrorResult {
-  const next = [...new Set([...(extra.nextTools ?? []), ...hintsFor(code)])];
-  const suffix = errorId ? ` (error_id=${errorId}; call neurouter_explain_error for how to fix)` : '';
-  const meta: Record<string, unknown> = { [META_NEXT_TOOLS]: next, ...(extra.meta ?? {}) };
-  if (errorId) meta[META_ERROR_ID] = errorId;
-  if (extra.retryAfterMs !== undefined) meta[META_RETRY_AFTER_MS] = extra.retryAfterMs;
-  return { content: [{ type: 'text', text: `${message}${suffix}` }], isError: true, structuredContent: { error: { code, message, ...(errorId ? { error_id: errorId } : {}) } }, _meta: meta };
-}
+export { errorResult, hintsFor, type ToolErrorResult } from '../envelope/v1.js';

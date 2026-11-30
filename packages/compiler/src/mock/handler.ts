@@ -4,9 +4,9 @@
  */
 import type { JsonSchema } from '@neurouter/shared';
 import { isObj, type Obj } from '../util.js';
-import { generateValue, hashSeed, seededFaker } from './generate.js';
+import { generateValue, hashSeed, MOCK_SCALE_PAGE_MAX, mockDataVersionOf, mockScaleOf, seededFaker, type MockDataVersion } from './generate.js';
 import { handleGraphqlMock } from './graphql.js';
-import type { MockModel, MockOperation, OpenApiMockModel } from './model.js';
+import type { MockModel, MockOperation, MockResource, OpenApiMockModel } from './model.js';
 import { asStateStore, DEFAULT_SEED, MockLimitError, newItem, toMockNs, type MockNs, type MockStateStore, type MockStore } from './store.js';
 import { defsOf } from '../openapi/schema.js';
 
@@ -90,19 +90,39 @@ function checkBody(schema: JsonSchema | null, body: unknown): string[] {
  * A list response wrapped in an object (`{total_count, items}`, Stripe's `{object, data, has_more, url}`):
  * the envelope's other fields are generated from its schema so required ones are present.
  */
-function listEnvelope(op: MockOperation, nsSeed: number, page: Obj[], total: number, more: boolean): Obj {
+function listEnvelope(op: MockOperation, nsSeed: number, page: Obj[], total: number, more: boolean, nextCursor: string | null | undefined, dv: MockDataVersion): Obj {
   const w = op.listWrapper!;
   const props = isObj(w.schema.properties) ? (w.schema.properties as Obj) : {};
   const { [w.arrayProp]: _items, ...rest } = props;
   const faker = seededFaker(hashSeed(nsSeed, op.method, op.pathTemplate, 'envelope'));
-  const base = generateValue({ ...w.schema, properties: rest, required: ((w.schema.required as string[] | undefined) ?? []).filter((r) => r !== w.arrayProp) }, 'result', { faker, defs: defsOf(w.schema), depth: 0, index: 1 });
+  const base = generateValue({ ...w.schema, properties: rest, required: ((w.schema.required as string[] | undefined) ?? []).filter((r) => r !== w.arrayProp) }, 'result', { faker, defs: defsOf(w.schema), depth: 0, index: 1, dv });
   const out: Obj = isObj(base) ? base : {};
   const closed = w.schema.additionalProperties === false;
   if (!closed || 'total_count' in props) out.total_count = total;
   if ('has_more' in props) out.has_more = more;
+  // next-page tokens point at the next page (the list answers them), and are null/absent on the last page;
+  // without MOCK_PAGING_HEADER the generated placeholder stays (the 0.1/0.2 mock answers, recorded in goldens)
+  for (const k of nextCursor === undefined ? [] : Object.keys(props)) {
+    if (!NEXT_TOKEN.test(k)) continue;
+    const p = isObj(props[k]) ? (props[k] as Obj) : {};
+    const nullable = p.nullable === true || (Array.isArray(p.type) && p.type.includes('null'));
+    if (more && nextCursor !== null) out[k] = nextCursor;
+    else if (nullable) out[k] = null;
+    else delete out[k];
+  }
   out[w.arrayProp] = page;
   return out;
 }
+
+const NEXT_TOKEN = /^(next_?cursor|next_?page_?token|next_?token)$/i;
+
+/**
+ * List next-page tokens are real: the token in the body is the next page's position, which the list accepts back as
+ * its cursor parameter, and it is null (or absent) on the last page. Until 0.5.0 they were real only with this header
+ * set to `tokens` (contract 2 sends it) and otherwise a generated placeholder that never ended, so a contract-1 loop
+ * that followed `nextCursor` never stopped. The header set to `placeholder` still gives the old answers.
+ */
+export const MOCK_PAGING_HEADER = 'x-neurouter-mock-paging';
 
 function nowIso(store: MockStateStore): string {
   return new Date(store.now()).toISOString();
@@ -137,7 +157,9 @@ export async function handleMockRequest(model: MockModel, store: MockStateStore 
     const params: Record<string, string> = {};
     c.names.forEach((n, i) => (params[n] = decodeURIComponent(m[i + 1]!)));
     try {
-      return await dispatch(model, asStateStore(store), toMockNs(namespace), c.op, params, query, req.body);
+      // real next-page tokens by default (0.5.1); `placeholder` keeps the generated value of the 0.1–0.5 mock
+      const realTokens = !Object.entries(req.headers ?? {}).some(([k, v]) => k.toLowerCase() === MOCK_PAGING_HEADER && v === 'placeholder');
+      return await dispatch(model, asStateStore(store), toMockNs(namespace), c.op, params, query, req.body, realTokens);
     } catch (err) {
       if (err instanceof MockLimitError) return problem(err.status, err.status === 507 ? 'Insufficient Storage' : 'Payload Too Large', err.message, { code: err.code });
       throw err;
@@ -146,14 +168,102 @@ export async function handleMockRequest(model: MockModel, store: MockStateStore 
   return matchedPath ? problem(405, 'Method Not Allowed', `${method} is not supported on ${rawPath}`) : problem(404, 'Not Found', `No mock operation for ${method} ${rawPath}`);
 }
 
+const RANGE_OPS = ['gt', 'gte', 'lt', 'lte'] as const;
+
+/** Values of a query param given as a scalar, a list, a comma list or a deepObject (`p[gte]=…`). */
+function queryValues(q: MockRequest['query'], name: string): string[] {
+  const raw = q?.[name];
+  if (raw === undefined || raw === '') return [];
+  return (Array.isArray(raw) ? raw : [raw]).flatMap((v) => String(v).split(',')).map((v) => v.trim()).filter((v) => v !== '');
+}
+
+function comparable(v: unknown): number | string | null {
+  if (typeof v === 'number') return v;
+  if (typeof v === 'boolean') return v ? 1 : 0;
+  if (typeof v !== 'string') return null;
+  if (v !== '' && Number.isFinite(Number(v))) return Number(v);
+  const t = Date.parse(v);
+  return /^\d{4}-\d\d-\d\d/.test(v) && Number.isFinite(t) ? t / 1000 : v.toLowerCase();
+}
+
+/** Equality on a filter value: case-insensitive strings, numbers and booleans compared by value. */
+function sameValue(item: unknown, wanted: string): boolean {
+  if (item === null || item === undefined) return wanted === 'null';
+  if (typeof item === 'boolean') return String(item) === wanted.toLowerCase();
+  if (typeof item === 'number') return Number(wanted) === item;
+  return String(item).toLowerCase() === wanted.toLowerCase();
+}
+
+/**
+ * Filters, sorts and returns the items a list request selects: equality filters (comma lists, `all`
+ * = no filter), range filters (`amount[gte]=50`, `created[lt]=…`, also `amount.gte`), and the sort
+ * params (`sort=updated&direction=asc`; dates map to `<field>_at`). Without a sort param the
+ * insertion order stands (data version 2 seeds newest first).
+ */
+export function applyListQuery(op: MockOperation, all: Obj[], query: MockRequest['query']): Obj[] {
+  let items = all;
+  for (const [param, field] of Object.entries(op.filters)) {
+    const wanted = queryValues(query, param);
+    if (!wanted.length || wanted.includes('all')) continue;
+    items = items.filter((it) => wanted.some((w) => sameValue(it[field], w)));
+  }
+  for (const [param, field] of Object.entries(op.rangeFilters ?? {})) {
+    for (const opName of RANGE_OPS) {
+      const raw = firstQuery(query, `${param}[${opName}]`) ?? firstQuery(query, `${param}.${opName}`);
+      if (raw === undefined || raw === '') continue;
+      const bound = comparable(raw);
+      if (bound === null) continue;
+      items = items.filter((it) => {
+        const v = comparable(it[field]);
+        if (v === null || typeof v !== typeof bound) return false;
+        return opName === 'gt' ? v > bound : opName === 'gte' ? v >= bound : opName === 'lt' ? v < bound : v <= bound;
+      });
+    }
+  }
+  const sortBy = op.sort?.param ? firstQuery(query, op.sort.param) : undefined;
+  const dirRaw = op.sort?.directionParam ? firstQuery(query, op.sort.directionParam)?.toLowerCase() : undefined;
+  const byDefault = !sortBy && !dirRaw ? op.defaultOrder : undefined;
+  if (byDefault && items.length && byDefault.field in items[0]!) {
+    // the order the real API lists in without sort params (newest first; 0.3.2)
+    const sign = byDefault.direction === 'asc' ? 1 : -1;
+    items = [...items].sort((a, b) => {
+      const x = comparable(a[byDefault.field]);
+      const y = comparable(b[byDefault.field]);
+      if (x === y) return 0;
+      if (x === null) return 1;
+      if (y === null) return -1;
+      return (x < y ? -1 : 1) * sign;
+    });
+  } else if (sortBy || dirRaw) {
+    const sample = items[0] ?? {};
+    const key = sortBy ? [sortBy, `${sortBy}_at`, `${sortBy}d_at`, sortBy.replace(/d$/, '') + 'd_at'].find((k) => k in sample) : ['created_at', 'created', 'updated_at'].find((k) => k in sample);
+    if (key) {
+      // GitHub: dates default to desc, names to asc
+      const isDate = /(_at|created|updated|pushed)$/.test(key);
+      const dir = dirRaw === 'asc' || dirRaw === 'desc' ? dirRaw : (op.sort?.defaultDirection ?? (isDate ? 'desc' : 'asc'));
+      const sign = dir === 'asc' ? 1 : -1;
+      items = [...items].sort((a, b) => {
+        const x = comparable(a[key]);
+        const y = comparable(b[key]);
+        if (x === y) return 0;
+        if (x === null) return 1;
+        if (y === null) return -1;
+        return (x < y ? -1 : 1) * sign;
+      });
+    }
+  }
+  return items;
+}
+
 /** Params in a seed: case-insensitive values (`Hello-World` and `hello-world` name the same repo). */
 function seedParams(params: Record<string, string>): string {
   return JSON.stringify(Object.keys(params).sort().map((k) => [k, String(params[k]).toLowerCase()]));
 }
 
-async function dispatch(model: OpenApiMockModel, store: MockStateStore, ns: MockNs, op: MockOperation, params: Record<string, string>, query: Record<string, string | string[] | undefined>, body: unknown): Promise<MockResponse> {
+async function dispatch(model: OpenApiMockModel, store: MockStateStore, ns: MockNs, op: MockOperation, params: Record<string, string>, query: Record<string, string | string[] | undefined>, body: unknown, realTokens = false): Promise<MockResponse> {
   // derived from the namespace seed, not its name: an eval attempt sees what generation saw
   const nsSeed = (await store.seedOf?.(ns)) ?? DEFAULT_SEED;
+  const dv = mockDataVersionOf(ns.name);
   const resource = op.resource ? model.resources[op.resource] : undefined;
   if (!resource || op.kind === 'action') {
     if (op.requestSchema && op.method !== 'GET') {
@@ -163,53 +273,72 @@ async function dispatch(model: OpenApiMockModel, store: MockStateStore, ns: Mock
     if (op.successStatus === 204 || !op.responseSchema) return { status: op.successStatus, headers: op.successStatus === 204 ? {} : JSON_HEADERS, body: op.successStatus === 204 ? null : {} };
     const faker = seededFaker(hashSeed(nsSeed, op.method, op.pathTemplate, seedParams(params)));
     const defs = isObj(op.responseSchema.$defs) ? (op.responseSchema.$defs as Obj) : {};
-    return { status: op.successStatus, headers: JSON_HEADERS, body: generateValue(op.responseSchema, 'result', { faker, defs, depth: 0, index: 1 }) };
+    return { status: op.successStatus, headers: JSON_HEADERS, body: generateValue(op.responseSchema, 'result', { faker, defs, depth: 0, index: 1, dv }) };
   }
   const scope = Object.fromEntries(resource.scopeParams.map((p) => [p, params[p] ?? '']));
+  const canon = canonicalOf(model, resource, scope);
 
   switch (op.kind) {
     case 'list': {
-      let items = await store.list(ns, resource, scope);
-      for (const [param, field] of Object.entries(op.filters)) {
-        const raw = query[param];
-        if (raw === undefined || raw === '') continue;
-        const wanted = new Set((Array.isArray(raw) ? raw : [raw]).flatMap((v) => v.split(',')).map((v) => v.trim()));
-        if (wanted.has('all')) continue;
-        items = items.filter((it) => wanted.has(String(it[field])));
-      }
+      const items = applyListQuery(op, canon ? await canon.unify(await store.list(ns, resource, scope)) : await store.list(ns, resource, scope), query);
       const total = items.length;
-      const paged = op.paging.limit || op.paging.page || op.paging.offset || op.paging.cursor;
-      const limit = Math.max(1, Math.min(1000, Number(firstQuery(query, op.paging.limit) ?? (paged ? 30 : total || 1)) || 30));
+      const p = op.paging;
+      const paged = p.limit || p.page || p.offset || p.cursor || p.startingAfter;
+      // a scaled namespace caps page sizes like the real APIs (100), so long lists need paging
+      const maxLimit = Math.min(mockScaleOf(ns.name) ? MOCK_SCALE_PAGE_MAX : 1000, p.maxLimit ?? 1000);
+      const limit = Math.max(1, Math.min(maxLimit, Number(firstQuery(query, p.limit) ?? (paged ? (p.defaultLimit ?? 30) : total || 1)) || (p.defaultLimit ?? 30)));
       let offset = 0;
-      if (op.paging.offset) offset = Number(firstQuery(query, op.paging.offset) ?? 0) || 0;
-      else if (op.paging.cursor && firstQuery(query, op.paging.cursor)) offset = Number(firstQuery(query, op.paging.cursor)) || 0;
-      else if (op.paging.page) offset = (Math.max(1, Number(firstQuery(query, op.paging.page) ?? 1) || 1) - 1) * limit;
-      const page = items.slice(offset, offset + limit);
+      let end: number | null = null;
+      const idOf = (it: Obj) => String(it[resource.idField]);
+      const after = firstQuery(query, p.startingAfter);
+      const before = firstQuery(query, p.endingBefore);
+      if (p.startingAfter && after) {
+        const i = items.findIndex((it) => idOf(it) === after);
+        if (i < 0) return problem(400, 'Bad Request', `No such object for ${p.startingAfter}: ${after}`, { code: 'resource_missing', param: p.startingAfter });
+        offset = i + 1;
+      } else if (p.endingBefore && before) {
+        const i = items.findIndex((it) => idOf(it) === before);
+        if (i < 0) return problem(400, 'Bad Request', `No such object for ${p.endingBefore}: ${before}`, { code: 'resource_missing', param: p.endingBefore });
+        end = i;
+        offset = Math.max(0, i - limit);
+      } else if (p.offset) offset = Number(firstQuery(query, p.offset) ?? 0) || 0;
+      else if (p.cursor && firstQuery(query, p.cursor)) {
+        const c = firstQuery(query, p.cursor)!;
+        // a token this list never issued: an error like a real API's (it used to restart at the first page)
+        if (realTokens && !/^\d+$/.test(c)) return problem(400, 'Bad Request', `Invalid ${p.cursor}: pass the next-page token of the previous page.`, { code: 'invalid_cursor', param: p.cursor });
+        offset = Number(c) || 0;
+      }
+      else if (p.page) offset = (Math.max(1, Number(firstQuery(query, p.page) ?? 1) || 1) - 1) * limit;
+      const page = items.slice(offset, end ?? offset + limit);
+      const more = end !== null ? offset > 0 : offset + page.length < total;
       const headers: Record<string, string> = { ...JSON_HEADERS };
-      if (offset + limit < total && op.paging.page) headers.link = `<?${op.paging.page}=${Math.floor(offset / limit) + 2}&${op.paging.limit ?? 'per_page'}=${limit}>; rel="next"`;
-      if (op.listWrapper) return { status: 200, headers, body: listEnvelope(op, nsSeed, page, total, offset + page.length < total) };
+      if (more && p.page && end === null) headers.link = `<?${p.page}=${Math.floor(offset / limit) + 2}&${p.limit ?? 'per_page'}=${limit}>; rel="next"`;
+      if (op.listWrapper) return { status: 200, headers, body: listEnvelope(op, nsSeed, page, total, more, !realTokens ? undefined : more && p.cursor && end === null ? String(offset + page.length) : null, dv) };
       return { status: op.successStatus, headers, body: page };
     }
     case 'create': {
       const errs = checkBody(op.requestSchema, body);
       if (errs.length) return problem(422, 'Unprocessable Entity', errs.join('; '), { errors: errs });
       const item = await store.create(ns, resource, scope, (id) => {
-        const it = { ...newItem(resource, hashSeed(nsSeed, resource.key, id), id, scope), ...(isObj(body) ? body : {}) };
+        const it = { ...newItem(resource, hashSeed(nsSeed, resource.key, id), id, scope, dv), ...(isObj(body) ? body : {}) };
         it[resource.idField] = resource.idType === 'integer' ? id : `${resource.name}_${id}`;
         touch(it, store, true);
         return it;
       });
+      if (canon) await canon.mirror(item);
       return { status: op.successStatus === 200 ? 200 : op.successStatus, headers: JSON_HEADERS, body: item };
     }
     case 'read': {
-      const item = await store.get(ns, resource, scope, params[op.idParam!] ?? '');
+      const found = await store.get(ns, resource, scope, params[op.idParam!] ?? '');
+      const item = found && canon ? ((await canon.unify([found]))[0] ?? null) : found;
       if (!item) return problem(404, 'Not Found', `${resource.name} ${params[op.idParam!]} not found`);
       return { status: 200, headers: JSON_HEADERS, body: item };
     }
     case 'update':
     case 'replace': {
       const id = op.bodyId ? (isObj(body) ? String(body[resource.idField] ?? '') : '') : (params[op.idParam!] ?? '');
-      const prev = await store.get(ns, resource, scope, id);
+      const found = await store.get(ns, resource, scope, id);
+      const prev = found && canon ? ((await canon.unify([found]))[0] ?? null) : found;
       if (!prev) return problem(404, 'Not Found', `${resource.name} ${id} not found`);
       if (!isObj(body)) return problem(422, 'Unprocessable Entity', 'request body must be a JSON object');
       const next = op.kind === 'update' ? { ...prev, ...body } : { ...body };
@@ -217,12 +346,48 @@ async function dispatch(model: OpenApiMockModel, store: MockStateStore, ns: Mock
       touch(next, store, false);
       // last writer wins; a concurrent delete in between makes it a 404
       if (!(await store.put(ns, resource, scope, id, next))) return problem(404, 'Not Found', `${resource.name} ${id} not found`);
+      if (canon) await canon.mirror(next);
       return { status: op.successStatus === 204 ? 200 : op.successStatus, headers: JSON_HEADERS, body: next };
     }
     case 'delete': {
-      if (!(await store.remove(ns, resource, scope, params[op.idParam!] ?? ''))) return problem(404, 'Not Found', `${resource.name} ${params[op.idParam!]} not found`);
+      const id = params[op.idParam!] ?? '';
+      // under a scope a delete ends the membership (an issue's label), not the object
+      if (!(await store.remove(ns, resource, scope, id))) return problem(404, 'Not Found', `${resource.name} ${id} not found`);
       return { status: 204, headers: {}, body: null };
     }
   }
   return problem(500, 'Internal Server Error', 'unhandled mock operation');
+
+  /**
+   * One state per entity (0.3.2): a nested collection of a top-level resource's objects (`seedKey`:
+   * `/v1/charges/{charge}/refunds` → `/v1/refunds`) holds which ids belong to the scope; the state of each id is
+   * the canonical collection's, with the scope fields it was listed under (`charge: "demo"`). Creates and updates
+   * under the scope go to both (a delete under the scope only ends the membership); an id the canonical collection
+   * no longer has is gone from the scope too.
+   */
+  function canonicalOf(m: OpenApiMockModel, r: MockResource, sc: Record<string, string>) {
+    const c = r.seedKey ? m.resources[r.seedKey] : undefined;
+    if (!c || c === r || c.idField !== r.idField || !c.scopeParams.every((p) => p in sc)) return null;
+    const cScope = Object.fromEntries(c.scopeParams.map((p) => [p, sc[p]!]));
+    const idOf = (it: Obj) => String(it[r.idField]);
+    const stampOf = (it: Obj) => Object.fromEntries(r.scopeParams.filter((p) => p in it && !c.scopeParams.includes(p)).map((p) => [p, it[p]]));
+    return {
+      async unify(items: Obj[]): Promise<Obj[]> {
+        const byId = new Map((await store.list(ns, c, cScope)).map((it) => [idOf(it), it]));
+        const out: Obj[] = [];
+        for (const it of items) {
+          const cur = byId.get(idOf(it));
+          if (!cur) continue;
+          const stamp = stampOf(it);
+          const merged = { ...cur, ...stamp };
+          if (Object.entries(stamp).some(([k, v]) => cur[k] !== v)) await store.put(ns, c, cScope, idOf(it), merged);
+          out.push(merged);
+        }
+        return out;
+      },
+      async mirror(item: Obj): Promise<void> {
+        if (!(await store.put(ns, c, cScope, idOf(item), item))) await store.create(ns, c, cScope, () => ({ ...item }));
+      },
+    };
+  }
 }

@@ -124,3 +124,35 @@ describe('eval runs need a key for each model provider', () => {
     expect((await t.json(t.admin, { url: '/api/me' }, 200)).features.evals).toBe(true);
   });
 });
+
+/**
+ * The eval key's owner comes from the run organization's memberships (0.5.2). Before, it was the first
+ * `users.role = 'admin'` row whose deprecated home column `users.tenant_id` named the organization, so runs
+ * failed in organizations the owner joined or created after their first sign-in.
+ */
+describe('eval key owner (memberships, not the deprecated users columns)', () => {
+  let t: TestContext;
+  beforeAll(async () => {
+    process.env.NEUROUTER_EVAL_LLM = 'stub';
+    t = await consoleOn(await bootServer({ NEUROUTER_EVAL_LLM: 'stub' }));
+  }, 60_000);
+  afterAll(async () => {
+    delete process.env.NEUROUTER_EVAL_LLM;
+    await t?.close();
+  });
+
+  it('a run succeeds when no user row names the organization as home with an admin role', async () => {
+    const db = t.s.services.dbs.main.db;
+    // what a member of a later-joined organization looks like to the deprecated columns: home elsewhere, not admin
+    await db.updateTable('users').set({ role: 'viewer' }).execute();
+    const serverId = (await t.s.services.servers.bySlug(DEFAULT_TENANT_ID, 'petstore'))!.id;
+    const run = await t.json(t.admin, { method: 'POST', url: '/api/eval-runs', payload: { serverId, preset: 'quick', modes: ['tool'] } }, 202);
+    await t.s.services.jobs.idle();
+    const d = await t.json(t.admin, { method: 'GET', url: `/api/eval-runs/${run.id}` }, 200);
+    expect(d.status, JSON.stringify(d.error ?? null)).toBe('succeeded');
+    const owners = await db.selectFrom('api_keys').select('owner_user_id').where('purpose', '=', 'eval').execute();
+    expect(owners.length).toBeGreaterThan(0);
+    const roles = await db.selectFrom('memberships').select(['user_id', 'role']).where('tenant_id', '=', DEFAULT_TENANT_ID).where('role', 'in', ['owner', 'admin']).execute();
+    for (const o of owners) expect(roles.map((r) => r.user_id)).toContain(o.owner_user_id);
+  });
+});

@@ -85,12 +85,13 @@ export class ApiKeysService {
     return this.get(tenantId, id);
   }
 
-  async revoke(tenantId: string, id: string, by: string | null): Promise<ApiKeyRowDb> {
+  /** `audited`: the caller records the action itself (a console request's admin_action row): no second row. */
+  async revoke(tenantId: string, id: string, by: string | null, opts: { audited?: boolean } = {}): Promise<ApiKeyRowDb> {
     const k = await this.get(tenantId, id);
     if (k.revoked_at === null) {
       await this.db.updateTable('api_keys').set({ revoked_at: this.clock.now() }).where('id', '=', id).where('tenant_id', '=', tenantId).execute();
       await this.coord.publish(AUTH_REVOKED_CHANNEL, { apiKeyId: id, tenantId });
-      if (k.purpose !== 'eval') this.audit.auth({ tenantId, userId: by, action: 'api_key.revoke', reason: k.display_prefix });
+      if (k.purpose !== 'eval' && !opts.audited) this.audit.auth({ tenantId, userId: by, action: 'api_key.revoke', reason: k.display_prefix });
     }
     return this.get(tenantId, id);
   }

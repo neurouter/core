@@ -45,17 +45,24 @@ const SPEC_KEYS = [
   'audit.list', 'audit.get', 'audit.export', 'audit.verify',
   // §14.13
   'settings.get', 'settings.update', 'settings.testModel', 'killSwitches.list', 'killSwitches.set', 'killSwitches.clear',
-  'config.status', 'config.reload', 'config.export', 'config.validate', 'system.info', 'users.list', 'users.update', 'jobs.get', 'events.stream',
+  'config.status', 'config.reload', 'config.export', 'config.validate', 'system.info', 'jobs.get', 'events.stream',
   // §14.14
   'public.report', 'public.badge',
   // §14.15
   'specs.preview', 'specs.draft', 'specs.draftUpdate', 'specs.cancelPreview', 'environments.testDraft', 'tools.searchAll', 'overlays.preview',
   'writeSwitches.get', 'opsTools.list', 'opsTools.set', 'tasks.events', 'inbox.list', 'inbox.splitNeed', 'evals.runTasks', 'suggestions.get',
   'suggestions.search', 'modelProviders.list', 'modelProviders.create', 'modelProviders.update', 'modelProviders.delete', 'modelProviders.test', 'telemetry.test',
+  // multi-tenancy spec §2.4, §3.3 (P1)
+  'tenants.list', 'tenants.switch', 'members.list', 'members.update', 'members.remove', 'members.invites', 'members.invite', 'members.revokeInvite',
+  'invites.preview', 'invites.accept',
+  // 0.4.0: audit writer health (staging F1)
+  'audit.status',
+  // 0.5.2: multi-provider sign-in
+  'auth.providerStart', 'auth.providerCallback',
 ] as const;
 
 /** Keys of §14 that are aliases of another key (registered once). */
-const SPEC_ALIAS_KEYS = ['tools.searchPreview', 'writeSwitches.set', 'inbox.exportMarkdown', 'settings.modelProviders.list', 'settings.modelProviders.test'];
+const SPEC_ALIAS_KEYS = ['tools.searchPreview', 'writeSwitches.set', 'inbox.exportMarkdown', 'settings.modelProviders.list', 'settings.modelProviders.test', 'users.list', 'users.update'];
 
 describe('endpoint registry', () => {
   const keys = ALL_ENDPOINTS.map((e) => e.key as string);
@@ -81,9 +88,9 @@ describe('endpoint registry', () => {
     expect(endpointByKey('writeSwitches.set')).toBe(api.environments.setToolWrite);
   });
 
-  it('paths live under /api (or the documented /public and /oauth exceptions) and declare params matching :segments', () => {
+  it('paths live under /api (or the documented /public, /oauth and sign-in provider /auth exceptions) and declare params matching :segments', () => {
     for (const { key, def } of ALL_ENDPOINTS) {
-      const ok = def.path.startsWith('/api/') || (key.startsWith('public.') && def.path.startsWith('/public/')) || (key === 'environments.connectUpstream' && def.path.startsWith('/oauth/'));
+      const ok = def.path.startsWith('/api/') || (key.startsWith('public.') && def.path.startsWith('/public/')) || (key === 'environments.connectUpstream' && def.path.startsWith('/oauth/')) || ((key === 'auth.providerStart' || key === 'auth.providerCallback') && /^\/auth\/(login|callback)\/:provider$/.test(def.path));
       expect(ok, `${key}: ${def.path}`).toBe(true);
       const names = pathParamNames(def.path);
       if (names.length === 0) {

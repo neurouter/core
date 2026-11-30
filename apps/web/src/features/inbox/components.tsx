@@ -89,6 +89,7 @@ export function NeedGroupPanel({ groupId, heading = 'h2' }: { groupId: string; h
         <label htmlFor={`triage-${groupId}`} className="text-[13px] font-semibold">
           Triage
         </label>
+        {gate.reason ? <span className="text-[12.5px] text-muted-foreground">{gate.reason}</span> : null}
         <select
           id={`triage-${groupId}`}
           value={d.status}

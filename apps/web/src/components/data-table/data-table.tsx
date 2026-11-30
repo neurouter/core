@@ -1,5 +1,5 @@
 import { useMemo, type ReactNode } from 'react';
-import { ArrowDownIcon, ArrowUpIcon, ChevronsUpDownIcon } from 'lucide-react';
+import { ArrowDownIcon, ArrowUpIcon, ChevronRightIcon, ChevronsUpDownIcon } from 'lucide-react';
 import { createColumnHelper, rowSelectionFeature, tableFeatures, useTable, type RowData, type RowSelectionState } from '@tanstack/react-table';
 import { Checkbox } from '@/components/ui/checkbox';
 import { Skeleton } from '@/components/ui/skeleton';
@@ -50,6 +50,11 @@ export interface DataTableProps<T extends RowData> {
   /** Highlights the selected row (detail drawer open). */
   activeRowId?: string | null;
   onRowClick?: (row: T) => void;
+  /**
+   * With `onRowClick`: the accessible name of a per-row button that does the same, so keyboard and
+   * screen-reader users can open the row (a click handler on a `<tr>` is mouse-only; 0.5.0 staging).
+   */
+  rowActionLabel?: (row: T) => string;
   sort?: SortState & { onChange: (next: SortState) => void };
   /** Below md: `cards` (default) renders the mobile card list, `scroll` keeps the table with horizontal scroll. */
   mobile?: 'cards' | 'scroll';
@@ -62,7 +67,8 @@ export interface DataTableProps<T extends RowData> {
 const EMPTY: never[] = [];
 
 export function DataTable<T extends RowData>(props: DataTableProps<T>) {
-  const { columns, rows, getRowId, label, loading, error, onRetry, empty, selection, onRowClick, sort, mobile = 'cards', className, stickyFirst, activeRowId, rowClassName } = props;
+  const { columns, rows, getRowId, label, loading, error, onRetry, empty, selection, onRowClick, rowActionLabel, sort, mobile = 'cards', className, stickyFirst, activeRowId, rowClassName } = props;
+  const rowAction = onRowClick && rowActionLabel ? { open: onRowClick, label: rowActionLabel } : null;
   const isMobile = useIsMobile();
   const helper = useMemo(() => createColumnHelper<typeof features, T>(), []);
   const defs = useMemo(() => {
@@ -148,6 +154,11 @@ export function DataTable<T extends RowData>(props: DataTableProps<T>) {
                   ))}
                 </dl>
               ) : null}
+              {rowAction ? (
+                <button type="button" aria-label={rowAction.label(row.original)} onClick={(e) => (e.stopPropagation(), rowAction.open(row.original))} className="inline-flex items-center gap-1 self-start rounded text-[13px] font-medium text-primary outline-none hover:underline focus-visible:ring-2 focus-visible:ring-ring">
+                  Details <ChevronRightIcon aria-hidden="true" className="size-3.5" />
+                </button>
+              ) : null}
             </li>
           );
         })}
@@ -208,6 +219,11 @@ export function DataTable<T extends RowData>(props: DataTableProps<T>) {
                   </th>
                 );
               })}
+              {rowAction ? (
+                <th scope="col" className="w-10 px-2">
+                  <span className="sr-only">Details</span>
+                </th>
+              ) : null}
             </tr>
           ))}
         </thead>
@@ -220,12 +236,13 @@ export function DataTable<T extends RowData>(props: DataTableProps<T>) {
                       <Skeleton className="h-4 w-full max-w-40" />
                     </td>
                   ))}
+                  {rowAction ? <td /> : null}
                 </tr>
               ))
             : null}
           {isEmpty ? (
             <tr>
-              <td colSpan={defs.length} className="p-4">
+              <td colSpan={defs.length + (rowAction ? 1 : 0)} className="p-4">
                 {empty}
               </td>
             </tr>
@@ -274,6 +291,13 @@ export function DataTable<T extends RowData>(props: DataTableProps<T>) {
                   </td>
                 );
               })}
+              {rowAction ? (
+                <td className="w-10 px-2 py-1 text-right">
+                  <button type="button" aria-label={rowAction.label(row.original)} onClick={() => rowAction.open(row.original)} className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground outline-none hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring">
+                    <ChevronRightIcon aria-hidden="true" className="size-4" />
+                  </button>
+                </td>
+              ) : null}
             </tr>
           ))}
         </tbody>

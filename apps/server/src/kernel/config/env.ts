@@ -22,6 +22,23 @@ const opt = <T extends z.ZodType>(s: T) => z.preprocess((v) => (v === '' ? undef
 
 export const MASTER_KEY_BYTES = 32;
 
+/** Default NEUROUTER_ISSUE_URL: new issue in the public repository. */
+export const DEFAULT_ISSUE_URL = 'https://github.com/neurouter/core/issues/new';
+
+function isHttpUrl(s: string): boolean {
+  try {
+    const u = new URL(s);
+    return (u.protocol === 'https:' || u.protocol === 'http:') && u.hostname !== '';
+  } catch {
+    return false;
+  }
+}
+
+/** NEUROUTER_ISSUE_URL as the console sees it (`AuthConfig.issueUrl`): null when `off`. */
+export function issueUrlOf(env: { NEUROUTER_ISSUE_URL: string }): string | null {
+  return env.NEUROUTER_ISSUE_URL === 'off' ? null : env.NEUROUTER_ISSUE_URL;
+}
+
 /** Parses `"k1:<base64 32B>[,k2:<base64 32B>]"`. Throws with a readable message. */
 export function parseMasterKeys(value: string): Map<string, Buffer> {
   const out = new Map<string, Buffer>();
@@ -39,6 +56,23 @@ export function parseMasterKeys(value: string): Map<string, Buffer> {
   return out;
 }
 
+/** Sign-in providers `AUTH_PROVIDERS` may list. */
+export const AUTH_PROVIDER_IDS = ['google', 'github', 'microsoft', 'oidc'] as const;
+export type AuthProviderId = (typeof AUTH_PROVIDER_IDS)[number];
+
+/** Client id/secret variables of each social provider. */
+export const SOCIAL_PROVIDER_ENV = {
+  google: ['GOOGLE_CLIENT_ID', 'GOOGLE_CLIENT_SECRET'],
+  github: ['GITHUB_CLIENT_ID', 'GITHUB_CLIENT_SECRET'],
+  microsoft: ['MICROSOFT_CLIENT_ID', 'MICROSOFT_CLIENT_SECRET'],
+} as const;
+
+/** The sign-in providers an env enables: `AUTH_PROVIDERS` when set, else `oidc` when OIDC_* is configured. */
+export function enabledAuthProviders(e: { AUTH_PROVIDERS?: readonly AuthProviderId[] | undefined; OIDC_ISSUER?: string | undefined; OIDC_CLIENT_ID?: string | undefined; OIDC_CLIENT_SECRET?: string | undefined }): AuthProviderId[] {
+  if (e.AUTH_PROVIDERS !== undefined) return [...new Set(e.AUTH_PROVIDERS)];
+  return e.OIDC_ISSUER && e.OIDC_CLIENT_ID && e.OIDC_CLIENT_SECRET ? ['oidc'] : [];
+}
+
 /** Env fields (Neurouter backend spec §6.1; names shared with Hub keep Hub's names), before cross-field checks. */
 export const EnvFields = z
   .object({
@@ -52,6 +86,19 @@ export const EnvFields = z
     LOG_LEVEL: z.enum(['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent']).default('info'),
     LOG_PRETTY: zBool.default(false),
     ORG_NAME: z.string().default('Neurouter'),
+    /**
+     * Target of the console's "Report an issue" button (a GitHub new-issue URL; the console appends a prefilled
+     * `title` and `body`). An http(s) URL, or `off` to hide the button.
+     */
+    NEUROUTER_ISSUE_URL: z.preprocess(
+      (v) => {
+        if (v === undefined || v === null) return DEFAULT_ISSUE_URL;
+        if (typeof v !== 'string') return v;
+        const s = v.trim();
+        return s === '' ? DEFAULT_ISSUE_URL : s.toLowerCase() === 'off' ? 'off' : s;
+      },
+      z.string().refine((s) => s === 'off' || isHttpUrl(s), 'NEUROUTER_ISSUE_URL must be an http(s) URL or "off"'),
+    ),
 
     DATABASE_URL: z.string().min(1).default('sqlite:./data/neurouter.db'),
     /** Optional separate DB for audit, sessions and metric rollups. Defaults to DATABASE_URL. */
@@ -74,9 +121,30 @@ export const EnvFields = z
     OIDC_GROUPS_CLAIM: z.string().default('groups'),
     OIDC_ADMIN_GROUPS: zCsv.default([]),
     OIDC_ALLOWED_EMAIL_DOMAINS: zCsv.default([]),
+    /**
+     * Treat a missing `email_verified` claim from the OIDC_* provider as verified (default false: refused). Only for an
+     * IdP that never sends the claim and only issues email addresses its admins control (a single-tenant enterprise IdP).
+     */
+    OIDC_ASSUME_EMAIL_VERIFIED: zBool.default(false),
     /** Role for OIDC users not in OIDC_ADMIN_GROUPS (NEW). */
     OIDC_DEFAULT_ROLE: z.enum(['admin', 'viewer']).default('viewer'),
     BOOTSTRAP_ADMIN_EMAIL: opt(z.email()),
+    /**
+     * Console sign-in providers, comma-separated: `google`, `github`, `microsoft`, `oidc` (the OIDC_* provider).
+     * Unset: the OIDC_* provider when configured (0.5.1 behaviour). See docs/sign-in.md.
+     */
+    AUTH_PROVIDERS: opt(zCsv.pipe(z.array(z.enum(AUTH_PROVIDER_IDS)))),
+    GOOGLE_CLIENT_ID: opt(z.string()),
+    GOOGLE_CLIENT_SECRET: opt(z.string()),
+    GITHUB_CLIENT_ID: opt(z.string()),
+    GITHUB_CLIENT_SECRET: opt(z.string()),
+    MICROSOFT_CLIENT_ID: opt(z.string()),
+    MICROSOFT_CLIENT_SECRET: opt(z.string()),
+    /** Microsoft Entra tenant: `common` (work, school and personal accounts), `organizations`, `consumers`, or a directory (tenant) id. */
+    MICROSOFT_TENANT: z.preprocess(
+      (v) => (v === '' ? undefined : typeof v === 'string' ? v.trim().toLowerCase() : v),
+      z.string().regex(/^(common|organizations|consumers|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/, 'MICROSOFT_TENANT must be common, organizations, consumers or a directory (tenant) id').default('common'),
+    ),
     /** Jupyter-style one-time console sign-in link (§13.1). Default: true outside production. */
     NEUROUTER_LOCAL_LINK: opt(zBool),
     SESSION_TTL_HOURS: z.coerce.number().positive().default(12),
@@ -92,6 +160,12 @@ export const EnvFields = z
     EMBEDDINGS_MODEL: z.string().default('onnx-community/granite-embedding-small-english-r2-ONNX'),
     EMBEDDINGS_DTYPE: z.enum(['fp32', 'fp16', 'q8', 'q4']).default('q8'),
     EMBEDDINGS_DIMS: z.coerce.number().int().positive().default(384),
+    /**
+     * `search_tools` (contract 2): the best top-3 cosine similarity below which a hybrid search has no strong match.
+     * Default: the floor calibrated for EMBEDDINGS_MODEL + EMBEDDINGS_DTYPE (granite-embedding-small-english-r2 q8:
+     * 0.86), none for other models (the keyword-coverage rule applies). 0 turns the similarity rule off.
+     */
+    EMBEDDINGS_WEAK_SIMILARITY: z.coerce.number().min(0).max(1).optional(),
     MODELS_DIR: z.string().default('./models'),
     EMBEDDINGS_ALLOW_REMOTE: zBool.default(true),
 
@@ -155,11 +229,11 @@ export const EnvFields = z
     /** Maintenance window (spec §11 M3): 503 on `/mcp` and on mutating `/api` calls. */
     NEUROUTER_MAINTENANCE: zBool.default(false),
     /**
-     * Per-tool `outputSchema` in tools/list: `none` (default; MCP makes it optional, and a declared schema
-     * obliges every structuredContent to conform) or `typed` (the shaped upstream schema; experimental,
-     * kept for the v2 `exposure.outputSchema` setting).
+     * Agent contract written to servers created from now on (contract-v2 D4): `2` (default; one envelope for
+     * every tool result) or `1`. Servers created before contract 2 keep `1` until switched (`exposure.contract`).
+     * The per-tool outputSchema setting is `exposure.outputSchema` (server/environment; replaces NEUROUTER_OUTPUT_SCHEMA).
      */
-    NEUROUTER_OUTPUT_SCHEMA: z.enum(['none', 'typed']).default('none'),
+    NEUROUTER_NEW_SERVER_CONTRACT: z.coerce.number().pipe(z.union([z.literal(1), z.literal(2)])).default(2),
   });
 
 const DB_URL = /^(sqlite:|postgres:\/\/|postgresql:\/\/)/;
@@ -183,10 +257,19 @@ export const Env = EnvFields.superRefine((e, ctx) => {
     const oidcSet = [e.OIDC_ISSUER, e.OIDC_CLIENT_ID, e.OIDC_CLIENT_SECRET].filter(Boolean).length;
     if (oidcSet > 0 && oidcSet < 3)
       ctx.addIssue({ code: 'custom', path: ['OIDC_ISSUER'], message: 'OIDC_ISSUER, OIDC_CLIENT_ID and OIDC_CLIENT_SECRET must be set together' });
+    if (e.AUTH_PROVIDERS !== undefined) {
+      for (const p of e.AUTH_PROVIDERS) {
+        if (p === 'oidc') {
+          if (oidcSet < 3) ctx.addIssue({ code: 'custom', path: ['AUTH_PROVIDERS'], message: 'AUTH_PROVIDERS lists oidc: OIDC_ISSUER, OIDC_CLIENT_ID and OIDC_CLIENT_SECRET are required' });
+          continue;
+        }
+        for (const k of SOCIAL_PROVIDER_ENV[p]) if (!e[k]) ctx.addIssue({ code: 'custom', path: [k], message: `AUTH_PROVIDERS lists ${p}: ${k} is required` });
+      }
+    }
     // production needs a sign-in method other than the local link (§6.1). A read-only public demo
     // may run with none: visitors get the anonymous viewer session, admins use the CLI against the DB.
-    if (prod && oidcSet < 3 && e.NEUROUTER_LOCAL_LINK !== true && !e.NEUROUTER_DEMO_READ_ONLY)
-      ctx.addIssue({ code: 'custom', path: ['OIDC_ISSUER'], message: 'OIDC_ISSUER, OIDC_CLIENT_ID and OIDC_CLIENT_SECRET are required in production (or set NEUROUTER_LOCAL_LINK=true explicitly, or NEUROUTER_DEMO_READ_ONLY=true for a sign-in-free read-only demo)' });
+    if (prod && enabledAuthProviders(e).length === 0 && e.NEUROUTER_LOCAL_LINK !== true && !e.NEUROUTER_DEMO_READ_ONLY)
+      ctx.addIssue({ code: 'custom', path: ['OIDC_ISSUER'], message: 'OIDC_ISSUER, OIDC_CLIENT_ID and OIDC_CLIENT_SECRET (or AUTH_PROVIDERS) are required in production (or set NEUROUTER_LOCAL_LINK=true explicitly, or NEUROUTER_DEMO_READ_ONLY=true for a sign-in-free read-only demo)' });
     if (prod) {
       for (const k of ['NEUROUTER_MASTER_KEYS', 'NEUROUTER_ACTIVE_KEY_ID', 'HASH_PEPPER'] as const)
         if (!e[k]) ctx.addIssue({ code: 'custom', path: [k], message: `${k} is required in production` });

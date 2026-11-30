@@ -1,12 +1,15 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { sql, type Kysely, type Transaction } from 'kysely';
 import type { AuditDB, AuditLogTable } from '../db/schema.js';
 import type { Dialect } from '../db/url.js';
 import type { Clock } from '../lib/clock.js';
 import { hashCanonical } from '../lib/jcs.js';
+import { newId } from '../lib/ids.js';
 import { toJsonColumn } from '../lib/json.js';
-import { genesisPrev, hashRow } from './chain.js';
+import { INSTANCE_SCOPE_ID } from '../tenancy/index.js';
+import { genesisPrev, hashRow, LEGACY_CHAIN_ID } from './chain.js';
 import { paramsText, Redactor } from './redact.js';
-import type { AuditEventInput } from './types.js';
+import type { AuditEventInput, AuditStats } from './types.js';
 
 /** Max bytes of the redacted output preview kept outside the chain (§17.1, A21). */
 export const OUTPUT_PREVIEW_MAX_BYTES = 8192;
@@ -44,7 +47,36 @@ export interface AuditWriterHooks {
   queueDepth?(n: number): void;
   dropped?(): void;
   flushed?(seconds: number, rows: number): void;
+  /** One event could not be written (data error) and was replaced by an `audit.write_failed` record. */
+  quarantined?(): void;
 }
+
+/** A row the writer can never insert as is (bad value, failed serialization): retrying it can only block the queue. */
+export class AuditDataError extends Error {
+  readonly code = 'audit_invalid_event';
+  constructor(message: string, options?: { cause?: unknown }) {
+    super(message, options);
+    this.name = 'AuditDataError';
+  }
+}
+
+/**
+ * Why a write failed. `data`: the rows themselves are the problem (Postgres class 22 data exception, class 23
+ * integrity violation, 54000 program limit; SQLite constraint/mismatch/too big; a row that fails to serialize):
+ * the same rows fail every time. Everything else (connection, timeout, lock, unknown) is `transient`.
+ */
+export function auditErrorKind(err: unknown): 'data' | 'transient' {
+  if (err instanceof AuditDataError) return 'data';
+  const code = (err as { code?: unknown } | null)?.code;
+  if (typeof code !== 'string') return 'transient';
+  if (/^(22|23)[0-9A-Z]{3}$/.test(code) || code === '54000') return 'data';
+  if (/^SQLITE_(CONSTRAINT|MISMATCH|TOOBIG|RANGE)/.test(code)) return 'data';
+  return 'transient';
+}
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+/** Text that every backend stores (Postgres rejects NUL in text and jsonb). */
+const safeText = (v: unknown, max = 300): string | null => (typeof v === 'string' ? v.replaceAll('\u0000', '').slice(0, max) : null);
 
 export interface AuditWriterOptions {
   db: Kysely<AuditDB>;
@@ -69,32 +101,69 @@ export const AUDIT_LOCK_ID = 0x4e5241554449_54n;
 
 type Db = Kysely<AuditDB> | Transaction<AuditDB>;
 
-/** Last chained (seq, hash): the newest row, else the newest checkpoint (all rows pruned), else genesis. */
-export async function chainHead(db: Db, installId: string): Promise<{ seq: number; hash: string }> {
-  // tenant-scope: system-job (chain head of the instance-wide hash chain)
-  const last = await db.selectFrom('audit_log').select(['seq', 'hash']).orderBy('seq', 'desc').limit(1).executeTakeFirst();
-  if (last) return { seq: Number(last.seq), hash: last.hash };
-  const cp = await db.selectFrom('audit_checkpoints').select(['seq', 'hash']).orderBy('seq', 'desc').limit(1).executeTakeFirst();
-  if (cp) return { seq: Number(cp.seq), hash: cp.hash };
-  return { seq: 0, hash: genesisPrev(installId) };
+/**
+ * The last `seq` handed out: the newest row, else the newest chain head (all rows pruned). `seq` stays
+ * global and increasing (row identity, ordering, SIEM cursors); hash links are per tenant.
+ */
+export async function lastSeq(db: Db): Promise<number> {
+  // tenant-scope: system-job (seq is allocated across tenants)
+  const last = await db.selectFrom('audit_log').select('seq').orderBy('seq', 'desc').limit(1).executeTakeFirst();
+  if (last) return Number(last.seq);
+  const head = await db.selectFrom('audit_chain_heads').select((eb) => eb.fn.max('seq').as('seq')).executeTakeFirst();
+  return Number(head?.seq ?? 0);
 }
+
+/** The head of a tenant's chain (multi-tenancy spec §4.5): the last (seq, hash) written for it, else its genesis. */
+export async function tenantHead(db: Db, installId: string, tenantId: string): Promise<{ seq: number; hash: string }> {
+  const h = await db.selectFrom('audit_chain_heads').select(['seq', 'hash']).where('tenant_id', '=', tenantId).executeTakeFirst();
+  return h ? { seq: Number(h.seq), hash: h.hash } : { seq: 0, hash: genesisPrev(installId, tenantId) };
+}
+
+/** The seq up to which rows belong to the legacy instance-wide chain (0 on an install that started with per-tenant chains). */
+export async function legacyChainEnd(db: Db): Promise<{ seq: number; hash: string }> {
+  const h = await db.selectFrom('audit_chain_heads').select(['seq', 'hash']).where('tenant_id', '=', LEGACY_CHAIN_ID).executeTakeFirst();
+  return { seq: Number(h?.seq ?? 0), hash: h?.hash ?? '' };
+}
+
+/** Backoff after consecutive transient flush failures: 1 s, 2 s, 4 s … capped. */
+const BACKOFF_MAX_MS = 30_000;
+/** The queue is "backed up" (loud log, degraded status) from this share of `queueMax` until it drains below half of it. */
+const HIGH_WATER = 0.5;
 
 /**
  * Batching hash-chain writer (Hub backend §9.1; Neurouter §17.1). `record()` never blocks: events go into a bounded
  * queue (10k). The flusher runs every 200 ms or 200 events: redact → assign
  * contiguous `seq` and chain hashes under the audit lock (PG advisory xact lock / SQLite write
- * transaction) → insert (+ FTS5 rows on SQLite). A failed flush puts the batch back.
+ * transaction) → insert (+ FTS5 rows on SQLite).
+ *
+ * Failures (0.4.0, staging F1): a transient failure (connection, lock, timeout) puts the batch back at the head and
+ * retries with backoff. A data error (a row the database rejects, e.g. a non-uuid id on Postgres) never blocks the
+ * queue: the batch is retried row by row and each rejected row is replaced, in its place in the chain, by a minimal
+ * `audit.write_failed` record (same tenant, ts and kind of event; the original id in `target_id`), logged at error
+ * and counted (`quarantined`). If even that record can't be written, the failure is treated as transient (the
+ * database itself is broken) and the row stays at the head.
+ *
+ * Batches mix rows of many tenants, so the writes and `onCommitted` never run in the async context
+ * (AsyncLocalStorage) of the request whose event happened to start the timer or that awaits `flush()`: they
+ * run in the context captured when the writer was constructed (boot).
  */
 export class AuditWriter {
   private queue: AuditEventInput[] = [];
   private timer: NodeJS.Timeout | null = null;
-  private flushing: Promise<void> | null = null;
+  private flushing: Promise<boolean> | null = null;
   private closed = false;
   private readonly queueMax: number;
   private readonly batchMax: number;
   private readonly intervalMs: number;
   droppedTotal = 0;
+  quarantinedTotal = 0;
   lastError: string | null = null;
+  /** Epoch ms of the first of the current run of failed flushes (null while writes succeed). */
+  failingSince: number | null = null;
+  private consecutiveFailures = 0;
+  private backedUp = false;
+  /** Runs a function in the construction-time async context (detached from any request). */
+  private readonly detached = AsyncLocalStorage.snapshot();
 
   constructor(private readonly o: AuditWriterOptions) {
     this.queueMax = o.queueMax ?? 10_000;
@@ -111,14 +180,31 @@ export class AuditWriter {
     return this.queue.length < this.queueMax || !this.o.failClosed();
   }
 
+  /** Writer health for readiness and the console (per instance). */
+  status(): AuditStats {
+    const degraded = this.failingSince !== null ? 'write_failing' : this.backedUp ? 'backlog' : null;
+    return {
+      state: degraded ? 'degraded' : 'ok',
+      reason: degraded,
+      queueDepth: this.queue.length,
+      queueMax: this.queueMax,
+      dropped: this.droppedTotal,
+      quarantined: this.quarantinedTotal,
+      lastError: this.lastError,
+      failingSince: this.failingSince,
+    };
+  }
+
   record(e: AuditEventInput): boolean {
     if (this.queue.length >= this.queueMax) {
+      if (this.droppedTotal === 0 || this.droppedTotal % 1000 === 0) this.o.log.error({ dropped: this.droppedTotal + 1, queueMax: this.queueMax, lastError: this.lastError }, 'audit queue full; events dropped');
       this.droppedTotal++;
       this.o.hooks?.dropped?.();
       return !this.o.failClosed();
     }
     this.queue.push(e);
     this.o.hooks?.queueDepth?.(this.queue.length);
+    this.watchBacklog();
     if (this.queue.length >= this.batchMax) void this.flushSoon(0);
     else void this.flushSoon(this.intervalMs);
     return true;
@@ -129,53 +215,154 @@ export class AuditWriter {
     if (delay === 0) {
       if (this.timer) clearTimeout(this.timer);
       this.timer = null;
-      void this.flush().catch(() => {});
+      void this.detached(() => this.flush()).catch(() => {});
       return;
     }
     if (this.timer) return;
     this.timer = setTimeout(() => {
-      this.timer = null;
-      void this.flush().catch(() => {});
+      this.detached(() => {
+        this.timer = null;
+        void this.flush().catch(() => {});
+      });
     }, delay);
     this.timer.unref?.();
   }
 
-  /** Flushes everything queued (in batches). Resolves when the queue is empty or a batch fails. */
-  async flush(deadlineMs?: number): Promise<void> {
-    const until = deadlineMs === undefined ? Number.POSITIVE_INFINITY : Date.now() + deadlineMs;
-    while (this.flushing) await this.flushing;
-    while (this.queue.length && Date.now() < until) {
-      const batch = this.queue.splice(0, this.batchMax);
-      this.flushing = this.writeBatch(batch)
-        .then(() => {
-          this.lastError = null;
-        })
-        .catch((err: unknown) => {
-          this.lastError = (err as Error).message;
-          this.o.log.error({ err, rows: batch.length }, 'audit flush failed; batch re-queued');
-          this.queue.unshift(...batch.slice(0, Math.max(0, this.queueMax - this.queue.length)));
-          throw err;
-        })
-        .finally(() => {
-          this.flushing = null;
-          this.o.hooks?.queueDepth?.(this.queue.length);
-        });
-      try {
-        await this.flushing;
-      } catch {
-        // retry on the next tick (keeps ordering; fail-closed kicks in when the queue fills up)
-        if (!this.closed) this.flushSoon(Math.max(this.intervalMs, 1000));
-        return;
-      }
+  private watchBacklog(): void {
+    const depth = this.queue.length;
+    if (!this.backedUp && depth >= this.queueMax * HIGH_WATER) {
+      this.backedUp = true;
+      this.o.log.error({ queueDepth: depth, queueMax: this.queueMax, lastError: this.lastError }, 'audit queue backing up');
+    } else if (this.backedUp && depth < (this.queueMax * HIGH_WATER) / 2) {
+      this.backedUp = false;
+      this.o.log.warn({ queueDepth: depth, queueMax: this.queueMax }, 'audit queue drained');
     }
   }
 
-  /** Stops the timer and flushes with a deadline (shutdown: 10 s). */
+  private backoffMs(): number {
+    return Math.min(BACKOFF_MAX_MS, 1000 * 2 ** Math.max(0, this.consecutiveFailures - 1));
+  }
+
+  /**
+   * Flushes everything queued (in batches). Resolves when the queue is empty, the deadline passes or a batch fails
+   * transiently (then a retry is scheduled with backoff; with `retryUntilDeadline`, it retries until the deadline).
+   */
+  async flush(deadlineMs?: number, opts: { retryUntilDeadline?: boolean } = {}): Promise<void> {
+    const until = deadlineMs === undefined ? Number.POSITIVE_INFINITY : Date.now() + deadlineMs;
+    while (this.flushing) await this.flushing.catch(() => false);
+    while (this.queue.length && Date.now() < until) {
+      const batch = this.queue.splice(0, this.batchMax);
+      this.flushing = this.detached(() => this.writeOrIsolate(batch));
+      const ok = await this.flushing.finally(() => {
+        this.flushing = null;
+        this.o.hooks?.queueDepth?.(this.queue.length);
+        this.watchBacklog();
+      });
+      if (ok) continue;
+      if (opts.retryUntilDeadline && Number.isFinite(until)) {
+        const wait = Math.min(this.backoffMs(), until - Date.now());
+        if (wait > 0) await new Promise((r) => setTimeout(r, Math.min(wait, 500)));
+        continue;
+      }
+      if (!this.closed) this.flushSoon(this.backoffMs());
+      return;
+    }
+  }
+
+  /** Stops the timer and flushes with a deadline (shutdown), retrying transient failures until then; logs what is lost. */
   async close(deadlineMs = 10_000): Promise<void> {
     if (this.timer) clearTimeout(this.timer);
     this.timer = null;
-    await this.flush(deadlineMs);
     this.closed = true;
+    try {
+      await this.flush(deadlineMs, { retryUntilDeadline: true });
+    } finally {
+      if (this.queue.length) this.o.log.error({ lost: this.queue.length, lastError: this.lastError }, 'audit events not written before shutdown');
+    }
+  }
+
+  /**
+   * Writes a batch; true when every row is in the chain (as itself or as an `audit.write_failed` record). False on a
+   * transient failure: the unwritten rows are back at the head of the queue.
+   */
+  private async writeOrIsolate(batch: AuditEventInput[]): Promise<boolean> {
+    try {
+      await this.writeBatch(batch);
+      return this.succeeded();
+    } catch (err) {
+      if (auditErrorKind(err) !== 'data') return this.failed(err, batch);
+      // a data error: row by row, so only the rows the database rejects are set aside and the rest keep flowing
+      for (let i = 0; i < batch.length; i++) {
+        let rowErr: unknown = err;
+        if (batch.length > 1) {
+          try {
+            await this.writeBatch([batch[i]!]);
+            continue;
+          } catch (e) {
+            rowErr = e;
+          }
+        }
+        if (auditErrorKind(rowErr) !== 'data' || !(await this.quarantine(batch[i]!, rowErr))) return this.failed(rowErr, batch.slice(i));
+      }
+      return this.succeeded();
+    }
+  }
+
+  private succeeded(): boolean {
+    this.lastError = null;
+    this.failingSince = null;
+    this.consecutiveFailures = 0;
+    return true;
+  }
+
+  private failed(err: unknown, rows: AuditEventInput[]): boolean {
+    this.lastError = (err as Error).message;
+    this.failingSince ??= Date.now();
+    this.consecutiveFailures++;
+    const room = Math.max(0, this.queueMax - this.queue.length);
+    if (rows.length > room) {
+      this.droppedTotal += rows.length - room;
+      for (let i = room; i < rows.length; i++) this.o.hooks?.dropped?.();
+    }
+    this.queue.unshift(...rows.slice(0, room));
+    this.o.log.error({ err, rows: rows.length, attempt: this.consecutiveFailures, queueDepth: this.queue.length, retryInMs: this.backoffMs() }, 'audit flush failed; batch re-queued');
+    return false;
+  }
+
+  /** Replaces a rejected event with a minimal `audit.write_failed` record (its tenant, else the platform scope). */
+  private async quarantine(e: AuditEventInput, err: unknown): Promise<boolean> {
+    const code = safeText((err as { code?: unknown }).code, 100) ?? 'unknown';
+    const message = safeText((err as Error).message, 500) ?? 'unknown error';
+    const ids = { auditId: e.id, kind: e.kind, action: e.action ?? null, toolName: e.toolName ?? null, tenantId: e.tenantId, userId: e.userId ?? null, apiKeyId: e.apiKeyId ?? null, serverId: e.serverId ?? null, via: e.via ?? null };
+    this.o.log.error({ ...ids, code, err }, 'audit event rejected by the database; written as audit.write_failed');
+    const ts = Number.isFinite(e.ts) ? e.ts : this.o.clock.now();
+    const marker = (tenantId: string): AuditEventInput => ({
+      id: newId(),
+      ts,
+      kind: 'admin_action',
+      tenantId,
+      action: 'audit.write_failed',
+      targetType: 'audit_event',
+      targetId: safeText(e.id, 200),
+      decision: 'allowed',
+      status: 'tool_error', // the closest AuditStatus to "not recorded"; errorCode says why
+      errorCode: code,
+      errorMessage: message,
+      decisionReason: `${safeText(e.kind, 40)}${e.action ? ` ${safeText(e.action, 200)}` : ''}${e.toolName ? ` ${safeText(e.toolName, 200)}` : ''}`,
+      params: { original: { id: safeText(e.id), kind: safeText(e.kind, 40), action: safeText(e.action, 200), toolName: safeText(e.toolName), via: safeText(e.via, 40), principalType: safeText(e.principalType, 40), requestId: safeText(e.requestId, 100) } },
+    });
+    const tenants = typeof e.tenantId === 'string' && UUID_RE.test(e.tenantId) ? [e.tenantId, INSTANCE_SCOPE_ID] : [INSTANCE_SCOPE_ID];
+    for (const t of tenants) {
+      try {
+        await this.writeBatch([marker(t)]);
+        this.quarantinedTotal++;
+        this.o.hooks?.quarantined?.();
+        return true;
+      } catch (markerErr) {
+        if (auditErrorKind(markerErr) !== 'data') return false;
+      }
+    }
+    return false;
   }
 
   private prepare(e: AuditEventInput, ctx: AuditWriteContext): Omit<AuditLogTable, 'seq' | 'prev_hash' | 'hash'> {
@@ -259,19 +446,35 @@ export class AuditWriter {
     const ctx = await this.o.context();
     const perTenant = new Map<string, AuditWriteContext>();
     if (this.o.tenantContext) for (const t of new Set(batch.map((e) => e.tenantId))) perTenant.set(t, { ...ctx, ...(await this.o.tenantContext(t)) });
-    const prepared = batch.map((e) => this.prepare(e, perTenant.get(e.tenantId) ?? ctx));
+    const prepared = batch.map((e) => {
+      try {
+        return this.prepare(e, perTenant.get(e.tenantId) ?? ctx);
+      } catch (err) {
+        throw new AuditDataError(`audit event ${e.id} could not be serialized: ${(err as Error).message}`, { cause: err });
+      }
+    });
     const committed: AuditLogTable[] = [];
     await this.o.db.transaction().execute(async (trx) => {
       if (this.o.dialect === 'postgres') await sql`select pg_advisory_xact_lock(${sql.lit(AUDIT_LOCK_ID.toString())}::bigint)`.execute(trx);
-      const head = await chainHead(trx, ctx.installId);
-      let prev = head.hash;
-      let seq = head.seq;
+      // one global, contiguous seq; one hash chain per tenant (spec §4.5)
+      let seq = await lastSeq(trx);
+      const heads = new Map<string, { seq: number; hash: string }>();
+      for (const t of new Set(prepared.map((p) => p.tenant_id))) heads.set(t, await tenantHead(trx, ctx.installId, t));
       for (let i = 0; i < prepared.length; i++) {
         seq++;
-        const row = { ...prepared[i]!, seq, prev_hash: prev, hash: '' } as AuditLogTable;
-        row.hash = hashRow(prev, row as unknown as Record<string, unknown>);
-        prev = row.hash;
+        const head = heads.get(prepared[i]!.tenant_id)!;
+        const row = { ...prepared[i]!, seq, prev_hash: head.hash, hash: '' } as AuditLogTable;
+        row.hash = hashRow(head.hash, row as unknown as Record<string, unknown>);
+        heads.set(row.tenant_id, { seq, hash: row.hash });
         committed.push(row);
+      }
+      const now = this.o.clock.now();
+      for (const [tenantId, h] of heads) {
+        await trx
+          .insertInto('audit_chain_heads')
+          .values({ tenant_id: tenantId, seq: h.seq, hash: h.hash, updated_at: now })
+          .onConflict((oc) => oc.column('tenant_id').doUpdateSet({ seq: h.seq, hash: h.hash, updated_at: now }))
+          .execute();
       }
       // chunk inserts to stay under SQLite's bound-parameter limit (~40 columns per row)
       for (let i = 0; i < committed.length; i += 50) {

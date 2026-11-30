@@ -51,11 +51,21 @@ export function useSetOpsTools(id: string) {
   });
 }
 
-export function useDeleteServer(id: string) {
+/**
+ * Deletes a server. `onDeleted` (navigate away, toast) runs from the mutation itself, before the server's cached
+ * queries are dropped: invalidating them instead refetched the deleted server (404), which unmounted the page and
+ * skipped `mutate()` callbacks, leaving "Server not found" on screen (0.4.0 staging F2).
+ */
+export function useDeleteServer(id: string, opts: { onDeleted?: () => void | Promise<void> } = {}) {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: (confirm: string) => apiFetch(api.servers.delete, { params: { id }, query: { confirm } }),
-    onSuccess: () => qc.invalidateQueries({ queryKey: serverKeys.all }),
+    onSuccess: async () => {
+      await qc.cancelQueries({ queryKey: serverKeys.detail(id) });
+      await opts.onDeleted?.();
+      qc.removeQueries({ queryKey: serverKeys.detail(id) });
+      void qc.invalidateQueries({ queryKey: ['servers', 'list'] });
+    },
   });
 }
 

@@ -7,11 +7,12 @@ import { parse as parseYaml } from 'yaml';
 import type { GraphQLSchema } from 'graphql';
 import type { CompileInput, Diagnostic, LintReport, SpecFormat, ToolDef } from '@neurouter/shared';
 import { compileGraphql, loadGraphqlSchema } from './graphql/compile-graphql.js';
+import { checkExamples } from './describe.js';
 import { lint } from './lint.js';
-import { buildMockModel, type MockModel } from './mock/model.js';
+import { applyMockOrder, buildMockModel, type MockModel } from './mock/model.js';
 import { pyIdent } from './naming.js';
 import { compileOpenApi } from './openapi/compile-openapi.js';
-import { applyOverlay } from './overlay/apply.js';
+import { applyOverlay, matchesSelector } from './overlay/apply.js';
 import { parseOverlay, selectorLine } from './overlay/parse.js';
 import { shapeOutputSchema } from './shape.js';
 import { generateStubs, pySignatureFor } from './stubs.js';
@@ -179,6 +180,12 @@ export async function compile(input: CompileInput): Promise<CompileResult> {
       const applied = applyOverlay(base.tools, parsed.overlay, { namespace, graphqlSchema: gqlSchema, lineOf: (s) => selectorLine(overlayText, s) });
       diagnostics.push(...applied.diagnostics);
       overlayResult = applied;
+      // overlay `mock.order` on list tools (the mock model is built from the pre-overlay tools)
+      const orders = Object.entries(parsed.overlay.tools ?? {}).filter(([, e]) => e.mock?.order);
+      if (mockModel?.kind === 'openapi' && orders.length) {
+        const mm = mockModel;
+        applyMockOrder(mm, base.tools, (t) => orders.filter(([sel]) => matchesSelector(t as ToolDef, sel)).pop()?.[1].mock?.order);
+      }
     }
   }
 
@@ -186,7 +193,13 @@ export async function compile(input: CompileInput): Promise<CompileResult> {
   const baseTools = base.tools.map((t) => finalize(structuredClone(t), namespace));
   const visible = tools.filter((t) => !t.hidden);
   const pythonStubs = { [namespace]: generateStubs(visible, namespace, { buildHash: hash }) };
-  const report = lint(tools, { ...(input.options?.discovery ? { discovery: input.options.discovery } : {}), ...(input.options?.pinned ? { pinned: input.options.pinned } : {}) });
+  // one checked example per visible tool (contract-2 descriptions, docstrings; lint example_runs)
+  const examples = await checkExamples(tools, mockModel);
+  for (const t of tools) {
+    const ex = examples.get(t.name);
+    if (ex) t.checkedExample = { arguments: ex.arguments, source: ex.source, runs: ex.runs, conforms: ex.conforms, ...(ex.problem ? { problem: ex.problem } : {}), ...(ex.curatedProblem ? { curatedProblem: ex.curatedProblem } : {}) };
+  }
+  const report = lint(tools, { ...(input.options?.discovery ? { discovery: input.options.discovery } : {}), ...(input.options?.pinned ? { pinned: input.options.pinned } : {}), examples });
   return {
     format,
     title: base.title,

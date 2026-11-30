@@ -3,26 +3,43 @@ import { Capability } from '../domain/capabilities.js';
 import { ConfigMode } from '../domain/enums.js';
 import { Role } from '../domain/roles.js';
 import { Id } from './common.js';
+import { TenantSummary } from './members.js';
 import { endpoint } from './endpoint.js';
 
 /* ------------------------------------------------------------------ auth (§14.2) */
 
+/** Console sign-in providers (`AUTH_PROVIDERS`): `oidc` is the OIDC_* provider. */
+export const AuthProviderId = z.enum(['google', 'github', 'microsoft', 'oidc']);
+export type AuthProviderId = z.infer<typeof AuthProviderId>;
+
+/** One sign-in button: a full-page navigation to `startUrl` (append `?returnTo=`). */
+export const AuthProviderButton = z.object({ id: AuthProviderId, displayName: z.string(), startUrl: z.string() });
+export type AuthProviderButton = z.infer<typeof AuthProviderButton>;
+
 export const AuthConfig = z.object({
   oidc: z.object({ enabled: z.boolean(), displayName: z.string() }),
+  /** Every enabled sign-in provider, in display order (0.5.2; the OIDC_* provider, when on, is listed too). */
+  providers: z.array(AuthProviderButton).optional(),
   /** One-time console sign-in links (`npx neurouter console-link`) are enabled. */
   localLink: z.boolean(),
   demoReadOnly: z.boolean(),
   orgName: z.string(),
+  /** Target of the console's "Report an issue" button (`NEUROUTER_ISSUE_URL`); null when `off`. Absent from older servers: no button. */
+  issueUrl: z.string().nullable().optional(),
   /** Deployment feature flags from server extensions (multi-tenancy spec §1.4, e.g. `{ tenancy: { multi: true } }`); `{}` in OSS. */
   features: z.record(z.string(), z.unknown()).optional(),
 });
 export type AuthConfig = z.infer<typeof AuthConfig>;
 
+/** `:provider` of the provider routes; unknown or disabled providers answer 404 (checked by the handler). */
+export const ProviderParams = z.object({ provider: z.string().max(32) });
+export type ProviderParams = z.infer<typeof ProviderParams>;
+
 export const OidcStartQuery = z.object({ returnTo: z.string().max(2048).optional() });
 export type OidcStartQuery = z.infer<typeof OidcStartQuery>;
 
 /** Error codes the backend puts on `/auth/login?error=`. `session_expired` is set by the SPA itself. */
-export const LoginErrorCode = z.enum(['access_denied', 'no_account', 'disabled', 'domain_not_allowed', 'idp_error', 'link_invalid', 'session_expired']);
+export const LoginErrorCode = z.enum(['access_denied', 'no_account', 'disabled', 'domain_not_allowed', 'email_not_verified', 'idp_error', 'link_invalid', 'session_expired']);
 export type LoginErrorCode = z.infer<typeof LoginErrorCode>;
 
 /** The token from the `PUBLIC_URL/auth/link#t=<token>` fragment. */
@@ -65,11 +82,18 @@ export type Features = z.infer<typeof Features>;
 export const Badges = z.object({ inboxOpen: z.number().int().nonnegative(), evalsRunning: z.number().int().nonnegative() });
 export type Badges = z.infer<typeof Badges>;
 
+/** `role` is the user's role in the active organization (`viewer` with no capabilities when there is none). */
 export const MeUser = z.object({ id: Id, email: z.string(), name: z.string(), role: Role, anonymous: z.boolean() });
 export type MeUser = z.infer<typeof MeUser>;
 
 export const Me = z.object({
   user: MeUser,
+  /** The active organization of this request (multi-tenancy spec §3.3); null when the user has no membership. */
+  tenant: TenantSummary.nullable(),
+  /** Every organization the user belongs to (the switcher lists them when `tenancy.multi`). */
+  tenants: z.array(TenantSummary),
+  /** Several organizations on this deployment (cloud); false on a self-hosted install. */
+  tenancy: z.object({ multi: z.boolean() }),
   capabilities: z.array(Capability),
   csrfToken: z.string(),
   features: Features,
@@ -91,23 +115,31 @@ export const authEndpoints = {
     method: 'GET', path: '/api/auth/oidc/callback', kind: 'navigation', status: 302, access: ['public'],
     summary: 'OIDC callback (302 to returnTo or /auth/login?error=)',
   }),
+  providerStart: endpoint({
+    method: 'GET', path: '/auth/login/:provider', kind: 'navigation', status: 302, access: ['public'],
+    summary: 'Start sign-in with a provider (google, github, microsoft, oidc; 302 to the provider; 404 when it is not enabled)', params: ProviderParams, query: OidcStartQuery,
+  }),
+  providerCallback: endpoint({
+    method: 'GET', path: '/auth/callback/:provider', kind: 'navigation', status: 302, access: ['public'],
+    summary: 'Provider callback (redirect URI PUBLIC_URL/auth/callback/<provider>; 302 to returnTo or /auth/login?error=)', params: ProviderParams,
+  }),
   link: endpoint({
     method: 'POST', path: '/api/auth/link', kind: 'json', access: ['public'],
     summary: 'Exchange a one-time local sign-in link token for a session (401 when expired or used)', body: LinkLoginBody, response: Me,
   }),
   logout: endpoint({
-    method: 'POST', path: '/api/auth/logout', kind: 'json', access: ['user'],
+    method: 'POST', path: '/api/auth/logout', kind: 'json', access: ['user'], tenant: false,
     summary: 'Sign out of the current session', response: LogoutResult,
   }),
 } as const;
 
 export const meEndpoints = {
   get: endpoint({
-    method: 'GET', path: '/api/me', kind: 'json', access: ['user'],
+    method: 'GET', path: '/api/me', kind: 'json', access: ['user'], tenant: false,
     summary: 'Current user, capabilities, CSRF token, features and badges (demo mode: anonymous viewer)', response: Me,
   }),
   badges: endpoint({
-    method: 'GET', path: '/api/me/badges', kind: 'json', access: ['user'],
+    method: 'GET', path: '/api/me/badges', kind: 'json', access: ['user'], tenant: false,
     summary: 'Sidebar badge counts', response: Badges,
   }),
 } as const;

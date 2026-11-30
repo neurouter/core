@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { EventEmitter } from 'node:events';
 import { systemClock, type Clock } from '../lib/clock.js';
 import type { CoordinationStore, Json, Unsubscribe, WaitForOptions } from './types.js';
@@ -8,6 +9,8 @@ export class MemoryCoordination implements CoordinationStore {
   private readonly bus = new EventEmitter();
   private readonly leases = new Map<string, { holder: string; expiresAt: number }>();
   private readonly locks = new Map<string, Promise<unknown>>();
+  /** Subscribers run in the construction-time async context, like the Postgres LISTEN connection's deliveries. */
+  private readonly detached = AsyncLocalStorage.snapshot();
 
   constructor(private readonly clock: Clock = systemClock) {
     this.bus.setMaxListeners(0);
@@ -15,7 +18,7 @@ export class MemoryCoordination implements CoordinationStore {
 
   async publish(channel: string, payload: Json): Promise<void> {
     // deliver asynchronously, like a real bus
-    queueMicrotask(() => this.bus.emit(channel, payload));
+    queueMicrotask(() => this.detached(() => this.bus.emit(channel, payload)));
   }
 
   subscribe(channel: string, fn: (payload: Json) => void): Unsubscribe {

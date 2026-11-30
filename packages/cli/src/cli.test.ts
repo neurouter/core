@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { buildProgram } from './main.js';
+import { checkSuiteLimits } from './commands/eval.js';
 
 const ROOT = resolve(import.meta.dirname, '../../..');
 
@@ -42,6 +43,22 @@ describe('neurouter validate', () => {
     expect(r.code).toBe(1);
     expect(r.err).toMatch(/neurouter\.yaml:\d+:1: error: .*(Literal secrets|confirm)/);
   });
+
+  it('prints failing lint rules; a curated example that does not run is an error', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'nr-cli-'));
+    writeFileSync(join(dir, 'o.overlay.yaml'), 'overlay: 1\ntools:\n  operationId:getOrder:\n    examples:\n      - arguments: { order_id: 12 }\n');
+    const f = join(dir, 'neurouter.yaml');
+    writeFileSync(f, `version: 1\nservers:\n  - slug: acme\n    name: Acme\n    spec: { path: ${join(ROOT, 'examples/acme-orders/openapi.yaml')} }\n    overlay: o.overlay.yaml\n    environments:\n      - { slug: dev, kind: dev, baseUrl: "mock:" }\n`);
+    const r = await run(['validate', '--config', f]);
+    expect(r.code).toBe(1);
+    expect(r.out).toMatch(/acme: lint example_runs \d+%/);
+    expect(r.err).toMatch(/error: get_order: curated example \{"order_id":12\} fails: does not match the input schema: \/order_id must be string/);
+    expect(r.err).toMatch(/1 curated example\(s\) do not run/);
+    writeFileSync(join(dir, 'o.overlay.yaml'), 'overlay: 1\ntools:\n  operationId:getOrder:\n    examples:\n      - arguments: { order_id: order_2 }\n');
+    const ok = await run(['validate', '--config', f]);
+    expect(ok.code, ok.err).toBeUndefined();
+    expect(ok.out).toMatch(/acme: lint has_more_without_cursor/);
+  }, 30_000);
 
   it('--print-schema prints the JSON Schema', async () => {
     const r = await run(['validate', '--print-schema']);
@@ -107,6 +124,59 @@ describe('neurouter eval (in-process, stub provider)', () => {
     expect((JSON.parse(readFileSync(join(dir, 'r2.json'), 'utf8')) as { score: { headline: number } }).score.headline).toBe(report.score.headline);
   }, 120_000);
 
+  it('--contract 1|2 pins the eval server\'s contract, the report records it, categories come first; no framing component on contract 2 (B2)', async () => {
+    process.env.NEUROUTER_EVAL_LLM = 'stub';
+    process.env.NEUROUTER_EXECUTOR_MODE = 'local';
+    const dir = mkdtempSync(join(tmpdir(), 'nr-cli-'));
+    try {
+      const gen = await run(['eval', '--spec', join(ROOT, 'examples/petstore/openapi.yaml'), '--generate', '--counts', '2,0,0,1', '--calibrate-only', '--save-suite', join(dir, 's.json')]);
+      expect(gen.code).toBeUndefined();
+      type Rep = { run: { contract: number }; categories: Array<{ category: string }>; score: { cells: Array<{ components: Array<{ key: string }> }> } };
+      const byContract: Record<string, Rep> = {};
+      for (const c of ['1', '2']) {
+        const r = await run(['eval', '--spec', join(ROOT, 'examples/petstore/openapi.yaml'), '--suite', join(dir, 's.json'), '--repeats', '1', '--modes', 'tool', '--contract', c, '--out', join(dir, `r${c}.json`)]);
+        expect(r.err).toContain(`agent contract ${c} (--contract)`);
+        expect(r.out.split('\n')[0]).toMatch(/^model\s+mode\s+category\s+success/);
+        expect(r.out).toContain(`agent contract ${c}`);
+        byContract[c] = JSON.parse(readFileSync(join(dir, `r${c}.json`), 'utf8')) as Rep;
+        expect(byContract[c]!.run.contract).toBe(Number(c));
+      }
+      expect(byContract['2']!.categories.map((x) => x.category)).toEqual(['single', 'impossible']);
+      // the score the eval report prints: framing is n/a on contract 2 (weights renormalize), measured on contract 1
+      expect(byContract['2']!.score.cells[0]!.components.map((x) => x.key)).not.toContain('framing');
+      expect(byContract['1']!.score.cells[0]!.components.map((x) => x.key)).toContain('framing');
+      await expect(run(['eval', '--spec', join(ROOT, 'examples/petstore/openapi.yaml'), '--suite', join(dir, 's.json'), '--contract', '3'])).rejects.toThrow('--contract must be 1 or 2');
+    } finally {
+      delete process.env.NEUROUTER_EXECUTOR_MODE;
+    }
+  }, 120_000);
+
+  it('reports judge usage under the judge model, not the agent model (H1: the deterministic Gemini judge was filed under gpt-6-luna)', async () => {
+    // the A/B evidence: agent gpt-6-luna (OpenAI), judge gemini-3.5-flash-lite (chosen because a Gemini key exists);
+    // here the stub plays both, the agent is the stub model and the Gemini key selects the Gemini judge model
+    process.env.NEUROUTER_EVAL_LLM = 'stub';
+    process.env.NEUROUTER_EXECUTOR_MODE = 'local';
+    process.env.GEMINI_API_KEY = 'test-key-never-called';
+    const dir = mkdtempSync(join(tmpdir(), 'nr-cli-'));
+    try {
+      const gen = await run(['eval', '--spec', join(ROOT, 'examples/petstore/openapi.yaml'), '--generate', '--counts', '1,0,2,0', '--calibrate-only', '--save-suite', join(dir, 's.json')]);
+      expect(gen.code).toBeUndefined();
+      const r = await run(['eval', '--spec', join(ROOT, 'examples/petstore/openapi.yaml'), '--suite', join(dir, 's.json'), '--repeats', '1', '--modes', 'tool', '--out', join(dir, 'r.json'), '--md', join(dir, 'r.md')]);
+      expect(r.code).toBeUndefined();
+      const rep = JSON.parse(readFileSync(join(dir, 'r.json'), 'utf8')) as { run: { models: string[]; judgeModel?: string }; judgeUsage: Record<string, { calls: number }> };
+      expect(Object.keys(rep.judgeUsage)).toEqual(['gemini-3.5-flash-lite']);
+      expect(rep.judgeUsage['gemini-3.5-flash-lite']!.calls).toBeGreaterThan(0);
+      expect(rep.run.models).not.toContain('gemini-3.5-flash-lite');
+      expect(rep.run.judgeModel).toBe('gemini-3.5-flash-lite');
+      const md = readFileSync(join(dir, 'r.md'), 'utf8');
+      expect(md).toMatch(/Judge usage: gemini-3\.5-flash-lite: \d+ calls/);
+      expect(md).not.toMatch(/Judge usage: stub/);
+    } finally {
+      delete process.env.NEUROUTER_EXECUTOR_MODE;
+      delete process.env.GEMINI_API_KEY;
+    }
+  }, 120_000);
+
   it('--generate exits 2 without running when the generator produces no tasks', async () => {
     process.env.NEUROUTER_EVAL_LLM = 'stub';
     const dir = mkdtempSync(join(tmpdir(), 'nr-cli-'));
@@ -117,4 +187,13 @@ describe('neurouter eval (in-process, stub provider)', () => {
     expect(existsSync(join(dir, 'r.json'))).toBe(false);
     expect(existsSync(join(dir, 's.json'))).toBe(false);
   }, 60_000);
+});
+
+describe('suite limits (0.3.3)', () => {
+  it('accepts known limits and rejects typos and out-of-range values', () => {
+    const t = (limits?: unknown) => ({ key: 't', category: 'single' as const, prompt: '', rubric: '', assertions: [], referenceCalls: [], tags: [], enabled: true, ...(limits ? { limits: limits as never } : {}) });
+    expect(() => checkSuiteLimits({ limits: { maxToolCalls: 150, maxTurns: 40 }, tasks: [t({ wallMs: 600_000 })] })).not.toThrow();
+    expect(() => checkSuiteLimits({ limits: { maxToolCall: 150 } as never, tasks: [] })).toThrow(/suite\.limits/);
+    expect(() => checkSuiteLimits({ tasks: [t({ maxTurns: 0 })] })).toThrow(/task t\.limits: maxTurns/);
+  });
 });

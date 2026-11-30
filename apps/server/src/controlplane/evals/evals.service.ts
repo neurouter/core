@@ -1,20 +1,33 @@
+import { mcpUrl } from '../../kernel/lib/mcp-url.js';
 import { gunzipSync, gzipSync } from 'node:zlib';
 import type { Kysely, Selectable } from 'kysely';
-import { applyOverlayPatch, type MockNs } from '@neurouter/compiler';
+import { applyOverlayPatch, mockScaleSegment, sha256Hex, withMockDataVersion, withMockScale, type MockDataVersion, type MockNs, type MockScale } from '@neurouter/compiler';
 import {
+  calibrateTask,
+  computeGroundTruth,
+  hasScriptReference,
+  taskMockScale,
   createMcpHttpClient,
   generateSuite,
+  outcomeFromResult,
+  runSuiteDetailed,
+  summarizeCalibration,
+  type GroundTruth,
+  type RefSession,
+  type SuiteCalibration,
+  type TaskCalibration,
   llmFromEnv,
   LlmKeyError,
   RoutingLlmClient,
   QUICK_COUNTS,
+  DEFAULT_COUNTS,
   resolveTaskTools,
-  runSuite,
   scoreRun,
   selectVerifyTasks,
   STUB_RUN_MODEL,
-  suggest,
+  suggestDetailed,
   type EvalTask,
+  type EvalLimitsOverride,
   type GenTool,
   type LlmClient,
   type ObservedCall,
@@ -23,8 +36,9 @@ import {
   type SuggestTool,
   type TaskRunResult,
 } from '@neurouter/evals';
-import { HEADER_BUILD, HEADER_EXPOSURE, HEADER_MOCK_STATE, PROVIDER_ENV_KEYS, type EvalCategory, type ToolDef } from '@neurouter/shared';
+import { DETERMINISTIC_JUDGE_MODEL, HEADER_BUILD, HEADER_EXPOSURE, HEADER_MOCK_STATE, HEADER_REFERENCE, PROVIDER_ENV_KEYS, type EvalCategory, type ToolDef } from '@neurouter/shared';
 import type { ModelKeyPolicy, TenantResolver } from '../../kernel/tenancy/types.js';
+import { assertQuota, type QuotaEnforcer } from '../../kernel/quotas/quotas.js';
 import type { AuditStore } from '../../kernel/audit/store.js';
 import type { EvalRunsTable, EvalSuitesTable, EvalTasksTable, MainDB, SuggestionsTable } from '../../kernel/db/schema.js';
 import type { Clock } from '../../kernel/lib/clock.js';
@@ -37,7 +51,7 @@ import type { SettingsService } from '../../kernel/settings/settings.service.js'
 import type { Metrics } from '../../kernel/observability/metrics.js';
 import type { ApiKeysService } from '../keys/api-keys.service.js';
 import type { BuildsService } from '../servers/builds.service.js';
-import { providerKeys } from './model-keys.js';
+import { hasProviderKey, providerKeys } from './model-keys.js';
 import type { ServersService } from '../servers/servers.service.js';
 
 export type EvalRunRowDb = Selectable<EvalRunsTable>;
@@ -55,6 +69,13 @@ export interface EvalPorts {
   mockState(ns: MockNs): StateReader;
   /** Drops a mock namespace (every instance sees it). */
   resetMock(ns: MockNs): Promise<void>;
+  /**
+   * Applies a task's `seedState` to a fresh namespace (backend spec §15.4: attempts run on the suite seed plus the
+   * task's seed state). Throws when it cannot be applied faithfully (calibration then rejects the task).
+   */
+  seedMock?(ns: MockNs, seedState: Record<string, unknown> | null | undefined): Promise<void>;
+  /** Eval-only clear arguments of watched eval keys (the audit log stores them redacted). */
+  evalArgs?: { watch(apiKeyId: string): void; peek(apiKeyId: string): ReadonlyMap<string, unknown>; release(apiKeyId: string): void };
 }
 
 export interface EvalDeps {
@@ -71,7 +92,9 @@ export interface EvalDeps {
   env: Record<string, string | undefined>;
   /** Server-level LLM key policy (spec §8.8, G12). */
   modelKeys: ModelKeyPolicy;
-  tenancy: Pick<TenantResolver, 'byId'>;
+  tenancy: Pick<TenantResolver, 'byId' | 'multi'>;
+  /** Quota hook (spec §6.2): `eval_run` with the run's task runs, checked before anything is written. Absent = allowed. */
+  quotas?: QuotaEnforcer;
   defaultModel: string;
   metrics?: Metrics;
   log: { warn: (o: object, m: string) => void; info: (o: object, m: string) => void };
@@ -96,6 +119,38 @@ export interface CreateRunInput {
   wait?: boolean;
   /** Characters kept per transcript item (null = untrimmed, CLI `--transcripts`); default 4,096. */
   transcriptMaxChars?: number | null;
+  /** Hard token cap (agent + judge) for the run; it stops gracefully and is marked incomplete. */
+  maxRunTokens?: number | null;
+  /** Attempts in flight at once (default 4; CLI `--concurrency`). */
+  concurrency?: number | null;
+  /** `announce`: tell each agent its tool-call budget and enforce it (CLI default); default `off`. */
+  callBudget?: 'announce' | 'off' | null;
+}
+
+/** The suite's generator JSON fields this service reads (mock data version, calibration). */
+interface SuiteMeta {
+  mockDataVersion?: number;
+  /** Per-attempt limit overrides for every task of the suite (0.3.3; a task's own win). */
+  limits?: EvalLimitsOverride | null;
+  calibration?: SuiteCalibration | null;
+  pending?: boolean;
+}
+
+/** API key scopes of a reference session: script references (long-workflow tasks) also need `code:run`. */
+function refScopes(tasks: EvalTask[]): Array<'tools:read' | 'tools:write' | 'code:run'> {
+  return tasks.some(hasScriptReference) ? ['tools:read', 'tools:write', 'code:run'] : ['tools:read', 'tools:write'];
+}
+
+/**
+ * An attempt's mock namespace: `eval:<runId>:[dv1:][ms…:]<attempt key>` (the name stays within the 150
+ * characters the data plane accepts; a scaled task's long key keeps a hash of the rest, so attempts stay apart).
+ */
+export function attemptNamespace(runId: string, attemptKey: string, dv: MockDataVersion, scale: MockScale | null): string {
+  const key = attemptKey.replace(/[^A-Za-z0-9:_-]/g, '_');
+  if (!scale) return withMockDataVersion(`eval:${runId}:${key.slice(0, 140)}`, dv);
+  const room = Math.max(24, 140 - mockScaleSegment(scale).length - 1);
+  const short = key.length <= room ? key : `${key.slice(0, room - 13)}_${sha256Hex(key).slice(0, 12)}`;
+  return withMockScale(withMockDataVersion(`eval:${runId}:${short}`, dv), scale);
 }
 
 const gz = (v: unknown) => gzipSync(Buffer.from(JSON.stringify(v), 'utf8'));
@@ -120,6 +175,7 @@ export function taskFromRow(r: EvalTaskRowDb): EvalTask {
     assertions: parseJsonColumn(r.assertions) ?? [],
     referenceCalls: parseJsonColumn(r.reference_calls) ?? [],
     seedState: parseJsonColumn(r.seed_state),
+    ...(r.limits ? { limits: parseJsonColumn(r.limits) } : {}),
     tags: parseJsonColumn(r.tags) ?? [],
     enabled: r.enabled === 1,
   };
@@ -140,6 +196,21 @@ export class EvalsService {
    * stored, encrypted keys); stub/fake per env. With `models`, 412 unless each model's provider has
    * a key.
    */
+  /** The judge model: the `judgeModel` setting, else the deterministic Gemini judge when a Gemini key is available, else `fallback`. */
+  async judgeModel(tenantId: string, fallback: string): Promise<string> {
+    const set = await this.d.settings.get('judgeModel', tenantId);
+    if (set) return set;
+    const t = await this.d.tenancy.byId(tenantId);
+    if (t && (await hasProviderKey({ env: this.d.env, settings: this.d.settings, tenantId, allowEnvKeys: this.d.modelKeys.allowEnvKeys(t) }, 'gemini'))) return DETERMINISTIC_JUDGE_MODEL;
+    return fallback;
+  }
+  /** The run's MCP endpoint on this instance: the tenant's 3-segment URL on a multi-tenant deployment (spec §3.9). */
+  private async mcpUrlOf(tenantId: string, server: string, env: string): Promise<string> {
+    const tenant = this.d.tenancy.multi ? ((await this.d.tenancy.byId(tenantId))?.slug ?? null) : null;
+    return mcpUrl(this.d.ports.baseUrl(), server, env, tenant);
+  }
+
+
   async llm(tenantId: string, models?: string[]): Promise<LlmClient> {
     const testLlm = this.d.env.NEUROUTER_EVAL_LLM || this.d.env.NEUROUTER_EVAL_FAKE_LLM;
     const t = await this.d.tenancy.byId(tenantId);
@@ -181,7 +252,21 @@ export class EvalsService {
   }
 
   private async evalKey(tenantId: string, serverId: string, environmentId: string, scopes: Array<'tools:read' | 'tools:write' | 'code:run'>, name: string): Promise<{ id: string; token: string }> {
-    const admin = (await this.d.db.selectFrom('users').select('id').where('tenant_id', '=', tenantId).where('role', '=', 'admin').orderBy('created_at').executeTakeFirst())!;
+    // the key belongs to a member of the run's organization (an active owner, else admin), from the memberships:
+    // never the deprecated `users.tenant_id` home column, which is wrong for organizations joined or created later
+    const rows = await this.d.db
+      .selectFrom('memberships as m')
+      .innerJoin('users as u', 'u.id', 'm.user_id')
+      .select(['u.id as id', 'm.role as role'])
+      .where('m.tenant_id', '=', tenantId)
+      .where('m.status', '=', 'active')
+      .where('u.status', '=', 'active')
+      .where('m.role', 'in', ['owner', 'admin'])
+      .orderBy('m.created_at')
+      .orderBy('u.id')
+      .execute();
+    const admin = rows.find((r) => r.role === 'owner') ?? rows[0];
+    if (!admin) throw AppError.conflict('This organization has no active owner or admin to own the eval key');
     const { key, token } = await this.d.keys.create({ tenantId, name, serverId, environmentId, scopes, ownerUserId: admin.id, purpose: 'eval', expiresInDays: 1 });
     return { id: key.id, token };
   }
@@ -190,7 +275,64 @@ export class EvalsService {
 
   private async genTools(buildId: string): Promise<{ tools: ToolDef[]; gen: GenTool[] }> {
     const tools = (await this.d.builds.tools(buildId)).filter((t) => !t.hidden && t.kind !== 'composite');
-    return { tools, gen: tools.map((t) => ({ name: t.name, title: t.title, description: t.description, inputSchema: t.inputSchema, write: t.risk.write, pyName: t.pyName, exampleArguments: t.examples[0]?.arguments ?? null, key: t.key, ...(t.tags[0] ? { group: t.tags[0] } : {}), ...(t.binding.type === 'http' ? { path: t.binding.pathTemplate } : {}) })) };
+    return {
+      tools,
+      gen: tools.map((t) => ({
+        name: t.name,
+        title: t.title,
+        description: t.description,
+        inputSchema: t.inputSchema,
+        write: t.risk.write,
+        pyName: t.pyName,
+        exampleArguments: t.examples[0]?.arguments ?? null,
+        key: t.key,
+        ...(t.pinned ? { pinned: true } : {}),
+        ...(t.tags[0] ? { group: t.tags[0] } : {}),
+        ...(t.binding.type === 'http' ? { path: t.binding.pathTemplate, method: t.binding.method } : {}),
+      })),
+    };
+  }
+
+  /**
+   * Reference sessions for ground truth and calibration: each opens a fresh `gen:<keyId>:…` mock
+   * namespace (the key's own, G13) with the suite's data version, over MCP with tool exposure, so the
+   * reference outcome goes through the same pipeline (shaping, contract) as the agent's calls.
+   */
+  private refOpener(server: { slug: string }, env: { id: string; slug: string; tenant_id: string }, key: { id: string; token: string }, dv: MockDataVersion, build?: string | null, opts: { scale?: MockScale | null; code?: boolean; seedState?: Record<string, unknown> | null } = {}): () => Promise<RefSession> {
+    return async () => {
+      const name = withMockScale(withMockDataVersion(`gen:${key.id}:gt-${newId()}`, dv), opts.scale);
+      const ns: MockNs = { tenantId: env.tenant_id, environmentId: env.id, name };
+      // the data the task assumes (its seed state), as its attempts see it; a seed that cannot be applied throws
+      try {
+        await this.d.ports.seedMock?.(ns, opts.seedState);
+      } catch (err) {
+        await this.d.ports.resetMock(ns).catch(() => {});
+        throw err;
+      }
+      // full objects (B7): ground-truth paths may name fields the overlay's default projection leaves out;
+      // a script reference (long-workflow task) runs with code-mode exposure
+      const headers: Record<string, string> = { [HEADER_MOCK_STATE]: name, [HEADER_EXPOSURE]: opts.code ? 'code' : 'tools', [HEADER_REFERENCE]: '1' };
+      if (build) headers[HEADER_BUILD] = build;
+      const mcp = await createMcpHttpClient({ url: await this.mcpUrlOf(env.tenant_id, server.slug, env.slug), apiKey: key.token, headers });
+      return {
+        call: async (tool, args) => outcomeFromResult(tool, await mcp.callTool(tool, args)),
+        close: async () => {
+          await mcp.close().catch(() => {});
+          await this.d.ports.resetMock(ns).catch((err: unknown) => this.d.log.warn({ err }, 'mock reset failed'));
+        },
+      };
+    };
+  }
+
+  /** A task's ground truth: its reference calls on a fresh namespace with the suite's data version and the task's mock scale. */
+  private taskGroundTruth(server: { slug: string }, env: { id: string; slug: string; tenant_id: string }, key: { id: string; token: string }, dv: MockDataVersion, build?: string | null) {
+    return (task: EvalTask) => computeGroundTruth(task.referenceCalls, this.refOpener(server, env, key, dv, build, { scale: taskMockScale(task), code: hasScriptReference(task), seedState: task.seedState ?? null }));
+  }
+
+  /** Mock data version of a suite: recorded at generation/import; suites from before 0.2.2 use version 1. */
+  suiteMeta(suite: Pick<EvalSuiteRowDb, 'generator'>): SuiteMeta & { mockDataVersion: MockDataVersion } {
+    const g = parseJsonColumn<SuiteMeta>(suite.generator) ?? {};
+    return { ...g, mockDataVersion: g.mockDataVersion === 2 ? 2 : 1 };
   }
 
   /** Generates a draft suite (§15.2); reference calls are executed over MCP on a fresh mock namespace. */
@@ -221,25 +363,10 @@ export class EvalsService {
         ...(opts.instructions ? { instructions: opts.instructions } : {}),
         seed: opts.seed ?? 42,
         ...(opts.maxGeneratorTokens ? { maxGeneratorTokens: opts.maxGeneratorTokens } : {}),
-        executeReference: async (calls) => {
-          // `gen:<keyId>:…` is honoured only for the key that sends it (G13)
-          const refNs = `gen:${key.id}:ref-${newId()}`;
-          const mcp = await createMcpHttpClient({ url: `${this.d.ports.baseUrl()}/mcp/${server.slug}/${env.slug}`, apiKey: key.token, headers: { [HEADER_MOCK_STATE]: refNs, [HEADER_EXPOSURE]: 'tools' } });
-          try {
-            const res = [];
-            for (const c of calls) {
-              const r = await mcp.callTool(c.tool, c.arguments ?? {}).catch((err: unknown) => ({ isError: true, content: [{ type: 'text', text: (err as Error).message }] }) as never);
-              res.push(r.isError ? { ok: false, error: JSON.stringify(r.content).slice(0, 300) } : { ok: true });
-            }
-            return res;
-          } finally {
-            await mcp.close().catch(() => {});
-            await this.d.ports.resetMock(mockNs(refNs)).catch((err: unknown) => this.d.log.warn({ err }, 'mock reset failed'));
-          }
-        },
+        openReference: (seedState) => this.refOpener(server, env, key, 2, null, { seedState: seedState ?? null })(),
       });
       const generator = { ...out.generator, diagnostics: out.diagnostics } as unknown as Record<string, unknown>;
-      this.d.log.info({ serverId, tasks: out.tasks.length, usage: out.generator.usage, diagnostics: out.diagnostics.length }, 'eval suite generated');
+      this.d.log.info({ serverId, tasks: out.tasks.length, usage: out.generator.usage, coverage: out.generator.coverage, diagnostics: out.diagnostics.length }, 'eval suite generated');
       if (opts.intoSuiteId) return await this.fillSuite(tenantId, opts.intoSuiteId, buildId, out.tasks, generator);
       return await this.saveSuite(tenantId, serverId, buildId, out.tasks, generator, opts.createdBy);
     } finally {
@@ -260,7 +387,7 @@ export class EvalsService {
       for (const t of tasks)
         await trx
           .insertInto('eval_tasks')
-          .values({ id: newId(), tenant_id: tenantId, suite_id: id, key: t.key, category: t.category, prompt: t.prompt, rubric: t.rubric ?? '', assertions: toJsonColumn(t.assertions), reference_calls: toJsonColumn(t.referenceCalls ?? []), seed_state: t.seedState ? toJsonColumn(t.seedState) : null, tags: toJsonColumn(t.tags ?? []), enabled: t.enabled === false ? 0 : 1, source: 'generated' })
+          .values({ id: newId(), tenant_id: tenantId, suite_id: id, key: t.key, category: t.category, prompt: t.prompt, rubric: t.rubric ?? '', assertions: toJsonColumn(t.assertions), reference_calls: toJsonColumn(t.referenceCalls ?? []), seed_state: t.seedState ? toJsonColumn(t.seedState) : null, limits: t.limits && Object.keys(t.limits).length ? toJsonColumn(t.limits) : null, tags: toJsonColumn(t.tags ?? []), enabled: t.enabled === false ? 0 : 1, source: 'generated' })
           .execute();
     });
     return (await this.d.db.selectFrom('eval_suites').selectAll().where('id', '=', id).where('tenant_id', '=', tenantId).executeTakeFirst())!;
@@ -272,7 +399,7 @@ export class EvalsService {
       for (const t of tasks)
         await trx
           .insertInto('eval_tasks')
-          .values({ id: newId(), tenant_id: tenantId, suite_id: suiteId, key: t.key, category: t.category, prompt: t.prompt, rubric: t.rubric ?? '', assertions: toJsonColumn(t.assertions), reference_calls: toJsonColumn(t.referenceCalls ?? []), seed_state: t.seedState ? toJsonColumn(t.seedState) : null, tags: toJsonColumn(t.tags ?? []), enabled: t.enabled === false ? 0 : 1, source: 'generated' })
+          .values({ id: newId(), tenant_id: tenantId, suite_id: suiteId, key: t.key, category: t.category, prompt: t.prompt, rubric: t.rubric ?? '', assertions: toJsonColumn(t.assertions), reference_calls: toJsonColumn(t.referenceCalls ?? []), seed_state: t.seedState ? toJsonColumn(t.seedState) : null, limits: t.limits && Object.keys(t.limits).length ? toJsonColumn(t.limits) : null, tags: toJsonColumn(t.tags ?? []), enabled: t.enabled === false ? 0 : 1, source: 'generated' })
           .execute();
       await trx.updateTable('eval_suites').set({ generated_from_build_id: buildId, generator: toJsonColumn(generator), task_count: tasks.length }).where('id', '=', suiteId).where('tenant_id', '=', tenantId).execute();
     });
@@ -291,6 +418,135 @@ export class EvalsService {
     return this.d.db.selectFrom('eval_tasks').selectAll().where('suite_id', '=', suiteId).where('tenant_id', '=', tenantId).orderBy('key').execute();
   }
 
+  /**
+   * Calibration gate: every task's own reference solution runs through its assertions against the mock
+   * (the suite's data version). Rejected tasks are reported (and disabled with `disableRejected`, so
+   * they are never run or scored). `calibrateWith`: one tool-mode pass of that model; tasks it fails
+   * are flagged for human review, not dropped. The result is stored with the suite.
+   */
+  async calibrateSuite(tenantId: string, serverId: string, suiteId: string, opts: { calibrateWith?: string | null; disableRejected?: boolean; environmentId?: string | null } = {}): Promise<SuiteCalibration> {
+    const suite = await this.suiteOf(tenantId, serverId, suiteId);
+    const meta = this.suiteMeta(suite);
+    const { server, env } = await this.serverAndEnv(tenantId, serverId, opts.environmentId);
+    const buildId = env.build_id ?? server.latest_build_id;
+    if (!buildId) throw AppError.conflict('The server has no build');
+    const tasks = resolveTaskTools((await this.suiteTasks(tenantId, suiteId)).map(taskFromRow), await this.d.builds.tools(buildId));
+    const key = await this.evalKey(tenantId, serverId, env.id, refScopes(tasks), 'eval calibration');
+    const openKeys = new Set<string>();
+    try {
+      const groundTruthOf = this.taskGroundTruth(server, env, key, meta.mockDataVersion);
+      const results: TaskCalibration[] = [];
+      const gts = new Map<string, GroundTruth>();
+      for (const t of tasks) {
+        try {
+          const gt = await groundTruthOf(t);
+          gts.set(t.key, gt);
+          results.push(await calibrateTask(t, gt));
+        } catch (err) {
+          results.push({ key: t.key, status: 'rejected', reasons: [`reference execution failed: ${(err as Error).message}`] });
+        }
+      }
+      if (opts.calibrateWith) {
+        const passed = new Set(results.filter((r) => r.status === 'passed').map((r) => r.key));
+        const llm = await this.llm(tenantId, [opts.calibrateWith]);
+        const out = await runSuiteDetailed({
+          llm,
+          tasks: tasks.filter((t) => passed.has(t.key) && t.referenceCalls.length),
+          models: [opts.calibrateWith],
+          modes: ['tool'],
+          repeats: 1,
+          judgeModel: opts.calibrateWith,
+          groundTruth: async (t) => gts.get(t.key) ?? null,
+          openSession: async (ctx) => this.attemptSession(tenantId, serverId, server, env, ctx.mode, (k) => withMockScale(withMockDataVersion(`gen:${k}:cal-${newId()}`, meta.mockDataVersion), taskMockScale(ctx.task)), null, openKeys, ctx.task.seedState ?? null),
+        });
+        for (const r of out.results) {
+          if (r.passed || r.failureCause === 'provider_refusal') continue;
+          const c = results.find((x) => x.key === r.taskKey);
+          if (!c) continue;
+          c.status = 'flagged';
+          c.reasons.push(`${opts.calibrateWith} (tool mode) disagrees: ${r.assertionResults.filter((a) => !a.passed && a.assertion.type !== 'framing').map((a) => a.detail).join('; ').slice(0, 400) || (r.error ?? r.failureCause ?? 'failed')}`);
+        }
+      }
+      const cal = summarizeCalibration(results, meta.mockDataVersion, opts.calibrateWith ?? null, new Date(this.d.clock.now()));
+      const fresh = await this.suiteOf(tenantId, serverId, suiteId);
+      await this.d.db.transaction().execute(async (trx) => {
+        await trx.updateTable('eval_suites').set({ generator: toJsonColumn({ ...(parseJsonColumn<Record<string, unknown>>(fresh.generator) ?? {}), calibration: cal }) }).where('id', '=', suiteId).where('tenant_id', '=', tenantId).execute();
+        const rejected = cal.tasks.filter((t) => t.status === 'rejected').map((t) => t.key);
+        if (opts.disableRejected && rejected.length) await trx.updateTable('eval_tasks').set({ enabled: 0 }).where('suite_id', '=', suiteId).where('tenant_id', '=', tenantId).where('key', 'in', rejected).execute();
+      });
+      return cal;
+    } finally {
+      await this.d.keys.revoke(tenantId, key.id, null);
+      for (const id of openKeys) await this.d.keys.revoke(tenantId, id, null).catch(() => {});
+    }
+  }
+
+  /**
+   * Reference runner for offline tools (CLI `--migrate-suite`, `--regrade`): resolves tasks against the
+   * environment's build, executes reference calls (ground truth) on fresh namespaces of mock data
+   * version `dv`, and lists the build's tools for the task upgrader. `close()` revokes its key.
+   */
+  async referenceRunner(tenantId: string, serverId: string, dv: MockDataVersion, environmentId?: string | null) {
+    const { server, env } = await this.serverAndEnv(tenantId, serverId, environmentId);
+    const buildId = env.build_id ?? server.latest_build_id;
+    if (!buildId) throw AppError.conflict('The server has no build');
+    const buildTools = await this.d.builds.tools(buildId);
+    const key = await this.evalKey(tenantId, serverId, env.id, ['tools:read', 'tools:write', 'code:run'], 'eval reference runner');
+    return {
+      resolve: (tasks: EvalTask[]) => resolveTaskTools(tasks, buildTools),
+      groundTruth: this.taskGroundTruth(server, env, key, dv),
+      tools: buildTools.map((t) => ({ name: t.name, key: t.key, inputSchema: t.inputSchema, write: t.risk.write, ...(t.binding.type === 'http' ? { method: t.binding.method, path: t.binding.pathTemplate } : {}) })),
+      close: () => this.d.keys.revoke(tenantId, key.id, null),
+    };
+  }
+
+  /**
+   * A per-attempt MCP session: its own eval key (watched for clear arguments), the mock namespace
+   * `nsName(keyId)` and the mode's exposure; calls are collected from the audit log by the key.
+   */
+  private async attemptSession(
+    tenantId: string,
+    serverId: string,
+    server: { slug: string },
+    env: { id: string; slug: string },
+    mode: 'tool' | 'code',
+    nsName: (keyId: string) => string,
+    buildHeader: string | null,
+    openKeys: Set<string>,
+    seedState: Record<string, unknown> | null = null,
+  ) {
+    const key = await this.evalKey(tenantId, serverId, env.id, mode === 'code' ? ['tools:read', 'tools:write', 'code:run'] : ['tools:read', 'tools:write'], 'eval attempt');
+    openKeys.add(key.id);
+    this.d.ports.evalArgs?.watch(key.id);
+    const name = nsName(key.id);
+    const ns: MockNs = { tenantId, environmentId: env.id, name };
+    await this.d.ports.resetMock(ns);
+    try {
+      await this.d.ports.seedMock?.(ns, seedState);
+    } catch (err) {
+      this.d.ports.evalArgs?.release(key.id);
+      await this.d.keys.revoke(tenantId, key.id, null).catch(() => {});
+      openKeys.delete(key.id);
+      await this.d.ports.resetMock(ns).catch(() => {});
+      throw err;
+    }
+    const headers: Record<string, string> = { [HEADER_MOCK_STATE]: name, [HEADER_EXPOSURE]: mode === 'code' ? 'code' : 'tools' };
+    if (buildHeader) headers[HEADER_BUILD] = buildHeader;
+    const mcp = await createMcpHttpClient({ url: await this.mcpUrlOf(tenantId, server.slug, env.slug), apiKey: key.token, headers });
+    return {
+      mcp,
+      stateReader: this.d.ports.mockState(ns),
+      collectCalls: async () => this.observedCalls(tenantId, key.id),
+      close: async () => {
+        await mcp.close().catch(() => {});
+        this.d.ports.evalArgs?.release(key.id);
+        await this.d.keys.revoke(tenantId, key.id, null);
+        openKeys.delete(key.id);
+        await this.d.ports.resetMock(ns).catch((err: unknown) => this.d.log.warn({ err }, 'mock reset failed'));
+      },
+    };
+  }
+
   /* ------------------------------------------------------------------ runs */
 
   async createRun(tenantId: string, input: CreateRunInput): Promise<EvalRunRowDb> {
@@ -306,22 +562,32 @@ export class EvalsService {
     // 412 early when a run model's (or the judge's) provider has no key
     const stubLlm = !this.d.env.NEUROUTER_EVAL_FAKE_LLM && this.d.env.NEUROUTER_EVAL_LLM === 'stub';
     const runModels = input.models?.length ? input.models : [await this.model(tenantId)];
-    await this.llm(tenantId, stubLlm ? [] : [...runModels, (await this.d.settings.get('judgeModel', tenantId)) ?? runModels[0]!]);
+    await this.llm(tenantId, stubLlm ? [] : [...runModels, await this.judgeModel(tenantId, runModels[0]!)]);
     let suiteId = input.suiteId ?? null;
-    if (!suiteId) {
+    let suiteTasks: number | null = null;
+    if (suiteId) suiteTasks = (await this.d.db.selectFrom('eval_suites').select('task_count').where('id', '=', suiteId).where('tenant_id', '=', tenantId).executeTakeFirst())?.task_count ?? null;
+    else {
       const latest = await this.d.db.selectFrom('eval_suites').select(['id', 'task_count']).where('tenant_id', '=', tenantId).where('server_id', '=', input.serverId).orderBy('version', 'desc').executeTakeFirst();
       suiteId = latest && latest.task_count > 0 ? latest.id : null;
+      if (suiteId) suiteTasks = latest!.task_count;
     }
-    // no suite yet: an empty draft suite now (the job generates its tasks), so the run always names its suite
-    if (!suiteId) suiteId = (await this.saveSuite(tenantId, input.serverId, null, [], { pending: true }, input.createdBy)).id;
-    const buildId = input.buildId ?? env.build_id ?? server.latest_build_id;
-    if (!buildId) throw AppError.conflict('The server has no build');
     const quick = input.preset === 'quick';
     // the stub plays every model: record it as such, never as the configured (real) model name
     const stub = !this.d.env.NEUROUTER_EVAL_FAKE_LLM && this.d.env.NEUROUTER_EVAL_LLM === 'stub';
     const models = stub ? [STUB_RUN_MODEL] : input.models?.length ? input.models : [await this.model(tenantId)];
     const modes = input.modes?.length ? input.modes : env.code_mode === 1 ? (['tool', 'code'] as const) : (['tool'] as const);
     const repeats = Math.min(5, Math.max(1, input.repeats ?? (quick ? 1 : await this.d.settings.get('evalRepeats', tenantId))));
+    // quota (spec §6.2) before anything is written: tasks × models × modes × repeats; the task count is the
+    // selection, else the suite's, else what the generator will produce for a suite without tasks yet
+    if (this.d.quotas) {
+      const tenant = await this.d.tenancy.byId(tenantId);
+      const tasks = input.taskKeys?.length ? input.taskKeys.length : suiteTasks ? suiteTasks : Object.values(quick ? QUICK_COUNTS : DEFAULT_COUNTS).reduce((a, b) => a + b, 0);
+      if (tenant) await assertQuota(this.d.quotas, tenant, { kind: 'eval_run', taskRuns: tasks * models.length * modes.length * repeats });
+    }
+    // no suite yet: an empty draft suite now (the job generates its tasks), so the run always names its suite
+    if (!suiteId) suiteId = (await this.saveSuite(tenantId, input.serverId, null, [], { pending: true }, input.createdBy)).id;
+    const buildId = input.buildId ?? env.build_id ?? server.latest_build_id;
+    if (!buildId) throw AppError.conflict('The server has no build');
     const id = newId();
     const now = this.d.clock.now();
     const build = await this.d.db.selectFrom('builds').select(['overlay_revision_id']).where('id', '=', buildId).where('tenant_id', '=', tenantId).executeTakeFirst();
@@ -347,7 +613,7 @@ export class EvalsService {
         created_at: now,
       })
       .execute();
-    const work = async () => this.executeRun(tenantId, id, { quick, createdBy: input.createdBy, ...(input.transcriptMaxChars !== undefined ? { transcriptMaxChars: input.transcriptMaxChars } : {}) });
+    const work = async () => this.executeRun(tenantId, id, { quick, createdBy: input.createdBy, ...(input.transcriptMaxChars !== undefined ? { transcriptMaxChars: input.transcriptMaxChars } : {}), ...(input.maxRunTokens ? { maxRunTokens: input.maxRunTokens } : {}), ...(input.concurrency ? { concurrency: input.concurrency } : {}), ...(input.callBudget === 'announce' ? { callBudget: 'announce' as const } : {}) });
     if (input.wait) await work();
     else {
       const jobId = await this.d.jobs.start(tenantId, 'eval_run', { runId: id }, input.createdBy, work);
@@ -369,12 +635,13 @@ export class EvalsService {
     return this.run(tenantId, id);
   }
 
-  private async executeRun(tenantId: string, runId: string, opts: { quick: boolean; createdBy: string | null; transcriptMaxChars?: number | null }): Promise<void> {
+  private async executeRun(tenantId: string, runId: string, opts: { quick: boolean; createdBy: string | null; transcriptMaxChars?: number | null; maxRunTokens?: number; concurrency?: number; callBudget?: 'announce' }): Promise<void> {
     const ac = new AbortController();
     this.cancels.set(runId, ac);
     const db = this.d.db;
     // per-attempt eval keys still active (revoked on session close; any left are revoked when the run ends)
     const openKeys = new Set<string>();
+    let refKey: { id: string; token: string } | null = null;
     try {
       let run = await this.run(tenantId, runId);
       await db.updateTable('eval_runs').set({ status: 'running', started_at: this.d.clock.now() }).where('id', '=', runId).where('tenant_id', '=', tenantId).execute();
@@ -388,7 +655,10 @@ export class EvalsService {
       }
       // assertions name tools by stable key (fallback: name, or the pre-overlay name): survive overlay renames
       const buildTools = await this.d.builds.tools(run.build_id);
-      let tasks = resolveTaskTools((await this.suiteTasks(tenantId, run.suite_id)).map(taskFromRow), buildTools).filter((t) => t.enabled);
+      const meta = this.suiteMeta(await this.suiteOf(tenantId, run.server_id, run.suite_id));
+      // tasks the calibration gate rejected are never run or scored
+      const rejected = new Set((meta.calibration?.tasks ?? []).filter((t) => t.status === 'rejected').map((t) => t.key));
+      let tasks = resolveTaskTools((await this.suiteTasks(tenantId, run.suite_id)).map(taskFromRow), buildTools).filter((t) => t.enabled && !rejected.has(t.key));
       const keys = parseJsonColumn<string[]>(run.task_keys);
       if (keys?.length) tasks = tasks.filter((t) => keys.includes(t.key));
       const models = parseJsonColumn<string[]>(run.models) ?? [];
@@ -396,14 +666,18 @@ export class EvalsService {
       const llm = await this.llm(tenantId);
       const effort = await this.d.settings.get('evalEffort', tenantId);
       const fallbacks = await this.d.settings.get('evalFallbacks', tenantId);
-      const judgeModel = (await this.d.settings.get('judgeModel', tenantId)) ?? models[0]!;
+      const judgeModel = await this.judgeModel(tenantId, models[0]!);
       const total = tasks.length * models.length * modes.length * run.repeats;
       const existing = new Set((await db.selectFrom('eval_task_runs').where('tenant_id', '=', tenantId).select(['task_id', 'model', 'mode', 'attempt']).where('run_id', '=', runId).execute()).map((r) => `${r.task_id}|${r.model}|${r.mode}|${r.attempt}`));
       const taskIds = new Map((await this.suiteTasks(tenantId, run.suite_id)).map((t) => [t.key, t.id]));
       const usage: Record<string, { inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheWriteTokens: number }> = {};
       const isTemp = (await db.selectFrom('builds').where('tenant_id', '=', tenantId).select('temporary').where('id', '=', run.build_id).executeTakeFirst())?.temporary === 1;
       const pinned = env.build_id;
-      const results = await runSuite({
+      // ground truth: each task's reference calls on a fresh namespace with the attempts' seed and data version
+      refKey = await this.evalKey(tenantId, run.server_id, env.id, refScopes(tasks), `eval ${runId.slice(-6)} ground truth`);
+      const buildHeader = isTemp || (pinned && pinned !== run.build_id) ? run.build_id : null;
+      const groundTruthOf = this.taskGroundTruth(server, env, refKey, meta.mockDataVersion, buildHeader);
+      const outcome = await runSuiteDetailed({
         llm,
         tasks,
         models,
@@ -413,27 +687,12 @@ export class EvalsService {
         settings: { effort, fallbacks: fallbacks === 'default', ...(opts.transcriptMaxChars !== undefined ? { transcriptMaxChars: opts.transcriptMaxChars } : {}) },
         signal: ac.signal,
         hasResult: (k) => existing.has(k),
-        openSession: async (ctx) => {
-          const name = `eval:${runId}:${ctx.key.replace(/[^A-Za-z0-9:_-]/g, '_').slice(0, 150)}`;
-          const ns: MockNs = { tenantId, environmentId: env.id, name };
-          await this.d.ports.resetMock(ns);
-          const key = await this.evalKey(tenantId, run.server_id, env.id, ctx.mode === 'code' ? ['tools:read', 'tools:write', 'code:run'] : ['tools:read', 'tools:write'], `eval ${runId.slice(-6)}`);
-          openKeys.add(key.id);
-          const headers: Record<string, string> = { [HEADER_MOCK_STATE]: name, [HEADER_EXPOSURE]: ctx.mode === 'code' ? 'code' : 'tools' };
-          if (isTemp || (pinned && pinned !== run.build_id)) headers[HEADER_BUILD] = run.build_id;
-          const mcp = await createMcpHttpClient({ url: `${this.d.ports.baseUrl()}/mcp/${server.slug}/${env.slug}`, apiKey: key.token, headers });
-          return {
-            mcp,
-            stateReader: this.d.ports.mockState(ns),
-            collectCalls: async () => this.observedCalls(tenantId, key.id),
-            close: async () => {
-              await mcp.close().catch(() => {});
-              await this.d.keys.revoke(tenantId, key.id, null);
-              openKeys.delete(key.id);
-              await this.d.ports.resetMock(ns).catch((err: unknown) => this.d.log.warn({ err }, 'mock reset failed'));
-            },
-          };
-        },
+        groundTruth: groundTruthOf,
+        ...(opts.maxRunTokens ? { maxRunTokens: opts.maxRunTokens } : {}),
+        ...(opts.concurrency ? { concurrency: opts.concurrency } : {}),
+        ...(opts.callBudget ? { callBudget: opts.callBudget } : {}),
+        ...(meta.limits ? { limits: meta.limits } : {}),
+        openSession: async (ctx) => this.attemptSession(tenantId, run.server_id, server, env, ctx.mode, () => attemptNamespace(runId, ctx.key, meta.mockDataVersion, taskMockScale(ctx.task)), buildHeader, openKeys, ctx.task.seedState ?? null),
         onResult: async (r) => {
           const u = (usage[r.model] ??= { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 });
           u.inputTokens += r.inputTokens;
@@ -469,7 +728,7 @@ export class EvalsService {
               served_by_model: r.servedByModel,
               fallback_used: r.fallbackUsed ? 1 : 0,
               task_id_neurouter: r.neurouterTaskId,
-              transcript: gz({ transcript: r.transcript, calls: r.calls, endReason: r.endReason, error: r.error, primaryTool: r.primaryTool, referenceCallCount: r.referenceCallCount, category: r.category, taskKey: r.taskKey }),
+              transcript: gz({ transcript: r.transcript, calls: r.calls, endReason: r.endReason, error: r.error, primaryTool: r.primaryTool, referenceCallCount: r.referenceCallCount, category: r.category, taskKey: r.taskKey, upstreamCalls: r.upstreamCalls, callBudget: r.callBudget, overBudget: r.overBudget, judgeUsage: r.judgeUsage, toolsListBytes: r.toolsListBytes, framingPassed: r.framingPassed, judgeVotes: r.judgeVotes ?? null, limits: r.limits ?? null, ...(r.llmRetries?.length ? { llmRetries: r.llmRetries } : {}), ...(r.trips ? { trips: r.trips } : {}), ...(typeof r.announcedBudget === 'number' ? { announcedBudget: r.announcedBudget } : {}) }),
               created_at: this.d.clock.now(),
             })
             .execute();
@@ -482,14 +741,15 @@ export class EvalsService {
       if (ac.signal.aborted) return;
       const all = await this.taskResults(tenantId, runId);
       const lint = (await db.selectFrom('builds').where('tenant_id', '=', tenantId).select('lint_score').where('id', '=', run.build_id).executeTakeFirst())?.lint_score ?? 0;
-      const score = scoreRun({ tasks, results: all, models, modes, lintScore: lint });
+      const score = { ...scoreRun({ tasks, results: all, models, modes, lintScore: lint }), incomplete: outcome.incomplete };
       await db
         .updateTable('eval_runs').where('tenant_id', '=', tenantId)
         .set({ status: 'succeeded', score: toJsonColumn(score), headline: score.headline, recommended_mode: score.recommendedMode, confidence: score.confidence, usage: toJsonColumn(usage), progress: toJsonColumn({ done: total, total }), ended_at: this.d.clock.now() })
         .where('id', '=', runId)
         .execute();
-      void results;
-      if (run.trigger !== 'suggestion_verify') await this.createSuggestions(tenantId, runId).catch((err: unknown) => this.d.log.warn({ err, runId }, 'suggestion generation failed'));
+      // B3: the suggestion LLM spends from the same --max-run-tokens cap as the attempts and judges
+      const suggestBudget = opts.maxRunTokens ? Math.max(0, opts.maxRunTokens - outcome.tokensUsed) : null;
+      if (run.trigger !== 'suggestion_verify') await this.createSuggestions(tenantId, runId, { maxTokens: suggestBudget }).catch((err: unknown) => this.d.log.warn({ err, runId }, 'suggestion generation failed'));
       else await this.finishVerify(tenantId, runId);
     } catch (err) {
       const msg = err instanceof AppError ? err.message : (err as Error).message;
@@ -497,6 +757,7 @@ export class EvalsService {
       await db.updateTable('eval_runs').where('tenant_id', '=', tenantId).set({ status: ac.signal.aborted ? 'cancelled' : 'failed', error: msg.slice(0, 1000), ended_at: this.d.clock.now() }).where('id', '=', runId).execute();
     } finally {
       this.cancels.delete(runId);
+      if (refKey) await this.d.keys.revoke(tenantId, refKey.id, null).catch((err: unknown) => this.d.log.warn({ err, runId }, 'eval key revoke failed'));
       for (const id of openKeys) await this.d.keys.revoke(tenantId, id, null).catch((err: unknown) => this.d.log.warn({ err, runId }, 'eval key revoke failed'));
     }
   }
@@ -505,9 +766,11 @@ export class EvalsService {
   private async observedCalls(tenantId: string, apiKeyId: string): Promise<ObservedCall[]> {
     await this.d.auditStore.flush(5000);
     const rows = await this.d.auditStore.query({ tenantId, from: 0, to: this.d.clock.now() + 60_000, limit: 2000, order: 'asc', kinds: ['tool_call', 'ops_call', 'script_run'], principal: apiKeyId } as never);
+    // assertions check the clear arguments (eval-only, in memory); the audit log keeps them redacted
+    const clear = this.d.ports.evalArgs?.peek(apiKeyId);
     return rows.rows.map((r) => ({
       tool: r.tool_name ?? '',
-      arguments: (parseJsonColumn<Record<string, unknown>>(r.params_redacted) ?? {}) as Record<string, unknown>,
+      arguments: ((clear?.get(r.id) as Record<string, unknown> | undefined) ?? parseJsonColumn<Record<string, unknown>>(r.params_redacted) ?? {}) as Record<string, unknown>,
       status: r.status,
       decision: r.decision,
       via: r.via ?? 'direct',
@@ -521,7 +784,7 @@ export class EvalsService {
   async taskResults(tenantId: string, runId: string): Promise<TaskRunResult[]> {
     const rows = await this.d.db.selectFrom('eval_task_runs as r').where('r.tenant_id', '=', tenantId).innerJoin('eval_tasks as t', 't.id', 'r.task_id').select(['r.id', 'r.model', 'r.mode', 'r.attempt', 'r.passed', 'r.assertion_results', 'r.judge', 'r.failure_cause', 'r.framing_ok', 'r.tool_calls', 'r.scripts', 'r.input_tokens', 'r.output_tokens', 'r.cache_read_tokens', 'r.cache_write_tokens', 'r.latency_ms', 'r.served_by_model', 'r.fallback_used', 'r.task_id_neurouter', 'r.transcript', 't.key', 't.category']).where('r.run_id', '=', runId).execute();
     return rows.map((r) => {
-      const tr = gunz<{ transcript: TaskRunResult['transcript']; calls: ObservedCall[]; endReason: TaskRunResult['endReason']; error: string | null; primaryTool: string | null; referenceCallCount: number }>(r.transcript);
+      const tr = gunz<{ transcript: TaskRunResult['transcript']; calls: ObservedCall[]; endReason: TaskRunResult['endReason']; error: string | null; primaryTool: string | null; referenceCallCount: number; framingPassed?: boolean | null; judgeVotes?: TaskRunResult['judgeVotes']; limits?: TaskRunResult['limits'] | null; llmRetries?: TaskRunResult['llmRetries']; trips?: TaskRunResult['trips']; announcedBudget?: number | null } & Pick<TaskRunResult, 'upstreamCalls' | 'callBudget' | 'overBudget' | 'judgeUsage' | 'toolsListBytes'>>(r.transcript);
       return {
         key: `${r.key}|${r.model}|${r.mode}|${r.attempt}`,
         taskKey: r.key,
@@ -530,7 +793,8 @@ export class EvalsService {
         mode: r.mode,
         attempt: r.attempt,
         passed: r.passed === 1,
-        framingPassed: r.framing_ok === 1,
+        // null = framing not offered (contract 2): kept in the transcript blob, the framing_ok column is NOT NULL (B2)
+        framingPassed: tr && 'framingPassed' in tr ? (tr.framingPassed ?? null) : r.framing_ok === 1,
         assertionResults: parseJsonColumn(r.assertion_results) ?? [],
         judge: parseJsonColumn(r.judge),
         failureCause: (r.failure_cause as TaskRunResult['failureCause']) ?? null,
@@ -550,6 +814,14 @@ export class EvalsService {
         error: tr?.error ?? null,
         transcript: tr?.transcript ?? [],
         calls: tr?.calls ?? [],
+        ...(tr?.upstreamCalls !== undefined ? { upstreamCalls: tr.upstreamCalls, callBudget: tr.callBudget ?? null, overBudget: tr.overBudget ?? false } : {}),
+        ...(tr?.judgeUsage ? { judgeUsage: tr.judgeUsage } : {}),
+        ...(tr?.toolsListBytes !== undefined ? { toolsListBytes: tr.toolsListBytes } : {}),
+        ...(tr?.judgeVotes ? { judgeVotes: tr.judgeVotes } : {}),
+        ...(tr?.limits ? { limits: tr.limits } : {}),
+        ...(tr?.llmRetries?.length ? { llmRetries: tr.llmRetries } : {}),
+        ...(tr?.trips ? { trips: tr.trips } : {}),
+        ...(typeof tr?.announcedBudget === 'number' ? { announcedBudget: tr.announcedBudget } : {}),
       } as TaskRunResult;
     });
   }
@@ -565,7 +837,11 @@ export class EvalsService {
     return (await this.d.builds.overlayYaml(s.published_overlay_revision_id)) ?? 'overlay: 1\n';
   }
 
-  async createSuggestions(tenantId: string, runId: string): Promise<SuggestionRowDb[]> {
+  /**
+   * Fix suggestions for a finished run (§15.7). B3: the suggestion LLM's usage is stored with the run's score
+   * (`suggestUsage`), and `maxTokens` (what --max-run-tokens left) bounds it.
+   */
+  async createSuggestions(tenantId: string, runId: string, opts: { maxTokens?: number | null } = {}): Promise<SuggestionRowDb[]> {
     const run = await this.run(tenantId, runId);
     const results = await this.taskResults(tenantId, runId);
     if (!results.some((r) => !r.passed)) return [];
@@ -575,12 +851,13 @@ export class EvalsService {
     const base = await this.publishedYaml(tenantId, run.server_id);
     const lint = parseJsonColumn<{ rules: Array<{ rule: string; weight: number; score: number; passed: boolean; detail: string }> }>((await this.d.db.selectFrom('builds').where('tenant_id', '=', tenantId).select('lint').where('id', '=', run.build_id).executeTakeFirst())?.lint);
     const llm: LlmClient | null = await this.llm(tenantId).catch(() => null);
-    const out = await suggest({
+    const { suggestions: out, usage } = await suggestDetailed({
       results,
       tasks,
       tools: st,
       llm,
       model: await this.model(tenantId),
+      ...(opts.maxTokens !== undefined && opts.maxTokens !== null ? { maxTokens: opts.maxTokens } : {}),
       ...(lint ? { lint: lint as never } : {}),
       validatePatch: async (_yaml, ops) => {
         try {
@@ -601,6 +878,8 @@ export class EvalsService {
         return best?.name ?? null;
       },
     });
+    const score = this.score(run);
+    if (score) await this.d.db.updateTable('eval_runs').where('tenant_id', '=', tenantId).set({ score: toJsonColumn({ ...score, suggestUsage: usage }) }).where('id', '=', runId).execute();
     const now = this.d.clock.now();
     const taskIds = new Map((await this.suiteTasks(tenantId, run.suite_id)).map((t) => [t.key, t.id]));
     for (const sgg of out) {

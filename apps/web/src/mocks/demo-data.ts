@@ -26,7 +26,7 @@ export function rng(seed: number): () => number {
 export const INSTANCE = { name: 'Acme Corp', version: '0.1.0' };
 
 export const PEOPLE = {
-  maya: { id: 'usr_maya', name: 'Maya Lindqvist', email: 'maya.lindqvist@acme.test', role: 'admin' as const },
+  maya: { id: 'usr_maya', name: 'Maya Lindqvist', email: 'maya.lindqvist@acme.test', role: 'owner' as const },
   jon: { id: 'usr_jon', name: 'Jon Okafor', email: 'jon.okafor@acme.test', role: 'admin' as const },
   priya: { id: 'usr_priya', name: 'Priya Raman', email: 'priya.raman@acme.test', role: 'viewer' as const },
 };
@@ -293,6 +293,8 @@ export const ACME_LINT = {
     { rule: 'description_present' as const, weight: 15, score: 0.61, passed: false, detail: '17 operations have no description' },
     { rule: 'examples_present' as const, weight: 5, score: 0.22, passed: false, detail: '36 operations have no example' },
     { rule: 'names_clear' as const, weight: 10, score: 0.8, passed: true, detail: '4 operationIds missing, names were generated' },
+    // contract-2 builds (0.3+) score this rule too; the wizard once showed its raw key (0.4.0 staging F6)
+    { rule: 'example_runs' as const, weight: 10, score: 0.5, passed: false, detail: '15 of 31 examples ran against the mock' },
     { rule: 'params_described' as const, weight: 15, score: 0.44, passed: false, detail: '56% of arguments have no description' },
     { rule: 'toolset_size' as const, weight: 15, score: 1, passed: true, detail: '31 visible tools' },
   ],

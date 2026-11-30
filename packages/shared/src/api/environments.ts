@@ -158,11 +158,21 @@ export type SetSecretBody = z.infer<typeof SetSecretBody>;
 export const SecretRef = z.object({ name: z.string(), ref: z.string(), updatedAt: IsoDateTime });
 export type SecretRef = z.infer<typeof SecretRef>;
 
-export const EnvTestBody = z.object({ toolName: z.string().min(1).optional(), arguments: z.record(z.string(), z.unknown()).optional() });
+/**
+ * `baseUrl` (0.5.1): without `toolName`, probe this base URL (the editor's unsaved value) instead of the saved one;
+ * the result is not recorded as the environment's health.
+ */
+export const EnvTestBody = z.object({ toolName: z.string().min(1).optional(), arguments: z.record(z.string(), z.unknown()).optional(), baseUrl: z.union([z.literal('mock:'), HttpUrl]).optional() });
 export type EnvTestBody = z.infer<typeof EnvTestBody>;
 
 export const EnvTestResult = z.object({
+  /** Reachable / the test call succeeded. True for a `warning` outcome too (older clients show it as OK). */
   ok: z.boolean(),
+  /**
+   * 0.5.2: `warning` = reachable, but the probe could not show that tool calls will work (a REST base URL whose root
+   * answers 404 when the build has no read operation to try). Absent from servers before 0.5.2: use `ok`.
+   */
+  outcome: z.enum(['ok', 'warning', 'fail']).optional(),
   latencyMs: z.number().int().nullable(),
   status: z.number().int().optional(),
   credential: z.enum(['ok', 'missing', 'rejected', 'not_required']),

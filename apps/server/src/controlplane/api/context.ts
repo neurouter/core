@@ -13,6 +13,7 @@ import type { CommittedAuditRow } from '../../kernel/audit/writer.js';
 import type { LocalLinkService } from '../auth/local-link.js';
 import type { LoginService } from '../auth/login.js';
 import type { OidcProvider } from '../auth/oidc.js';
+import type { NoMembershipHook } from '../../extensions.js';
 import type { SessionService } from '../auth/sessions.js';
 import type { ConfigSync } from '../config-sync/reconcile.js';
 import type { ApiKeysService } from '../keys/api-keys.service.js';
@@ -20,12 +21,14 @@ import type { BuildsService } from '../servers/builds.service.js';
 import type { ServersService } from '../servers/servers.service.js';
 import type { GraphqlIntrospector, SpecFetcher } from '../servers/fetch-spec.js';
 import type { UsersService } from '../users/users.service.js';
+import type { InvitesService } from '../members/invites.service.js';
 import type { ConsolePorts } from './ports.js';
 import type { EvalsService } from '../evals/evals.service.js';
 import type { Views } from './views.js';
 import type { TenantResolver } from '../../kernel/tenancy/types.js';
 import type { EnvRefGate } from '../../kernel/secrets/env-refs.js';
 import type { ModelKeyPolicy } from '../../kernel/tenancy/types.js';
+import type { QuotaEnforcer } from '../../kernel/quotas/quotas.js';
 
 /** Everything the console API needs, built by the composition root (no data-plane types). */
 export interface ApiContext {
@@ -40,6 +43,8 @@ export interface ApiContext {
   envRefs: EnvRefGate;
   /** Server-level LLM key policy (spec §8.8). */
   modelKeys: ModelKeyPolicy;
+  /** Quota hook for creates (spec §6.2); optional so route tests can build a context without it (= always allowed). */
+  quotas?: QuotaEnforcer;
   /** Console feature flags from extensions (`/api/auth/config`). */
   features: () => Promise<Record<string, unknown>>;
   version: string;
@@ -56,9 +61,12 @@ export interface ApiContext {
   configSync: ConfigSync;
   apiKeys: ApiKeysService;
   users: UsersService;
+  invites: InvitesService;
   sessions: SessionService;
   login: LoginService;
   oidcProvider: OidcProvider | null;
+  /** Host hook for a signed-in user without any membership (`extensions.auth.onNoMembership`); null in OSS. */
+  onNoMembership: NoMembershipHook | null;
   links: LocalLinkService;
   views: Views;
   ports: ConsolePorts;

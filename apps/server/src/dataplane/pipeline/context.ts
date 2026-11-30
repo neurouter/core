@@ -1,10 +1,12 @@
-import type { Scope, TaskFraming, Via } from '@neurouter/shared';
+import type { ContractVersion, OutputSchemaMode, Scope, TaskFraming, Via } from '@neurouter/shared';
 import type { CallTrace } from '../../kernel/observability/tracing.js';
 import type { RuntimeBundle } from '../../kernel/runtime-config.js';
+import type { TenantRef } from '../../kernel/tenancy/types.js';
 
 export type Principal =
   | { type: 'api_key'; userId: string; apiKeyId: string; scopes: Scope[]; profile: string | null; purpose: 'user' | 'eval'; name: string; rateLimit: { perMinute: number; burst: number } | null }
-  | { type: 'user'; userId: string; oauthTokenId: string; oauthClientId: string; scopes: Scope[]; familyId: string; name: string }
+  /** An OAuth token, or a console user acting in the console (`via: console`: no token or client, both null). */
+  | { type: 'user'; userId: string; oauthTokenId: string | null; oauthClientId: string | null; scopes: Scope[]; familyId: string; name: string }
   | { type: 'external'; subject: string; issuer: string; scopes: Scope[]; bearer: string; name: string };
 
 export interface ClientInfo {
@@ -30,6 +32,8 @@ export function originOf(p: Principal): TrafficOrigin {
 /** Fixed at authentication; never taken from tool arguments (§9.2). */
 export interface RunContext {
   tenantId: string;
+  /** The resolved tenant (MCP route); absent on internal callers (console), which the pipeline resolves by id when it needs it. */
+  tenant?: TenantRef;
   server: { id: string; slug: string };
   environment: { id: string; slug: string; kind: 'dev' | 'qa' | 'prod' };
   principal: Principal;
@@ -59,6 +63,12 @@ export interface RunContext {
   mockNamespace?: string;
   /** Exposure override (`X-Neurouter-Exposure: tools|code`), any credential; code falls back to tools when unavailable. */
   exposureOverride?: 'tools' | 'code';
+  /** Eval reference session (`X-Neurouter-Reference`, eval keys): results without the overlay `include` projection (B7), and no rate limits (ground truth). */
+  fullObjects?: boolean;
+  /** Negotiated agent contract of the session (contract-v2 §1); absent = 1 (console and internal callers). */
+  contract?: ContractVersion;
+  /** `exposure.outputSchema` in effect for this session. */
+  outputSchema?: OutputSchemaMode;
   requestId: string;
 }
 

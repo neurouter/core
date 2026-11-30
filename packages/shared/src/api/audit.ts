@@ -99,6 +99,22 @@ export const AuditVerifyResult = z.object({
 });
 export type AuditVerifyResult = z.infer<typeof AuditVerifyResult>;
 
+/**
+ * The audit writer of the instance that answered (0.4.0): `degraded` when its flushes fail (`write_failing`: new events
+ * wait in memory) or its queue is backed up (`backlog`). `quarantined`: events the database rejected since the start,
+ * each recorded as an `audit.write_failed` event instead.
+ */
+export const AuditWriterStatus = z.object({
+  state: z.enum(['ok', 'degraded']),
+  reason: z.enum(['write_failing', 'backlog']).nullable(),
+  queueDepth: z.number().int(),
+  queueMax: z.number().int(),
+  dropped: z.number().int(),
+  quarantined: z.number().int(),
+  failingSince: IsoDateTime.nullable(),
+});
+export type AuditWriterStatus = z.infer<typeof AuditWriterStatus>;
+
 export const auditEndpoints = {
   list: endpoint({
     method: 'GET', path: '/api/audit', kind: 'json', access: ['audit:read'],
@@ -111,6 +127,10 @@ export const auditEndpoints = {
   verify: endpoint({
     method: 'POST', path: '/api/audit/verify', kind: 'json', status: 202, access: ['audit:read'],
     summary: 'Verify the hash chain and checkpoints (job result: AuditVerifyResult)', body: AuditVerifyBody, response: JobAccepted,
+  }),
+  status: endpoint({
+    method: 'GET', path: '/api/audit/status', kind: 'json', access: ['audit:read'],
+    summary: 'Health of the audit writer of this instance (degraded: writes failing or backed up)', response: AuditWriterStatus,
   }),
   get: endpoint({
     method: 'GET', path: '/api/audit/:id', kind: 'json', access: ['audit:read'],

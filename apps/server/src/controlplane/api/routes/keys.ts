@@ -9,7 +9,8 @@ import { blockClient, isClientBlocked, unblockClient } from '../../../kernel/ten
 import { ApiKeysService, AUTH_REVOKED_CHANNEL, type ApiKeyRowDb } from '../../keys/api-keys.service.js';
 import type { ApiContext } from '../context.js';
 import { route } from '../routes.js';
-import { connectConfig } from './servers.js';
+import { assertCreateQuota } from '../quotas.js';
+import { connectConfig, mcpTenantOf } from './servers.js';
 import { mask, DELETED } from '../views.js';
 
 /** `keys.*`, `oauthClients.*`, `oauthGrants.*` (§14.8). */
@@ -60,12 +61,13 @@ export async function keyRoutes(app: FastifyInstance, c: ApiContext): Promise<vo
   route(app, 'keys.create', api.keys.create, async (req, reply) => {
     const u = requireUser(req);
     const b = req.body;
+    await assertCreateQuota(c, req, 'api_key');
     const out = await c.apiKeys.create({ tenantId: tenantOf(req), name: b.name, serverId: b.serverId, environmentId: b.environmentId, scopes: b.scopes, ...(b.profile ? { profile: b.profile } : {}), ...(b.expiresInDays !== undefined ? { expiresInDays: b.expiresInDays } : {}), ...(b.rateLimit ? { rateLimit: b.rateLimit } : {}), ownerUserId: u.id });
     const s = await db.selectFrom('servers').where('tenant_id', '=', tenantOf(req)).selectAll().where('id', '=', b.serverId).executeTakeFirstOrThrow();
     const e = await db.selectFrom('environments').where('tenant_id', '=', tenantOf(req)).selectAll().where('id', '=', b.environmentId).executeTakeFirstOrThrow();
     const build = e.build_id ? await db.selectFrom('builds').where('tenant_id', '=', tenantOf(req)).select('visible_count').where('id', '=', e.build_id).executeTakeFirst() : null;
     reply.status(201);
-    return { key: await row(out.key, false), token: out.token, connect: connectConfig(c, s, e, build?.visible_count ?? 0, c.ports.executorStatus().ok && e.code_mode === 1 && b.scopes.includes('code:run')), warnings: out.warnings };
+    return { key: await row(out.key, false), token: out.token, connect: connectConfig(c, s, e, build?.visible_count ?? 0, c.ports.executorStatus().ok && e.code_mode === 1 && b.scopes.includes('code:run'), mcpTenantOf(c, req)), warnings: out.warnings };
   });
 
   route(app, 'keys.update', api.keys.update, async (req) => {
@@ -78,7 +80,8 @@ export async function keyRoutes(app: FastifyInstance, c: ApiContext): Promise<vo
     const u = requireUser(req);
     const k = await c.apiKeys.get(tenantOf(req), req.params.id);
     if (k.purpose !== 'user') throw AppError.notFound('API key');
-    return row(await c.apiKeys.revoke(tenantOf(req), k.id, u.id), false);
+    // one audit row (B13, 0.5.1): the console's admin_action for this request; the service does not add api_key.revoke
+    return row(await c.apiKeys.revoke(tenantOf(req), k.id, u.id, { audited: true }), false);
   });
 
   /* ---------------------------------------------------------------- OAuth clients and grants (read / block / revoke) */

@@ -4,14 +4,16 @@
  * mocks cannot drift from the contract.
  */
 import { HttpResponse } from 'msw';
+import { ENV_TEST_DRAFT_BASE_URL } from '@/lib/env-test';
 import {
-  LLM_PROVIDER_KINDS, Me, PROBLEM_CONTENT_TYPE, PROVIDER_ENV_KEYS, PROVIDER_LABELS, PROVIDER_MODELS, capabilitiesFor, providerForModel, problemType, readinessBand, type Badges, type EnvironmentDetail, type EvalRunRow, type OverlayDraft, type OverlayPatchOp, type ReadinessComponent,
-  type SpecPreview, type UpstreamAuthIn, type UpstreamAuthOut,
+  INVITE_TTL_MS, LLM_PROVIDER_KINDS, Me, type Capability, type EndpointDef, type InviteRole, type MemberPatch, PROBLEM_CONTENT_TYPE, PROVIDER_ENV_KEYS, PROVIDER_LABELS, PROVIDER_MODELS, capabilitiesFor, providerForModel, problemType, readinessBand, type Badges, type EnvironmentDetail, type EvalRunRow, type OverlayDraft, type OverlayPatchOp, type ReadinessComponent,
+  type SpecPreview, SpecPreviewUpdate, type UpstreamAuthIn, type UpstreamAuthOut,
 } from '@neurouter/shared';
 import {
   DAY, HOUR, MIN, auditRows, buildRow, createDb, draftChanges, effectiveEntry, entryYaml, generateTask, keyOf, matrixFrom, overlayYaml, parseToolId, readinessFor, serverDetail, serverRow, shapingPreview,
   taskDetail, taskResults, tickRun, tokens, toolDetail, toolId, toolName, toolRow, toolVisible, visibleCount, type Entry, type MockDb, type RunState, type ServerState, type SuggestionState,
 } from './db';
+import { ACME_TENANT, activeMemberships, capabilitiesOf, inviteRow, inviteStatus, keepsAnOwner, memberRows, nameFromEmail, resolveTenant, summary, type MockInvite, type TenancyState } from './tenancy';
 import { ACME_BASELINE_BREAKDOWN, ACME_BREAKDOWN, ACME_LINT, BLUEFIN_LINT, EVAL_TASK_PROMPTS, INSTANCE, MODELS, PEOPLE, iso, type RUNS, type ToolSeed } from './demo-data';
 
 type Ctx = { request: Request; params: Record<string, string | readonly string[] | undefined> };
@@ -43,19 +45,64 @@ function page<T>(items: T[], ctx: Ctx, def = 50) {
 
 /* ================================================================== people */
 
-export type PersonKey = 'admin' | 'admin2' | 'viewer';
-const PERSON = { admin: PEOPLE.maya, admin2: PEOPLE.jon, viewer: PEOPLE.priya };
+export type PersonKey = 'owner' | 'admin' | 'admin2' | 'viewer';
+const PERSON = { owner: PEOPLE.maya, admin: PEOPLE.jon, admin2: PEOPLE.jon, viewer: PEOPLE.priya };
 
-export function meFixture(who: PersonKey = 'admin', patch: { demoReadOnly?: boolean; badges?: Partial<Badges>; features?: Partial<Me['features']> } = {}): Me {
-  const person = PERSON[who];
-  return Me.parse({
-    user: { id: person.id, email: person.email, name: person.name, role: person.role, anonymous: false },
-    capabilities: capabilitiesFor(person.role),
+type MePatch = { demoReadOnly?: boolean; badges?: Partial<Badges>; features?: Partial<Me['features']>; multi?: boolean; noTenant?: boolean };
+
+function meBase(patch: MePatch) {
+  return {
     csrfToken: 'csrf-test-token',
     features: { codeMode: true, embeddings: 'ready', evals: true, oauthBroker: true, externalAs: false, events: false, configMode: 'hybrid', ...patch.features },
     badges: { inboxOpen: 6, evalsRunning: 0, ...patch.badges },
     instance: { name: INSTANCE.name, version: INSTANCE.version, demoReadOnly: patch.demoReadOnly ?? false },
+  };
+}
+
+/** A static `me` for one persona in the Acme organization (`noTenant`: signed in, no membership). */
+export function meFixture(who: PersonKey = 'owner', patch: MePatch = {}): Me {
+  const person = PERSON[who];
+  const tenant = patch.noTenant ? null : { ...ACME_TENANT, role: person.role };
+  return Me.parse({
+    user: { id: person.id, email: person.email, name: person.name, role: tenant?.role ?? 'viewer', anonymous: false },
+    tenant,
+    tenants: tenant ? [tenant] : [],
+    tenancy: { multi: !!patch.multi },
+    capabilities: tenant ? capabilitiesFor(tenant.role) : [],
+    ...meBase(patch),
   });
+}
+
+/** `me` from the mock tenancy state: the signed-in user in the request's organization (spec §3.3). */
+export function meFromTenancy(t: TenancyState, request: Request | null, patch: MePatch = {}): Me | null {
+  const r = resolveTenant(t, request);
+  if (!r) return null;
+  const tenant = r.membership ? summary(t, r.membership) : null;
+  return Me.parse({
+    user: { id: r.user.id, email: r.user.email, name: r.user.name, role: tenant?.role ?? 'viewer', anonymous: false },
+    tenant,
+    tenants: activeMemberships(t, r.user.id).map((m) => summary(t, m)),
+    tenancy: { multi: t.multi },
+    capabilities: capabilitiesOf(r.membership),
+    ...meBase(patch),
+  });
+}
+
+const unauthenticated = () => problem(401, 'unauthenticated', 'Authentication required', 'Sign in to continue.');
+const noTenant = () => problem(403, 'forbidden', 'No organization', 'You are not a member of any organization on this server.', { reason: 'no_tenant' });
+
+/**
+ * Session and tenant checks the real server makes before a handler (browser mock bundle): 401
+ * when signed out, 403 `no_tenant` on tenant-scoped endpoints for a user without a membership.
+ */
+export function tenancyGuard(db: MockDb) {
+  return (def: EndpointDef, request: Request): Response | null => {
+    if (def.access.includes('public')) return null;
+    const r = resolveTenant(db.tenancy, request);
+    if (!r) return unauthenticated();
+    if (def.tenant !== false && !r.membership) return noTenant();
+    return null;
+  };
 }
 
 /* ================================================================== overlay draft */
@@ -145,7 +192,7 @@ const STAGE_MS = 280;
 function emptyPreview(id: string): SpecPreview {
   return {
     id, status: 'compiling', stages: STAGES.map((name) => ({ name, status: 'pending', durationMs: null })), kind: null, format: null, title: null, suggestedSlug: null, name: null, slug: null, operationCount: 0,
-    counts: { tools: 0, writeTools: 0, hiddenByDefault: 0 }, diagnostics: [], tools: [], lint: null, preliminaryScore: null, overlayDraftYaml: 'overlay: 1\ntools: {}\n', diff: null, expiresAt: iso(Date.now() + DAY),
+    counts: { tools: 0, writeTools: 0, hiddenByDefault: 0 }, diagnostics: [], tools: [], lint: null, preliminaryScore: null, overlayDraftYaml: 'overlay: 1\ntools: {}\n', diff: null, environmentHint: null, expiresAt: iso(Date.now() + DAY),
   };
 }
 
@@ -160,6 +207,8 @@ function previewFromAcme(id: string): SpecPreview {
     ],
     tools: acme.tools.map((t) => ({ name: t.name, title: t.orig, method: t.method ?? null, path: t.path ?? null, field: t.field ?? null, write: !!t.write, hidden: !!t.hidden, descriptionQuality: t.quality, suggestedHide: t.suggestHide ? [t.suggestHide] : [] })),
     lint: ACME_LINT, preliminaryScore: 48,
+    // servers[0].url of examples/acme-orders/openapi.yaml
+    environmentHint: { source: 'openapi_servers', baseUrl: 'https://api.acme.example.test/v2', endpointPath: null, auth: null },
   };
 }
 
@@ -180,7 +229,10 @@ function previewFromContent(id: string, content: string, filename?: string): Spe
     const title = filename?.replace(/\.(graphql|gql)$/, '') ?? 'GraphQL API';
     return finish(id, 'graphql', 'graphql-sdl', title, tools);
   }
-  if (!/^\s*["']?openapi["']?\s*:\s*["']?3/m.test(text)) return problem(422, 'spec_invalid', 'Invalid spec', 'This does not look like an OpenAPI 3.x or GraphQL SDL document.', { diagnostics: [{ severity: 'error', code: 'not_a_spec', message: 'Missing `openapi: 3.x` or GraphQL type definitions' }] });
+  // like the server: content that does not compile is still a (failed) preview, with the compiler's diagnostics
+  const unclosed = text.split('\n').findIndex((l) => (l.match(/[[{]/g)?.length ?? 0) > (l.match(/[\]}]/g)?.length ?? 0) && !/[[{]\s*$/.test(l));
+  if (unclosed >= 0) return failedPreview(id, null, `not valid JSON or YAML: unclosed flow collection at line ${unclosed + 1}`);
+  if (!/^\s*["']?openapi["']?\s*:\s*["']?3/m.test(text)) return failedPreview(id, null, 'unrecognised spec format');
   const format = /openapi["']?\s*:\s*["']?3\.0/.test(text) ? 'openapi-3.0' : 'openapi-3.1';
   const title = text.match(/title["']?\s*:\s*["']?([^"'\n,}]+)/)?.[1]?.trim() ?? 'Imported API';
   const ops: { method: string; path: string; opId: string | null }[] = [];
@@ -193,7 +245,7 @@ function previewFromContent(id: string, content: string, filename?: string): Spe
     const mm = l.match(/^\s{4}(get|post|put|patch|delete)\s*:/);
     if (mm && currentPath) ops.push({ method: mm[1]!.toUpperCase(), path: currentPath, opId: lines.slice(i + 1, i + 6).join('\n').match(/operationId\s*:\s*["']?([A-Za-z0-9_]+)/)?.[1] ?? null });
   }
-  if (!ops.length) return problem(422, 'spec_invalid', 'Invalid spec', 'The spec has no operations under `paths`.', { diagnostics: [{ severity: 'error', code: 'no_operations', message: 'No operations under paths', pointer: '/paths' }] });
+  if (!ops.length) return failedPreview(id, format, 'the spec has no paths');
   const tools = ops.map((o) => ({
     name: snake(o.opId ?? `${o.method.toLowerCase()} ${o.path.replace(/[{}]/g, '')}`), title: o.opId ?? `${o.method} ${o.path}`, method: o.method, path: o.path, field: null, write: o.method !== 'GET', hidden: false,
     descriptionQuality: 'none' as const, suggestedHide: /\/admin\//.test(o.path) ? ['admin-only path'] : [],
@@ -201,8 +253,20 @@ function previewFromContent(id: string, content: string, filename?: string): Spe
   return finish(id, 'openapi', format, title, tools);
 }
 
+/**
+ * A preview whose compile failed, shaped like the server's (`previewFrom` with `ok: false`): status `failed`, the
+ * error diagnostic, and the stage list the server reports (fetch and parse "ok", the rest "failed").
+ */
+function failedPreview(id: string, format: SpecPreview['format'], message: string): SpecPreview {
+  return {
+    ...emptyPreview(id), status: 'failed', format, kind: format ? 'openapi' : null,
+    stages: STAGES.map((name) => ({ name, status: name === 'fetch' || name === 'parse' ? 'ok' : 'failed', durationMs: name === 'generate' ? 3 : 0 })),
+    diagnostics: [{ severity: 'error', code: 'spec_invalid', message }],
+  };
+}
+
 function finish(id: string, kind: 'openapi' | 'graphql', format: SpecPreview['format'], title: string, tools: SpecPreview['tools']): SpecPreview {
-  const slug = title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 40) || 'my-api';
+  const slug = title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 40).replace(/-+$/, '') || 'my-api';
   return {
     ...emptyPreview(id), kind, format, title, suggestedSlug: slug.length >= 3 ? slug : `${slug}-api`, name: title, slug: slug.length >= 3 ? slug : `${slug}-api`, operationCount: tools.length,
     counts: { tools: tools.length, writeTools: tools.filter((t) => t.write).length, hiddenByDefault: 0 },
@@ -217,8 +281,10 @@ function previewState(db: MockDb, id: string): SpecPreview | null {
   const elapsed = db.speed === 0 ? Infinity : (Date.now() - entry.createdMs) / db.speed;
   const done = Math.floor(elapsed / STAGE_MS);
   const pv = entry.preview;
-  pv.stages = STAGES.map((name, i) => ({ name, status: i < done ? 'ok' : i === done ? 'running' : 'pending', durationMs: i < done ? STAGE_MS - 40 + i * 13 : null }));
-  pv.status = done >= STAGES.length ? 'ready' : 'compiling';
+  if (pv.status !== 'failed') {
+    pv.stages = STAGES.map((name, i) => ({ name, status: i < done ? 'ok' : i === done ? 'running' : 'pending', durationMs: i < done ? STAGE_MS - 40 + i * 13 : null }));
+    pv.status = done >= STAGES.length ? 'ready' : 'compiling';
+  }
   const selectorOf = (t: SpecPreview['tools'][number]) => (t.field ? `graphql:${t.field}` : `${t.method} ${t.path}`);
   const tools = pv.tools.map((t) => {
     const d = entry.draftOps[selectorOf(t)];
@@ -293,7 +359,30 @@ export function contractFixtures(db: MockDb, opts: { demo?: boolean; me?: Me } =
     const t = s?.tools.find((x) => x.orig === parsed!.orig);
     return s && t ? { s, t } : null;
   };
-  const me = opts.me ?? meFixture('admin', { demoReadOnly: !!opts.demo });
+  const t = db.tenancy;
+  const save = () => db.persistTenancy?.();
+  /** A fixed `me` (tests, the demo) or the signed-in user of the mock tenancy state. */
+  const staticMe = opts.me ?? (opts.demo ? meFixture('owner', { demoReadOnly: true }) : null);
+  const meOf = (request: Request | null): Me | null => staticMe ?? meFromTenancy(t, request);
+  /** The request's organization and the caller's capabilities in it. */
+  const ctxOf = (ctx: Ctx) => {
+    const r = resolveTenant(t, ctx.request);
+    return r?.membership ? { user: r.user, tenantId: r.membership.tenantId, caps: capabilitiesOf(r.membership) as Capability[] } : null;
+  };
+  const deny = (cap: Capability) => problem(403, 'forbidden', 'Forbidden', `Requires ${cap}.`, { reason: 'capability' });
+  /** Runs `fn` when the caller holds `cap` in the request's organization. */
+  const withCap = (cap: Capability, fn: (c: NonNullable<ReturnType<typeof ctxOf>>, ctx: Ctx) => unknown) => async (ctx: Ctx) => {
+    const c = ctxOf(ctx);
+    if (!c) return noTenant();
+    if (!c.caps.includes(cap)) return deny(cap);
+    return fn(c, ctx);
+  };
+  const inviteByToken = async (ctx: Ctx): Promise<MockInvite | Response> => {
+    const token = (await body<{ token?: string }>(ctx)).token ?? '';
+    const inv = t.invites.find((i) => i.token === token);
+    if (!inv || inviteStatus(inv) !== 'pending') return problem(404, 'not_found', 'Invite not found', 'This invite link is invalid, expired, revoked or was already used.');
+    return inv;
+  };
   const badges = (): Badges => ({
     inboxOpen: db.needGroups.filter((g) => g.status === 'open' || g.status === 'planned').length + db.issues.filter((i) => i.status === 'open').length,
     evalsRunning: db.runs.filter((r) => (tickRun(db, r), r.row.status === 'running')).length,
@@ -307,11 +396,123 @@ export function contractFixtures(db: MockDb, opts: { demo?: boolean; me?: Me } =
 
   const fixtures: ContractFixtures = {
     /* ---------------------------------------------------------------- auth, me */
-    'auth.config': { oidc: { enabled: true, displayName: 'Acme SSO' }, localLink: true, demoReadOnly: !!opts.demo, orgName: INSTANCE.name },
-    'auth.link': async (ctx) => (/expired/.test((await body<{ token?: string }>(ctx)).token ?? '') ? problem(401, 'unauthenticated', 'Link expired', 'This sign-in link has expired or was already used. Run `neurouter console-link` for a new one.') : me),
-    'auth.logout': { endSessionUrl: null },
-    'me.get': () => ({ ...me, badges: badges() }),
+    'auth.config': { oidc: { enabled: true, displayName: 'Acme SSO' }, localLink: true, demoReadOnly: !!opts.demo, orgName: INSTANCE.name, issueUrl: 'https://github.com/neurouter/core/issues/new' },
+    'auth.link': async (ctx) => {
+      const token = (await body<{ token?: string }>(ctx)).token ?? '';
+      if (/expired/.test(token)) return problem(401, 'unauthenticated', 'Link expired', 'This sign-in link has expired or was already used. Run `neurouter console-link` for a new one.');
+      // mock-only identity switch: `as:<email>` signs in as that user (created on first use)
+      const as = /^as:(.+@.+)$/.exec(token.trim())?.[1]?.toLowerCase();
+      let user = as ? t.users.find((u) => u.email.toLowerCase() === as) : t.users.find((u) => u.id === PEOPLE.maya.id);
+      if (as && !user) {
+        user = { id: `usr_${++t.seq}_${as.split('@')[0]!.replace(/[^a-z0-9]/g, '')}`, email: as, name: nameFromEmail(as), lastLoginAt: null };
+        t.users.push(user);
+      }
+      t.sessionUserId = user!.id;
+      user!.lastLoginAt = iso(Date.now());
+      t.activeTenantId = activeMemberships(t, user!.id)[0]?.tenantId ?? null;
+      save();
+      return meOf(null);
+    },
+    'auth.logout': () => {
+      t.sessionUserId = null;
+      save();
+      return { endSessionUrl: null };
+    },
+    'me.get': (ctx) => {
+      const me = meOf(ctx.request);
+      return me ? { ...me, badges: badges() } : unauthenticated();
+    },
     'me.badges': () => badges(),
+
+    /* ---------------------------------------------------------------- tenants, members, invites (multi-tenancy spec §2) */
+    'tenants.list': (ctx) => {
+      const r = resolveTenant(t, ctx.request);
+      return r ? { items: activeMemberships(t, r.user.id).map((m) => summary(t, m)) } : unauthenticated();
+    },
+    'tenants.switch': async (ctx) => {
+      const r = resolveTenant(t, ctx.request);
+      if (!r) return unauthenticated();
+      const slug = (await body<{ slug?: string }>(ctx)).slug;
+      const m = activeMemberships(t, r.user.id).find((x) => t.tenants.find((tt) => tt.id === x.tenantId)?.slug === slug);
+      if (!m) return notFound('Organization');
+      t.activeTenantId = m.tenantId;
+      save();
+      return { tenant: summary(t, m) };
+    },
+    'members.list': withCap('members:read', (c, ctx) => {
+      const needle = q(ctx).get('q')?.toLowerCase();
+      const rows = memberRows(t, c.tenantId).filter((m) => !needle || m.email.toLowerCase().includes(needle) || m.name.toLowerCase().includes(needle));
+      return page(rows, ctx, 200);
+    }),
+    'members.update': withCap('members:manage', async (c, ctx) => {
+      const m = t.memberships.find((x) => x.tenantId === c.tenantId && x.userId === p(ctx, 'id'));
+      if (!m) return notFound('Member');
+      const b = await body<MemberPatch>(ctx);
+      const next = { role: b.role ?? m.role, status: b.status ?? m.status };
+      if (!keepsAnOwner(t, c.tenantId, m.userId, next)) return problem(409, 'conflict', 'Last owner', 'An organization needs at least one active owner. Make someone else an owner first.');
+      Object.assign(m, next);
+      save();
+      return memberRows(t, c.tenantId).find((x) => x.id === m.userId);
+    }),
+    'members.remove': withCap('members:manage', (c, ctx) => {
+      const m = t.memberships.find((x) => x.tenantId === c.tenantId && x.userId === p(ctx, 'id'));
+      if (!m) return notFound('Member');
+      if (!keepsAnOwner(t, c.tenantId, m.userId, null)) return problem(409, 'conflict', 'Last owner', 'An organization needs at least one active owner. Make someone else an owner first.');
+      t.memberships = t.memberships.filter((x) => x !== m);
+      save();
+      return null;
+    }),
+    'members.invites': withCap('members:invite', (c) => {
+      const rows = t.invites.filter((i) => i.tenantId === c.tenantId).map(inviteRow);
+      return { items: rows.sort((a, b) => Number(b.status === 'pending') - Number(a.status === 'pending') || b.createdAt.localeCompare(a.createdAt)) };
+    }),
+    'members.invite': withCap('members:invite', async (c, ctx) => {
+      const b = await body<{ email?: string; role?: InviteRole }>(ctx);
+      const email = (b.email ?? '').trim();
+      if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) return problem(422, 'validation_failed', 'Validation failed', '1 field is invalid', { errors: [{ path: ['email'], message: 'Enter a valid email address', code: 'invalid_format' }] });
+      if (memberRows(t, c.tenantId).some((m) => m.email.toLowerCase() === email.toLowerCase())) return problem(409, 'conflict', 'Already a member', `${email} is already a member of this organization.`);
+      const now = Date.now();
+      const token = `${crypto.randomUUID()}${crypto.randomUUID()}`.replace(/-/g, '');
+      const inv: MockInvite = { id: `inv_${++t.seq}_${now.toString(36)}`, tenantId: c.tenantId, email, role: b.role === 'admin' ? 'admin' : 'viewer', token, invitedBy: { id: c.user.id, email: c.user.email }, createdAt: iso(now), expiresAt: iso(now + INVITE_TTL_MS), acceptedAt: null, revokedAt: null };
+      t.invites.push(inv);
+      save();
+      return { invite: inviteRow(inv), url: `${new URL(ctx.request.url).origin}/invite#t=${token}` };
+    }),
+    'members.revokeInvite': withCap('members:invite', (c, ctx) => {
+      const inv = t.invites.find((i) => i.id === p(ctx, 'id') && i.tenantId === c.tenantId);
+      if (!inv) return notFound('Invite');
+      inv.revokedAt ??= iso(Date.now());
+      save();
+      return null;
+    }),
+    'invites.preview': async (ctx) => {
+      const r = resolveTenant(t, ctx.request);
+      if (!r) return unauthenticated();
+      const inv = await inviteByToken(ctx);
+      if (inv instanceof Response) return inv;
+      const tenant = t.tenants.find((x) => x.id === inv.tenantId)!;
+      return {
+        tenant: { slug: tenant.slug, name: tenant.name }, email: inv.email, role: inv.role, expiresAt: inv.expiresAt,
+        emailMatches: r.user.email.toLowerCase() === inv.email.toLowerCase(),
+        alreadyMember: t.memberships.some((m) => m.tenantId === inv.tenantId && m.userId === r.user.id),
+      };
+    },
+    'invites.accept': async (ctx) => {
+      const r = resolveTenant(t, ctx.request);
+      if (!r) return unauthenticated();
+      const inv = await inviteByToken(ctx);
+      if (inv instanceof Response) return inv;
+      if (r.user.email.toLowerCase() !== inv.email.toLowerCase()) return problem(403, 'forbidden', 'Wrong account', `This invite was sent to ${inv.email}. Sign in with that account to accept it.`, { reason: 'invite_email_mismatch' });
+      let m = t.memberships.find((x) => x.tenantId === inv.tenantId && x.userId === r.user.id);
+      if (!m) {
+        m = { tenantId: inv.tenantId, userId: r.user.id, role: inv.role, roleSource: 'invite', status: 'active', createdAt: iso(Date.now()) };
+        t.memberships.push(m);
+      }
+      inv.acceptedAt = iso(Date.now());
+      t.activeTenantId = inv.tenantId;
+      save();
+      return { tenant: summary(t, m) };
+    },
 
     /* ---------------------------------------------------------------- metrics */
     'metrics.overview': (ctx) => {
@@ -504,14 +705,16 @@ export function contractFixtures(db: MockDb, opts: { demo?: boolean; me?: Me } =
     'specs.download': () => new HttpResponse('openapi: 3.1.0\ninfo: { title: Acme Orders API, version: 2.3.0 }\npaths: {}\n', { headers: { 'content-type': 'application/yaml' } }),
     'specs.diff': () => ({ added: [], removed: [], changed: [], orphanedOverlayKeys: [] }),
     'specs.preview': async (ctx) => {
-      const b = await body<{ source?: { url?: string; content?: string; filename?: string; graphqlEndpoint?: string } }>(ctx);
+      const b = await body<{ source?: { url?: string; content?: string; filename?: string; graphqlEndpoint?: string; headers?: { name: string; value: string }[] }; graphql?: { endpointPath?: string } }>(ctx);
       const id = `pv_${++db.seq}`;
       const src = b.source ?? {};
       let pv: SpecPreview | Response;
       if (src.url !== undefined || src.graphqlEndpoint !== undefined) {
         const url = src.url ?? src.graphqlEndpoint ?? '';
         if (opts.demo && !/acme/.test(url)) return problem(403, 'forbidden', 'Read-only demo', 'The demo imports only the sample spec. Paste or upload a file, or run Neurouter yourself.', { reason: 'demo_read_only' });
-        if (/unreachable|\.invalid/.test(url)) return problem(502, 'spec_fetch_failed', 'Could not fetch the spec', `${url} did not respond.`, { reason: 'unreachable' });
+        if (/unreachable|\.invalid/.test(url)) return problem(502, 'spec_fetch_failed', 'Could not fetch the spec', `Could not fetch the spec: ${url} did not respond`, { reason: 'unreachable' });
+        // like the server: an HTTP error status is reason "unreachable" with the status in the detail
+        if (/does-not-exist|\/404\b/.test(url)) return problem(502, 'spec_fetch_failed', 'Could not fetch the spec', 'The spec URL answered 404', { reason: 'unreachable' });
         if (/169\.254|metadata\.google|\/\/10\.|\/\/192\.168/.test(url)) return problem(502, 'spec_fetch_failed', 'Could not fetch the spec', 'That host is blocked (private or metadata address).', { reason: 'blocked_host' });
         if (/\.html?$|example\.com\/?$/.test(url)) return problem(502, 'spec_fetch_failed', 'Could not fetch the spec', 'The URL returned HTML, not an OpenAPI or GraphQL document.', { reason: 'not_a_spec' });
         pv = /acme|sample/.test(url)
@@ -522,6 +725,12 @@ export function contractFixtures(db: MockDb, opts: { demo?: boolean; me?: Me } =
         pv = /title:\s*Acme Orders API/.test(src.content) ? previewFromAcme(id) : previewFromContent(id, src.content, src.filename);
       } else return problem(422, 'validation_failed', 'Validation failed', 'Give a URL, a file or pasted content.');
       if (pv instanceof Response) return pv;
+      if (src.graphqlEndpoint) {
+        // like the server: the endpoint's origin and path, and the introspection header by name (never its value)
+        const u = new URL(src.graphqlEndpoint);
+        const h = src.headers?.[0];
+        pv = { ...pv, environmentHint: { source: 'graphql_endpoint', baseUrl: u.origin, endpointPath: b.graphql?.endpointPath ?? u.pathname, auth: h ? { type: /^authorization$/i.test(h.name) && /^bearer\s/i.test(h.value) ? 'bearer' : 'header', headerName: h.name, secretRef: null } : null } };
+      }
       db.previews.set(id, { preview: pv, createdMs: Date.now(), draftOps: {} });
       return { jobId: `job_${id}`, status: 'running', previewId: id };
     },
@@ -530,6 +739,9 @@ export function contractFixtures(db: MockDb, opts: { demo?: boolean; me?: Me } =
       const entry = db.previews.get(p(ctx, 'id'));
       if (!entry) return notFound('Preview');
       const b = await body<{ name?: string; slug?: string; overlayOps?: OverlayPatchOp[] }>(ctx);
+      // the server validates the body against SpecPreviewUpdate: one bad field fails the whole PATCH
+      const parsed = SpecPreviewUpdate.safeParse(b);
+      if (!parsed.success) return problem(422, 'validation_failed', 'Validation failed', 'The request body is invalid.', { errors: parsed.error.issues.map((i) => ({ path: i.path.map(String), message: i.message, code: i.code })) });
       if (b.slug !== undefined && b.slug !== 'acme-orders' && db.servers.some((s) => s.seed.slug === b.slug)) return problem(409, 'conflict', 'Slug taken', 'This slug is taken.', { errors: [{ path: ['slug'], message: 'This slug is taken', code: 'taken' }] });
       if (b.name !== undefined) entry.preview.name = b.name;
       if (b.slug !== undefined) entry.preview.slug = b.slug;
@@ -775,20 +987,31 @@ export function contractFixtures(db: MockDb, opts: { demo?: boolean; me?: Me } =
       return { name, ref: `secret:${name}`, updatedAt: iso(Date.now()) };
     },
     'environments.deleteSecret': () => null,
-    'environments.test': (ctx) => {
+    'environments.test': async (ctx) => {
       const x = envById(p(ctx, 'id'));
       if (!x) return notFound('Environment');
-      if (x.e.health.status === 'down') return { ok: false, latencyMs: null, credential: 'ok', detail: x.e.health.error ?? 'Unreachable' };
+      // the editor's unsaved base URL (optional body field): probed instead of the saved one, health not recorded
+      const draftUrl = (await body<Record<string, unknown>>(ctx))[ENV_TEST_DRAFT_BASE_URL];
+      if (typeof draftUrl === 'string' && draftUrl !== x.e.baseUrl) {
+        if (/unreachable|\.invalid/.test(draftUrl)) return { ok: false, outcome: 'fail', latencyMs: null, credential: 'ok', detail: `${draftUrl} did not respond (timeout after 5 s).` };
+        const credential = x.e.auth.type === 'none' || x.e.auth.type === 'oauth_passthrough' ? 'not_required' : 'ok';
+        // 0.5.2: a base path that answers 404 with no read operation to try is a warning (reachable)
+        if (/base-404/.test(draftUrl)) return { ok: true, outcome: 'warning', latencyMs: 61, status: 404, credential, detail: `HEAD ${draftUrl} answered 404: reachable; the base path itself answers 404. The spec has no GET operation without required parameters to try, so check that tool calls work.` };
+        return { ok: true, outcome: 'ok', latencyMs: 97, status: 200, credential, detail: `GET ${draftUrl.replace(/\/+$/, '')}/orders (list_orders) answered 200: the API is reachable.` };
+      }
+      if (x.e.health.status === 'down') return { ok: false, outcome: 'fail', latencyMs: null, credential: 'ok', detail: x.e.health.error ?? 'Unreachable' };
       x.e.health = { ...x.e.health, checkedAt: iso(Date.now()), status: 'up' };
       const credential = x.e.auth.type === 'none' || x.e.auth.type === 'oauth_passthrough' ? 'not_required' : 'ok';
-      return { ok: true, latencyMs: x.e.health.latencyMs ?? 84, status: 200, credential, detail: x.e.isMock ? 'Mock environment (seeded data)' : `GET ${x.e.baseUrl}/health → 200` };
+      return { ok: true, outcome: 'ok', latencyMs: x.e.health.latencyMs ?? 84, status: 200, credential, detail: x.e.isMock ? 'Mock environment (seeded data)' : `GET ${x.e.baseUrl.replace(/\/+$/, '')}/orders (list_orders) answered 200: the API is reachable.` };
     },
     'environments.resetMock': () => null,
     'environments.testDraft': async (ctx) => {
       const b = await body<{ baseUrl: string; auth: UpstreamAuthIn }>(ctx);
-      if (/unreachable|\.invalid/.test(b.baseUrl)) return { ok: false, latencyMs: null, credential: 'ok', detail: `${b.baseUrl} did not respond (timeout after 5 s).` };
+      if (/unreachable|\.invalid/.test(b.baseUrl)) return { ok: false, outcome: 'fail', latencyMs: null, credential: 'ok', detail: `${b.baseUrl} did not respond (timeout after 5 s).` };
       const hasSecret = 'secretRef' in b.auth || 'clientSecretRef' in b.auth;
-      return { ok: true, latencyMs: 112, status: 200, credential: b.auth.type === 'none' ? 'not_required' : hasSecret ? 'ok' : 'missing', detail: `GET ${b.baseUrl} → 200` };
+      const credential = b.auth.type === 'none' ? 'not_required' : hasSecret ? 'ok' : 'missing';
+      if (/base-404/.test(b.baseUrl)) return { ok: true, outcome: 'warning', latencyMs: 58, status: 404, credential, detail: `HEAD ${b.baseUrl} answered 404: reachable; the base path itself answers 404. The spec has no GET operation without required parameters to try, so check that tool calls work.` };
+      return { ok: true, outcome: 'ok', latencyMs: 112, status: 200, credential, detail: `GET ${b.baseUrl.replace(/\/+$/, '')}/orders (list_orders) answered 200: the API is reachable.` };
     },
     'writeSwitches.get': (ctx) => {
       const s = srv(ctx);
@@ -1200,6 +1423,7 @@ export function contractFixtures(db: MockDb, opts: { demo?: boolean; me?: Me } =
     },
     'audit.export': () => new HttpResponse('ts,principal,tool,decision,status\n', { headers: { 'content-type': 'text/csv', 'content-disposition': 'attachment; filename="neurouter-audit.csv"' } }),
     'audit.verify': () => HttpResponse.json({ jobId: 'job_audit_verify', status: 'running' }, { status: 202 }),
+    'audit.status': { state: 'ok', reason: null, queueDepth: 0, queueMax: 10_000, dropped: 0, quarantined: 0, failingSince: null },
     'audit.get': (ctx) => {
       const row = auditRows(db).find((r) => r.id === p(ctx, 'id'));
       if (!row) return notFound('Audit event');
@@ -1255,15 +1479,6 @@ export function contractFixtures(db: MockDb, opts: { demo?: boolean; me?: Me } =
     'config.export': () => new HttpResponse('# neurouter.yaml (effective, secrets as refs)\nservers: []\n', { headers: { 'content-type': 'text/yaml' } }),
     'config.validate': () => ({ ok: true, diagnostics: [] }),
     'system.info': { version: INSTANCE.version, commit: '3f2a9c1', nodeVersion: 'v24.11.0', db: { dialect: 'sqlite', version: '3.51.0' }, executor: { mode: 'embedded', ok: true, montyVersion: '0.4.2', poolMax: 8, busy: 1, detail: null }, embedder: { status: 'ready', model: 'local-minilm' }, coordination: 'memory', instanceId: 'nr-acme-01', publicUrl: 'https://mcp.acme.test', protocolVersions: ['2025-11-25', '2025-06-18'] },
-    'users.list': (ctx) => page(db.users, ctx),
-    'users.update': async (ctx) => {
-      const u = db.users.find((x) => x.id === p(ctx, 'id'));
-      if (!u) return notFound('User');
-      const b = await body<{ role?: 'admin' | 'viewer' }>(ctx);
-      if (b.role === 'viewer' && u.role === 'admin' && db.users.filter((x) => x.role === 'admin').length === 1) return problem(409, 'conflict', 'Last admin', 'The last admin cannot be demoted.');
-      if (b.role) u.role = b.role;
-      return u;
-    },
     'jobs.get': (ctx) => {
       const id = p(ctx, 'id');
       if (id === 'job_audit_verify') return { id, kind: 'audit_verify', status: 'succeeded', progress: 1, result: { ok: true, checked: 18_442, fromSeq: 1, toSeq: 18_442, checkpointsVerified: 18, firstBrokenSeq: null, reason: null }, error: null, problem: null, createdAt: iso(Date.now() - 2000), finishedAt: iso(Date.now()) };

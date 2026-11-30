@@ -12,6 +12,9 @@ replicaCount: 2
 publicUrl: https://mcp.example.com
 orgName: Neurouter
 logLevel: info
+# Console "Report an issue" button target (NEUROUTER_ISSUE_URL): a new-issue URL, or "off" to hide the button.
+# Empty: the public repository's new-issue page.
+issueUrl: ""
 
 database:
   # Postgres URL (pgvector extension required). Use existingSecret in production.
@@ -39,6 +42,18 @@ oidc:
   defaultRole: viewer         # role for OIDC users not in adminGroups
   allowedEmailDomains: ""
   bootstrapAdminEmail: ""
+
+# Console sign-in providers (docs/sign-in.md). providers: comma list of google, github, microsoft, oidc
+# (empty: the oidc block above when its issuer is set, as before). Client ids here; the client secrets come from
+# auth.existingSecret (keys GOOGLE_CLIENT_SECRET, GITHUB_CLIENT_SECRET, MICROSOFT_CLIENT_SECRET). The oidc
+# block's allowedEmailDomains and defaultRole apply to every provider.
+auth:
+  providers: ""
+  googleClientId: ""
+  githubClientId: ""
+  microsoftClientId: ""
+  microsoftTenant: common     # common | organizations | consumers | <directory (tenant) id>
+  existingSecret: ""
 
 # onStart: every pod migrates under Kysely's DB lock. job: a pre-upgrade Job migrates and pods skip it
 # (the first install always migrates on start, because the Job's ServiceAccount and Secrets don't exist yet).

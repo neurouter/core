@@ -46,8 +46,13 @@ export interface RunRequest {
   lineOffset?: number;
   /** Columns added by the wrapper's indentation (reported columns are mapped back). */
   colOffset?: number;
-  /** First feed; defaults to `import <every namespace>, ops`. */
+  /** First feed; defaults to `import <every namespace>, ops`. Its frames never count as the script's (errors report the user's line). */
   prelude?: string;
+  /**
+   * Extra type-check declarations for the user code (appended to the global stubs): a prelude that rebinds names
+   * (contract 2 binds each namespace to Python objects with `.page()`/`.pages()`) declares their types here.
+   */
+  typeStubs?: string;
   /** Allowed namespaces and functions. `ops` may list server-side ops functions (log_decision, …). */
   modules: Record<string, ModuleSpec>;
   /** Values bound as globals. */
@@ -62,7 +67,15 @@ export interface ToolCallError {
   code: string;
   message: string;
   errorId?: string;
+  /**
+   * Python exception type to raise (contract 2: `LookupError` for not_found, `ValueError` for invalid_args, …);
+   * the message is then raised as is (the host's error object as JSON). Absent: `RuntimeError("<code>: <message>")`.
+   */
+  pyType?: string;
 }
+
+/** Exception types a host error may raise as (built-in Python exceptions only). */
+export const HOST_ERROR_TYPES = ['LookupError', 'ValueError', 'PermissionError', 'TimeoutError', 'AttributeError', 'RuntimeError'] as const;
 
 export type HostCallResult = { ok: true; value: unknown } | { ok: false; error: ToolCallError };
 

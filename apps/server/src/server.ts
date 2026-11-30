@@ -51,11 +51,11 @@ export interface StartOptions {
   /** Listen (default true); false = build only (tests, `inject`). */
   listen?: boolean;
   /** Overrides for service construction (tests). */
-  services?: Partial<Pick<ServiceInputs, 'upstreamFetch' | 'outboundFetch' | 'embedder' | 'executor' | 'defaultMetrics' | 'otelLogProvider'>>;
+  services?: Partial<Pick<ServiceInputs, 'upstreamFetch' | 'outboundFetch' | 'embedder' | 'weakSimilarity' | 'executor' | 'defaultMetrics' | 'otelLogProvider'>>;
   /** Start the background job scheduler (default true when listening). */
   jobs?: boolean;
   loadDotenv?: boolean;
-  /** Extension points (multi-tenancy spec §1.4): tenancy, policies, executor decorator, routes, migrations, jobs, features. */
+  /** Extension points (multi-tenancy spec §1.4): tenancy, policies, quotas, database pools, executor decorator, routes, migrations, jobs, features. */
   extensions?: NeurouterExtensions;
 }
 
@@ -90,7 +90,16 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   }
   for (const w of config.warnings) logger.warn(w);
   for (const w of file?.warnings ?? []) logger.warn(`neurouter.yaml: ${w}`);
-  const dbs = createDatabases({ databaseUrl: config.databaseUrl, auditDatabaseUrl: config.auditDatabaseUrl, poolMax: config.env.DB_POOL_MAX, auditPoolMax: config.env.AUDIT_DB_POOL_MAX, onWarn: (msg, err) => logger.warn({ err }, msg) });
+  const pools = opts.extensions?.database;
+  const dbs = createDatabases({
+    databaseUrl: config.databaseUrl,
+    auditDatabaseUrl: config.auditDatabaseUrl,
+    poolMax: config.env.DB_POOL_MAX,
+    auditPoolMax: config.env.AUDIT_DB_POOL_MAX,
+    ...(pools?.mainPoolFactory ? { poolFactory: pools.mainPoolFactory } : {}),
+    ...(pools?.auditPoolFactory ? { auditPoolFactory: pools.auditPoolFactory } : {}),
+    onWarn: (msg, err) => logger.warn({ err }, msg),
+  });
   logger.info({ dialect: dbs.main.dialect, database: redactDatabaseUrl(config.databaseUrl) }, 'database configured');
   // the executor child boots concurrently with migrations, coordination and service init; it is still
   // awaited (in initServices) before listen, so tools/list offers run_script from the first request

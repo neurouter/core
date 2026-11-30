@@ -1,15 +1,18 @@
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { api, capabilitiesFor, isSafeReturnTo, type Me } from '@neurouter/shared';
 import { AppError } from '../../../kernel/lib/errors.js';
+import { issueUrlOf } from '../../../kernel/config/env.js';
 import { newId } from '../../../kernel/lib/ids.js';
 import { loadConsoleUser, type ConsoleUser } from '../../../kernel/principal.js';
-import { capabilityRole, clientMeta, requireUser } from '../../auth/guards.js';
+import { clientMeta, requireUser } from '../../auth/guards.js';
+import { tenantSummary, tenantsOf } from './members.js';
 import { anyProviderKey } from '../../evals/model-keys.js';
 import { liveIssue, notEvalOnlyGroup } from '../../traces/origin.js';
 import type { ApiContext } from '../context.js';
 import { embedderView } from '../context.js';
 import { route } from '../routes.js';
 import type { TenantRef } from '../../../kernel/tenancy/types.js';
+import type { LoginFlow, LoginProvider } from '../../auth/login.js';
 
 export const ANONYMOUS_EMAIL = 'anonymous@demo.invalid';
 
@@ -34,12 +37,20 @@ export async function evalsConfigured(c: ApiContext, t: TenantRef | null): Promi
 export async function buildMe(c: ApiContext, req: FastifyRequest, user: ConsoleUser, csrfToken: string): Promise<Me> {
   // the session may be brand new (link sign-in, demo visitor): resolve the tenant here when the guard did not
   // (public routes carry the public tenant with no role: resolve the user's membership instead)
-  const tc = req.tenantCtx?.role ? req.tenantCtx : await c.tenancy.forConsole(req, user.id, null);
+  // a stale or foreign `X-Neurouter-Tenant` (another tab, a removed membership) must not lock the console out:
+  // `me` falls back to the session's organization, and the SPA then corrects its stored slug
+  const sessionTenant = req.webAuth?.session.activeTenantId ?? null;
+  const tc = req.tenantCtx?.role
+    ? req.tenantCtx
+    : ((await c.tenancy.forConsole(req, user.id, sessionTenant)) ?? (await c.tenancy.forConsole({ ...req, headers: {}, query: {} } as FastifyRequest, user.id, sessionTenant)));
   const t = tc?.tenant ?? null;
-  const role = tc ? capabilityRole(tc.role) : user.role;
+  const role = tc?.role ?? 'viewer';
   const codeMode = t ? (await c.settings.get('codeModeEnabled', t.id)) && c.ports.executorStatus().ok : false;
   return {
     user: { id: user.id, email: user.email, name: user.name, role, anonymous: user.anonymous },
+    tenant: t && tc?.role ? await tenantSummary(c, t, tc.role) : null,
+    tenants: user.anonymous ? (t && tc?.role ? [await tenantSummary(c, t, tc.role)] : []) : await tenantsOf(c, user.id),
+    tenancy: { multi: c.tenancy.multi },
     capabilities: tc ? capabilitiesFor(role) : [],
     csrfToken,
     features: {
@@ -66,7 +77,10 @@ async function anonymousUser(c: ApiContext): Promise<string> {
   const id = newId();
   const now = c.clock.now();
   await db.insertInto('users').values({ id, tenant_id: t.id, email: ANONYMOUS_EMAIL, name: 'Demo visitor', role: 'viewer', role_source: 'local', created_at: now, updated_at: now }).onConflict((oc) => oc.doNothing()).execute();
-  return (await db.selectFrom('users').select('id').where('tenant_id', '=', t.id).where('email', '=', ANONYMOUS_EMAIL).executeTakeFirstOrThrow()).id;
+  const uid = (await db.selectFrom('users').select('id').where('tenant_id', '=', t.id).where('email', '=', ANONYMOUS_EMAIL).executeTakeFirstOrThrow()).id;
+  // the demo visitor is a viewer of the demo tenant
+  await db.insertInto('memberships').values({ tenant_id: t.id, user_id: uid, role: 'viewer', role_source: 'local', status: 'active', invited_by: null, created_at: now, updated_at: now }).onConflict((oc) => oc.doNothing()).execute();
+  return uid;
 }
 
 async function startSession(c: ApiContext, req: FastifyRequest, reply: Parameters<Parameters<typeof route>[3]>[1], userId: string, opts: { anonymous?: boolean; idTokenHint?: string | null } = {}) {
@@ -76,28 +90,80 @@ async function startSession(c: ApiContext, req: FastifyRequest, reply: Parameter
   return sess;
 }
 
+/**
+ * The host's `extensions.auth.onNoMembership` for a user with no active membership (a first-time user of a
+ * multi-tenant deployment): the path it returns, when safe, replaces returnTo. Never fails the sign-in.
+ */
+async function noMembershipRedirect(c: ApiContext, req: FastifyRequest, userId: string, provider: LoginProvider, returnTo: string): Promise<string | null> {
+  const hook = c.onNoMembership;
+  if (!hook) return null;
+  // sign-in happens before any tenant is known: does the user belong to any organization?
+  // tenant-scope: user-scope
+  const member = await c.dbs.main.db.selectFrom('memberships').select('tenant_id').where('user_id', '=', userId).where('status', '=', 'active').executeTakeFirst();
+  if (member) return null;
+  const u = await c.dbs.main.db.selectFrom('users').select(['email', 'name']).where('id', '=', userId).executeTakeFirst();
+  if (!u) return null;
+  try {
+    const to = await hook({ userId, email: u.email, name: u.name, provider, returnTo }, req);
+    return to && isSafeReturnTo(to) ? to : null;
+  } catch (err) {
+    c.logger.warn({ err }, 'onNoMembership hook failed; continuing the sign-in');
+    return null;
+  }
+}
+
 /** `auth.*` and `me.*` (§14.2). */
 export async function authRoutes(app: FastifyInstance, c: ApiContext): Promise<void> {
   route(app, 'auth.config', api.auth.config, async (req) => ({
     oidc: { enabled: c.login.oidcEnabled, displayName: c.config.env.OIDC_DISPLAY_NAME },
+    // the OIDC_* button keeps the 0.5.1 route (its registered redirect URI); built-in providers use /auth/login/<id>
+    providers: c.login.providers.map((id) =>
+      id === 'oidc' ? { id, displayName: c.config.env.OIDC_DISPLAY_NAME, startUrl: api.auth.oidcStart.path } : { id, displayName: c.login.displayName(id), startUrl: `/auth/login/${id}` },
+    ),
     localLink: c.config.localLink,
     demoReadOnly: c.config.env.NEUROUTER_DEMO_READ_ONLY,
     orgName: (req.tenantCtx ? await c.settings.get('orgName', req.tenantCtx.tenant.id) : null) ?? c.config.env.ORG_NAME,
+    issueUrl: issueUrlOf(c.config.env),
     features: { tenancy: { multi: c.tenancy.multi }, ...(await c.features()) },
   }));
 
-  route(app, 'auth.oidcStart', api.auth.oidcStart, async (req, reply) => {
-    if (!c.login.oidcEnabled) throw AppError.notFound('OIDC sign-in');
-    return reply.redirect(await c.login.start(req.query.returnTo), 302);
-  });
-
-  route(app, 'auth.oidcCallback', api.auth.oidcCallback, async (req, reply) => {
+  const loginCookie = c.config.cookieNames.login;
+  const cookieOpts = { path: '/', httpOnly: true, secure: c.config.publicUrl.startsWith('https://'), sameSite: 'lax' as const };
+  /** Starts a sign-in: the state is bound to this browser by a 10-minute httpOnly cookie. */
+  const begin = async (req: FastifyRequest, reply: Parameters<Parameters<typeof route>[3]>[1], returnTo: string | undefined, flow: LoginFlow) => {
+    const { url, binding } = await c.login.start(returnTo, { ...flow, binding: req.cookies?.[loginCookie] ?? null });
+    reply.setCookie(loginCookie, binding, { ...cookieOpts, maxAge: 600 });
+    return reply.redirect(url, 302);
+  };
+  /** Finishes a sign-in: session, the no-membership hook, then returnTo (or /auth/login?error=). */
+  const complete = async (req: FastifyRequest, reply: Parameters<Parameters<typeof route>[3]>[1], flow: LoginFlow) => {
     const url = new URL(req.url, c.config.publicUrl);
-    const out = await c.login.finish(url, clientMeta(req));
+    const out = await c.login.finish(url, { ...flow, binding: req.cookies?.[loginCookie] ?? null }, clientMeta(req));
+    reply.clearCookie(loginCookie, cookieOpts);
     if (!out.ok) return reply.redirect(`/auth/login?error=${out.error}`, 302);
     await startSession(c, req, reply, out.userId, { idTokenHint: out.idToken });
     await c.settings.set('firstAdminSignedIn', true);
-    return reply.redirect(isSafeReturnTo(out.returnTo) ? out.returnTo : '/', 302);
+    const next = (await noMembershipRedirect(c, req, out.userId, out.provider, out.returnTo)) ?? out.returnTo;
+    return reply.redirect(isSafeReturnTo(next) ? next : '/', 302);
+  };
+
+  route(app, 'auth.oidcStart', api.auth.oidcStart, async (req, reply) => {
+    if (!c.login.oidcEnabled) throw AppError.notFound('OIDC sign-in');
+    return begin(req, reply, req.query.returnTo, { provider: 'oidc', legacy: true });
+  });
+
+  route(app, 'auth.oidcCallback', api.auth.oidcCallback, async (req, reply) => complete(req, reply, { provider: 'oidc', legacy: true }));
+
+  route(app, 'auth.providerStart', api.auth.providerStart, async (req, reply) => {
+    const p = req.params.provider;
+    if (!c.login.enabled(p)) throw AppError.notFound('Sign-in provider');
+    return begin(req, reply, req.query.returnTo, { provider: p });
+  });
+
+  route(app, 'auth.providerCallback', api.auth.providerCallback, async (req, reply) => {
+    const p = req.params.provider;
+    if (!c.login.enabled(p)) throw AppError.notFound('Sign-in provider');
+    return complete(req, reply, { provider: p });
   });
 
   route(app, 'auth.link', api.auth.link, async (req, reply) => {
