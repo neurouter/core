@@ -14,6 +14,8 @@ describe('console auth: local link, me, logout', () => {
   it('auth.config is public', async () => {
     const r = await t.json(null, { url: '/api/auth/config' }, 200);
     expect(r).toMatchObject({ localLink: true, demoReadOnly: false, oidc: { enabled: false } });
+    // the "Report an issue" button target (NEUROUTER_ISSUE_URL default)
+    expect(r.issueUrl).toBe('https://github.com/neurouter/core/issues/new');
     expect((await t.as(null, { url: '/api/auth/oidc/start' })).statusCode).toBe(404);
   });
 
@@ -203,4 +205,23 @@ describe('sign-in providers over HTTP (mocked Google, GitHub, Microsoft)', () =>
     };
     expect((await signIn('github', grant('nm'), '/evals')).cb.headers.location).toBe('/evals');
   });
+});
+
+describe('auth.config issueUrl (NEUROUTER_ISSUE_URL)', () => {
+  it('exposes a custom URL, and null when off', async () => {
+    const custom = await createTestContext({ NEUROUTER_ISSUE_URL: 'https://git.acme.example/ops/neurouter/issues/new?labels=bug' });
+    try {
+      const r = await custom.json(null, { url: '/api/auth/config' }, 200);
+      expect(r.issueUrl).toBe('https://git.acme.example/ops/neurouter/issues/new?labels=bug');
+    } finally {
+      await custom.close();
+    }
+    const off = await createTestContext({ NEUROUTER_ISSUE_URL: 'off' });
+    try {
+      const r = await off.json(null, { url: '/api/auth/config' }, 200);
+      expect(r).toHaveProperty('issueUrl', null);
+    } finally {
+      await off.close();
+    }
+  }, 60_000);
 });

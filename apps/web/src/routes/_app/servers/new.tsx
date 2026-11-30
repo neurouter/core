@@ -10,6 +10,7 @@ import { ButtonTabs } from '@/components/app/link-tabs';
 import { CodeView } from '@/components/code/code-view';
 import { FileDrop } from '@/components/code/file-drop';
 import { ErrorState } from '@/components/feedback/states';
+import { bottomBarRef } from '@/lib/bottom-bar';
 import { useSetCrumbs } from '@/components/layout/crumbs';
 import { PageHeader } from '@/components/layout/page-header';
 import { Pill, SpecKindBadge, WriteBadge, specFormatLabel } from '@/components/status/status';
@@ -224,7 +225,7 @@ function StepBody({ title, description, children, errors }: { title: string; des
 
 function StepFooter({ step, onBack, next }: { step: number; onBack?: () => void; next: React.ReactNode }) {
   return (
-    <footer className="sticky bottom-0 flex items-center gap-2.5 border-t bg-background px-4 py-3 md:px-8">
+    <footer ref={bottomBarRef} data-bottom-bar className="sticky bottom-0 flex items-center gap-2.5 border-t bg-background px-4 py-3 md:px-8">
       <span className="flex-1 text-[13px] text-muted-foreground">
         Step {step} of {STEPS.length}
       </span>

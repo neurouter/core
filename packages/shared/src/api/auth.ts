@@ -24,6 +24,8 @@ export const AuthConfig = z.object({
   localLink: z.boolean(),
   demoReadOnly: z.boolean(),
   orgName: z.string(),
+  /** Target of the console's "Report an issue" button (`NEUROUTER_ISSUE_URL`); null when `off`. Absent from older servers: no button. */
+  issueUrl: z.string().nullable().optional(),
   /** Deployment feature flags from server extensions (multi-tenancy spec §1.4, e.g. `{ tenancy: { multi: true } }`); `{}` in OSS. */
   features: z.record(z.string(), z.unknown()).optional(),
 });

@@ -12,6 +12,9 @@ replicaCount: 2
 publicUrl: https://mcp.example.com
 orgName: Neurouter
 logLevel: info
+# Console "Report an issue" button target (NEUROUTER_ISSUE_URL): a new-issue URL, or "off" to hide the button.
+# Empty: the public repository's new-issue page.
+issueUrl: ""
 
 database:
   # Postgres URL (pgvector extension required). Use existingSecret in production.

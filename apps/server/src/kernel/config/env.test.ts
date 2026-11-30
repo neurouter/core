@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import { ConfigError, loadConfig, loadMigrateConfig } from './load.js';
-import { enabledAuthProviders, parseMasterKeys } from './env.js';
+import { DEFAULT_ISSUE_URL, enabledAuthProviders, issueUrlOf, parseMasterKeys } from './env.js';
 import { isInternalEnvName } from '../secrets/env-refs.js';
 
 const key = () => randomBytes(32).toString('base64');
@@ -69,6 +69,23 @@ describe('loadConfig', () => {
     [{ NEUROUTER_MASTER_KEYS: '' }, /NEUROUTER_MASTER_KEYS is required in production/],
   ])('rejects invalid production config %#', (patch, message) => {
     expect(() => loadConfig({ ...prodEnv(), ...patch })).toThrow(message);
+  });
+
+  it('NEUROUTER_ISSUE_URL: defaults to the public repository, accepts http(s) URLs and "off", rejects anything else', () => {
+    const dflt = loadConfig({ NODE_ENV: 'test' });
+    expect(dflt.env.NEUROUTER_ISSUE_URL).toBe(DEFAULT_ISSUE_URL);
+    expect(issueUrlOf(dflt.env)).toBe('https://github.com/neurouter/core/issues/new');
+    expect(loadConfig({ NODE_ENV: 'test', NEUROUTER_ISSUE_URL: '' }).env.NEUROUTER_ISSUE_URL).toBe(DEFAULT_ISSUE_URL);
+    const custom = loadConfig({ NODE_ENV: 'test', NEUROUTER_ISSUE_URL: ' https://git.acme.example/ops/neurouter/issues/new?labels=bug ' });
+    expect(issueUrlOf(custom.env)).toBe('https://git.acme.example/ops/neurouter/issues/new?labels=bug');
+    expect(issueUrlOf(loadConfig({ NODE_ENV: 'test', NEUROUTER_ISSUE_URL: 'http://localhost:8080/new' }).env)).toBe('http://localhost:8080/new');
+    for (const off of ['off', 'OFF', ' Off ']) {
+      const c = loadConfig({ NODE_ENV: 'test', NEUROUTER_ISSUE_URL: off });
+      expect(c.env.NEUROUTER_ISSUE_URL).toBe('off');
+      expect(issueUrlOf(c.env)).toBeNull();
+    }
+    for (const bad of ['github.com/neurouter/core/issues/new', 'javascript:alert(1)', 'ftp://example.com/x', 'false', 'none'])
+      expect(() => loadConfig({ NODE_ENV: 'test', NEUROUTER_ISSUE_URL: bad }), bad).toThrow(/NEUROUTER_ISSUE_URL/);
   });
 
   it('allows a production read-only demo without any sign-in method (no OIDC, no local link)', () => {

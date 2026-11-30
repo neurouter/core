@@ -396,7 +396,7 @@ export function contractFixtures(db: MockDb, opts: { demo?: boolean; me?: Me } =
 
   const fixtures: ContractFixtures = {
     /* ---------------------------------------------------------------- auth, me */
-    'auth.config': { oidc: { enabled: true, displayName: 'Acme SSO' }, localLink: true, demoReadOnly: !!opts.demo, orgName: INSTANCE.name },
+    'auth.config': { oidc: { enabled: true, displayName: 'Acme SSO' }, localLink: true, demoReadOnly: !!opts.demo, orgName: INSTANCE.name, issueUrl: 'https://github.com/neurouter/core/issues/new' },
     'auth.link': async (ctx) => {
       const token = (await body<{ token?: string }>(ctx)).token ?? '';
       if (/expired/.test(token)) return problem(401, 'unauthenticated', 'Link expired', 'This sign-in link has expired or was already used. Run `neurouter console-link` for a new one.');
