@@ -9,7 +9,7 @@
   "serverInfo": {
    "name": "neurouter-acme",
    "title": "Acme Orders via Neurouter",
-   "version": "0.5.2",
+   "version": "0.5.3",
    "_meta": {
     "dev.neurouter/contract": 2
    }
@@ -6552,7 +6552,7 @@
   "serverInfo": {
    "name": "neurouter-acme",
    "title": "Acme Orders via Neurouter",
-   "version": "0.5.2",
+   "version": "0.5.3",
    "_meta": {
     "dev.neurouter/contract": 2
    }
