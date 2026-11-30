@@ -5,6 +5,18 @@
 # Built-ins: len, range, enumerate, zip, sorted, reversed, min, max, sum, any, all, abs, round, divmod, pow, int, float, str, bool, list, dict, set, frozenset, tuple, isinstance, type, iter, next, repr, chr, ord, hex, print, getattr, hasattr (type takes one argument). No map/filter (use comprehensions); tool results are dicts/lists (d["key"]).
 from typing import Any, Literal, NotRequired, TypedDict
 
+class MinimalRepository(TypedDict):
+    id: int
+    name: str
+    full_name: str
+    description: str | None
+    private: bool
+    fork: bool
+    language: NotRequired[str | None]
+    updated_at: NotRequired[str | None]
+    pushed_at: NotRequired[str | None]
+    html_url: str
+
 class FullRepository(TypedDict):
     full_name: str
     description: str | None
@@ -1609,6 +1621,44 @@ class SearchIssuesAndPullRequestsResult(TypedDict):
     total_count: int
     items: list[IssueSearchResultItem]
 
+class MinimalRepository2(TypedDict):
+    id: int
+    name: str
+    full_name: str
+    description: str | None
+    private: bool
+    fork: bool
+    language: NotRequired[str | None]
+    default_branch: NotRequired[str]
+    updated_at: NotRequired[str | None]
+    pushed_at: NotRequired[str | None]
+    html_url: str
+
+def repos_list_for_org(*, org: str, type: Literal["all", "public", "private", "forks", "sources", "member", "internal"] | None = None, sort: Literal["created", "updated", "pushed", "full_name"] = "created", direction: Literal["asc", "desc"] | None = None, per_page: int = 30, page: int = 1) -> list[MinimalRepository]:
+    """Lists repositories for the specified organization.
+
+    Args:
+        org (str, required): The organization name. The name is not case sensitive.
+        type (Literal["all", "public", "private", "forks", "sources", "member", "internal"]): Specifies the types of repositories you want returned. If your organization is associated with an enterprise account us…
+        sort (Literal["created", "updated", "pushed", "full_name"], default "created"): The property to sort the results by.
+        direction (Literal["asc", "desc"]): The order to sort by. Default: `asc` when using `full_name`, otherwise `desc`.
+        per_page (int, default 30): The number of results per page (max 100).
+        page (int, default 1): Page number of the results to fetch.
+
+    Returns:
+        A list; each item has id, name, full_name, description, private, fork, language, updated_at, pushed_at, html_url.
+
+    Raises:
+        NotFound: no such id; ops.error(e)["next"] is the list call.
+        InvalidArgs: invalid arguments; ops.error(e)["fields"] names each, ["next"] is a corrected call.
+
+    Pages:
+        github.repos_list_for_org.pages(..., max_items=500) returns the items of every page (one call per page);
+        github.repos_list_for_org.page(...) returns a Result: .data, .items, .page (count, total, has_more, next_cursor), .next().
+
+    Example:
+        github.repos_list_for_org(org="acme")"""
+
 def repos_get(*, owner: str, repo: str) -> FullRepository:
     """Get a repository's metadata (default branch, visibility, open issue count, topics).
 
@@ -2103,7 +2153,7 @@ def issues_create_label(*, owner: str, repo: str, name: str, color: str | None =
         github.issues_create_label(owner="octocat", repo="hello-world", name="label_1")"""
 
 def issues_get_label(*, owner: str, repo: str, name: str) -> Label2:
-    """Get one repository label by name.
+    """Get one label from a repository by its exact name, including its color and description.
 
     Args:
         owner (str, required): The account owner of the repository. The name is not case sensitive.
@@ -2505,3 +2555,28 @@ def search_issues_and_pull_requests(*, q: str, sort: Literal["comments", "reacti
 
     Example:
         github.search_issues_and_pull_requests(q="example")"""
+
+def repos_list_for_user(*, username: str, type: Literal["all", "owner", "member"] = "owner", sort: Literal["created", "updated", "pushed", "full_name"] = "full_name", direction: Literal["asc", "desc"] | None = None, per_page: int = 30, page: int = 1) -> list[MinimalRepository2]:
+    """List a user's public repositories, for example to identify a repository before calling a repository-specific tool.
+
+    Args:
+        username (str, required): The handle for the GitHub user account.
+        type (Literal["all", "owner", "member"], default "owner"): Limit results to repositories of the specified type.
+        sort (Literal["created", "updated", "pushed", "full_name"], default "full_name"): The property to sort the results by.
+        direction (Literal["asc", "desc"]): The order to sort by. Default: `asc` when using `full_name`, otherwise `desc`.
+        per_page (int, default 30): Set the number of repositories to return on this page (maximum 100).
+        page (int, default 1): Page number of the results to fetch.
+
+    Returns:
+        A list; each item has id, name, full_name, description, private, fork, language, default_branch, updated_at, pushed_at.
+
+    Raises:
+        NotFound: no such id; ops.error(e)["next"] is the list call.
+        InvalidArgs: invalid arguments; ops.error(e)["fields"] names each, ["next"] is a corrected call.
+
+    Pages:
+        github.repos_list_for_user.pages(..., max_items=500) returns the items of every page (one call per page);
+        github.repos_list_for_user.page(...) returns a Result: .data, .items, .page (count, total, has_more, next_cursor), .next().
+
+    Example:
+        github.repos_list_for_user(username="octocat", sort="updated", direction="desc", per_page=10)"""

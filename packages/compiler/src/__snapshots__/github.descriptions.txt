@@ -1,3 +1,8 @@
+## repos_list_for_org
+Lists repositories for the specified organization.
+Args: org (required); type, sort, direction, per_page, page.
+Example: repos_list_for_org({"org":"acme"})
+
 ## repos_get
 Get a repository's metadata (default branch, visibility, open issue count, topics).
 Args: owner, repo (required).
@@ -130,7 +135,7 @@ Example: issues_create_label({"owner":"octocat","repo":"hello-world","name":"lab
 Dry run: dry_run=true returns the plan.
 
 ## issues_get_label
-Get one repository label by name.
+Get one label from a repository by its exact name, including its color and description.
 Related: issues_list_labels_for_repo (find labels), issues_create_label (create a label).
 Args: owner, repo, name (required).
 Example: issues_get_label({"owner":"octocat","repo":"hello-world","name":"label_1"})
@@ -231,3 +236,8 @@ Example: repos_list_tags({"owner":"octocat","repo":"hello-world"})
 Search issue and pull-request titles, bodies, and comments using keywords and GitHub qualifiers such as `repo:OWNER/REPO`.
 Args: q (required); sort, order, per_page, page.
 Example: search_issues_and_pull_requests({"q":"example"})
+
+## repos_list_for_user
+List a user's public repositories, for example to identify a repository before calling a repository-specific tool.
+Args: username (required); type, sort, direction, per_page, page.
+Example: repos_list_for_user({"username":"octocat","sort":"updated","direction":"desc","per_page":10})
