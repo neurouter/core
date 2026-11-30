@@ -105,7 +105,7 @@ export function connectConfig(c: ApiContext, s: { slug: string; name: string; ex
   const header = 'Authorization: Bearer <NEUROUTER_API_KEY>';
   const codeHeader = `${header}" --header "X-Neurouter-Exposure: code`;
   const jsonCfg = (extra: Record<string, string> = {}) => JSON.stringify({ mcpServers: { [name]: { url, headers: { Authorization: 'Bearer ${NEUROUTER_API_KEY}', ...extra } } } }, null, 2);
-  const vscode = (extra: Record<string, string> = {}) => JSON.stringify({ servers: { [name]: { type: 'http', url, headers: { Authorization: 'Bearer ${input:neurouter-key}', ...extra } } } }, null, 2);
+  const vscode = (extra: Record<string, string> = {}) => JSON.stringify({ inputs: [{ type: 'promptString', id: 'neurouter-key', description: 'Neurouter API key', password: true }], servers: { [name]: { type: 'http', url, headers: { Authorization: 'Bearer ${input:neurouter-key}', ...extra } } } }, null, 2);
   const curl = (extra = '') => `curl -s ${url} -H "${header}" -H "Content-Type: application/json" -H "Accept: application/json, text/event-stream"${extra} -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'`;
   return {
     mcpUrl: url,
