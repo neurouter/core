@@ -29,7 +29,7 @@ describe('entitlements hook (extensions.entitlements)', () => {
     plan = p;
     s.services.runtime.invalidate();
   };
-  const listed = async (scopes: string[]) => {
+  const listed = async (scopes: Array<'tools:read' | 'tools:write' | 'code:run'>) => {
     const c = await mcpClient(s, 'petstore', 'dev', await keyFor(s, 'petstore', 'dev', scopes));
     const names = (await c.listTools()).tools.map((x) => x.name);
     await c.close();
