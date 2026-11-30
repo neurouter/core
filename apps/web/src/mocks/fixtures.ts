@@ -4,9 +4,10 @@
  * mocks cannot drift from the contract.
  */
 import { HttpResponse } from 'msw';
+import { ENV_TEST_DRAFT_BASE_URL } from '@/lib/env-test';
 import {
   INVITE_TTL_MS, LLM_PROVIDER_KINDS, Me, type Capability, type EndpointDef, type InviteRole, type MemberPatch, PROBLEM_CONTENT_TYPE, PROVIDER_ENV_KEYS, PROVIDER_LABELS, PROVIDER_MODELS, capabilitiesFor, providerForModel, problemType, readinessBand, type Badges, type EnvironmentDetail, type EvalRunRow, type OverlayDraft, type OverlayPatchOp, type ReadinessComponent,
-  type SpecPreview, type UpstreamAuthIn, type UpstreamAuthOut,
+  type SpecPreview, SpecPreviewUpdate, type UpstreamAuthIn, type UpstreamAuthOut,
 } from '@neurouter/shared';
 import {
   DAY, HOUR, MIN, auditRows, buildRow, createDb, draftChanges, effectiveEntry, entryYaml, generateTask, keyOf, matrixFrom, overlayYaml, parseToolId, readinessFor, serverDetail, serverRow, shapingPreview,
@@ -228,7 +229,10 @@ function previewFromContent(id: string, content: string, filename?: string): Spe
     const title = filename?.replace(/\.(graphql|gql)$/, '') ?? 'GraphQL API';
     return finish(id, 'graphql', 'graphql-sdl', title, tools);
   }
-  if (!/^\s*["']?openapi["']?\s*:\s*["']?3/m.test(text)) return problem(422, 'spec_invalid', 'Invalid spec', 'This does not look like an OpenAPI 3.x or GraphQL SDL document.', { diagnostics: [{ severity: 'error', code: 'not_a_spec', message: 'Missing `openapi: 3.x` or GraphQL type definitions' }] });
+  // like the server: content that does not compile is still a (failed) preview, with the compiler's diagnostics
+  const unclosed = text.split('\n').findIndex((l) => (l.match(/[[{]/g)?.length ?? 0) > (l.match(/[\]}]/g)?.length ?? 0) && !/[[{]\s*$/.test(l));
+  if (unclosed >= 0) return failedPreview(id, null, `not valid JSON or YAML: unclosed flow collection at line ${unclosed + 1}`);
+  if (!/^\s*["']?openapi["']?\s*:\s*["']?3/m.test(text)) return failedPreview(id, null, 'unrecognised spec format');
   const format = /openapi["']?\s*:\s*["']?3\.0/.test(text) ? 'openapi-3.0' : 'openapi-3.1';
   const title = text.match(/title["']?\s*:\s*["']?([^"'\n,}]+)/)?.[1]?.trim() ?? 'Imported API';
   const ops: { method: string; path: string; opId: string | null }[] = [];
@@ -241,7 +245,7 @@ function previewFromContent(id: string, content: string, filename?: string): Spe
     const mm = l.match(/^\s{4}(get|post|put|patch|delete)\s*:/);
     if (mm && currentPath) ops.push({ method: mm[1]!.toUpperCase(), path: currentPath, opId: lines.slice(i + 1, i + 6).join('\n').match(/operationId\s*:\s*["']?([A-Za-z0-9_]+)/)?.[1] ?? null });
   }
-  if (!ops.length) return problem(422, 'spec_invalid', 'Invalid spec', 'The spec has no operations under `paths`.', { diagnostics: [{ severity: 'error', code: 'no_operations', message: 'No operations under paths', pointer: '/paths' }] });
+  if (!ops.length) return failedPreview(id, format, 'the spec has no paths');
   const tools = ops.map((o) => ({
     name: snake(o.opId ?? `${o.method.toLowerCase()} ${o.path.replace(/[{}]/g, '')}`), title: o.opId ?? `${o.method} ${o.path}`, method: o.method, path: o.path, field: null, write: o.method !== 'GET', hidden: false,
     descriptionQuality: 'none' as const, suggestedHide: /\/admin\//.test(o.path) ? ['admin-only path'] : [],
@@ -249,8 +253,20 @@ function previewFromContent(id: string, content: string, filename?: string): Spe
   return finish(id, 'openapi', format, title, tools);
 }
 
+/**
+ * A preview whose compile failed, shaped like the server's (`previewFrom` with `ok: false`): status `failed`, the
+ * error diagnostic, and the stage list the server reports (fetch and parse "ok", the rest "failed").
+ */
+function failedPreview(id: string, format: SpecPreview['format'], message: string): SpecPreview {
+  return {
+    ...emptyPreview(id), status: 'failed', format, kind: format ? 'openapi' : null,
+    stages: STAGES.map((name) => ({ name, status: name === 'fetch' || name === 'parse' ? 'ok' : 'failed', durationMs: name === 'generate' ? 3 : 0 })),
+    diagnostics: [{ severity: 'error', code: 'spec_invalid', message }],
+  };
+}
+
 function finish(id: string, kind: 'openapi' | 'graphql', format: SpecPreview['format'], title: string, tools: SpecPreview['tools']): SpecPreview {
-  const slug = title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 40) || 'my-api';
+  const slug = title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 40).replace(/-+$/, '') || 'my-api';
   return {
     ...emptyPreview(id), kind, format, title, suggestedSlug: slug.length >= 3 ? slug : `${slug}-api`, name: title, slug: slug.length >= 3 ? slug : `${slug}-api`, operationCount: tools.length,
     counts: { tools: tools.length, writeTools: tools.filter((t) => t.write).length, hiddenByDefault: 0 },
@@ -265,8 +281,10 @@ function previewState(db: MockDb, id: string): SpecPreview | null {
   const elapsed = db.speed === 0 ? Infinity : (Date.now() - entry.createdMs) / db.speed;
   const done = Math.floor(elapsed / STAGE_MS);
   const pv = entry.preview;
-  pv.stages = STAGES.map((name, i) => ({ name, status: i < done ? 'ok' : i === done ? 'running' : 'pending', durationMs: i < done ? STAGE_MS - 40 + i * 13 : null }));
-  pv.status = done >= STAGES.length ? 'ready' : 'compiling';
+  if (pv.status !== 'failed') {
+    pv.stages = STAGES.map((name, i) => ({ name, status: i < done ? 'ok' : i === done ? 'running' : 'pending', durationMs: i < done ? STAGE_MS - 40 + i * 13 : null }));
+    pv.status = done >= STAGES.length ? 'ready' : 'compiling';
+  }
   const selectorOf = (t: SpecPreview['tools'][number]) => (t.field ? `graphql:${t.field}` : `${t.method} ${t.path}`);
   const tools = pv.tools.map((t) => {
     const d = entry.draftOps[selectorOf(t)];
@@ -694,7 +712,9 @@ export function contractFixtures(db: MockDb, opts: { demo?: boolean; me?: Me } =
       if (src.url !== undefined || src.graphqlEndpoint !== undefined) {
         const url = src.url ?? src.graphqlEndpoint ?? '';
         if (opts.demo && !/acme/.test(url)) return problem(403, 'forbidden', 'Read-only demo', 'The demo imports only the sample spec. Paste or upload a file, or run Neurouter yourself.', { reason: 'demo_read_only' });
-        if (/unreachable|\.invalid/.test(url)) return problem(502, 'spec_fetch_failed', 'Could not fetch the spec', `${url} did not respond.`, { reason: 'unreachable' });
+        if (/unreachable|\.invalid/.test(url)) return problem(502, 'spec_fetch_failed', 'Could not fetch the spec', `Could not fetch the spec: ${url} did not respond`, { reason: 'unreachable' });
+        // like the server: an HTTP error status is reason "unreachable" with the status in the detail
+        if (/does-not-exist|\/404\b/.test(url)) return problem(502, 'spec_fetch_failed', 'Could not fetch the spec', 'The spec URL answered 404', { reason: 'unreachable' });
         if (/169\.254|metadata\.google|\/\/10\.|\/\/192\.168/.test(url)) return problem(502, 'spec_fetch_failed', 'Could not fetch the spec', 'That host is blocked (private or metadata address).', { reason: 'blocked_host' });
         if (/\.html?$|example\.com\/?$/.test(url)) return problem(502, 'spec_fetch_failed', 'Could not fetch the spec', 'The URL returned HTML, not an OpenAPI or GraphQL document.', { reason: 'not_a_spec' });
         pv = /acme|sample/.test(url)
@@ -719,6 +739,9 @@ export function contractFixtures(db: MockDb, opts: { demo?: boolean; me?: Me } =
       const entry = db.previews.get(p(ctx, 'id'));
       if (!entry) return notFound('Preview');
       const b = await body<{ name?: string; slug?: string; overlayOps?: OverlayPatchOp[] }>(ctx);
+      // the server validates the body against SpecPreviewUpdate: one bad field fails the whole PATCH
+      const parsed = SpecPreviewUpdate.safeParse(b);
+      if (!parsed.success) return problem(422, 'validation_failed', 'Validation failed', 'The request body is invalid.', { errors: parsed.error.issues.map((i) => ({ path: i.path.map(String), message: i.message, code: i.code })) });
       if (b.slug !== undefined && b.slug !== 'acme-orders' && db.servers.some((s) => s.seed.slug === b.slug)) return problem(409, 'conflict', 'Slug taken', 'This slug is taken.', { errors: [{ path: ['slug'], message: 'This slug is taken', code: 'taken' }] });
       if (b.name !== undefined) entry.preview.name = b.name;
       if (b.slug !== undefined) entry.preview.slug = b.slug;
@@ -964,9 +987,15 @@ export function contractFixtures(db: MockDb, opts: { demo?: boolean; me?: Me } =
       return { name, ref: `secret:${name}`, updatedAt: iso(Date.now()) };
     },
     'environments.deleteSecret': () => null,
-    'environments.test': (ctx) => {
+    'environments.test': async (ctx) => {
       const x = envById(p(ctx, 'id'));
       if (!x) return notFound('Environment');
+      // the editor's unsaved base URL (optional body field): probed instead of the saved one, health not recorded
+      const draftUrl = (await body<Record<string, unknown>>(ctx))[ENV_TEST_DRAFT_BASE_URL];
+      if (typeof draftUrl === 'string' && draftUrl !== x.e.baseUrl) {
+        if (/unreachable|\.invalid/.test(draftUrl)) return { ok: false, latencyMs: null, credential: 'ok', detail: `${draftUrl} did not respond (timeout after 5 s).` };
+        return { ok: true, latencyMs: 97, status: 200, credential: x.e.auth.type === 'none' || x.e.auth.type === 'oauth_passthrough' ? 'not_required' : 'ok', detail: `GET ${draftUrl} → 200` };
+      }
       if (x.e.health.status === 'down') return { ok: false, latencyMs: null, credential: 'ok', detail: x.e.health.error ?? 'Unreachable' };
       x.e.health = { ...x.e.health, checkedAt: iso(Date.now()), status: 'up' };
       const credential = x.e.auth.type === 'none' || x.e.auth.type === 'oauth_passthrough' ? 'not_required' : 'ok';

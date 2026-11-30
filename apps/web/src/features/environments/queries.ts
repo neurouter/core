@@ -2,6 +2,7 @@ import { queryOptions, useMutation, useQueryClient } from '@tanstack/react-query
 import { api, type EnvironmentCreate, type EnvironmentDetail } from '@/contract';
 import { apiFetch } from '@/lib/api-client';
 import { serverKeys } from '@/features/servers/queries';
+import { envTestBody } from '@/lib/env-test';
 
 export const envKeys = {
   list: (serverId: string) => ['environments', serverId] as const,
@@ -35,8 +36,15 @@ export function useDeleteEnvironment(serverId: string) {
   return useMutation({ mutationFn: (env: EnvironmentDetail) => apiFetch(api.environments.delete, { params: { id: env.id }, query: { confirm: env.slug } }), onSuccess: inv });
 }
 
-export function useTestEnvironment() {
-  return useMutation({ mutationFn: (id: string) => apiFetch(api.environments.test, { params: { id }, body: {} }) });
+export function useTestEnvironment(serverId?: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({ env, draft }: { env: Pick<EnvironmentDetail, 'id' | 'baseUrl'>; draft?: { baseUrl?: string } }) => apiFetch(api.environments.test, { params: { id: env.id }, body: envTestBody(env, draft) }),
+    // a probe of the saved environment records its health: refresh the cards ("Unknown" right after a passing test, staging F7)
+    onSuccess: (_r, { env, draft }) => {
+      if (serverId && !Object.keys(envTestBody(env, draft)).length) void qc.invalidateQueries({ queryKey: envKeys.list(serverId) });
+    },
+  });
 }
 
 export function useSetSecret(serverId: string) {
