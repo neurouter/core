@@ -9,9 +9,9 @@ import { Button } from '@/components/ui/button';
 import { Skeleton } from '@/components/ui/skeleton';
 import { runsQuery } from '@/features/evals/queries';
 import { needGroupsQuery } from '@/features/inbox/queries';
-import { callsByModeQuery, overviewQuery } from '@/features/overview/queries';
+import { callsByModeQuery, dayRange, overviewQuery } from '@/features/overview/queries';
 import { ReadinessCard } from '@/features/readiness/readiness-card';
-import { CallsChart, ChartLegend } from '@/features/servers/calls-chart';
+import { CallsChart, ChartLegend, callsByDay } from '@/features/servers/calls-chart';
 import { EnvMiniCard } from '@/features/servers/env-summary';
 import { connectQuery, readinessQuery } from '@/features/servers/queries';
 import { environmentsQuery } from '@/features/environments/queries';
@@ -23,8 +23,6 @@ export const Route = createFileRoute('/_app/servers/$serverId/')({
   component: ServerOverview,
 });
 
-const DAY = 86_400_000;
-
 /** Server overview tab (prototype Main / MainDark / OverviewMobile). */
 function ServerOverview() {
   const { serverId } = Route.useParams();
@@ -33,11 +31,14 @@ function ServerOverview() {
   const runs = useQuery(runsQuery({ serverId }));
   const envs = useQuery(environmentsQuery(serverId));
   const needs = useQuery(needGroupsQuery({ serverId }));
-  const chart = useQuery(callsByModeQuery(serverId));
-  const [now] = useState(() => Date.now());
-  const metrics = useQuery(overviewQuery({ serverId, from: new Date(now - 14 * DAY).toISOString(), to: new Date(now).toISOString() }));
+  // one 14-day range (today included) for the chart and the KPIs under it, so their counts agree
+  const [range] = useState(() => dayRange(14, Date.now()));
+  const chart = useQuery(callsByModeQuery(serverId, range));
+  const days = chart.data ? callsByDay(chart.data, range) : null;
+  const metrics = useQuery(overviewQuery({ serverId, ...range }));
   const tools = useQuery(toolsQuery(serverId, {}));
-  const connectEnv = envs.data?.items.find((e) => e.kind === 'qa') ?? envs.data?.items.find((e) => !e.isMock);
+  // a server with only the built-in mock still connects (to mock): the card was a skeleton forever (staging)
+  const connectEnv = envs.data?.items.find((e) => e.kind === 'qa' && !e.isMock) ?? envs.data?.items.find((e) => !e.isMock) ?? envs.data?.items[0];
   const connect = useQuery({ ...connectQuery(serverId, connectEnv?.id), enabled: !!connectEnv });
   const writeOf = new Map(tools.data?.items.map((t) => [t.name, t.write]) ?? []);
   const k = metrics.data?.kpis;
@@ -61,8 +62,8 @@ function ServerOverview() {
       </div>
       {chart.isError ? (
         <ErrorState error={chart.error} onRetry={() => void chart.refetch()} />
-      ) : chart.data ? (
-        chart.data.series.every((s) => s.points.every((p) => !p.v)) ? (
+      ) : days ? (
+        days.every((d) => !d.tool && !d.code) ? (
           <div className="flex flex-col items-start gap-2 py-6 text-[13.5px] text-muted-foreground">
             No agent calls yet.
             <Button size="sm" variant="outline" render={<Link to="/connect" search={{ server: serverId }} />} nativeButton={false}>
@@ -70,14 +71,14 @@ function ServerOverview() {
             </Button>
           </div>
         ) : (
-          <CallsChart data={chart.data} />
+          <CallsChart days={days} />
         )
       ) : (
         <Skeleton className="h-[170px]" />
       )}
       <div className="grid grid-cols-3 gap-3 border-t pt-3.5">
         {[
-          ['Calls (14 d)', formatNumber(k?.calls)],
+          ['Calls (14 d)', formatNumber(days ? days.reduce((a, d) => a + d.tool + d.code, 0) : k?.calls)],
           ['Task success', formatPercent(k?.taskSuccessRate, 0)],
           ['Error rate', formatPercent(k?.errorRate, 1)],
         ].map(([label, value]) => (
@@ -194,6 +195,13 @@ function ServerOverview() {
             .
           </span>
         </>
+      ) : connect.isError || (envs.data && !connectEnv) ? (
+        <p className="text-[13px] text-muted-foreground">
+          {connect.isError ? 'The connection details are not available.' : 'This server has no environment yet.'}{' '}
+          <Link to="/connect" search={{ server: serverId }} className="text-primary hover:underline">
+            Connect a client
+          </Link>
+        </p>
       ) : (
         <Skeleton className="h-16" />
       )}

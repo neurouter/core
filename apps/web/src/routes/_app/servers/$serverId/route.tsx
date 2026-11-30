@@ -18,7 +18,7 @@ import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from '
 import { Skeleton } from '@/components/ui/skeleton';
 
 export const Route = createFileRoute('/_app/servers/$serverId')({
-  validateSearch: z.object({ connect: z.coerce.string().optional().catch(undefined) }),
+  validateSearch: z.object({ connect: z.coerce.number().optional().catch(undefined) }),
   beforeLoad: guard(['servers:read']),
   loader: ({ context, params }) => context.queryClient.ensureQueryData(serverQuery(params.serverId)),
   errorComponent: AreaError,
@@ -58,13 +58,14 @@ function ServerLayout() {
           description={facts}
           actions={
             <>
-              <Button variant="outline" size="lg" render={<Link to="/connect" search={{ server: s.id }} />} nativeButton={false}>
+              {/* Connect is what a newcomer needs next: the filled primary action (staging F6) */}
+              <Button size="lg" render={<Link to="/connect" search={{ server: s.id }} />} nativeButton={false}>
                 <PlugIcon /> Connect
               </Button>
-              <GatedButton cap="evals:run" variant="outline" size="lg" render={<Link to="/evals" search={{ server: s.id, new: '1' }} />} nativeButton={false}>
+              <GatedButton cap="evals:run" variant="outline" size="lg" render={<Link to="/evals" search={{ server: s.id, new: 1 }} />} nativeButton={false}>
                 <GaugeIcon /> Run eval
               </GatedButton>
-              <GatedButton cap="servers:write" size="lg" render={<Link to="/servers/$serverId/spec" params={{ serverId: s.id }} search={{ reimport: '1' }} />} nativeButton={false}>
+              <GatedButton cap="servers:write" variant="outline" size="lg" render={<Link to="/servers/$serverId/spec" params={{ serverId: s.id }} search={{ reimport: 1 }} />} nativeButton={false}>
                 <RefreshCwIcon /> Re-import spec
               </GatedButton>
             </>

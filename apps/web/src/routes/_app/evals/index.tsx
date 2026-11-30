@@ -32,7 +32,7 @@ import { ApiError } from '@/lib/api-client';
 import { formatRelative } from '@/lib/format';
 import { notifySuccess } from '@/lib/notify';
 
-const search = z.object({ server: z.string().optional().catch(undefined), new: z.coerce.string().optional().catch(undefined) });
+const search = z.object({ server: z.string().optional().catch(undefined), new: z.coerce.number().optional().catch(undefined) });
 
 export const Route = createFileRoute('/_app/evals/')({
   validateSearch: search,
@@ -115,7 +115,7 @@ function EvalsPage() {
             <Button variant="outline" disabled={!canCompare} render={canCompare ? <Link to="/evals/compare" search={{ base: sorted[0]!.id, head: sorted[1]!.id }} /> : undefined} nativeButton={!canCompare}>
               Compare {picked.length === 2 ? '' : '(select 2)'}
             </Button>
-            <GatedButton cap="evals:run" onClick={() => void navigate({ search: (p) => ({ ...p, new: '1' }) })}>
+            <GatedButton cap="evals:run" onClick={() => void navigate({ search: (p) => ({ ...p, new: 1 }) })}>
               <PlayIcon /> New run
             </GatedButton>
           </>
@@ -130,7 +130,7 @@ function EvalsPage() {
         onRetry={() => void runs.refetch()}
         getRowId={(r) => r.id}
         selection={{ selected, onChange: setSelected, rowLabel: (r) => `Run ${runLabel(r)}`, canSelect: (r) => r.status === 'succeeded' }}
-        empty={<EmptyState icon={GaugeIcon} title="Run your first eval" description="Neurouter generates about 40 tasks from your spec and measures how agents do." action={<GatedButton cap="evals:run" onClick={() => void navigate({ search: (p) => ({ ...p, new: '1' }) })}>New run</GatedButton>} />}
+        empty={<EmptyState icon={GaugeIcon} title="Run your first eval" description="Neurouter generates about 40 tasks from your spec and measures how agents do." action={<GatedButton cap="evals:run" onClick={() => void navigate({ search: (p) => ({ ...p, new: 1 }) })}>New run</GatedButton>} />}
       />
       <p className="text-[12.5px] text-muted-foreground">The open-source server keeps the last 50 runs per server.</p>
       {f.new ? <NewRunDialog defaultServer={server} onClose={() => void navigate({ search: (p) => ({ ...p, new: undefined }) })} /> : null}

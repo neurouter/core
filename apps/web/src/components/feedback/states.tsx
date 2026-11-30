@@ -1,5 +1,6 @@
 import type { ReactNode } from 'react';
-import { AlertCircleIcon, LockIcon, type LucideIcon } from 'lucide-react';
+import { Link } from '@tanstack/react-router';
+import { AlertCircleIcon, FileQuestionIcon, LockIcon, type LucideIcon } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from '@/components/ui/empty';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
@@ -32,8 +33,39 @@ export function ForbiddenState({ message = "You don't have access to this page."
   );
 }
 
+/** 404 / 410: the thing is not there. Retrying cannot help, so there is no Retry (staging viewer friction). */
+export function isGoneError(error: unknown): error is ApiError {
+  return error instanceof ApiError && (error.status === 404 || error.status === 410);
+}
+
+/** Whether trying the same request again can succeed: network errors, 5xx, 408 and 429; not other 4xx. */
+export function isRetryable(error: unknown): boolean {
+  if (!(error instanceof ApiError)) return true;
+  return error.status === 0 || error.status >= 500 || error.status === 408 || error.status === 429;
+}
+
+/** Not-found state in place (a deep link to a deleted or mistyped id), with a way out instead of Retry. */
+export function NotFoundState({ title = 'Not found', description }: { title?: string; description?: string | undefined }) {
+  return (
+    <div role="status" className="mx-auto w-full max-w-xl py-10">
+      <EmptyState
+        icon={FileQuestionIcon}
+        title={title}
+        description={description ?? 'It may have been deleted, or the link is wrong.'}
+        action={
+          <Button variant="outline" render={<Link to="/" />} nativeButton={false}>
+            Go to the overview
+          </Button>
+        }
+      />
+    </div>
+  );
+}
+
 export function ErrorState({ error, onRetry }: { error: unknown; onRetry?: () => void }) {
   const api = error instanceof ApiError ? error : null;
+  if (isGoneError(error)) return <NotFoundState title={error.detail ?? error.title} description={error.status === 410 ? 'It was removed.' : undefined} />;
+  const retry = onRetry && isRetryable(error) ? onRetry : undefined;
   return (
     <Alert variant="destructive" className="max-w-2xl">
       <AlertCircleIcon />
@@ -41,8 +73,8 @@ export function ErrorState({ error, onRetry }: { error: unknown; onRetry?: () =>
       <AlertDescription>
         {api ? (api.detail ? <p>{api.detail}</p> : null) : <p>{error instanceof Error ? error.message : 'Unexpected error'}</p>}
         {api?.requestId ? <p className="font-mono text-xs">Request ID: {api.requestId}</p> : null}
-        {onRetry ? (
-          <Button size="sm" variant="outline" className="mt-2" onClick={onRetry}>
+        {retry ? (
+          <Button size="sm" variant="outline" className="mt-2" onClick={retry}>
             Retry
           </Button>
         ) : null}

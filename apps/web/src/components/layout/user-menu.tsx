@@ -1,6 +1,6 @@
 import { Link } from '@tanstack/react-router';
 import { useQueryClient } from '@tanstack/react-query';
-import { LogOutIcon, PaletteIcon } from 'lucide-react';
+import { BookOpenIcon, LogOutIcon, PaletteIcon } from 'lucide-react';
 import { api, type Me } from '@/contract';
 import {
   DropdownMenu, DropdownMenuContent, DropdownMenuGroup, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger,
@@ -8,6 +8,7 @@ import {
 import { apiFetch } from '@/lib/api-client';
 import { browserNavigation } from '@/lib/navigation';
 import { initials } from '@/lib/initials';
+import { markSignedOut } from '@/lib/signed-out';
 import { ROLE_LABEL } from '@/lib/permissions';
 
 export async function signOut(queryClient: { clear: () => void }, navigate: (url: string) => void = (u) => browserNavigation.assign(u)) {
@@ -17,6 +18,7 @@ export async function signOut(queryClient: { clear: () => void }, navigate: (url
   } catch {
     // session already gone: still leave the app
   }
+  markSignedOut();
   queryClient.clear();
   navigate(redirectTo);
 }
@@ -44,6 +46,9 @@ export function UserMenu({ me }: { me: Me }) {
         <DropdownMenuGroup>
           <DropdownMenuItem render={<Link to="/settings/appearance" />}>
             <PaletteIcon /> Appearance
+          </DropdownMenuItem>
+          <DropdownMenuItem render={<a href="https://neurouter.com/docs" target="_blank" rel="noreferrer" />}>
+            <BookOpenIcon /> Docs
           </DropdownMenuItem>
         </DropdownMenuGroup>
         {me.user.anonymous ? null : (

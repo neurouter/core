@@ -20,7 +20,7 @@ import { notifyError, notifySuccess } from '@/lib/notify';
 import { ROLE_LABEL, can } from '@/lib/permissions';
 import { orgName as orgNameOf } from '@/lib/tenant';
 
-const search = z.object({ invite: z.coerce.string().optional().catch(undefined) });
+const search = z.object({ invite: z.coerce.number().optional().catch(undefined) });
 
 export const Route = createFileRoute('/_app/settings/members')({
   validateSearch: search,
@@ -45,7 +45,7 @@ function MembersPage() {
         description={`People in ${orgName}. Owners manage members; admins run the gateway and invite people; viewers see everything read-only.`}
         actions={
           canInvite ? (
-            <GatedButton cap="members:invite" onClick={() => void navigate({ search: { invite: '1' } })}>
+            <GatedButton cap="members:invite" onClick={() => void navigate({ search: { invite: 1 } })}>
               <UserPlusIcon /> Invite member
             </GatedButton>
           ) : null
