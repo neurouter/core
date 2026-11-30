@@ -253,3 +253,19 @@ describe('B4: list detection on list wrappers with extra keys (P6 transcripts)',
     expect(isListTool(order, { id: 'o1', total: 3, status: 'paid', items: [{}, {}] })).toBe(false);
   });
 });
+
+describe('B6 (0.5.1): a corrected call is never bound to fail again', () => {
+  const getPet = tool('get_pet_by_id', 'GET', '/pet/{petId}', { properties: { pet_id: { type: 'integer' } }, required: ['pet_id'] });
+  it('a required integer given as a non-number: no corrected call (it used to be the call without the argument)', () => {
+    const a = { pet_id: 'x' };
+    expect(correctedArgs(getPet, a, issuesFor(getPet, a))).toBeNull();
+  });
+  it('a misnamed argument is renamed and its value converted, or there is no corrected call', () => {
+    const a = { petId: '7' };
+    expect(correctedArgs(getPet, a, issuesFor(getPet, a))).toEqual({ pet_id: 7 });
+    const b = { petId: 'x' };
+    expect(correctedArgs(getPet, b, issuesFor(getPet, b))).toBeNull();
+    const withEx = { ...getPet, examples: [{ arguments: { pet_id: 10 } }] };
+    expect(correctedArgs(withEx, b, issuesFor(withEx, b))).toEqual({ pet_id: 10 });
+  });
+});

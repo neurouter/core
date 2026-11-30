@@ -11,7 +11,7 @@
    "title": "Acme Orders via Neurouter",
    "version": "0.5.0"
   },
-  "instructions": "This MCP server exposes the Acme Orders API (mock, writes enabled) through Neurouter.\nStart every user request with neurouter_begin_task(goal) and finish with neurouter_end_task(outcome). If the user needs something no tool can do, call neurouter_report_unmet_need instead of guessing.\nFor multi-step work, prefer run_script: a short Python script (no imports, no I/O) that calls tools as acme.<fn>(...) and returns a small result. Get signatures with search_tools. Use mode=\"dry_run\" first for anything that writes.\nErrors include an error_id; neurouter_explain_error(error_id) tells you how to fix the call. Search \"neurouter\" to find the other helper tools."
+  "instructions": "This MCP server exposes the Acme Orders API (mock, writes enabled) through Neurouter.\nStart every user request with neurouter_begin_task(goal) and finish with neurouter_end_task(outcome). If the user needs something no tool can do, call neurouter_report_unmet_need instead of guessing.\nFor multi-step work, prefer run_script: a short Python script (no imports, no I/O) that calls tools as acme.<fn>(...) and returns a small result. Its functions are the listed tools (same arguments). Use mode=\"dry_run\" first for anything that writes.\nErrors include an error_id; neurouter_explain_error(error_id) tells you how to fix the call."
  },
  "tools_list": [
   {
@@ -937,7 +937,7 @@
   {
    "name": "run_script",
    "title": "Run a Python script against the API",
-   "description": "Run a short Python script that calls API tools as functions (e.g. acme.list_orders()) and returns a JSON-serializable value with `return`. No imports, no files, no network: only the tool functions, built-ins (len, sorted, isinstance, type, iter/next, …; no map/filter/getattr) and ops.* helpers. Tool results are whole dicts/lists inside scripts (no maxItems/maxBytes cuts); the script result limit applies to what you return. Use mode=\"dry_run\" to see planned writes without executing them. Get function signatures from search_tools.",
+   "description": "Run a short Python script that calls API tools as functions (e.g. acme.list_orders()) and returns a JSON-serializable value with `return`. No imports, no files, no network: only the tool functions, built-ins (len, sorted, isinstance, type, iter/next, …; no map/filter/getattr) and ops.* helpers. Tool results are whole dicts/lists inside scripts (no maxItems/maxBytes cuts); the script result limit applies to what you return. Use mode=\"dry_run\" to see planned writes without executing them. Function arguments are the input schemas of the listed tools.",
    "inputSchema": {
     "type": "object",
     "properties": {
@@ -2122,11 +2122,11 @@
   "content": [
    {
     "type": "text",
-    "text": "{\"nextCursor\":\"license\",\"total_count\":20,\"items\":[{\"id\":\"order_1\",\"customerId\":\"ectoderm\",\"status\":\"paid\",\"items\":[{\"sku\":\"SKU-QQNZ78\",\"quantity\":73,\"unitPrice\":472.9}],\"total\":184.68,\"currency\":\"EUR\",\"shippingAddress\":{\"line1\":\"6078 Rodriguez Mountain\",\"line2\":\"Suite 216\",\"city\":\"Jessycafurt\",\"postalCode\":\"44913-4299\",\"country\":\"KN\"},\"note\":\"We need to generate the online SCSI application!\",\"createdAt\":\"2026-01-15T04:38:59.755Z\"},{\"id\":\"order_2\",\"customerId\":\"suitcase\",\"status\":\"cancelled\",\"items\":[{\"sku\":\"SKU-UGL10D\",\"quantity\":26,\"unitPrice\":46.75},{\"sku\":\"SKU-8UNWEE\",\"quantity\":83,\"unitPrice\":497.74},{\"sku\":\"SKU-UCFV3F\",\"quantity\":26,\"unitPrice\":350.8}],\"total\":1993.77,\"currency\":\"usd\",\"shippingAddress\":{\"line1\":\"776 Stark Summit\",\"line2\":\"Suite 518\",\"city\":\"East Sergio\",\"postalCode\":\"92121\",\"country\":\"BN\"},\"note\":\"parsing the panel won't do anything, we need to hack the cross-platform COM interface!\",\"createdAt\":\"2026-01-14T22:47:07.819Z\"}]}"
+    "text": "{\"nextCursor\":\"2\",\"total_count\":20,\"items\":[{\"id\":\"order_1\",\"customerId\":\"ectoderm\",\"status\":\"paid\",\"items\":[{\"sku\":\"SKU-QQNZ78\",\"quantity\":73,\"unitPrice\":472.9}],\"total\":184.68,\"currency\":\"EUR\",\"shippingAddress\":{\"line1\":\"6078 Rodriguez Mountain\",\"line2\":\"Suite 216\",\"city\":\"Jessycafurt\",\"postalCode\":\"44913-4299\",\"country\":\"KN\"},\"note\":\"We need to generate the online SCSI application!\",\"createdAt\":\"2026-01-15T04:38:59.755Z\"},{\"id\":\"order_2\",\"customerId\":\"suitcase\",\"status\":\"cancelled\",\"items\":[{\"sku\":\"SKU-UGL10D\",\"quantity\":26,\"unitPrice\":46.75},{\"sku\":\"SKU-8UNWEE\",\"quantity\":83,\"unitPrice\":497.74},{\"sku\":\"SKU-UCFV3F\",\"quantity\":26,\"unitPrice\":350.8}],\"total\":1993.77,\"currency\":\"usd\",\"shippingAddress\":{\"line1\":\"776 Stark Summit\",\"line2\":\"Suite 518\",\"city\":\"East Sergio\",\"postalCode\":\"92121\",\"country\":\"BN\"},\"note\":\"parsing the panel won't do anything, we need to hack the cross-platform COM interface!\",\"createdAt\":\"2026-01-14T22:47:07.819Z\"}]}"
    }
   ],
   "structuredContent": {
-   "nextCursor": "license",
+   "nextCursor": "2",
    "total_count": 20,
    "items": [
     {
@@ -2196,11 +2196,11 @@
   "content": [
    {
     "type": "text",
-    "text": "{\"nextCursor\":\"license\",\"total_count\":0,\"items\":[]}"
+    "text": "{\"nextCursor\":null,\"total_count\":0,\"items\":[]}"
    }
   ],
   "structuredContent": {
-   "nextCursor": "license",
+   "nextCursor": null,
    "total_count": 0,
    "items": []
   }
@@ -3378,13 +3378,13 @@
   "content": [
    {
     "type": "text",
-    "text": "{\"task_id\":\"<uuid>\",\"calls\":17,\"errors\":4,\"duration_ms\":0}"
+    "text": "{\"task_id\":\"<uuid>\",\"calls\":17,\"errors\":7,\"duration_ms\":0}"
    }
   ],
   "structuredContent": {
    "task_id": "<uuid>",
    "calls": 17,
-   "errors": 4,
+   "errors": 7,
    "duration_ms": 0
   }
  },
@@ -3471,7 +3471,7 @@
    "title": "Acme Orders via Neurouter",
    "version": "0.5.0"
   },
-  "instructions": "This MCP server exposes the Acme Orders API (ro, read-only) through Neurouter.\nStart every user request with neurouter_begin_task(goal) and finish with neurouter_end_task(outcome). If the user needs something no tool can do, call neurouter_report_unmet_need instead of guessing.\nFor multi-step work, prefer run_script: a short Python script (no imports, no I/O) that calls tools as acme.<fn>(...) and returns a small result. Get signatures with search_tools. Use mode=\"dry_run\" first for anything that writes.\nErrors include an error_id; neurouter_explain_error(error_id) tells you how to fix the call. Search \"neurouter\" to find the other helper tools."
+  "instructions": "This MCP server exposes the Acme Orders API (ro, read-only) through Neurouter.\nStart every user request with neurouter_begin_task(goal) and finish with neurouter_end_task(outcome). If the user needs something no tool can do, call neurouter_report_unmet_need instead of guessing.\nFor multi-step work, prefer run_script: a short Python script (no imports, no I/O) that calls tools as acme.<fn>(...) and returns a small result. Its functions are the listed tools (same arguments). Use mode=\"dry_run\" first for anything that writes.\nErrors include an error_id; neurouter_explain_error(error_id) tells you how to fix the call."
  },
  "ro_tools_list": [
   {
@@ -4397,7 +4397,7 @@
   {
    "name": "run_script",
    "title": "Run a Python script against the API",
-   "description": "Run a short Python script that calls API tools as functions (e.g. acme.list_orders()) and returns a JSON-serializable value with `return`. No imports, no files, no network: only the tool functions, built-ins (len, sorted, isinstance, type, iter/next, …; no map/filter/getattr) and ops.* helpers. Tool results are whole dicts/lists inside scripts (no maxItems/maxBytes cuts); the script result limit applies to what you return. Use mode=\"dry_run\" to see planned writes without executing them. Get function signatures from search_tools.",
+   "description": "Run a short Python script that calls API tools as functions (e.g. acme.list_orders()) and returns a JSON-serializable value with `return`. No imports, no files, no network: only the tool functions, built-ins (len, sorted, isinstance, type, iter/next, …; no map/filter/getattr) and ops.* helpers. Tool results are whole dicts/lists inside scripts (no maxItems/maxBytes cuts); the script result limit applies to what you return. Use mode=\"dry_run\" to see planned writes without executing them. Function arguments are the input schemas of the listed tools.",
    "inputSchema": {
     "type": "object",
     "properties": {

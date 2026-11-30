@@ -132,7 +132,9 @@ describe('contract v2 goldens (acme, mock)', () => {
     await v1.initialize();
     const handle = ((await v1.call('list_products', {})).result as { _meta: Record<string, string> })._meta['dev.neurouter/result-handle'];
     const page2 = await call('read_result', 'neurouter_read_result', { handle, offset: 3, limit: 5 });
-    expect(page2.page).toMatchObject({ count: 5, total: 20, has_more: true });
+    // the rest is behind truncated.next (an offset); has_more stays false: no next_cursor continues it (0.5.1)
+    expect(page2.page).toMatchObject({ count: 5, total: 20, has_more: false, next_cursor: null });
+    expect(page2.truncated.next).toMatchObject({ tool: 'neurouter_read_result', args: { offset: 8 } });
     await call('read_result_unknown', 'neurouter_read_result', { handle: 'rh_nope' });
     // call_tool
     await call('call_tool', 'call_tool', { name: 'get_order', arguments: { order_id: 'order_2' } });

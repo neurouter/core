@@ -40,7 +40,8 @@ describe('contract 2: search_tools answers (hybrid)', () => {
     const { env } = await call({ query: 'cancel an order' });
     expect(env.data).toMatchObject({ shown: 1, total_matches: 6, match: 'strong', more: { count: 5, next: { tool: 'search_tools', args: { query: 'cancel an order', limit: 6 } } } });
     expect(env.data.tools.map((t: Env) => t.name)).toEqual(['cancel_order']);
-    expect(env.page).toEqual({ count: 1, total: 6, has_more: true, next_cursor: null });
+    // no cursor continues a search answer (more.next does), so has_more never points at a null next_cursor (0.5.1)
+    expect(env.page).toEqual({ count: 1, total: 6, has_more: false, next_cursor: null });
     expect(env.hint).toBe('Showing 1 of 6 matches; more: search_tools({"query":"cancel an order","limit":6}).');
     // the call for more returns them all, with nothing more to get
     const more = await call(env.data.more.next.args);
@@ -63,8 +64,10 @@ describe('contract 2: search_tools answers (hybrid)', () => {
     expect(Math.max(...env.data.tools.slice(0, 3).map((t: Env) => t.similarity))).toBeLessThan(0.3);
     expect(env.hint).toMatch(/^No strong match for the query\. If no tool fits, call neurouter_report\(\{"kind":"unmet_need","text":"…"\}\)\./);
     expect(env.hint).not.toMatch(/search again/i);
-    // the counts stay in data (never cut silently), but the hint does not invite paging through weak hits
-    expect(env.data.total_matches).toBeGreaterThanOrEqual(env.data.shown);
+    // 0.5.1: an honest count: only the hits over the weak flag's floor (the ranking returns every tool), so no more.next
+    // to page through weak hits, and the hint does not invite it
+    expect(env.data.total_matches).toBeLessThanOrEqual(env.data.shown);
+    expect(env.data.more).toBeUndefined();
     expect(env.hint).not.toContain('Showing');
   });
 
