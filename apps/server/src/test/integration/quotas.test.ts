@@ -32,7 +32,7 @@ describe('quota hooks (extensions.quotas)', () => {
   };
 
   it('feature-detects the wired capabilities', () => {
-    expect(EXTENSION_FEATURES).toEqual(expect.arrayContaining(['database.poolFactory', 'background.detached', 'quotas.tool_call', 'quotas.create', 'quotas.eval_run']));
+    expect(EXTENSION_FEATURES).toEqual(expect.arrayContaining(['database.poolFactory', 'background.detached', 'quotas.tool_call', 'quotas.create', 'quotas.eval_run', 'quotas.script_start', 'auth.providers', 'auth.noMembership']));
   });
 
   it('allowed: a tool call is checked once with the tenant and its path, and runs', async () => {
@@ -88,6 +88,32 @@ describe('quota hooks (extensions.quotas)', () => {
       expect(JSON.stringify(r.content)).toContain('Quota exceeded (tool_call)');
       expect(quotas.calls.map((x) => x.op)).toContainEqual({ kind: 'tool_call', via: 'script' });
       expect(await auditRow('get_pet_by_id', 'script')).toMatchObject({ decision: 'denied_rate_limit', error_code: 'quota_exceeded' });
+    } finally {
+      quotas.allow();
+    }
+  });
+
+  it('script_start: checked before a script runs; a denial runs nothing (no inner calls, no script run row)', async () => {
+    const db = s.services.dbs.main.db;
+    const scriptRuns = async () => (await db.selectFrom('script_runs').select('id').execute()).length;
+    quotas.calls.length = 0;
+    const c0 = await mcpClient(s, 'petstore', 'dev', await keyFor(s, 'petstore', 'dev', ['tools:read', 'code:run']));
+    const ok = await c0.callTool({ name: 'run_script', arguments: { code: 'return 6 * 7' } });
+    await c0.close();
+    expect(ok.isError).toBeFalsy();
+    expect(quotas.calls).toContainEqual({ tenant: expect.objectContaining({ id: DEFAULT_TENANT_ID }), op: { kind: 'script_start' } });
+    const before = await scriptRuns();
+    quotas.deny('script_start', { message: 'Code mode is not included in this plan.', upgradeUrl: 'https://example.test/limits' });
+    quotas.calls.length = 0;
+    try {
+      const c = await mcpClient(s, 'petstore', 'dev', await keyFor(s, 'petstore', 'dev', ['tools:read', 'code:run']));
+      const r = await c.callTool({ name: 'run_script', arguments: { code: 'p = petstore.get_pet_by_id(pet_id=1)\nreturn p["id"]' } });
+      await c.close();
+      expect(r.isError).toBe(true);
+      expect(JSON.stringify(r.content)).toContain('Code mode is not included in this plan.');
+      expect(JSON.stringify(r.content)).toContain('https://example.test/limits');
+      expect(quotas.calls.map((x) => x.op)).toEqual([{ kind: 'script_start' }]);
+      expect(await scriptRuns()).toBe(before);
     } finally {
       quotas.allow();
     }

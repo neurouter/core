@@ -252,7 +252,21 @@ export class EvalsService {
   }
 
   private async evalKey(tenantId: string, serverId: string, environmentId: string, scopes: Array<'tools:read' | 'tools:write' | 'code:run'>, name: string): Promise<{ id: string; token: string }> {
-    const admin = (await this.d.db.selectFrom('users').select('id').where('tenant_id', '=', tenantId).where('role', '=', 'admin').orderBy('created_at').executeTakeFirst())!;
+    // the key belongs to a member of the run's organization (an active owner, else admin), from the memberships:
+    // never the deprecated `users.tenant_id` home column, which is wrong for organizations joined or created later
+    const rows = await this.d.db
+      .selectFrom('memberships as m')
+      .innerJoin('users as u', 'u.id', 'm.user_id')
+      .select(['u.id as id', 'm.role as role'])
+      .where('m.tenant_id', '=', tenantId)
+      .where('m.status', '=', 'active')
+      .where('u.status', '=', 'active')
+      .where('m.role', 'in', ['owner', 'admin'])
+      .orderBy('m.created_at')
+      .orderBy('u.id')
+      .execute();
+    const admin = rows.find((r) => r.role === 'owner') ?? rows[0];
+    if (!admin) throw AppError.conflict('This organization has no active owner or admin to own the eval key');
     const { key, token } = await this.d.keys.create({ tenantId, name, serverId, environmentId, scopes, ownerUserId: admin.id, purpose: 'eval', expiresInDays: 1 });
     return { id: key.id, token };
   }

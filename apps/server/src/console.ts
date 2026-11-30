@@ -50,6 +50,7 @@ export function buildApiContext(s: Services, opts: { oidcProvider?: OidcProvider
       redirectUri: `${config.publicUrl}/api/auth/oidc/callback`, publicUrl: config.publicUrl, scopes: config.env.OIDC_SCOPES, groupsClaim: config.env.OIDC_GROUPS_CLAIM, adminGroups: config.env.OIDC_ADMIN_GROUPS, defaultRole: config.env.OIDC_DEFAULT_ROLE, allowedEmailDomains: config.env.OIDC_ALLOWED_EMAIL_DOMAINS,
       // an invited email may sign in even outside the allowed domains (multi-tenancy spec §2.4)
       invited: (email) => s.invites.hasPendingFor(email),
+      assumeEmailVerified: config.env.OIDC_ASSUME_EMAIL_VERIFIED,
     },
     oidcProvider,
     opts.socialProviders ?? socialProvidersFromEnv(config.env, enabled, s.outboundFetch as typeof fetch),

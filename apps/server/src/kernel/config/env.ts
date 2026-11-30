@@ -121,6 +121,11 @@ export const EnvFields = z
     OIDC_GROUPS_CLAIM: z.string().default('groups'),
     OIDC_ADMIN_GROUPS: zCsv.default([]),
     OIDC_ALLOWED_EMAIL_DOMAINS: zCsv.default([]),
+    /**
+     * Treat a missing `email_verified` claim from the OIDC_* provider as verified (default false: refused). Only for an
+     * IdP that never sends the claim and only issues email addresses its admins control (a single-tenant enterprise IdP).
+     */
+    OIDC_ASSUME_EMAIL_VERIFIED: zBool.default(false),
     /** Role for OIDC users not in OIDC_ADMIN_GROUPS (NEW). */
     OIDC_DEFAULT_ROLE: z.enum(['admin', 'viewer']).default('viewer'),
     BOOTSTRAP_ADMIN_EMAIL: opt(z.email()),
