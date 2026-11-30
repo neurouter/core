@@ -38,11 +38,12 @@ export function ClientSnippet({ config, initialClient = 'claude-code', onClientC
           </Label>
         </span>
       </div>
-      <div className="relative min-w-0">
-        <pre aria-label={`${c.name} configuration`} className="overflow-x-auto rounded-lg border bg-muted/40 p-3 pr-12 font-mono text-[12.5px] leading-relaxed whitespace-pre">
+      {/* On phones the copy button gets its own row: over the snippet it would cover long lines as they scroll. */}
+      <div className="relative flex min-w-0 flex-col gap-2">
+        <CopyButton value={snippet} ariaLabel={`Copy the ${c.name} snippet`} className="self-end sm:absolute sm:top-2 sm:right-2" variant="outline" size="icon-sm" />
+        <pre aria-label={`${c.name} configuration`} className="overflow-x-auto rounded-lg border bg-muted/40 p-3 font-mono text-[12.5px] leading-relaxed whitespace-pre sm:pr-12">
           {snippet}
         </pre>
-        <CopyButton value={snippet} ariaLabel={`Copy the ${c.name} snippet`} className="absolute top-2 right-2" variant="outline" size="icon-sm" />
       </div>
     </div>
   );

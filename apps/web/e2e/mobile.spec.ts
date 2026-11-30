@@ -43,3 +43,12 @@ test('390px: tapping a disabled action shows why (viewer)', async ({ page }) => 
   await page.getByLabel('Viewer role: ask an admin').first().tap();
   await expect(page.locator('[data-slot=tooltip-content]')).toContainText('Viewer role: ask an admin');
 });
+
+test('390px: the snippet copy button does not cover the snippet', async ({ page }) => {
+  await page.goto('/connect');
+  const pre = page.getByLabel('Claude Code configuration');
+  await expect(pre).toBeVisible();
+  const btn = (await page.getByRole('button', { name: 'Copy the Claude Code snippet' }).boundingBox())!;
+  const box = (await pre.boundingBox())!;
+  expect(btn.y + btn.height).toBeLessThanOrEqual(box.y);
+});
