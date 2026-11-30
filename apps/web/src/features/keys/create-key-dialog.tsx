@@ -35,7 +35,7 @@ export function CreateKeyDialog({ defaults, onClose }: { defaults: { server?: st
     const envLine = `NEUROUTER_API_KEY=${created.token}`;
     return (
       <Dialog open onOpenChange={(o) => !o && onClose()}>
-        <DialogContent className="sm:max-w-2xl">
+        <DialogContent className="sm:max-w-2xl [&>*]:min-w-0">
           <DialogHeader>
             <DialogTitle>Key created: {created.key.name}</DialogTitle>
             <DialogDescription>Copy the secret now. It is shown only once and cannot be recovered.</DialogDescription>
@@ -55,7 +55,7 @@ export function CreateKeyDialog({ defaults, onClose }: { defaults: { server?: st
             </p>
           ))}
           <h3 className="text-sm font-semibold">Connect a client</h3>
-          <ClientSnippet config={created.connect} />
+          <ClientSnippet config={created.connect} token={created.token} />
           <DialogFooter>
             <Button onClick={onClose}>Done</Button>
           </DialogFooter>
