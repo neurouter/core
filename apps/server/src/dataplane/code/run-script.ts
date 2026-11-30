@@ -4,6 +4,7 @@ import { generateOpsStub, generateOpsStubV2, generateStubs, NR_HOST_STUBS, pyArg
 import type { Executor, HostCallResult, RunResult } from '@neurouter/executor';
 import { META_CALL_ID, META_PLANNED_CHANGES, META_RESULT_HANDLE, META_TASK_ID, META_TRUNCATED, opsMcpName, READ_RESULT, SCRIPT_BUILTIN_ALTERNATIVES, SCRIPT_RESULT_CHARS, scriptBuiltinsLine, type ErrorCode, type ScriptStatus, type ToolDef } from '@neurouter/shared';
 import type { AuditRecorder } from '../../kernel/audit/recorder.js';
+import type { Redactor } from '../../kernel/audit/redact.js';
 import type { MainDB } from '../../kernel/db/schema.js';
 import { sha256Hex } from '../../kernel/lib/crypto.js';
 import { newId } from '../../kernel/lib/ids.js';
@@ -13,7 +14,7 @@ import type { ResultPages } from '../shaping/result-pages.js';
 import type { TaskTracker } from '../tasks/tracker.js';
 import type { RunContext } from '../pipeline/context.js';
 import { errorResult } from '../pipeline/errors.js';
-import { errorDraft, okDraft, type Draft, type ErrorSpec } from '../envelope/draft.js';
+import { errorDraft, okDraft, type ArgIssue, type Draft, type ErrorSpec } from '../envelope/draft.js';
 import { errorInfoFor } from '../envelope/render.js';
 import { closestNames } from '../envelope/relations.js';
 import type { Call, EnvelopeErrorCode, ErrorInfo, Truncated } from '../envelope/types.js';
@@ -24,9 +25,11 @@ import { opFor, reportEnabled } from '../ops/ops.js';
 import { validateScript } from './validate.js';
 import { writePlan, type ConfirmTokens } from '../pipeline/confirm-token.js';
 import { CursorError, isNeurouterCursor, type CursorCodec, type CursorPayload } from '../paging/cursor.js';
-import { exampleArgs, propsOf } from '../envelope/relations.js';
-import { boundArgs, itemsOf, pagingPlan } from '../paging/plan.js';
+import { exampleArgs } from '../envelope/relations.js';
+import { boundArgs, itemsOf, pagingPlan, splitArgs, type PagingPlan } from '../paging/plan.js';
+import { projectFields } from '../paging/fields.js';
 import { wrapScript } from './wrap.js';
+import { apiLabel } from '../mcp/label.js';
 import { DEFAULT_RATE_LIMIT_WAIT_SEC, newPaceBudget, type PaceBudget } from '../rate-limit/pacer.js';
 
 /** A contract-2 run_script value cut to the agent budget (B3). */
@@ -74,6 +77,8 @@ export interface RunScriptDeps {
   confirms?: ConfirmTokens;
   /** contract 2: page cursors (`fn.page()` / `Result.next()` / `fn.pages()`), the P2 codec */
   cursors?: CursorCodec;
+  /** the tenant's redaction rules: secrets in the stored script code (`script_runs.code`) are redacted like audit params */
+  redactor?: () => Promise<Redactor>;
 }
 
 /** What contract-2 code mode is given per run: module stubs, the prelude and the type-check declarations. */
@@ -185,6 +190,20 @@ export function allowedTools(ctx: RunContext): ToolDef[] {
     if (t.risk.write && (!ctx.principal.scopes.includes('tools:write') || !writeEnabled(ctx, t))) return false;
     return true;
   });
+}
+
+/**
+ * Why a visible tool is not a function of this principal's scripts (B4, 0.5.1): a write without the `tools:write` scope,
+ * writes off, or a kill switch. Null when it is callable (or not visible at all: unknown, as everywhere).
+ */
+export function scriptBlockReason(ctx: RunContext, t: ToolDef): { code: 'forbidden' | 'writes_disabled'; text: string } | null {
+  if (t.kind === 'composite' || !resolveVisibleTool(ctx, t.name)) return null;
+  const fn = t.pyName;
+  if (!ctx.principal.scopes.includes('tools:read')) return { code: 'forbidden', text: `${fn} is not callable: this credential lacks the tools:read scope; nothing was called.` };
+  if (killSwitchFor(ctx, t, t.risk.write ? ['all', 'writes', 'code_mode'] : ['all', 'code_mode'])) return { code: 'forbidden', text: `${fn} is disabled by the operator; nothing was called.` };
+  if (t.risk.write && !ctx.principal.scopes.includes('tools:write')) return { code: 'forbidden', text: `${fn} changes data and this credential lacks the tools:write scope; nothing was called.` };
+  if (t.risk.write && !writeEnabled(ctx, t)) return { code: 'writes_disabled', text: `${fn} changes data and writes are off in the ${ctx.environment.slug} environment; nothing was called.` };
+  return null;
 }
 
 /** A call of a real tool of this server for the run_script example: spec/overlay example args, else placeholders. */
@@ -360,10 +379,16 @@ export class ScriptRunner {
     });
   }
 
+  /** The script code as stored (`script_runs.code`): redacted like audit params (B13, 0.5.1), at most 16 KiB. */
+  private async storedCode(code: string): Promise<string> {
+    const r = this.d.redactor ? (await this.d.redactor()).redact({ code: code.slice(0, 16384) }).value.code : code;
+    return (typeof r === 'string' ? r : JSON.stringify(r)).slice(0, 16384);
+  }
+
   private async finishRejected(ctx: RunContext, code: string, mode: 'dry_run' | 'execute', status: ScriptStatus, message: string, errorCode?: ErrorCode): Promise<McpToolResult> {
     const id = newId();
     const now = this.d.now();
-    await this.d.db.insertInto('script_runs').values({ id, tenant_id: ctx.tenantId, task_id: ctx.taskId, server_id: ctx.server.id, environment_id: ctx.environment.id, user_id: null, credential_key: ctx.credentialKey, code: code.slice(0, 16384), code_hash: sha256Hex(code), mode, status, error: toJsonColumn({ type: status, message }), started_at: now, ended_at: now }).execute();
+    await this.d.db.insertInto('script_runs').values({ id, tenant_id: ctx.tenantId, task_id: ctx.taskId, server_id: ctx.server.id, environment_id: ctx.environment.id, user_id: null, credential_key: ctx.credentialKey, code: await this.storedCode(code), code_hash: sha256Hex(code), mode, status, error: toJsonColumn({ type: status, message }), started_at: now, ended_at: now }).execute();
     this.d.audit.record({ ...this.d.pipeline.auditBase(ctx), kind: 'script_run', toolName: 'run_script', scriptRunId: id, decision: 'denied_confirmation', status: 'blocked', params: { code_hash: sha256Hex(code), mode }, errorMessage: message });
     return errorResult(message, null, errorCode ?? (status === 'confirm_declined' ? 'confirmation_declined' : 'script_rejected'));
   }
@@ -384,11 +409,14 @@ export class ScriptRunner {
     const returnedBytes = Buffer.byteLength(JSON.stringify(fit.value) ?? 'null');
     const fields = [...new Set([...(t.fields ?? []), ...fit.fields])];
     const handle = await this.d.pages.store(ctx.tenantId, ctx.credentialKey, value);
+    // B7 (0.5.1): a list cut by items continues after the items shown (not from item 0 again)
+    const shownList = Array.isArray(fit.value) ? fit.value : itemsOf(fit.value);
+    const offset = t.totalItems !== undefined && shownList && !fit.fields.length && shownList.length < t.totalItems ? shownList.length : 0;
     const truncated: Truncated = {
       ...(t.totalItems !== undefined && t.returnedItems !== undefined ? { items_omitted: t.totalItems - t.returnedItems } : {}),
       ...(fields.length ? { fields: fields.slice(0, 20) } : {}),
       omitted_bytes: Math.max(0, t.totalBytes - returnedBytes),
-      next: { tool: opsMcpName(READ_RESULT), args: { handle } },
+      next: { tool: opsMcpName(READ_RESULT), args: { handle, ...(offset ? { offset } : {}) } },
     };
     const shown = t.totalItems !== undefined && !fit.fields.length ? `${t.returnedItems} of ${t.totalItems} items` : `${returnedBytes} of ${t.totalBytes} bytes`;
     return { value: fit.value, truncated, hint: `Result cut to ${chars} chars (${shown}). Return less: filter or count in the script, pass fields=[…] to the calls, or page with fn.page(); truncated.next has the rest.` };
@@ -450,12 +478,14 @@ export class ScriptRunner {
       return errorDraft({ code: inner.code, message: inner.message, info: inner, ...base }, { ...extra, ...(hit.plan !== undefined ? { data: { plan: [hit.plan] } } : {}) });
     }
     const msg = (s: string) => (s.length <= 200 ? s : `${s.slice(0, 199)}…`);
+    // the hint only when it fits whole (a cut "Find functions with sea…" helps nobody)
+    const withHint = (head: string): string => (e.hint && head.length + String(e.hint).length + 1 <= 200 ? `${head} ${String(e.hint)}` : msg(head));
     switch (status) {
       case 'rejected':
         return errorDraft({ code: 'script_rejected', message: raw, text: msg(`Script rejected: ${raw}${e.hint ? ` ${String(e.hint)}` : ''}`), next: [], ...base }, extra);
       case 'type_error':
       case 'syntax_error':
-        return errorDraft({ code: 'script_type_error', message: raw, text: msg(`${status === 'syntax_error' ? 'Syntax error' : 'Type error'}: ${raw.split('\n')[0]}${e.hint ? ` ${String(e.hint)}` : ''}`), next: [], ...base }, extra);
+        return errorDraft({ code: 'script_type_error', message: raw, text: withHint(`${status === 'syntax_error' ? 'Syntax error' : 'Type error'}: ${raw.split('\n')[0]}`), next: [], ...base }, extra);
       case 'limit_exceeded':
         return errorDraft({ code: 'script_limit', message: raw, text: msg(`Script limit exceeded: ${raw}. Do less per script.`), next: [], ...base }, extra);
       case 'executor_unavailable':
@@ -463,7 +493,7 @@ export class ScriptRunner {
       case 'cancelled':
         return errorDraft({ code: 'unavailable', message: raw, text: 'The script was cancelled.', retry: 'yes', next: [], ...base }, extra);
       default:
-        return errorDraft({ code: 'script_error', message: raw, text: msg(`${String(e.type ?? 'Error')}: ${raw.split('\n')[0]}${e.hint ? ` ${String(e.hint)}` : ''}`), next: [], ...base }, extra);
+        return errorDraft({ code: 'script_error', message: raw, text: withHint(`${String(e.type ?? 'Error')}: ${raw.split('\n')[0]}`), next: [], ...base }, extra);
     }
   }
 
@@ -493,18 +523,26 @@ export class ScriptRunner {
       return refuse(await unknownFn(name || '(no function)'));
     }
     const raw = kwargs.args && typeof kwargs.args === 'object' && !Array.isArray(kwargs.args) ? (kwargs.args as Record<string, unknown>) : {};
-    const map = pyArgMap(t, { snake: true });
     const plan = pagingPlan(t);
-    const args: Record<string, unknown> = {};
-    let cursor: string | undefined;
-    for (const [k, v] of Object.entries(raw)) {
-      if (k === 'cursor' && typeof v === 'string' && isNeurouterCursor(v)) cursor = v;
-      else args[map[k] ?? k] = v;
+    // the contract-2 arguments of tool mode (cursor, limit, fields) work the same here; None means not given (B1)
+    const sa = scriptArgs(t, raw, plan);
+    const args = sa.args;
+    if (sa.issues.length) {
+      onBlocked();
+      const bad = new Set(sa.issues.map((i) => i.path.slice(1)));
+      const text = `Invalid arguments for ${name}: ${sa.issues.map((i) => `${i.path.slice(1)} ${i.message}`).join('; ')}; nothing was called.`;
+      return refuse(await errorInfoFor(ctx, { code: 'invalid_args', message: '', text, name: t.name, tool: t, args, issues: sa.issues, next: [{ tool: t.name, args: Object.fromEntries(Object.entries({ ...args, ...(sa.fields ? { [plan.names.fields]: sa.fields } : {}) }).filter(([k]) => !bad.has(k))) }] }));
     }
-    // a raw upstream cursor value passed as `cursor` goes to the upstream cursor parameter (as in tool mode)
-    if (args.cursor !== undefined && !('cursor' in propsOf(t)) && plan.cursor) {
-      args[plan.cursor.arg] = args.cursor;
-      delete args.cursor;
+    let cursor: string | undefined;
+    if (sa.cursor !== undefined) {
+      if (isNeurouterCursor(sa.cursor)) cursor = sa.cursor;
+      // a raw upstream cursor value (from data) goes to the upstream cursor parameter, as in tool mode
+      else if (plan.cursor) args[plan.cursor.arg] = sa.cursor;
+      else {
+        onBlocked();
+        const c = plan.names.cursor ?? 'cursor';
+        return refuse(await errorInfoFor(ctx, { code: 'invalid_args', message: '', text: `${c} takes page.next_cursor of a ${name}.page() result; nothing was called. Use ${name}.pages(…) or Result.next() to read on.`, name: t.name, tool: t, args, issues: [{ path: `/${c}`, keyword: 'cursor', params: {}, message: 'is not a page.next_cursor' }], next: [{ tool: t.name, args }] }));
+      }
     }
     let position: CursorPayload | undefined;
     if (cursor) {
@@ -523,7 +561,7 @@ export class ScriptRunner {
         // other query arguments than the cursor's (B5): the first next call continues the cursor with its own arguments
         const binding = { tenantId: ctx.tenantId, credentialKey: ctx.credentialKey, tool: t.name, contract: 2 };
         const bound = this.d.cursors && problem.startsWith('belongs') ? this.d.cursors.boundArgs(cursor, binding) : null;
-        const keep = bound ? [{ tool: t.name, args: { ...bound, ...(args.fields !== undefined ? { fields: args.fields } : {}), cursor } }] : [];
+        const keep = bound ? [{ tool: t.name, args: { ...bound, ...(sa.fields ? { [plan.names.fields]: sa.fields } : {}), [plan.names.cursor ?? 'cursor']: cursor } }] : [];
         const text = bound ? `The cursor belongs to other arguments; nothing was called. Continue it with its own arguments (next[0]), or call again without it.` : `The cursor ${problem}; nothing was called. Call again without it, with the same other arguments.`;
         return refuse(await errorInfoFor(ctx, { code: 'invalid_args', message: '', text, name: t.name, tool: t, args, issues: [{ path: '/cursor', keyword: 'cursor', params: {}, message: problem }], next: [...keep, { tool: t.name, args }] }));
       }
@@ -534,7 +572,8 @@ export class ScriptRunner {
       if (out.draft.error) return refuse(await errorInfoFor(ctx, out.draft.error), planOf(out.draft.data));
       return refuse({ code: 'upstream_error', message: out.error?.message ?? 'The call failed.', retry: 'no', next: [] });
     }
-    const data = innerValue(ctx, out, args);
+    const value = innerValue(ctx, out, args);
+    const data = sa.fields && out.decision !== 'dry_run' ? projectFields(value, sa.fields, plan.list) : value;
     const page = out.draft.page ?? null;
     // a direct call that set its page size chose to read one page; one that did not gets the note
     const sized = Boolean((plan.size && args[plan.size.arg] !== undefined) || (plan.names.limit && args[plan.names.limit] !== undefined));
@@ -594,7 +633,7 @@ export class ScriptRunner {
     /** What the run is recorded as: a probe that planned no write was the execute (B1). */
     const recordedMode = (): 'dry_run' | 'execute' => (o.probe && mode === 'dry_run' && !planned.length ? 'execute' : mode);
     let replayed = 0;
-    await this.d.db.insertInto('script_runs').values({ id: runId, tenant_id: ctx.tenantId, task_id: taskId, server_id: ctx.server.id, environment_id: ctx.environment.id, user_id: ctx.principal.type === 'external' ? null : ctx.principal.userId, credential_key: ctx.credentialKey, code: code.slice(0, 16384), code_hash: codeHash, mode, status: 'running', started_at: started }).execute();
+    await this.d.db.insertInto('script_runs').values({ id: runId, tenant_id: ctx.tenantId, task_id: taskId, server_id: ctx.server.id, environment_id: ctx.environment.id, user_id: ctx.principal.type === 'external' ? null : ctx.principal.userId, credential_key: ctx.credentialKey, code: await this.storedCode(code), code_hash: codeHash, mode, status: 'running', started_at: started }).execute();
 
     const ns = ctx.server.slug.replace(/-/g, '_');
     // contract 2: list reads that stopped while the API had more (a direct call's first page, a .pages()/.page() walk left open)
@@ -633,7 +672,9 @@ export class ScriptRunner {
         dryRun: mode === 'dry_run',
         errorMessage: body.error ? String(body.error.message ?? '').slice(0, 1000) : null,
       });
-      this.d.tracker.bump(taskId, { script_count: 1 });
+      // a failed script is an error of its task (B10, 0.5.1), unless the failure was an inner call's (counted there)
+      const failed = status !== 'ok' && status !== 'cancelled' && status !== 'confirm_declined' && !innerFailed;
+      this.d.tracker.bump(taskId, { script_count: 1, ...(failed ? { error_count: 1 } : {}) });
       this.d.metrics?.scriptRuns.inc({ server: ctx.server.slug, environment: ctx.environment.slug, mode, status });
       this.d.metrics?.scriptDuration.observe({ status }, (ended - started) / 1000);
       this.d.metrics?.scriptToolCalls.observe(calls);
@@ -656,6 +697,8 @@ export class ScriptRunner {
     const pace = newPaceBudget({ now: started, wallMs: lim.wallTimeSec * 1000, maxWaitMs: (lim.rateLimitWaitSec ?? DEFAULT_RATE_LIMIT_WAIT_SEC) * 1000 });
     let calls = 0;
     let blocked = 0;
+    /** an inner tool call failed (that call already counts as the task's error) */
+    let innerFailed = false;
 
     // validate (cached by code hash)
     const t0 = this.d.now();
@@ -674,6 +717,13 @@ export class ScriptRunner {
 
     const tools = allowedTools(ctx);
     const byFn = new Map(tools.map((t) => [t.pyName, t]));
+    // visible tools the principal may not call from scripts, with the reason (instead of "no such function")
+    const blockedFns = new Map<string, { code: 'forbidden' | 'writes_disabled'; text: string }>();
+    for (const t of ctx.bundle.build.tools) {
+      if (byFn.has(t.pyName)) continue;
+      const why = scriptBlockReason(ctx, t);
+      if (why) blockedFns.set(t.pyName, why);
+    }
     const surface = this.surfaceFor(ctx, tools, ns);
     const stubs = surface.stubs;
     const capability = `rc_${randomBytes(32).toString('base64url')}`;
@@ -684,7 +734,9 @@ export class ScriptRunner {
     const invoke: InvokeFn = async (t, args, opts) => {
       if (t.risk.write) {
         o.replay?.use.stop();
-        return this.d.pipeline.invoke(ctx, t.name, args, opts);
+        const w = await this.d.pipeline.invoke(ctx, t.name, args, opts);
+        if (!w.ok) innerFailed = true;
+        return w;
       }
       const key = ReadReplay.key(t.name, args, opts.position);
       const hit = o.replay?.use.take(key);
@@ -694,6 +746,7 @@ export class ScriptRunner {
       }
       const out = await this.d.pipeline.invoke(ctx, t.name, args, opts);
       if (out.ok) o.record?.put(key, out);
+      else innerFailed = true;
       return out;
     };
 
@@ -721,7 +774,11 @@ export class ScriptRunner {
             const { error, text } = scriptError(info, plan);
             return { ok: true, value: { ok: false, py: scriptErrorType(info.code), text, error } };
           };
-          const unknownFn = async (name: string): Promise<ErrorInfo> => errorInfoFor(ctx, { code: 'unknown_tool', message: '', text: `No function ${name} in this script's namespaces; nothing was called.`, name, closest: closestNames(name, [...byFn.keys()]), next: [{ tool: 'search_tools', args: { query: name.split('.').pop() ?? name } }] });
+          const unknownFn = async (name: string): Promise<ErrorInfo> => {
+            const why = blockedFns.get(name);
+            if (why) return errorInfoFor(ctx, { code: why.code, message: '', text: why.text, name, next: [] });
+            return errorInfoFor(ctx, { code: 'unknown_tool', message: '', text: `No function ${name} in this script's namespaces; nothing was called.`, name, closest: closestNames(name, [...byFn.keys()]), next: [{ tool: 'search_tools', args: { query: name.split('.').pop() ?? name } }] });
+          };
           if (fn === '_nr.call' && v2) return this.nrCall(ctx, kwargs, byFn, refuse, unknownFn, planned, signal, () => blocked++, pace, invoke, lists);
           if (fn.startsWith('ops.')) {
             const op = opFor(ctx, fn);
@@ -732,18 +789,28 @@ export class ScriptRunner {
           const t = byFn.get(fn);
           if (!t) {
             blocked++;
-            return v2 ? raise(await unknownFn(fn)) : { ok: false, error: { code: 'unknown_tool', message: `Tool not found or not permitted: ${fn}` } };
+            const why = blockedFns.get(fn);
+            return v2 ? raise(await unknownFn(fn)) : { ok: false, error: { code: why ? 'not_permitted' : 'unknown_tool', message: why ? why.text : `Tool not found or not permitted: ${fn}` } };
           }
-          const map = pyArgMap(t, { snake: v2 });
-          const argsIn: Record<string, unknown> = {};
-          for (const [k, val] of Object.entries(kwargs)) argsIn[map[k] ?? k] = val;
+          // None for an optional argument means "not given", as the signatures say (B1); contract 2 also takes
+          // cursor/limit/fields here (ops.parallel calls)
+          const plan = pagingPlan(t);
+          const sa = v2 ? scriptArgs(t, kwargs, plan) : { args: withoutNone(t, mapPyArgs(t, kwargs, false)), issues: [], cursor: undefined, fields: undefined };
+          if (sa.issues.length) {
+            blocked++;
+            return raise(await errorInfoFor(ctx, { code: 'invalid_args', message: '', text: `Invalid arguments for ${fn}: ${sa.issues.map((i) => `${i.path.slice(1)} ${i.message}`).join('; ')}; nothing was called.`, name: t.name, tool: t, args: sa.args, issues: sa.issues }));
+          }
+          const argsIn = sa.args;
+          // a page.next_cursor is for fn.page() / Result.next(); here only an upstream token is passed on
+          if (sa.cursor !== undefined && !isNeurouterCursor(sa.cursor) && plan.cursor) argsIn[plan.cursor.arg] = sa.cursor;
           const out = await invoke(t, argsIn, { planned, pace, ...(signal ? { signal } : {}) });
           if (!out.ok) {
             blocked += out.decision.startsWith('denied_') ? 1 : 0;
             if (v2 && out.draft.error) return raise(await errorInfoFor(ctx, out.draft.error), planOf(out.draft.data));
             return { ok: false, error: { code: out.error?.code ?? 'tool_error', message: out.error?.message ?? 'tool call failed', ...(out.error?.errorId ? { errorId: out.error.errorId } : {}) } };
           }
-          return { ok: true, value: v2 ? innerValue(ctx, out, argsIn) : (out.value ?? null) };
+          const value = v2 ? innerValue(ctx, out, argsIn) : (out.value ?? null);
+          return { ok: true, value: sa.fields && out.decision !== 'dry_run' ? projectFields(value, sa.fields, plan.list) : value };
         });
       },
     };
@@ -786,7 +853,7 @@ export class ScriptRunner {
     const execMs = this.d.now() - t1;
     if (res.status === 'type_error' || res.status === 'syntax_error') phases.push({ name: 'type_check', status: 'failed', durationMs: execMs }, { name: 'execute', status: 'skipped', durationMs: 0 });
     else phases.push({ name: 'type_check', status: 'ok', durationMs: 0 }, { name: 'execute', status: res.status === 'ok' ? 'ok' : 'failed', durationMs: execMs });
-    return finish(res.status as ScriptStatus, { value: res.value, ...(res.error ? { error: v2 ? scriptHintV2(withBuiltinHint({ ...res.error }, 2), ns, [...byFn.keys()]) : withBuiltinHint({ ...res.error }) } : {}), stats: { wallMs: res.stats.wallMs, suspensions: res.stats.suspensions, toolCalls: calls }, stdout: res.stdout, truncated: res.truncated === true, preview: res.preview, valueBytes: res.valueBytes });
+    return finish(res.status as ScriptStatus, { value: res.value, ...(res.error ? { error: v2 ? scriptHintV2(withBuiltinHint({ ...res.error }, 2), ns, [...byFn.keys()], blockedFns) : blockedHint(withBuiltinHint({ ...res.error }), ns, blockedFns) } : {}), stats: { wallMs: res.stats.wallMs, suspensions: res.stats.suspensions, toolCalls: calls }, stdout: res.stdout, truncated: res.truncated === true, preview: res.preview, valueBytes: res.valueBytes });
   }
 }
 
@@ -888,20 +955,45 @@ const ERROR_ATTRS = new Set(['code', 'next', 'fields', 'retry', 'retry_after_ms'
  * (`Object of type \`_nr_ns_acme\` has no attribute \`get_ordr\`` → `acme has no function get_ordr`, with the closest
  * names); attribute access on a caught error points at `ops.error(e)`.
  */
-export function scriptHintV2(error: Record<string, unknown>, ns: string, fns: string[]): Record<string, unknown> {
+export function scriptHintV2(error: Record<string, unknown>, ns: string, fns: string[], blocked: ReadonlyMap<string, { text: string }> = new Map()): Record<string, unknown> {
   let message = String(error.message ?? '');
   const out: Record<string, unknown> = { ...error };
   const missing = /Object of type `_nr_ns_([A-Za-z0-9_]+)` has no attribute `([A-Za-z_][A-Za-z0-9_]*)`/.exec(message);
   if (missing) {
     const fn = `${missing[1]}.${missing[2]}`;
-    message = `${missing[1]} has no function ${missing[2]}.`;
-    const near = closestNames(fn, fns, 3);
-    out.hint = `${near.length ? `Closest: ${near.join(', ')}. ` : ''}Find functions with search_tools.`;
+    const why = blocked.get(fn);
+    if (why) message = why.text;
+    else {
+      message = `${missing[1]} has no function ${missing[2]}.`;
+      const near = closestNames(fn, fns, 3);
+      out.hint = `${near.length ? `Closest: ${near.join(', ')}. ` : ''}Find functions with search_tools.`;
+    }
   }
   const attr = /`(LookupError|ValueError|PermissionError|TimeoutError|RuntimeError|AttributeError)[^`]*` has no attribute `([a-z_]+)`|'(LookupError|ValueError|PermissionError|TimeoutError|RuntimeError|AttributeError)' object has no attribute '([a-z_]+)'/.exec(message);
   if (attr && ERROR_ATTRS.has(attr[2] ?? attr[4] ?? '')) out.hint = `Tool errors carry no attributes in scripts: use ops.error(e)["${attr[2] ?? attr[4]}"] (or str(e)).`;
-  out.message = message.replace(/_nr_f_[A-Za-z0-9]+_([A-Za-z0-9_]+)\.__call__/g, `${ns}.$1`).replace(/_nr_ns_([A-Za-z0-9_]+)/g, '$1').replace(/_nr_t_[A-Za-z0-9_]+\./g, '');
+  out.message = unmangle(message, ns);
   return out;
+}
+
+/**
+ * The type checker's names for the prelude's objects in the agent's terms (B2, 0.5.1): `_nr_f_<ns>_<fn>.__call__` and
+ * `bound method <ns>.<fn>` → `<ns>.<fn>`. The namespace is matched as a whole: it may contain underscores
+ * (`my_shop_api`), which a generic pattern split in the wrong place.
+ */
+export function unmangle(message: string, ns: string): string {
+  const esc = ns.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return message
+    .replace(new RegExp(`_nr_f_${esc}_([A-Za-z0-9_]+)(?:\\.__call__|\\.pages|\\.page)?`, 'g'), (m, fn: string) => (m.endsWith('.page') ? `${ns}.${fn}.page` : m.endsWith('.pages') ? `${ns}.${fn}.pages` : `${ns}.${fn}`))
+    .replace(/bound method /g, '')
+    .replace(/_nr_ns_([A-Za-z0-9_]+)/g, '$1')
+    .replace(/_nr_t_[A-Za-z0-9_]+\./g, '');
+}
+
+/** Contract 1: a type error on a function the principal may not call says why (B4, 0.5.1). */
+export function blockedHint(error: Record<string, unknown>, ns: string, blocked: ReadonlyMap<string, { text: string }>): Record<string, unknown> {
+  const m = /has no (?:attribute|member) `([A-Za-z_][A-Za-z0-9_]*)`/.exec(String(error.message ?? ''));
+  const why = m ? blocked.get(`${ns}.${m[1]}`) : undefined;
+  return why ? { ...error, message: why.text } : error;
 }
 
 /** The `plan` of a refused write (confirmation_required / prod refusal), if any. */
@@ -919,10 +1011,10 @@ const apiCache = new Map<string, ReturnType<typeof scriptApi>>();
 
 /** The contract-2 script API of a set of tools (stubs with docstrings, signatures, type-check declarations), cached. */
 export function scriptApiFor(tools: ToolDef[], ns: string, buildHash: string, confirmTokens: boolean): ReturnType<typeof scriptApi> {
-  const key = `${buildHash}|${ns}|${confirmTokens ? 1 : 0}|${sha256Hex(tools.map((t) => `${t.name}:${t.defHash}`).join(','))}`;
+  const key = `${buildHash}|${ns}|${confirmTokens ? 1 : 0}|x1|${sha256Hex(tools.map((t) => `${t.name}:${t.defHash}`).join(','))}`;
   const hit = apiCache.get(key);
   if (hit) return hit;
-  const api = scriptApi(tools, ns, { buildHash, isList: (t) => pagingPlan(t).list, example: (t) => toolExample(t), confirmTokens });
+  const api = scriptApi(tools, ns, { buildHash, isList: (t) => pagingPlan(t).list, example: (t) => toolExample(t), confirmTokens, extraParams: scriptExtraParams });
   if (apiCache.size > 100) apiCache.clear();
   apiCache.set(key, api);
   return api;
@@ -947,7 +1039,7 @@ export function runScriptDescriptionV2(ctx: RunContext, tools: ToolDef[]): strin
   const lookup = reads.find((t) => withEx(t) && t.binding.type === 'http' && /\{[^}]+\}$/.test(t.binding.pathTemplate) && !pagingPlan(t).list);
   const list = reads.find((t) => withEx(t) && pagingPlan(t).list);
   const lines = [
-    `Run a short Python script against the ${ctx.bundle.server.name} API and return a JSON value with \`return\`. Functions are ${ns}.<fn>(name=value, ...) (keyword arguments; find them with search_tools) and return plain data (dicts/lists).`,
+    `Run a short Python script against the ${apiLabel(ctx.bundle.server.name)} and return a JSON value with \`return\`. Functions are ${ns}.<fn>(name=value, ...) (keyword arguments; find them with search_tools) and return plain data (dicts/lists).`,
     `Lists: ${ns}.<fn>.pages(..., max_items=500) returns the items of every page; ${ns}.<fn>.page(...) returns a Result (.data, .items, .page.next_cursor, .next()).`,
     'Errors raise NotFound, InvalidArgs, Forbidden, WritesDisabled, ConfirmationRequired, RateLimited, Timeout or UpstreamError (ToolError catches all): str(e) says what failed and the next call; ops.error(e) gives {code, next, fields, retry, plan}.',
     'Writes: mode="dry_run" returns the plan without changing anything; destructive changes then need the confirm token from error.next.',
@@ -1000,4 +1092,67 @@ export class ListReads {
     for (const [fn, o] of this.open) if (o.cursors.size) out.push(`${fn} pages stopped after ${o.items} items while more exist (max_items, or no .next()).`);
     return out.slice(0, 3);
   }
+}
+
+/** Python keyword names → schema argument names (contract 2: snake_case, D8; contract 1: keyword-safe names). */
+function mapPyArgs(t: ToolDef, kwargs: Record<string, unknown>, snake: boolean): Record<string, unknown> {
+  const map = pyArgMap(t, { snake });
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(kwargs)) out[map[k] ?? k] = v;
+  return out;
+}
+
+/** Whether a JSON Schema admits `null` (then `None` is passed on as `null`). */
+function acceptsNull(s: unknown): boolean {
+  if (!s || typeof s !== 'object') return true;
+  const o = s as Record<string, unknown>;
+  if (o.nullable === true || o.type === 'null' || (Array.isArray(o.type) && o.type.includes('null'))) return true;
+  if (Array.isArray(o.enum)) return o.enum.includes(null);
+  if ('const' in o) return o.const === null;
+  for (const k of ['anyOf', 'oneOf'] as const) if (Array.isArray(o[k])) return (o[k] as unknown[]).some(acceptsNull);
+  return !('type' in o) && !('$ref' in o) && !('properties' in o) && !('items' in o) && !Array.isArray(o.allOf);
+}
+
+/**
+ * B1 (0.5.1): `None` for an optional argument is the argument left out, as the published signatures promise
+ * (`cursor: str | None = None`), so the usual paging loop (`cursor = None` … `f(cursor=cursor)`) works. Kept as
+ * `null` for a required argument (the API's own error) and where the schema admits null.
+ */
+export function withoutNone(t: ToolDef, args: Record<string, unknown>): Record<string, unknown> {
+  const props = (t.inputSchema.properties ?? {}) as Record<string, unknown>;
+  const req = new Set(Array.isArray(t.inputSchema.required) ? (t.inputSchema.required as string[]) : []);
+  return Object.fromEntries(Object.entries(args).filter(([k, v]) => v !== null || req.has(k) || (k in props && acceptsNull(props[k]))));
+}
+
+/**
+ * Contract 2: the arguments of a script call. The contract-2 arguments of tool mode (`cursor`, `limit`, `fields`; D6)
+ * are taken out and checked as there (B2, 0.5.1: they were advertised but refused in scripts): `limit` is the upstream
+ * page size, `fields` is applied to the value the function returns, `cursor` is a page.next_cursor (or an upstream
+ * token). `None` means not given.
+ */
+export function scriptArgs(t: ToolDef, kwargs: Record<string, unknown>, plan: PagingPlan = pagingPlan(t)): { args: Record<string, unknown>; cursor: string | undefined; fields: string[] | undefined; issues: ArgIssue[] } {
+  const raw = { ...kwargs };
+  // Result.next() passes the cursor as `cursor` even where the contract-2 name is `nr_cursor`
+  if (plan.names.cursor && plan.names.cursor !== 'cursor' && typeof raw.cursor === 'string' && isNeurouterCursor(raw.cursor) && raw[plan.names.cursor] === undefined) {
+    raw[plan.names.cursor] = raw.cursor;
+    delete raw.cursor;
+  }
+  const own = splitArgs(plan, withoutNone(t, mapPyArgs(t, raw, true)));
+  return { args: own.upstream, cursor: own.cursor, fields: own.fields, issues: own.issues };
+}
+
+/**
+ * Contract 2: the keyword arguments a script function takes beyond the API's own (B2, 0.5.1): the `cursor`,
+ * `limit` and `fields` of the tool-mode schema (D6), so the signatures match what tools/list and search_tools say.
+ * `where` stays a tool-mode argument (scripts filter in Python).
+ */
+export function scriptExtraParams(t: ToolDef): Array<{ py: string; type: string; doc: string }> {
+  if (t.kind === 'composite') return [];
+  const plan = pagingPlan(t);
+  const props = (t.inputSchema.properties ?? {}) as Record<string, unknown>;
+  const out: Array<{ py: string; type: string; doc: string }> = [];
+  if (plan.list && plan.names.cursor && !(plan.names.cursor in props)) out.push({ py: plan.names.cursor, type: 'str | None', doc: 'page.next_cursor of the previous call; repeat the other arguments unchanged.' });
+  if (plan.names.limit && plan.size && plan.names.limit !== plan.size.arg && !(plan.names.limit in props)) out.push({ py: plan.names.limit, type: 'int | None', doc: 'Items per page.' });
+  if (!(plan.names.fields in props)) out.push({ py: plan.names.fields, type: 'list[str] | None', doc: `Return only these fields (dot paths${plan.list ? ', per item' : ''}, e.g. ["id","customer.name"]).` });
+  return out;
 }

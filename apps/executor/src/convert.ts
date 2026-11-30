@@ -26,12 +26,26 @@ export function toJson(value: unknown, depth = 0): unknown {
   if (value instanceof Set) return [...value].map((v) => toJson(v, depth + 1));
   if (value instanceof Date) return value.toISOString();
   if (value instanceof Uint8Array) return Buffer.from(value).toString('base64');
+  // an instance of a class defined in the script or the prelude (e.g. a `fn.page()` Result): its public attributes,
+  // never the interpreter's wire form (class type, ids, private fields)
+  // (Monty's MontyClassProxy, duck-typed: the module is loaded lazily)
+  if (isClassProxy(value)) {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value.attributes)) if (!k.startsWith('_')) out[k] = toJson(v, depth + 1);
+    return out;
+  }
   if (typeof value === 'object') {
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) out[k] = toJson(v, depth + 1);
     return out;
   }
   return String(value);
+}
+
+function isClassProxy(v: unknown): v is { name: string; isDataclass: boolean; id: string; attributes: Record<string, unknown> } {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return false;
+  const o = v as Record<string, unknown>;
+  return typeof o.name === 'string' && typeof o.isDataclass === 'boolean' && typeof o.id === 'string' && typeof o.attributes === 'object' && o.attributes !== null;
 }
 
 /** Byte length of the compact JSON form (`null` for `undefined`). */
