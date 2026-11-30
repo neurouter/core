@@ -1,5 +1,5 @@
 import * as z from 'zod';
-import { DEFAULT_EVAL_MODEL } from '@neurouter/shared';
+import { DEFAULT_EVAL_MODEL, isSafeReturnTo } from '@neurouter/shared';
 
 /** "true"/"false"/"1"/"0"/"yes"/"no" (env strings) → boolean. */
 export const zBool = z.preprocess((v) => {
@@ -86,6 +86,17 @@ export const EnvFields = z
     LOG_LEVEL: z.enum(['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent']).default('info'),
     LOG_PRETTY: zBool.default(false),
     ORG_NAME: z.string().default('Neurouter'),
+    /**
+     * Name shown on signed-out pages (the sign-in page, `/api/auth/config` `orgName`). Unset: the organization's
+     * name (single-organization installs; multi-tenant deployments: the organization the public request resolves
+     * to), else ORG_NAME. Set it on a multi-tenant deployment so visitors see the product, not an organization.
+     */
+    NEUROUTER_PUBLIC_NAME: opt(z.string().trim().min(1).max(100)),
+    /**
+     * Where a signed-in user without any organization can create one: a same-origin path (`/signup`) or an
+     * http(s) URL. The "not a member of any organization" page links to it. Unset: no link.
+     */
+    NEUROUTER_SIGNUP_URL: opt(z.string().trim().refine((s) => isSafeReturnTo(s) || isHttpUrl(s), 'NEUROUTER_SIGNUP_URL must be a same-origin path (/signup) or an http(s) URL')),
     /**
      * Target of the console's "Report an issue" button (a GitHub new-issue URL; the console appends a prefilled
      * `title` and `body`). An http(s) URL, or `off` to hide the button.

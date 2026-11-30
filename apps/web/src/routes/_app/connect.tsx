@@ -7,6 +7,7 @@ import { GatedButton } from '@/components/app/gated';
 import { ErrorState } from '@/components/feedback/states';
 import { PageHeader } from '@/components/layout/page-header';
 import { Skeleton } from '@/components/ui/skeleton';
+import { entitlementsQueryOptions } from '@/features/auth/queries';
 import { AgentSummary } from '@/features/connect/agent-summary';
 import { ClientSnippet } from '@/features/connect/client-snippet';
 import { environmentsQuery } from '@/features/environments/queries';
@@ -40,6 +41,7 @@ function ConnectPage() {
   const keys = useQuery({ ...keysQuery({ serverId: sid, status: 'active' }), enabled: !!sid });
   const server = useQuery({ ...serverQuery(sid), enabled: !!sid });
   const ops = useQuery({ ...opsToolsQuery(sid), enabled: !!sid });
+  const plan = useQuery(entitlementsQueryOptions());
   const envKeys = keys.data?.items.filter((k) => k.environment.id === eid) ?? [];
   const set = (p: Partial<z.infer<typeof search>>) => void navigate({ search: (prev) => ({ ...prev, ...p }), replace: true });
   return (
@@ -105,7 +107,7 @@ function ConnectPage() {
           </section>
           <section className="flex flex-col gap-2 rounded-xl border bg-card p-5">
             <h2 className="text-base font-semibold">What agents will see</h2>
-            <AgentSummary config={cfg.data} server={server.data} env={envs.data?.items.find((e) => e.id === eid)} ops={ops.data?.items} />
+            <AgentSummary config={cfg.data} server={server.data} env={envs.data?.items.find((e) => e.id === eid)} ops={ops.data?.items} codeModeUnavailable={plan.data && !plan.data.codeMode.available ? `is not available on ${plan.data.plan ? `the ${plan.data.plan} plan` : 'your plan'}` : null} />
           </section>
         </div>
       ) : null}

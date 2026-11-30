@@ -14,7 +14,7 @@ import type { TenantRef } from '../../../kernel/tenancy/types.js';
 import type { InstanceSettingKey } from '../../../kernel/settings/settings.service.js';
 import { parseConfigYaml } from '../../config-sync/reconcile.js';
 import { clearProviderKey, LAST4_SETTING, providerKey, providerSecret, SECRET_ID_SETTING, storeProviderKey } from '../../evals/model-keys.js';
-import type { ApiContext } from '../context.js';
+import { tenantEntitlements, type ApiContext } from '../context.js';
 import { route } from '../routes.js';
 
 export const ANTHROPIC_SECRET = providerSecret('anthropic');
@@ -107,12 +107,14 @@ async function settingsView(c: ApiContext, t: TenantRef): Promise<Settings> {
       effort: await s.get('evalEffort', tid),
       fallbacks: await s.get('evalFallbacks', tid),
     },
-    codeMode: { enabled: await s.get('codeModeEnabled', tid), executor: c.ports.executorStatus(), defaults: clampCodeLimits(DEFAULT_CODE_LIMITS, await s.get('codeLimitsCap')).limits, cap: await s.get('codeLimitsCap') },
+    codeMode: { enabled: await s.get('codeModeEnabled', tid), available: (await tenantEntitlements(c, t)).codeMode !== false, executor: c.ports.executorStatus(), defaults: clampCodeLimits(DEFAULT_CODE_LIMITS, await s.get('codeLimitsCap')).limits, cap: await s.get('codeLimitsCap') },
     retention: { auditDays: await s.get('auditRetentionDays'), taskDays: (await s.get('retentionDays', tid)) ?? c.config.env.NEUROUTER_RETENTION_DAYS },
     telemetry: { otelEnabled: !c.config.env.OTEL_SDK_DISABLED, metricsEnabled: c.config.env.METRICS_ENABLED, otlpEndpoint: process.env.OTEL_EXPORTER_OTLP_ENDPOINT ?? null },
     discovery: { nativeSearchClients: await s.get('nativeSearchClients') },
     audit: { storeOutputs: await s.get('auditStoreFullOutput', tid), export: await auditExportView(c, tid) },
     fileManaged: fileManagedSettings(c),
+    // multi-tenant: these are the organization's own settings; neurouter.yaml applies to the default organization only
+    scope: { kind: c.tenancy.multi ? 'organization' : 'instance', instanceConfig: !c.tenancy.multi || (await c.tenancy.defaultTenant())?.id === tid },
   };
 }
 

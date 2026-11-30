@@ -16,7 +16,7 @@ import { assertCreateQuota } from '../quotas.js';
 import { envRefDenialMessage } from '../../../kernel/secrets/env-refs.js';
 import type { TenantRef } from '../../../kernel/tenancy/types.js';
 import { assertConsoleManaged, assertWithinCodeCap, EnvironmentsService } from '../../environments/environments.service.js';
-import type { ApiContext } from '../context.js';
+import { tenantCodeMode, type ApiContext } from '../context.js';
 import { route } from '../routes.js';
 
 const PREVIEW_TTL_MS = 24 * 3_600_000;
@@ -314,7 +314,8 @@ export async function serverRoutes(app: FastifyInstance, c: ApiContext): Promise
     if (!e) throw AppError.notFound('Environment');
     const b = await v.buildById(e.build_id);
     const exec = c.ports.executorStatus();
-    return connectConfig(c, s, e, b?.visible_count ?? 0, exec.ok && environmentRuntime(e).codeMode, mcpTenantOf(c, req));
+    // code mode also needs the organization's switch and its plan (0.5.3: a plan without code mode was shown "Code mode on")
+    return connectConfig(c, s, e, b?.visible_count ?? 0, exec.ok && environmentRuntime(e).codeMode && (await tenantCodeMode(c, tenantOf(req))), mcpTenantOf(c, req));
   });
 
   /* ---------------------------------------------------------------- ops tools */

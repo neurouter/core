@@ -423,6 +423,8 @@ export function contractFixtures(db: MockDb, opts: { demo?: boolean; me?: Me } =
       return me ? { ...me, badges: badges() } : unauthenticated();
     },
     'me.badges': () => badges(),
+    // a self-hosted install: everything available, nothing limited
+    'me.entitlements': { plan: null, codeMode: { available: true }, limits: {}, upgradeUrl: null },
 
     /* ---------------------------------------------------------------- tenants, members, invites (multi-tenancy spec §2) */
     'tenants.list': (ctx) => {

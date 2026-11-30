@@ -16,7 +16,7 @@ import { Capability } from '../domain/capabilities.js';
 /** Every endpoint key named in backend spec §14.2–§14.15 (backend keys, A45). */
 const SPEC_KEYS = [
   // §14.2
-  'auth.config', 'auth.oidcStart', 'auth.oidcCallback', 'auth.link', 'auth.logout', 'me.get', 'me.badges',
+  'auth.config', 'auth.oidcStart', 'auth.oidcCallback', 'auth.link', 'auth.logout', 'me.get', 'me.badges', 'me.entitlements',
   // §14.3
   'metrics.overview', 'metrics.timeseries', 'metrics.toolUsage',
   // §14.4

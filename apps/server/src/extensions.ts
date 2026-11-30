@@ -18,6 +18,8 @@
  * and the built-in Google, GitHub and Microsoft sign-in providers (feature `auth.providers`, docs/sign-in.md).
  * `EXTENSION_FEATURES` lists what this core wires, for feature detection.
  * 0.5.2 also wires the `script_start` quota op (before a code-mode script runs; feature `quotas.script_start`).
+ * 0.5.3: `entitlements` (what an organization's plan includes: code mode, resource limits, an upgrade link;
+ * feature `entitlements`), so the console and `tools/list` never offer what the host will refuse.
  * Declared with core defaults and wired later: the `mock_write` quota op (P3),
  * `netPolicy` (per-tenant upstream policy; needs tenant-aware upstream fetchers, P2/P3),
  * `identityProviders` (P2).
@@ -43,7 +45,7 @@ export { DEFAULT_QUOTAS } from './kernel/quotas/quotas.js';
  * Capabilities this core wires, for feature detection by a hosted build (an extension refuses to start, or
  * falls back, when one it relies on is missing). Additive: names are never reused with another meaning.
  */
-export const EXTENSION_FEATURES = ['database.poolFactory', 'background.detached', 'quotas.tool_call', 'quotas.create', 'quotas.eval_run', 'quotas.script_start', 'auth.providers', 'auth.noMembership'] as const;
+export const EXTENSION_FEATURES = ['database.poolFactory', 'background.detached', 'quotas.tool_call', 'quotas.create', 'quotas.eval_run', 'quotas.script_start', 'auth.providers', 'auth.noMembership', 'entitlements'] as const;
 export type ExtensionFeature = (typeof EXTENSION_FEATURES)[number];
 
 export interface UsageEvent {
@@ -89,7 +91,34 @@ export interface NoMembershipSignIn {
  */
 export type NoMembershipHook = (u: NoMembershipSignIn, req: FastifyRequest) => Promise<string | null>;
 
+/** Resources a plan can limit (the `create` quota op's resources the console shows counts for). */
+export type LimitedResource = 'server' | 'environment' | 'api_key' | 'member';
+
+/**
+ * What an organization's plan includes, as the host reports it (feature `entitlements`). Every field is
+ * optional; absent means "no restriction" (the core default for self-hosted installs).
+ */
+export interface TenantEntitlements {
+  /** Display name of the plan (e.g. "Free"), used in console copy such as "not available on the Free plan". */
+  plan?: string;
+  /**
+   * false: code mode is not available to this organization. `run_script` (and the other code-mode tools) is not
+   * listed, the OAuth code scope is not granted, new API keys don't get the code scope by default, and the
+   * console shows code mode as unavailable. Keep it consistent with the `script_start` quota op.
+   */
+  codeMode?: boolean;
+  /** Current count and plan limit per resource, so the console can say so before a create is refused. */
+  limits?: Partial<Record<LimitedResource, { used: number; limit: number }>>;
+  /** Where an owner can upgrade (an http(s) URL or a same-origin path), shown with plan-limit messages. */
+  upgradeUrl?: string;
+}
+
+/** Called with the organization of a console request or an MCP bundle load. A thrown error counts as "code mode unavailable" and no limits. */
+export type EntitlementsHook = (t: TenantRef) => Promise<TenantEntitlements>;
+
 export interface NeurouterExtensions {
+  /** What each organization's plan includes (feature `entitlements`). Core default: everything, no limits. */
+  entitlements?: EntitlementsHook;
   /** Console sign-in hooks (feature `auth.noMembership`). */
   auth?: { onNoMembership?: NoMembershipHook };
   tenancy?: TenantResolver;

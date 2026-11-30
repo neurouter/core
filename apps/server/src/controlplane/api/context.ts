@@ -13,7 +13,7 @@ import type { CommittedAuditRow } from '../../kernel/audit/writer.js';
 import type { LocalLinkService } from '../auth/local-link.js';
 import type { LoginService } from '../auth/login.js';
 import type { OidcProvider } from '../auth/oidc.js';
-import type { NoMembershipHook } from '../../extensions.js';
+import type { NoMembershipHook, TenantEntitlements } from '../../extensions.js';
 import type { SessionService } from '../auth/sessions.js';
 import type { ConfigSync } from '../config-sync/reconcile.js';
 import type { ApiKeysService } from '../keys/api-keys.service.js';
@@ -25,7 +25,7 @@ import type { InvitesService } from '../members/invites.service.js';
 import type { ConsolePorts } from './ports.js';
 import type { EvalsService } from '../evals/evals.service.js';
 import type { Views } from './views.js';
-import type { TenantResolver } from '../../kernel/tenancy/types.js';
+import type { TenantRef, TenantResolver } from '../../kernel/tenancy/types.js';
 import type { EnvRefGate } from '../../kernel/secrets/env-refs.js';
 import type { ModelKeyPolicy } from '../../kernel/tenancy/types.js';
 import type { QuotaEnforcer } from '../../kernel/quotas/quotas.js';
@@ -67,6 +67,10 @@ export interface ApiContext {
   oidcProvider: OidcProvider | null;
   /** Host hook for a signed-in user without any membership (`extensions.auth.onNoMembership`); null in OSS. */
   onNoMembership: NoMembershipHook | null;
+  /** What the organization's plan includes (`extensions.entitlements`); optional so route tests can omit it (= everything, no limits). */
+  entitlements?: (t: TenantRef) => Promise<TenantEntitlements>;
+  /** Code mode for an organization: its `codeModeEnabled` switch and its plan; optional (= the switch alone). */
+  codeModeFor?: (tenantId: string) => Promise<boolean>;
   links: LocalLinkService;
   views: Views;
   ports: ConsolePorts;
@@ -84,4 +88,14 @@ export interface ApiContext {
 export function embedderView(s: string): 'ready' | 'loading' | 'disabled' | 'error' {
   if (s === 'ready' || s === 'disabled' || s === 'error') return s;
   return 'loading';
+}
+
+/** The organization's code-mode switch combined with its plan (falls back to the switch alone without the hook). */
+export async function tenantCodeMode(c: Pick<ApiContext, 'codeModeFor' | 'settings'>, tenantId: string): Promise<boolean> {
+  return c.codeModeFor ? c.codeModeFor(tenantId) : c.settings.get('codeModeEnabled', tenantId);
+}
+
+/** The plan's entitlements of an organization (`{}` without the hook). */
+export async function tenantEntitlements(c: Pick<ApiContext, 'entitlements'>, t: TenantRef): Promise<TenantEntitlements> {
+  return c.entitlements ? c.entitlements(t) : {};
 }

@@ -1,15 +1,15 @@
 import type { FastifyInstance, FastifyRequest } from 'fastify';
-import { api, capabilitiesFor, isSafeReturnTo, type Me } from '@neurouter/shared';
+import { api, capabilitiesFor, isSafeReturnTo, type Me, type PlanEntitlements } from '@neurouter/shared';
 import { AppError } from '../../../kernel/lib/errors.js';
 import { issueUrlOf } from '../../../kernel/config/env.js';
 import { newId } from '../../../kernel/lib/ids.js';
 import { loadConsoleUser, type ConsoleUser } from '../../../kernel/principal.js';
-import { clientMeta, requireUser } from '../../auth/guards.js';
+import { clientMeta, requireTenant, requireUser } from '../../auth/guards.js';
 import { tenantSummary, tenantsOf } from './members.js';
 import { anyProviderKey } from '../../evals/model-keys.js';
 import { liveIssue, notEvalOnlyGroup } from '../../traces/origin.js';
 import type { ApiContext } from '../context.js';
-import { embedderView } from '../context.js';
+import { embedderView, tenantCodeMode, tenantEntitlements } from '../context.js';
 import { route } from '../routes.js';
 import type { TenantRef } from '../../../kernel/tenancy/types.js';
 import type { LoginFlow, LoginProvider } from '../../auth/login.js';
@@ -45,7 +45,7 @@ export async function buildMe(c: ApiContext, req: FastifyRequest, user: ConsoleU
     : ((await c.tenancy.forConsole(req, user.id, sessionTenant)) ?? (await c.tenancy.forConsole({ ...req, headers: {}, query: {} } as FastifyRequest, user.id, sessionTenant)));
   const t = tc?.tenant ?? null;
   const role = tc?.role ?? 'viewer';
-  const codeMode = t ? (await c.settings.get('codeModeEnabled', t.id)) && c.ports.executorStatus().ok : false;
+  const codeMode = t ? (await tenantCodeMode(c, t.id)) && c.ports.executorStatus().ok : false;
   return {
     user: { id: user.id, email: user.email, name: user.name, role, anonymous: user.anonymous },
     tenant: t && tc?.role ? await tenantSummary(c, t, tc.role) : null,
@@ -122,8 +122,10 @@ export async function authRoutes(app: FastifyInstance, c: ApiContext): Promise<v
     ),
     localLink: c.config.localLink,
     demoReadOnly: c.config.env.NEUROUTER_DEMO_READ_ONLY,
-    orgName: (req.tenantCtx ? await c.settings.get('orgName', req.tenantCtx.tenant.id) : null) ?? c.config.env.ORG_NAME,
+    // signed-out pages: NEUROUTER_PUBLIC_NAME when set (a multi-tenant deployment must not show an organization's name to everyone)
+    orgName: c.config.env.NEUROUTER_PUBLIC_NAME ?? (req.tenantCtx ? await c.settings.get('orgName', req.tenantCtx.tenant.id) : null) ?? c.config.env.ORG_NAME,
     issueUrl: issueUrlOf(c.config.env),
+    signupUrl: c.config.env.NEUROUTER_SIGNUP_URL ?? null,
     features: { tenancy: { multi: c.tenancy.multi }, ...(await c.features()) },
   }));
 
@@ -206,5 +208,17 @@ export async function authRoutes(app: FastifyInstance, c: ApiContext): Promise<v
   });
 
   route(app, 'me.badges', api.me.badges, async (req) => badges(c, req.tenantCtx?.tenant.id ?? null));
+
+  route(app, 'me.entitlements', api.me.entitlements, async (req) => {
+    const t = requireTenant(req).tenant;
+    const e = await tenantEntitlements(c, t);
+    const limits: PlanEntitlements['limits'] = {};
+    for (const [k, v] of Object.entries(e.limits ?? {}) as Array<[keyof PlanEntitlements['limits'], { used: number; limit: number } | undefined]>) {
+      // an unlimited plan may report a huge limit: only finite, sane counts reach the console
+      if (v && Number.isSafeInteger(v.used) && Number.isSafeInteger(v.limit) && v.used >= 0 && v.limit >= 0 && v.limit < 1_000_000_000) limits[k] = { used: v.used, limit: v.limit };
+    }
+    const up = e.upgradeUrl;
+    return { plan: e.plan ?? null, codeMode: { available: e.codeMode !== false }, limits, upgradeUrl: up && (isSafeReturnTo(up) || /^https?:\/\//i.test(up)) ? up : null };
+  });
   void embedderView;
 }

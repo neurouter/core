@@ -42,6 +42,17 @@ export class ApiError extends Error {
     return typeof r === 'string' ? r : undefined;
   }
 
+  /** 403 `plan_limit`: the organization's plan does not allow this (the host's quota; not a permission problem). */
+  get isPlanLimit(): boolean {
+    return this.status === 403 && this.reason === 'plan_limit';
+  }
+
+  /** `upgradeUrl` extension of a plan-limit or quota problem (an http(s) URL or a same-origin path), when the host has one. */
+  get upgradeUrl(): string | undefined {
+    const u = this.extensions.upgradeUrl;
+    return typeof u === 'string' && (/^https?:\/\//i.test(u) || (u.startsWith('/') && !u.startsWith('//'))) ? u : undefined;
+  }
+
   /** 403 `no_tenant`: the signed-in user belongs to no organization (multi-tenancy spec §3.3). */
   get isNoTenant(): boolean {
     return this.status === 403 && this.reason === 'no_tenant';

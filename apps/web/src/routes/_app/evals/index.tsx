@@ -132,7 +132,7 @@ function EvalsPage() {
         selection={{ selected, onChange: setSelected, rowLabel: (r) => `Run ${runLabel(r)}`, canSelect: (r) => r.status === 'succeeded' }}
         empty={<EmptyState icon={GaugeIcon} title="Run your first eval" description="Neurouter generates about 40 tasks from your spec and measures how agents do." action={<GatedButton cap="evals:run" onClick={() => void navigate({ search: (p) => ({ ...p, new: 1 }) })}>New run</GatedButton>} />}
       />
-      <p className="text-[12.5px] text-muted-foreground">The open-source server keeps the last 50 runs per server.</p>
+      <p className="text-[12.5px] text-muted-foreground">Neurouter keeps the last 50 runs per server.</p>
       {f.new ? <NewRunDialog defaultServer={server} onClose={() => void navigate({ search: (p) => ({ ...p, new: undefined }) })} /> : null}
     </>
   );
