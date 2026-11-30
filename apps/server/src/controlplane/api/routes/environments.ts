@@ -1,6 +1,7 @@
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { api } from '@neurouter/shared';
 import { toIso } from '../../../kernel/lib/clock.js';
+import { probeVerdict } from '../../environments/probe.js';
 import { AppError } from '../../../kernel/lib/errors.js';
 import { environmentRuntime } from '../../../kernel/runtime-config.js';
 import { requireUser, tenantOf } from '../../auth/guards.js';
@@ -73,9 +74,11 @@ export async function environmentRoutes(app: FastifyInstance, c: ApiContext): Pr
   route(app, 'environments.test', api.environments.test, async (req) => {
     const u = requireUser(req);
     const e = await envsFor(req).get(req.params.id);
-    if (u.anonymous && !e.base_url.startsWith('mock:')) throw new AppError('forbidden', 'The public demo only tests mock environments', { extensions: { reason: 'demo_read_only' } });
-    const out = await c.ports.testEnvironment(e.tenant_id, e.id, req.body.toolName, req.body.arguments, u.id);
-    if (!req.body.toolName) await envsFor(req).recordHealth(e.id, { status: out.ok ? 'up' : 'down', latencyMs: out.latencyMs, error: out.ok ? null : (out.detail ?? null) });
+    const draftUrl = req.body.toolName ? undefined : req.body.baseUrl;
+    if (u.anonymous && !(draftUrl ?? e.base_url).startsWith('mock:')) throw new AppError('forbidden', 'The public demo only tests mock environments', { extensions: { reason: 'demo_read_only' } });
+    const out = await c.ports.testEnvironment(e.tenant_id, e.id, req.body.toolName, req.body.arguments, u.id, draftUrl);
+    // the health of the environment is its saved URL's: a test of an unsaved one is not recorded
+    if (!req.body.toolName && (draftUrl === undefined || draftUrl === e.base_url)) await envsFor(req).recordHealth(e.id, { status: out.ok ? 'up' : 'down', latencyMs: out.latencyMs, error: out.ok ? null : (out.detail ?? null) });
     return out;
   });
   route(app, 'environments.resetMock', api.environments.resetMock, async (req) => {
@@ -100,7 +103,8 @@ export async function environmentRoutes(app: FastifyInstance, c: ApiContext): Pr
       const f = createSafeFetch({ policy: upstreamPolicy(c.config, true), ...proxyOptions(c.config), maxBytes: 64 * 1024, timeoutMs: 5000 });
       const res = await f(req.body.baseUrl, { method: 'HEAD' });
       await f.close();
-      return { ok: res.status < 500, latencyMs: c.clock.now() - t0, status: res.status, credential: credential as 'ok' | 'missing' | 'not_required' };
+      const v = probeVerdict(req.body.baseUrl, res.status);
+      return { ok: v.ok, latencyMs: c.clock.now() - t0, status: res.status, credential: credential as 'ok' | 'missing' | 'not_required', detail: v.detail };
     } catch (err) {
       return { ok: false, latencyMs: null, credential: credential as 'ok' | 'missing' | 'not_required', detail: (err as Error).message.slice(0, 300) };
     }

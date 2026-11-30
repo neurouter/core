@@ -80,7 +80,8 @@ export async function keyRoutes(app: FastifyInstance, c: ApiContext): Promise<vo
     const u = requireUser(req);
     const k = await c.apiKeys.get(tenantOf(req), req.params.id);
     if (k.purpose !== 'user') throw AppError.notFound('API key');
-    return row(await c.apiKeys.revoke(tenantOf(req), k.id, u.id), false);
+    // one audit row (B13, 0.5.1): the console's admin_action for this request; the service does not add api_key.revoke
+    return row(await c.apiKeys.revoke(tenantOf(req), k.id, u.id, { audited: true }), false);
   });
 
   /* ---------------------------------------------------------------- OAuth clients and grants (read / block / revoke) */

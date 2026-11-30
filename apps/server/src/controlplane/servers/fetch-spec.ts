@@ -11,7 +11,7 @@ export type SpecFetcher = (url: string) => Promise<{ bytes: Uint8Array; contentT
 
 /**
  * Spec URL fetch (§6.2): `safe-fetch` under the outbound network policy, 16 MiB cap, 30 s timeout.
- * Failures map to 502 `spec_fetch_failed` with `reason` (unreachable | too_large | not_a_spec | blocked_host).
+ * Failures map to 502 `spec_fetch_failed` with `reason` (unreachable | upstream_status | too_large | not_a_spec | blocked_host).
  */
 export function createSpecFetcher(fetchFn: FetchLike): SpecFetcher {
   return async (url: string) => {
@@ -25,7 +25,8 @@ export function createSpecFetcher(fetchFn: FetchLike): SpecFetcher {
       const reason = /blocked|forbidden|not allowed/i.test(msg) ? 'blocked_host' : /too large|exceed/i.test(msg) ? 'too_large' : 'unreachable';
       throw new AppError('spec_fetch_failed', `Could not fetch the spec: ${msg.slice(0, 200)}`, { extensions: { reason } });
     }
-    if (!res.ok) throw new AppError('spec_fetch_failed', `The spec URL answered ${res.status}`, { extensions: { reason: 'unreachable' } });
+    // the URL answered (B7, 0.5.1): not "unreachable", which the console words as "did not respond"
+    if (!res.ok) throw new AppError('spec_fetch_failed', `The spec URL answered ${res.status}`, { extensions: { reason: 'upstream_status', status: res.status } });
     const buf = new Uint8Array(await res.arrayBuffer());
     if (buf.byteLength > SPEC_MAX_BYTES) throw new AppError('spec_fetch_failed', 'The spec is larger than 16 MiB', { extensions: { reason: 'too_large' } });
     const head = new TextDecoder().decode(buf.subarray(0, 2048)).trimStart();
