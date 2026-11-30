@@ -5,6 +5,7 @@ import type { AuthorizationService, ConsentView } from './authorize.js';
 import { OAuthError } from './cimd.js';
 import type { OAuthClientsService } from './clients.service.js';
 import { authorizationServerMetadata } from './metadata.js';
+import { formActionSource } from './redirect-uri.js';
 import type { ConsoleSessionLookup } from './session.js';
 import type { OAuthTokensService } from './tokens.service.js';
 import type { UpstreamOAuthService } from '../upstream-oauth/upstream-oauth.service.js';
@@ -32,6 +33,12 @@ export function errorPage(reply: FastifyReply, status: number, error: string, de
   const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Authorization error</title><style>${STYLE}</style></head>
 <body><main><h1 style="font-size:1.125rem;margin:0 0 .5rem">This app can't be authorized</h1><p>${esc(description)}</p><p class="muted">Error: <code>${esc(error)}</code>. Close this window and check your MCP client's configuration, or contact your Neurouter administrator.</p></main></body></html>`;
   return reply.status(status).header('content-type', 'text/html; charset=utf-8').headers(NO_STORE).send(html);
+}
+
+/** The consent page's CSP: no scripts; the form may post to us and follow our 302 to this request's redirect URI. */
+export function consentCsp(redirectUri: string): string {
+  const target = formActionSource(redirectUri);
+  return `default-src 'none'; style-src 'unsafe-inline'; form-action 'self'${target ? ` ${target}` : ''}; frame-ancestors 'none'`;
 }
 
 /** Server-rendered consent page (§13.3; ADAPT Hub): client, server, environment (PROD badge), scope checkboxes. */
@@ -108,7 +115,7 @@ export async function oauthRoutes(app: FastifyInstance, d: OAuthRouteDeps): Prom
     const id = str((req.query as Record<string, unknown>).request) ?? '';
     try {
       const view = await d.authorization.view(id, user);
-      return reply.header('content-type', 'text/html; charset=utf-8').headers(NO_STORE).header('content-security-policy', "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'").send(consentPage(view));
+      return reply.header('content-type', 'text/html; charset=utf-8').headers(NO_STORE).header('content-security-policy', consentCsp(view.redirectUri)).send(consentPage(view));
     } catch (err) {
       if (err instanceof OAuthError) return errorPage(reply, err.status, err.error, err.description);
       throw err;

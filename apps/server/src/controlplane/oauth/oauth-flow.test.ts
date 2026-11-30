@@ -44,6 +44,8 @@ describe('Neurouter as MCP OAuth 2.1 AS (per-environment resources)', () => {
     const page = await fetch(`${s.url}${loc}`, { headers: { cookie } });
     const html = await page.text();
     expect(html).toContain('Test MCP Client');
+    // Allow/Deny POST then 302 to the client; browsers block it unless form-action names the redirect origin.
+    expect(page.headers.get('content-security-policy')).toContain("form-action 'self' http://127.0.0.1:33418;");
     if (env === 'prod') expect(html).toContain('PROD');
     const requestId = new URL(loc, s.url).searchParams.get('request')!;
     const form = new URLSearchParams({ request: requestId, csrf, decision: 'approve' });
