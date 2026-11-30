@@ -26,7 +26,21 @@ jobs:
       - run: npm ls --all > /dev/null
       - run: npm run lint
       - run: npm run typecheck
-      - run: npm test
+      # Node 24 occasionally aborts the whole test process with a V8 fatal check (`jit_page.has_value()`,
+      # SIGTRAP, exit code 133) that is not caused by a test. Retry the suite once for that exit code
+      # only; every other failure (test failures are exit code 1) fails the job on the first run.
+      - name: npm test (one retry on a V8 abort, exit code 133)
+        shell: bash
+        run: |
+          set +e
+          npm test
+          code=$?
+          if [ "$code" -eq 133 ]; then
+            echo "::warning title=V8 abort::npm test exited with 133 (V8 fatal check, SIGTRAP) on Node $(node --version); retrying once"
+            npm test
+            code=$?
+          fi
+          exit "$code"
         env:
           EMBEDDINGS_ENABLED: 'false'
           NEUROUTER_TEST_PG_URL: postgres://neurouter:neurouter@127.0.0.1:5432/neurouter
