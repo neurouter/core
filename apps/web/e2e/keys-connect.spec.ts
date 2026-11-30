@@ -12,6 +12,8 @@ test('create a key for dev, copy the Claude Code snippet, revoke it', async ({ p
   const pre = page.getByLabel('Claude Code configuration');
   await expect(pre).toContainText(`Bearer ${token}`);
   await expect(pre).not.toContainText('NEUROUTER_API_KEY');
+  // measure after the dialog's open animation (it scales in)
+  await page.waitForFunction(() => document.getAnimations().every((a) => a.playState !== 'running'));
   const dialog = (await page.getByRole('dialog').boundingBox())!;
   const box = (await pre.boundingBox())!;
   expect(box.x + box.width).toBeLessThanOrEqual(dialog.x + dialog.width);
