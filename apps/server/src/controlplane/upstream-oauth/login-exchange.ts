@@ -1,3 +1,4 @@
+import { GRAPHQL_ACCEPT } from '@neurouter/compiler';
 import type { LoginExchangeConfig } from '@neurouter/shared';
 import type { FetchLike } from '../../kernel/lib/net/safe-fetch.js';
 
@@ -62,8 +63,11 @@ function tokensFrom(body: unknown, paths: { tokenPath: string; refreshTokenPath?
   return { access_token: token, ...(typeof refresh === 'string' && refresh ? { refresh_token: refresh } : {}), ...(expiresIn !== null ? { expires_in: expiresIn } : {}) };
 }
 
-async function post(fetch: FetchLike, url: string, headers: Record<string, string>, body: unknown): Promise<{ status: number; json: unknown }> {
-  const res = await fetch(url, { method: 'POST', headers: { ...headers, 'content-type': 'application/json', accept: 'application/json' }, body: JSON.stringify(body) });
+/** Same Accept as tool calls: some servers answer 406 to an Accept list without a wildcard. */
+const JSON_ACCEPT = 'application/json, */*;q=0.8';
+
+async function post(fetch: FetchLike, url: string, headers: Record<string, string>, body: unknown, kind: LoginExchangeConfig['kind']): Promise<{ status: number; json: unknown }> {
+  const res = await fetch(url, { method: 'POST', headers: { accept: kind === 'graphql' ? GRAPHQL_ACCEPT : JSON_ACCEPT, ...headers, 'content-type': 'application/json' }, body: JSON.stringify(body) });
   const json = await res.json().catch(() => null);
   return { status: res.status, json };
 }
@@ -82,7 +86,7 @@ export async function exchangeLogin(
 ): Promise<ExchangedTokens> {
   const url = loginCallUrl(env.baseUrl, c.url);
   const body = c.kind === 'graphql' ? { query: c.query, variables: { username: creds.username, password: creds.password } } : { [c.usernameField]: creds.username, [c.passwordField]: creds.password };
-  const { status, json } = await post(fetch, url, env.headers, body);
+  const { status, json } = await post(fetch, url, env.headers, body, c.kind);
   const t = status >= 200 && status < 300 ? tokensFrom(json, c, nowMs) : null;
   if (t) return t;
   if (status === 400 || status === 401 || status === 403 || (status >= 200 && status < 300 && (json as { errors?: unknown[] } | null)?.errors?.length)) throw new LoginRejected(errorMessage(json, status));
@@ -95,7 +99,7 @@ export async function exchangeRefresh(fetch: FetchLike, env: { baseUrl: string; 
   if (!r) throw new LoginRejected('this API has no refresh call configured');
   const url = loginCallUrl(env.baseUrl, r.url ?? c.url);
   const body = c.kind === 'graphql' ? { query: r.query, variables: { refreshToken } } : { [r.refreshTokenField]: refreshToken };
-  const { status, json } = await post(fetch, url, env.headers, body);
+  const { status, json } = await post(fetch, url, env.headers, body, c.kind);
   const t = status >= 200 && status < 300 ? tokensFrom(json, r, nowMs) : null;
   if (t) return t;
   if (status === 400 || status === 401 || status === 403 || (status >= 200 && status < 300 && (json as { errors?: unknown[] } | null)?.errors?.length)) throw new LoginRejected(errorMessage(json, status));
