@@ -117,9 +117,10 @@ function listEnvelope(op: MockOperation, nsSeed: number, page: Obj[], total: num
 const NEXT_TOKEN = /^(next_?cursor|next_?page_?token|next_?token)$/i;
 
 /**
- * Request header that makes list next-page tokens real (`tokens`): the token in the body is the next page's
- * position, which the list accepts back as its cursor parameter. Neurouter's contract-2 pipeline sends it (its
- * cursors carry upstream tokens); without it the mock keeps answering as before.
+ * List next-page tokens are real: the token in the body is the next page's position, which the list accepts back as
+ * its cursor parameter, and it is null (or absent) on the last page. Until 0.5.0 they were real only with this header
+ * set to `tokens` (contract 2 sends it) and otherwise a generated placeholder that never ended, so a contract-1 loop
+ * that followed `nextCursor` never stopped. The header set to `placeholder` still gives the old answers.
  */
 export const MOCK_PAGING_HEADER = 'x-neurouter-mock-paging';
 
@@ -156,7 +157,8 @@ export async function handleMockRequest(model: MockModel, store: MockStateStore 
     const params: Record<string, string> = {};
     c.names.forEach((n, i) => (params[n] = decodeURIComponent(m[i + 1]!)));
     try {
-      const realTokens = Object.entries(req.headers ?? {}).some(([k, v]) => k.toLowerCase() === MOCK_PAGING_HEADER && v === 'tokens');
+      // real next-page tokens by default (0.5.1); `placeholder` keeps the generated value of the 0.1–0.5 mock
+      const realTokens = !Object.entries(req.headers ?? {}).some(([k, v]) => k.toLowerCase() === MOCK_PAGING_HEADER && v === 'placeholder');
       return await dispatch(model, asStateStore(store), toMockNs(namespace), c.op, params, query, req.body, realTokens);
     } catch (err) {
       if (err instanceof MockLimitError) return problem(err.status, err.status === 507 ? 'Insufficient Storage' : 'Payload Too Large', err.message, { code: err.code });
@@ -300,7 +302,12 @@ async function dispatch(model: OpenApiMockModel, store: MockStateStore, ns: Mock
         end = i;
         offset = Math.max(0, i - limit);
       } else if (p.offset) offset = Number(firstQuery(query, p.offset) ?? 0) || 0;
-      else if (p.cursor && firstQuery(query, p.cursor)) offset = Number(firstQuery(query, p.cursor)) || 0;
+      else if (p.cursor && firstQuery(query, p.cursor)) {
+        const c = firstQuery(query, p.cursor)!;
+        // a token this list never issued: an error like a real API's (it used to restart at the first page)
+        if (realTokens && !/^\d+$/.test(c)) return problem(400, 'Bad Request', `Invalid ${p.cursor}: pass the next-page token of the previous page.`, { code: 'invalid_cursor', param: p.cursor });
+        offset = Number(c) || 0;
+      }
       else if (p.page) offset = (Math.max(1, Number(firstQuery(query, p.page) ?? 1) || 1) - 1) * limit;
       const page = items.slice(offset, end ?? offset + limit);
       const more = end !== null ? offset > 0 : offset + page.length < total;
