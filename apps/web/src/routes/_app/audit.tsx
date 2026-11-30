@@ -152,6 +152,7 @@ function AuditPage() {
         getRowId={(r) => r.id}
         activeRowId={f.event ?? null}
         onRowClick={(r) => set({ event: r.id })}
+        rowActionLabel={(r) => `Details: ${r.tool ?? r.action ?? r.kind}, ${formatDateTime(r.ts)}`}
         empty={<EmptyState icon={FileTextIcon} title="No events match" />}
       />
       <CursorPager page={cursors.page} hasPrev={cursors.hasPrev} hasNext={!!list.data?.nextCursor} onPrev={cursors.prev} onNext={() => list.data?.nextCursor && cursors.next(list.data.nextCursor)} />

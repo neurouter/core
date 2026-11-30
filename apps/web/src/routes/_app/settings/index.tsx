@@ -82,9 +82,9 @@ function General() {
             </GatedButton>
           </div>
         </div>
-        <dl className="grid grid-cols-[10rem_1fr] gap-y-1.5 text-[13.5px]">
+        <dl className="grid grid-cols-1 gap-y-1.5 text-[13.5px] sm:grid-cols-[10rem_minmax(0,1fr)]">
           <dt className="text-muted-foreground">Public URL</dt>
-          <dd className="font-mono">
+          <dd className="min-w-0 font-mono [overflow-wrap:anywhere]">
             {s.general.publicUrl} {s.fileManaged.includes('general.publicUrl') ? <Pill tone="outline">neurouter.yaml</Pill> : null}
           </dd>
           <dt className="text-muted-foreground">Version</dt>
@@ -188,7 +188,7 @@ function Config() {
       </h2>
       {c ? (
         <>
-          <dl className="grid grid-cols-[10rem_1fr] gap-y-1.5 text-[13.5px]">
+          <dl className="grid grid-cols-1 gap-y-1.5 text-[13.5px] sm:grid-cols-[10rem_minmax(0,1fr)]">
             <dt className="text-muted-foreground">Mode</dt>
             <dd>{c.mode === 'hybrid' ? 'Hybrid: the file wins for what it defines' : c.mode === 'file' ? 'File only' : 'Console only'}</dd>
             <dt className="text-muted-foreground">Path</dt>
@@ -347,7 +347,7 @@ function Telemetry() {
       <h2 id="t-title" className="text-base font-semibold">
         Telemetry
       </h2>
-      <dl className="grid grid-cols-[10rem_1fr] gap-y-1.5 text-[13.5px]">
+      <dl className="grid grid-cols-1 gap-y-1.5 text-[13.5px] sm:grid-cols-[10rem_minmax(0,1fr)]">
         <dt className="text-muted-foreground">OpenTelemetry</dt>
         <dd>{s.telemetry.otelEnabled ? 'on' : 'off'}</dd>
         <dt className="text-muted-foreground">OTLP endpoint</dt>

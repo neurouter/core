@@ -1,4 +1,4 @@
-import { Fragment, useCallback, useState } from 'react';
+import { Fragment, useCallback, useRef, useState } from 'react';
 import { Link, useMatches } from '@tanstack/react-router';
 import { EyeIcon, SearchIcon } from 'lucide-react';
 import type { Me } from '@/contract';
@@ -18,7 +18,12 @@ import { UserMenu } from './user-menu';
 export function SiteHeader({ me }: { me: Me }) {
   const matches = useMatches();
   const [paletteOpen, setPaletteOpen] = useState(false);
-  usePaletteShortcut(useCallback(() => setPaletteOpen(true), []));
+  const paletteReturn = useRef<HTMLElement | null>(null);
+  const openPalette = useCallback((from?: HTMLElement) => {
+    paletteReturn.current = from ?? (document.activeElement instanceof HTMLElement && document.activeElement !== document.body ? document.activeElement : null);
+    setPaletteOpen(true);
+  }, []);
+  usePaletteShortcut(useCallback(() => openPalette(), [openPalette]));
   const staticCrumbs = [...matches].reverse().find((m) => m.staticData?.crumbs)?.staticData?.crumbs ?? [];
   const dynamic = useCrumbs();
   const crumbs: { label: string; to?: string }[] = dynamic ?? staticCrumbs.map((label) => ({ label }));
@@ -44,24 +49,26 @@ export function SiteHeader({ me }: { me: Me }) {
       {viewer ? (
         <span title="Viewer role: you can look at everything but not change it" className="inline-flex h-[22px] shrink-0 items-center gap-1 rounded-full border px-2 text-xs text-muted-foreground">
           <EyeIcon aria-hidden="true" className="size-3" />
-          Viewer · read-only
+          {/* short on phones, so the page name next to it is not cut to "Conne…" (staging, 390 px) */}
+          <span className="sm:hidden">Viewer</span>
+          <span className="hidden sm:inline">Viewer · read-only</span>
         </span>
       ) : null}
       <button
         type="button"
         aria-label="Search tools, tasks and pages"
         aria-keyshortcuts="Meta+K Control+K"
-        onClick={() => setPaletteOpen(true)}
+        onClick={(e) => openPalette(e.currentTarget)}
         className="hidden h-8 w-60 items-center gap-2 rounded-lg border bg-background pr-1.5 pl-2.5 text-[13px] text-muted-foreground hover:bg-accent lg:inline-flex"
       >
         <SearchIcon className="size-4" aria-hidden="true" />
         <span className="flex-1 text-left">Search tools, tasks…</span>
         <Kbd>⌘K</Kbd>
       </button>
-      <button type="button" aria-label="Search" onClick={() => setPaletteOpen(true)} className="inline-flex size-8 items-center justify-center rounded-lg text-muted-foreground hover:bg-accent lg:hidden">
+      <button type="button" aria-label="Search" onClick={(e) => openPalette(e.currentTarget)} className="inline-flex size-8 items-center justify-center rounded-lg text-muted-foreground hover:bg-accent lg:hidden">
         <SearchIcon className="size-[18px]" aria-hidden="true" />
       </button>
-      <CommandPalette me={me} open={paletteOpen} onOpenChange={setPaletteOpen} />
+      <CommandPalette me={me} open={paletteOpen} onOpenChange={setPaletteOpen} returnFocus={paletteReturn} />
       <ThemeToggle />
       <UserMenu me={me} />
     </header>
