@@ -2,7 +2,8 @@ import formbody from '@fastify/formbody';
 import { isSafeReturnTo } from '@neurouter/shared';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { RateLimitStore } from '../../kernel/coordination/types.js';
-import type { AuthorizationService, ConsentView } from './authorize.js';
+import type { AuthorizationService, ConsentView, CustomerConsentView } from './authorize.js';
+import { randomToken } from '../../kernel/lib/crypto.js';
 import { OAuthError } from './cimd.js';
 import type { OAuthClientsService } from './clients.service.js';
 import { authorizationServerMetadata } from './metadata.js';
@@ -59,6 +60,45 @@ ${v.error ? `<p class="err" role="alert">${esc(v.error)}</p>` : ''}<form method=
 <label>${esc(v.usernameLabel)}<input name="username" autocomplete="username" required value="${esc(v.username ?? '')}"${v.username ? '' : ' autofocus'}></label>
 <label>Password<input name="password" type="password" autocomplete="current-password" required${v.username ? ' autofocus' : ''}></label>
 <div class="row"><button class="primary" type="submit">Sign in</button></div></form></main></body></html>`;
+}
+
+/** A customer's sign-in page while connecting an AI agent: the API's own sign-in is also the consent. */
+export function customerPage(v: CustomerConsentView & { usernameLabel: string; host: string; username?: string; error?: string }): string {
+  const name = v.server.name || 'this service';
+  const prod = v.environment.kind === 'prod' ? '' : ` <span class="muted">(${esc(v.environment.name)})</span>`;
+  const who = v.client.verified ? ` <span class="muted">${esc(v.client.idHost ?? '')}</span>` : '';
+  const scopes = v.scopes
+    .filter((s) => s.name === 'mcp:tools' || !s.disabled)
+    .map((s) => `<label><input type="checkbox" name="scope" value="${esc(s.name)}"${s.checked ? ' checked' : ''}${s.disabled ? ' disabled' : ''}> ${esc(s.description)}</label>${s.name === 'mcp:tools' ? '<input type="hidden" name="scope" value="mcp:tools">' : ''}`)
+    .join('');
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="referrer" content="no-referrer"><title>Sign in to ${esc(name)}</title><style>${STYLE}input:not([type=checkbox]){font:inherit;width:100%;box-sizing:border-box;padding:.45rem .6rem;margin-top:.25rem;border:1px solid #d4d4d8;border-radius:.5rem;background:inherit;color:inherit}.err{color:#dc2626}fieldset{border:0;padding:0;margin:1rem 0 0}</style></head>
+<body><main><h1 style="font-size:1.125rem;margin:0 0 .5rem">Sign in to ${esc(name)}${prod}</h1>
+<p><strong>${esc(v.client.name)}</strong>${who} wants to use ${esc(name)} as you. Sign in with your ${esc(name)} account to allow it.</p>
+${v.error ? `<p class="err" role="alert">${esc(v.error)}</p>` : ''}<form method="post" action="/oauth/customer">
+<input type="hidden" name="request" value="${esc(v.requestId)}"><input type="hidden" name="csrf" value="${esc(v.csrfToken)}">
+<label>${esc(v.usernameLabel)}<input name="username" autocomplete="username" required value="${esc(v.username ?? '')}"${v.username ? '' : ' autofocus'}></label>
+<label>Password<input name="password" type="password" autocomplete="current-password" required${v.username ? ' autofocus' : ''}></label>
+<fieldset><legend class="muted">It may</legend>${scopes}</fieldset>
+<div class="row"><button class="primary" type="submit" name="decision" value="approve">Sign in and allow</button><button type="submit" name="decision" value="deny" formnovalidate>Deny</button></div>
+</form>
+<p class="muted" style="margin-top:1.25rem;font-size:.8125rem">Your password goes to ${esc(name)}${v.host ? ` (<code>${esc(v.host)}</code>)` : ''} once to sign you in; it is not stored, and the agent never sees it. You return to <code>${esc(v.client.redirectHost)}</code>${v.client.localhostOnly ? ' (this computer)' : ''}. Secured by Neurouter.</p>
+</main></body></html>`;
+}
+
+/** A customer signing in again (their API sign-in expired or was revoked), outside an agent's authorization. */
+export function customerConnectPage(v: { environment: { id: string; name: string; kind?: string }; server: { name: string }; usernameLabel: string; host: string; csrfToken: string; username?: string; error?: string; done?: boolean }): string {
+  const name = v.server.name || 'this service';
+  const body = v.done
+    ? `<p role="status">You're signed in to ${esc(name)} again. Go back to your AI agent and try again.</p>`
+    : `${v.error ? `<p class="err" role="alert">${esc(v.error)}</p>` : ''}<form method="post" action="/oauth/customer/${esc(encodeURIComponent(v.environment.id))}/connect">
+<input type="hidden" name="csrf" value="${esc(v.csrfToken)}">
+<label>${esc(v.usernameLabel)}<input name="username" autocomplete="username" required value="${esc(v.username ?? '')}"${v.username ? '' : ' autofocus'}></label>
+<label>Password<input name="password" type="password" autocomplete="current-password" required${v.username ? ' autofocus' : ''}></label>
+<div class="row"><button class="primary" type="submit">Sign in</button></div></form>
+<p class="muted" style="margin-top:1.25rem;font-size:.8125rem">Your AI agent's sign-in to ${esc(name)} expired. Your password goes to ${esc(name)}${v.host ? ` (<code>${esc(v.host)}</code>)` : ''} once; it is not stored. Secured by Neurouter.</p>`;
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="referrer" content="no-referrer"><title>Sign in to ${esc(name)}</title><style>${STYLE}input{font:inherit;width:100%;box-sizing:border-box;padding:.45rem .6rem;margin-top:.25rem;border:1px solid #d4d4d8;border-radius:.5rem;background:inherit;color:inherit}.err{color:#dc2626}</style></head>
+<body><main><h1 style="font-size:1.125rem;margin:0 0 .5rem">Sign in to ${esc(name)}</h1>
+${body}</main></body></html>`;
 }
 
 /** The consent page's CSP: no scripts; the form may post to us and follow our 302 to this request's redirect URI. */
@@ -132,6 +172,30 @@ export async function oauthRoutes(app: FastifyInstance, d: OAuthRouteDeps): Prom
       case 'consent':
         reply.setCookie(d.consentCookie, out.cookieValue, { path: '/oauth', httpOnly: true, secure, sameSite: 'strict', maxAge: 600 });
         return reply.headers(NO_STORE).redirect(out.location, 302);
+      case 'customer':
+        // lax: some clients open the authorize URL from another site (a strict cookie would be withheld on that first hop's redirect target)
+        reply.setCookie(d.consentCookie, out.cookieValue, { path: '/oauth', httpOnly: true, secure, sameSite: 'lax', maxAge: 600 });
+        return reply.headers(NO_STORE).redirect(out.location, 302);
+    }
+  });
+
+  const cookies = (req: FastifyRequest) => (req.cookies as Record<string, string | undefined> | undefined) ?? {};
+  const sendCustomer = (reply: FastifyReply, status: number, v: Parameters<typeof customerPage>[0]) =>
+    reply.status(status).header('content-type', 'text/html; charset=utf-8').headers(NO_STORE).header('content-security-policy', consentCsp(v.redirectUri)).send(customerPage(v));
+  const customerFormOf = async (envId: string) => {
+    if (!d.upstream) throw new OAuthError('invalid_target', 'Customer sign-in is not available on this server', 404);
+    return d.upstream.customerForm(envId);
+  };
+
+  app.get('/oauth/customer', async (req, reply) => {
+    const id = str((req.query as Record<string, unknown>).request) ?? '';
+    try {
+      const v = await d.authorization.customerView(id, cookies(req)[d.consentCookie]);
+      const f = await customerFormOf(v.environment.id);
+      return sendCustomer(reply, 200, { ...v, usernameLabel: f.usernameLabel, host: f.host });
+    } catch (err) {
+      if (err instanceof OAuthError) return errorPage(reply, err.status, err.error, err.description);
+      return errorPage(reply, 400, 'sign_in_unavailable', (err as Error).message);
     }
   });
 
@@ -177,6 +241,40 @@ export async function oauthRoutes(app: FastifyInstance, d: OAuthRouteDeps): Prom
       } catch (err) {
         if (err instanceof OAuthError) return errorPage(reply, err.status, err.error, err.description);
         throw err;
+      }
+    });
+
+    scope.post('/oauth/customer', async (req, reply) => {
+      const b = (req.body ?? {}) as Record<string, unknown>;
+      const id = str(b.request) ?? '';
+      const cookie = cookies(req)[d.consentCookie];
+      const meta = { ip: req.ip, userAgent: str(req.headers['user-agent']) ?? null };
+      try {
+        const v = await d.authorization.customerCheck(id, str(b.csrf), cookie);
+        if (b.decision !== 'approve') {
+          const out = await d.authorization.customerDecide(id, { approve: false }, cookie, meta);
+          reply.clearCookie(d.consentCookie, { path: '/oauth' });
+          return reply.headers(NO_STORE).redirect(out.redirectTo, 302);
+        }
+        const f = await customerFormOf(v.environment.id);
+        const username = (str(b.username) ?? '').trim().slice(0, 256);
+        const password = str(b.password) ?? '';
+        const view = { ...v, usernameLabel: f.usernameLabel, host: f.host, username };
+        if (!username || !password) return sendCustomer(reply, 400, { ...view, error: 'Enter both fields.' });
+        // brute-force guard: per sign-in name and environment, and per IP
+        if (d.rateLimit) {
+          const k = await d.rateLimit.take(`customer-login:${v.environment.id}:${username.toLowerCase()}`, { capacity: 5, refillPerMs: 5 / 300_000 });
+          if (!k.allowed || !(await limit(req, 'customer-login', 20))) return sendCustomer(reply, 429, { ...view, error: 'Too many attempts. Wait a few minutes and try again.' });
+        }
+        const out = await d.upstream!.customerLogin(v.environment.id, { username, password });
+        if (!out.ok) return sendCustomer(reply, 400, { ...view, error: `Sign-in failed: ${out.rejected}` });
+        const scopes = Array.isArray(b.scope) ? b.scope.filter((x): x is string => typeof x === 'string') : typeof b.scope === 'string' ? [b.scope] : [];
+        const done = await d.authorization.customerDecide(id, { approve: true, userId: out.userId, scopes }, cookie, meta);
+        reply.clearCookie(d.consentCookie, { path: '/oauth' });
+        return reply.headers(NO_STORE).redirect(done.redirectTo, 302);
+      } catch (err) {
+        if (err instanceof OAuthError) return errorPage(reply, err.status, err.error, err.description);
+        return errorPage(reply, 400, 'sign_in_unavailable', (err as Error).message);
       }
     });
 
@@ -271,6 +369,45 @@ export async function oauthRoutes(app: FastifyInstance, d: OAuthRouteDeps): Prom
         }
       });
     });
+    // a customer signing in again (their agent got "sign in again"): no Neurouter session, double-submit CSRF cookie
+    const CUSTOMER_CSRF = 'nr_customer_csrf';
+    const sendCustomerConnect = (reply: FastifyReply, status: number, v: Parameters<typeof customerConnectPage>[0]) =>
+      reply.status(status).header('content-type', 'text/html; charset=utf-8').headers(NO_STORE).header('content-security-policy', "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'").send(customerConnectPage(v));
+    app.get<{ Params: { environmentId: string } }>('/oauth/customer/:environmentId/connect', async (req, reply) => {
+      try {
+        const f = await up.customerForm(req.params.environmentId);
+        const csrf = randomToken(16);
+        reply.setCookie(CUSTOMER_CSRF, csrf, { path: '/oauth/customer', httpOnly: true, secure, sameSite: 'strict', maxAge: 1800 });
+        return sendCustomerConnect(reply, 200, { ...f, csrfToken: csrf });
+      } catch (err) {
+        return errorPage(reply, 404, 'not_found', (err as Error).message);
+      }
+    });
+    await app.register(async (scope) => {
+      await scope.register(formbody, { bodyLimit: 16 * 1024 });
+      scope.post<{ Params: { environmentId: string } }>('/oauth/customer/:environmentId/connect', async (req, reply) => {
+        const b = (req.body ?? {}) as Record<string, unknown>;
+        try {
+          const f = await up.customerForm(req.params.environmentId);
+          const cookie = cookies(req)[CUSTOMER_CSRF];
+          const username = (str(b.username) ?? '').trim().slice(0, 256);
+          const password = str(b.password) ?? '';
+          const view = { ...f, csrfToken: cookie ?? '', username };
+          if (!cookie || !str(b.csrf) || !timingSafeEqualStr(str(b.csrf)!, cookie)) return sendCustomerConnect(reply, 403, { ...view, error: 'The form expired. Reload the page and sign in again.' });
+          if (!username || !password) return sendCustomerConnect(reply, 400, { ...view, error: 'Enter both fields.' });
+          if (d.rateLimit) {
+            const k = await d.rateLimit.take(`customer-login:${f.environment.id}:${username.toLowerCase()}`, { capacity: 5, refillPerMs: 5 / 300_000 });
+            if (!k.allowed || !(await limit(req, 'customer-login', 20))) return sendCustomerConnect(reply, 429, { ...view, error: 'Too many attempts. Wait a few minutes and try again.' });
+          }
+          const out = await up.customerLogin(f.environment.id, { username, password }, { existingOnly: true });
+          if (!out.ok) return sendCustomerConnect(reply, 400, { ...view, error: `Sign-in failed: ${out.rejected}` });
+          return sendCustomerConnect(reply, 200, { ...view, done: true });
+        } catch (err) {
+          return errorPage(reply, 404, 'not_found', (err as Error).message);
+        }
+      });
+    });
+
     app.get('/oauth/upstream/callback', async (req, reply) => {
       const location = await up.callback(req.query as Record<string, string | undefined>, await d.sessions.userFromRequest(req));
       return reply.headers(NO_STORE).redirect(location, 302);

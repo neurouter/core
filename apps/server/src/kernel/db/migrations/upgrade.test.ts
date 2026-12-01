@@ -105,7 +105,7 @@ describe.each([['sqlite', ''], ...(PG ? [['postgres', PG]] : [])])('upgrade a v0
     await dbs.close();
 
     dbs = createDatabases({ databaseUrl: url });
-    expect(await migrateAll(dbs, { embeddingDims: DIMS })).toEqual({ main: ['0008_tenant_scope', '0009_mock_state', '0010_eval_origin', '0011_eval_cache_tokens', '0012_task_state', '0013_eval_limits', '0014_tenancy', '0016_login_providers'], audit: ['0015_audit_tenant_chains'] });
+    expect(await migrateAll(dbs, { embeddingDims: DIMS })).toEqual({ main: ['0008_tenant_scope', '0009_mock_state', '0010_eval_origin', '0011_eval_cache_tokens', '0012_task_state', '0013_eval_limits', '0014_tenancy', '0016_login_providers', '0017_customers'], audit: ['0015_audit_tenant_chains'] });
     expect(await migrateAll(dbs, { embeddingDims: DIMS })).toEqual({ main: [], audit: [] });
     await assertUpgraded(dbs);
     await dbs.close();
@@ -165,11 +165,12 @@ describe.each([['sqlite', ''], ...(PG ? [['postgres', PG]] : [])])('upgrade a 0.
     expect(await toolsList(s, '/mcp/petstore/mock', access)).toEqual({ status: 200, hasTools: true });
     await t.close();
 
-    // 2. back to the 0.3.x schema: roll back 0016, 0014/0015 (the audit rows are dropped: they were chained per tenant already)
+    // 2. back to the 0.3.x schema: roll back 0017, 0016, 0014/0015 (the audit rows are dropped: they were chained per tenant already)
     const dbs = createDatabases({ databaseUrl: url });
     await dbs.audit.db.deleteFrom('audit_log').execute();
     await dbs.audit.db.deleteFrom('audit_checkpoints').execute();
     expect(await migrateDown(dbs.audit.db as Kysely<unknown>, 'audit', { embeddingDims: DIMS, dialect: dbs.audit.dialect })).toEqual(['0015_audit_tenant_chains']);
+    expect(await migrateDown(dbs.main.db as Kysely<unknown>, 'main', { embeddingDims: DIMS, dialect: dbs.main.dialect })).toEqual(['0017_customers']);
     expect(await migrateDown(dbs.main.db as Kysely<unknown>, 'main', { embeddingDims: DIMS, dialect: dbs.main.dialect })).toEqual(['0016_login_providers']);
     expect(await migrateDown(dbs.main.db as Kysely<unknown>, 'main', { embeddingDims: DIMS, dialect: dbs.main.dialect })).toEqual(['0014_tenancy']);
     const users = await dbs.main.db.selectFrom('users').select(['email', 'role', 'role_source']).orderBy('email').execute();

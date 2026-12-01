@@ -1,4 +1,5 @@
 import type { UpstreamAuthDescriptor } from '../../kernel/runtime-config.js';
+import { upstreamConnectUrl } from '../../kernel/connect-url.js';
 
 /** Resolves a secret reference (`env:NAME` | `secret:NAME`) at call time; null when missing. */
 export type SecretResolver = (ref: string, scope: { tenantId: string; environmentId: string }) => Promise<string | null>;
@@ -93,7 +94,7 @@ export class CredentialResolver {
       case 'login_exchange': {
         // per-user sign-in through the API's login call; an API key acts as its owner (ctx.userId)
         const token = ctx.userId && this.opts.upstreamTokens ? await this.opts.upstreamTokens(ctx.tenantId, ctx.environmentId, ctx.userId) : null;
-        if (!token) return { ok: false, code: 'upstream_auth_required', connectUrl: `${ctx.publicUrl}/oauth/upstream/${ctx.environmentId}/connect` };
+        if (!token) return { ok: false, code: 'upstream_auth_required', connectUrl: upstreamConnectUrl(ctx.publicUrl, ctx.environmentId, auth) };
         return { ok: true, headers: { [(auth.login?.headerName ?? 'authorization').toLowerCase()]: `${auth.login?.prefix ?? 'Bearer '}${token}` }, query: {}, required: true };
       }
     }

@@ -72,6 +72,7 @@ import { OAuthClientsService } from './controlplane/oauth/clients.service.js';
 import { DbSessionLookup, type ConsoleSessionLookup } from './controlplane/oauth/session.js';
 import { OAuthTokensService } from './controlplane/oauth/tokens.service.js';
 import { UpstreamOAuthService } from './controlplane/upstream-oauth/upstream-oauth.service.js';
+import { CustomersService } from './controlplane/customers/customers.service.js';
 
 export interface ServiceInputs {
   config: Config;
@@ -328,7 +329,8 @@ export function createServices(input: ServiceInputs) {
   const mockNamespaces = new MockNamespaceBinder(db, now);
   // constructed early: the data plane's CredentialResolver reads delegated upstream tokens through it
   const isMember = async (tenantId: string, userId: string): Promise<boolean> => (await tenancy.roleOf(tenantId, userId)) !== null;
-  const upstreamOAuth = new UpstreamOAuthService({ db, clock, envelope, coord, audit, secrets: namedSecrets.resolver(envRefs), fetch: (allowHttp) => upstreamFetchFor(allowHttp), publicUrl: config.publicUrl, pepper: config.hashPepper, isMember, log: logger });
+  const customers = new CustomersService(db, clock, audit);
+  const upstreamOAuth = new UpstreamOAuthService({ db, clock, envelope, coord, audit, secrets: namedSecrets.resolver(envRefs), fetch: (allowHttp) => upstreamFetchFor(allowHttp), publicUrl: config.publicUrl, pepper: config.hashPepper, isMember, customers, log: logger });
   const credentials = new CredentialResolver(namedSecrets.resolver(envRefs), {
     clientCredentials: new ClientCredentialsCache(async (d, secret) => {
       const body = new URLSearchParams({ grant_type: 'client_credentials', client_id: d.clientId ?? '', client_secret: secret, ...(d.scopes?.length ? { scope: d.scopes.join(' ') } : {}) });
@@ -511,7 +513,7 @@ export function createServices(input: ServiceInputs) {
     runtime, bus, limiter, authenticator, tracker, errors, pages, mock, mockStore, mockNamespaces, credentials, http, pipeline, ops, scripts, dispatcher,
     executor: () => executor, executorHealth, startExecutor,
     builds, servers, fetchSpec, introspectGraphql, configSync, apiKeys, users, invites,
-    oauthClients, oauthTokens, authorization, consoleSessions, upstreamOAuth,
+    oauthClients, oauthTokens, authorization, consoleSessions, upstreamOAuth, customers,
     evals, localUrl,
     shutdown,
   };

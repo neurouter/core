@@ -46,6 +46,19 @@ export async function environmentRoutes(app: FastifyInstance, c: ApiContext): Pr
     const tools = await c.builds.tools(e.build_id);
     return { candidates: detectLoginExchange(tools).map((x) => ({ loginTool: x.loginTool, refreshTool: x.refreshTool, config: LoginExchangeConfig.parse(x.config) })) };
   });
+  route(app, 'environments.customers', api.environments.customers, async (req) => {
+    const e = await envsFor(req).get(req.params.id);
+    const rows = await c.customers.list(e.tenant_id, e.id);
+    return { items: rows.map((r) => ({ id: r.id, label: r.label, status: r.status, createdAt: toIso(r.createdAt), lastSignInAt: toIso(r.lastSignInAt), lastUsedAt: r.lastUsedAt === null ? null : toIso(r.lastUsedAt), connections: r.connections })) };
+  });
+  route(app, 'environments.customerSignOut', api.environments.customerSignOut, async (req) => {
+    const e = await envsFor(req).get(req.params.id);
+    await c.customers.signOut(e.tenant_id, e.id, req.params.customerId, requireUser(req).id);
+  });
+  route(app, 'environments.customerBlock', api.environments.customerBlock, async (req) => {
+    const e = await envsFor(req).get(req.params.id);
+    await c.customers.setBlocked(e.tenant_id, e.id, req.params.customerId, req.body.blocked, requireUser(req).id);
+  });
   route(app, 'environments.get', api.environments.get, async (req) => detail(req, await envsFor(req).get(req.params.id)));
   route(app, 'environments.update', api.environments.update, async (req) => {
     assertWithinCodeCap(req.body.limits, await c.settings.get('codeLimitsCap'));

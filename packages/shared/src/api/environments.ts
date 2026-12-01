@@ -1,5 +1,5 @@
 import * as z from 'zod';
-import { CredentialState, EnvironmentKind, HealthStatus, ConfirmMode, ManagedBy, ResourceStatus, DiscoveryMode } from '../domain/enums.js';
+import { CredentialState, EnvironmentKind, HealthStatus, ConfirmMode, ManagedBy, ResourceStatus, DiscoveryMode, EnvAccess } from '../domain/enums.js';
 import { Limits, LimitsInput } from '../config/limits.js';
 import { LoginExchangeConfig } from '../config/login-exchange.js';
 import { Policy } from '../config/policy.js';
@@ -33,7 +33,7 @@ export const UpstreamAuthIn = z.discriminatedUnion('type', [
     upstreamAudience: z.string().optional(),
   }),
   /** Per-user sign-in through the API's own login call (no OAuth server upstream); see LoginExchangeConfig. */
-  z.object({ type: z.literal('login_exchange'), login: LoginExchangeConfig }),
+  z.object({ type: z.literal('login_exchange'), login: LoginExchangeConfig, access: EnvAccess.default('customers') }),
 ]);
 export type UpstreamAuthIn = z.infer<typeof UpstreamAuthIn>;
 
@@ -66,6 +66,8 @@ export const UpstreamAuthOut = z.discriminatedUnion('type', [
     .object({
       type: z.literal('login_exchange'),
       login: LoginExchangeConfig,
+      /** Who may connect (customers: anyone who can sign in to the API). */
+      access: EnvAccess,
       /** The current user's own upstream sign-in. */
       connected: z.boolean(),
       connectUrl: z.string(),
@@ -210,6 +212,22 @@ export const LoginDetectResult = z.object({
 });
 export type LoginDetectResult = z.infer<typeof LoginDetectResult>;
 
+/** A customer of an environment open to customers (no Neurouter account). */
+export const CustomerView = z.object({
+  id: Id,
+  /** The name they signed in to the API with. */
+  label: z.string(),
+  status: z.enum(['active', 'blocked']),
+  createdAt: IsoDateTime,
+  lastSignInAt: IsoDateTime,
+  lastUsedAt: IsoDateTime.nullable(),
+  /** Active MCP connections (one per AI client they connected). */
+  connections: z.number().int(),
+});
+export type CustomerView = z.infer<typeof CustomerView>;
+const CustomerParams = z.object({ id: Id, customerId: Id });
+export const SetCustomerBlockedBody = z.object({ blocked: z.boolean() });
+
 export const environmentEndpoints = {
   list: endpoint({
     method: 'GET', path: '/api/servers/:id/environments', kind: 'json', access: ['environments:read'],
@@ -266,6 +284,18 @@ export const environmentEndpoints = {
   detectLogin: endpoint({
     method: 'GET', path: '/api/environments/:id/login-detect', kind: 'json', access: ['environments:read'],
     summary: "Sign-in calls found in the environment's build (login_exchange candidates, best first)", params: IdParams, response: LoginDetectResult,
+  }),
+  customers: endpoint({
+    method: 'GET', path: '/api/environments/:id/customers', kind: 'json', access: ['environments:read'],
+    summary: 'Customers who connected to an environment open to customers (most recent sign-in first)', params: IdParams, response: Items(CustomerView),
+  }),
+  customerSignOut: endpoint({
+    method: 'POST', path: '/api/environments/:id/customers/:customerId/sign-out', kind: 'empty', access: ['environments:write'],
+    summary: "End a customer's connections and forget their API sign-in (they can connect again)", params: CustomerParams,
+  }),
+  customerBlock: endpoint({
+    method: 'PUT', path: '/api/environments/:id/customers/:customerId/blocked', kind: 'empty', access: ['environments:write'],
+    summary: 'Block (sign out and refuse sign-in) or unblock a customer', params: CustomerParams, body: SetCustomerBlockedBody,
   }),
   connectUpstream: endpoint({
     method: 'GET', path: '/oauth/upstream/:environmentId/connect', kind: 'navigation', status: 302, access: ['user'],

@@ -15,9 +15,10 @@ import { Label } from '@/components/ui/label';
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from '@/components/ui/sheet';
 import { Skeleton } from '@/components/ui/skeleton';
 import { Switch } from '@/components/ui/switch';
-import { environmentsQuery, loginDetectQuery, needsProdConfirm, useCreateEnvironment, useDeleteEnvironment, useSetSecret, useSetToolWrite, useSetWrites, useTestEnvironment, useUpdateEnvironment, writeSwitchesQuery } from '@/features/environments/queries';
+import { customersQuery, environmentsQuery, loginDetectQuery, useCustomerAction, needsProdConfirm, useCreateEnvironment, useDeleteEnvironment, useSetSecret, useSetToolWrite, useSetWrites, useTestEnvironment, useUpdateEnvironment, writeSwitchesQuery } from '@/features/environments/queries';
 import { TestResultStatus } from '@/features/environments/test-result';
 import { envBadgeKind } from '@/features/servers/env-summary';
+import { serverQuery } from '@/features/servers/queries';
 import { ApiError } from '@/lib/api-client';
 import { formatRelative } from '@/lib/format';
 import { notifyError, notifySuccess } from '@/lib/notify';
@@ -318,6 +319,75 @@ function LoginExchangeFields({ envId, value, onChange, locked }: { envId: string
   );
 }
 
+/** Who may connect to a `login_exchange` environment: anyone with an account at the API, or organization members. */
+function AccessFields({ value, onChange, locked, serverName }: { value: 'members' | 'customers'; onChange: (v: 'members' | 'customers') => void; locked: boolean; serverName: string }) {
+  return (
+    <fieldset className="flex flex-col gap-2 rounded-lg border p-3 text-[13px]" disabled={locked}>
+      <legend className="px-1 text-sm font-medium">Who can connect</legend>
+      <label className="inline-flex items-start gap-2">
+        <input type="radio" name="env-access" checked={value === 'customers'} onChange={() => onChange('customers')} className="mt-1 accent-[var(--primary)]" />
+        <span>
+          Anyone with a {serverName} account <span className="text-muted-foreground">(your customers: they sign in with {serverName}'s own login; no Neurouter account needed)</span>
+        </span>
+      </label>
+      <label className="inline-flex items-start gap-2">
+        <input type="radio" name="env-access" checked={value === 'members'} onChange={() => onChange('members')} className="mt-1 accent-[var(--primary)]" />
+        <span>
+          Members of this organization only <span className="text-muted-foreground">(they sign in to Neurouter, then to {serverName})</span>
+        </span>
+      </label>
+    </fieldset>
+  );
+}
+
+/** Customers who connected (customer access): sign out or block. */
+function CustomersList({ envId }: { envId: string }) {
+  const q = useQuery(customersQuery(envId));
+  const act = useCustomerAction(envId);
+  const gate = useGate('environments:write');
+  const items = q.data?.items ?? [];
+  const when = (iso: string | null) => (iso ? new Date(iso).toLocaleString() : 'never');
+  return (
+    <div className="flex flex-col gap-2 rounded-lg border p-3 text-[13px]">
+      <p className="font-medium">Customers {q.data ? <span className="text-muted-foreground">({items.length})</span> : null}</p>
+      {q.isPending ? <p className="text-muted-foreground">Loading…</p> : null}
+      {q.data && !items.length ? <p className="text-muted-foreground">Nobody has connected yet. Share the MCP URL: opened in a browser, it shows how to set up an AI agent.</p> : null}
+      {items.length ? (
+        <ul className="flex flex-col divide-y">
+          {items.map((c) => (
+            <li key={c.id} className="flex items-center justify-between gap-2 py-1.5">
+              <span className="min-w-0">
+                <span className="block truncate font-medium">
+                  {c.label} {c.status === 'blocked' ? <span className="text-destructive">(blocked)</span> : null}
+                </span>
+                <span className="block text-[12px] text-muted-foreground">
+                  {c.connections} connection{c.connections === 1 ? '' : 's'} · last used {when(c.lastUsedAt)}
+                </span>
+              </span>
+              <span className="flex shrink-0 gap-1">
+                {c.status === 'active' ? (
+                  <>
+                    <Button size="sm" variant="outline" disabled={gate.disabled || act.isPending} onClick={() => act.mutate({ customerId: c.id, action: 'sign_out' }, { onSuccess: () => notifySuccess(`${c.label} signed out`) })}>
+                      Sign out
+                    </Button>
+                    <Button size="sm" variant="outline" disabled={gate.disabled || act.isPending} onClick={() => act.mutate({ customerId: c.id, action: 'block' }, { onSuccess: () => notifySuccess(`${c.label} blocked`) })}>
+                      Block
+                    </Button>
+                  </>
+                ) : (
+                  <Button size="sm" variant="outline" disabled={gate.disabled || act.isPending} onClick={() => act.mutate({ customerId: c.id, action: 'unblock' }, { onSuccess: () => notifySuccess(`${c.label} unblocked`) })}>
+                    Unblock
+                  </Button>
+                )}
+              </span>
+            </li>
+          ))}
+        </ul>
+      ) : null}
+    </div>
+  );
+}
+
 function EnvironmentSheet({ serverId, env, onClose }: { serverId: string; env: EnvironmentDetail | null; onClose: () => void }) {
   return (
     <Sheet open={!!env} onOpenChange={(o) => !o && onClose()}>
@@ -338,6 +408,9 @@ function EnvironmentForm({ serverId, env, onClose }: { serverId: string; env: En
   const [baseUrl, setBaseUrl] = useState(env.baseUrl);
   const [authType, setAuthType] = useState<AuthKind>(a.type === 'header' || a.type === 'bearer' || a.type === 'oauth_passthrough' || a.type === 'login_exchange' ? a.type : 'none');
   const [login, setLogin] = useState<LoginExchangeConfigInput | null>(a.type === 'login_exchange' ? a.login : null);
+  // new User sign-in environments default to customers (the product's main use: one MCP interface for a SaaS's customers)
+  const [access, setAccess] = useState<'members' | 'customers'>(a.type === 'login_exchange' ? a.access : 'customers');
+  const serverName = useQuery(serverQuery(serverId)).data?.name ?? 'the API';
   const [headerName, setHeaderName] = useState(a.type === 'header' ? a.headerName : 'X-Api-Key');
   const [ref, setRef] = useState('secretRef' in a ? a.secretRef : '');
   const [secretValue, setSecretValue] = useState('');
@@ -345,7 +418,7 @@ function EnvironmentForm({ serverId, env, onClose }: { serverId: string; env: En
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const refOk = authType === 'none' || authType === 'oauth_passthrough' || authType === 'login_exchange' || /^(env:[A-Za-z_][A-Za-z0-9_]{0,127}|secret:[A-Za-z0-9][A-Za-z0-9._-]{0,127})$/.test(ref);
-  const auth = (): UpstreamAuthIn => (authType === 'none' ? { type: 'none' } : authType === 'bearer' ? { type: 'bearer', secretRef: ref } : authType === 'header' ? { type: 'header', headerName, secretRef: ref } : authType === 'login_exchange' && login ? { type: 'login_exchange', login: LoginExchangeConfig.parse(login) } : { type: 'oauth_passthrough', mode: 'broker', scopes: [] });
+  const auth = (): UpstreamAuthIn => (authType === 'none' ? { type: 'none' } : authType === 'bearer' ? { type: 'bearer', secretRef: ref } : authType === 'header' ? { type: 'header', headerName, secretRef: ref } : authType === 'login_exchange' && login ? { type: 'login_exchange', login: LoginExchangeConfig.parse(login), access } : { type: 'oauth_passthrough', mode: 'broker', scopes: [] });
   const save = () => {
     setError(null);
     if (!refOk) return setError('The credential must be a reference: env:NAME or secret:NAME.');
@@ -385,7 +458,9 @@ function EnvironmentForm({ serverId, env, onClose }: { serverId: string; env: En
           </fieldset>
         ) : null}
         {authType === 'login_exchange' && !env.isMock ? <LoginExchangeFields envId={env.id} value={login} onChange={setLogin} locked={locked} /> : null}
-        {(a.type === 'login_exchange' || (a.type === 'oauth_passthrough' && a.connectUrl)) && authType === a.type && !env.isMock ? (
+        {authType === 'login_exchange' && !env.isMock ? <AccessFields value={access} onChange={setAccess} locked={locked} serverName={serverName} /> : null}
+        {a.type === 'login_exchange' && a.access === 'customers' && authType === 'login_exchange' && !env.isMock ? <CustomersList envId={env.id} /> : null}
+        {((a.type === 'login_exchange' && a.access !== 'customers') || (a.type === 'oauth_passthrough' && a.connectUrl)) && authType === a.type && !env.isMock ? (
           <p className="text-[13px]">
             {a.connected ? 'You are signed in to this API.' : 'You are not signed in to this API yet.'}{' '}
             <a className="underline" href={`${a.connectUrl}?returnTo=${encodeURIComponent(window.location.pathname + window.location.search)}`}>

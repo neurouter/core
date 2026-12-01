@@ -19,6 +19,24 @@ Many APIs sign users in with a call such as `login(login, password) → { token,
 - **Tokens are refreshed** with the API's refresh call before they expire: `expiresInPath`, or else a JWT's `exp`. They are also refreshed after the API rejects one (HTTP 401, or GraphQL `UNAUTHENTICATED`). When the refresh fails too, the agent gets `upstream_auth` with the sign-in link to give the user, never a request for a password.
 - **Agents never see credential operations.** The compiler hides sign-in, sign-out, token refresh/revoke and SSO-exchange operations (diagnostic `credential_operation_hidden`). Ordinary calls that merely mention auth stay visible: `createUser(email, password)` (no token in the result), `authorizePayment`, `updateLoginSettings`, `createApiToken(name)`.
 
+### Who can connect: customers or members
+
+`access` decides who may connect to a `login_exchange` environment:
+
+- **`customers`** (the console's default for new User sign-in environments): **anyone who can sign in to the API**, without a Neurouter account. This is how a SaaS offers one MCP endpoint to its own customers. When an MCP client authorizes, `/oauth/authorize` goes straight to the API's sign-in page (`/oauth/customer`), and signing in there is also the consent: the page names the client and where the browser returns. Each customer is identified by the JWT `sub` of the API's token, or by the name they typed when the token is not a JWT. A customer never gets a console session.
+- **`members`** (the default when `access` is absent, so existing configurations keep their behavior): members of the organization, who sign in to Neurouter first and then to the API.
+
+Customers appear on the environment's page in the console (`GET /api/environments/{id}/customers`). From there the organization can **sign a customer out** (end their MCP connections and forget their API sign-in; they can connect again) or **block** them (sign-in is refused until they are unblocked). When an environment stops being open to customers, their existing MCP tokens are refused.
+
+When a customer's API sign-in expires or is revoked, the agent gets a link to `/oauth/customer/{environmentId}/connect`, where they sign in again. That page renews an existing customer's sign-in for the same MCP connection; it never creates a customer.
+
+```yaml
+auth:
+  type: login_exchange
+  access: customers
+  login_exchange: { … }
+```
+
 ### Configuration: detected, then stored
 
 Most APIs need no hand-written configuration. Neurouter looks for the sign-in call in the API's compiled spec: a GraphQL mutation with a user-like and a password-like argument whose result has a token field, plus a refresh mutation that takes a refresh token. Names are matched by their words, so the common spellings are covered (`login`, `signIn`, `auth_login`, `authenticate…`, `tokenAuth`, `tokenCreate`, `generateCustomerToken`, `customerAccessTokenCreate`), as are arguments inside an input object (`login(input: { identifier, password })`) and tokens nested in the result (`{ customerAccessToken { accessToken } }`). A sign-in-named mutation with two required arguments, one of them secret-like (`signIn(clientId, clientSecret)`), also counts. Not detected: results that are unions (`... on LoginSuccess { token }`) and tokens returned as a cookie or response header; configure those under **Advanced**.

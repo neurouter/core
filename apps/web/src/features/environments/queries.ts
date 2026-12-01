@@ -11,6 +11,19 @@ export const envKeys = {
 
 export const environmentsQuery = (serverId: string) => queryOptions({ queryKey: envKeys.list(serverId), queryFn: ({ signal }) => apiFetch(api.environments.list, { params: { id: serverId }, signal }) });
 export const loginDetectQuery = (envId: string) => queryOptions({ queryKey: ['environments', 'login-detect', envId], queryFn: ({ signal }) => apiFetch(api.environments.detectLogin, { params: { id: envId }, signal }), staleTime: 60_000 });
+export const customersQuery = (envId: string) => queryOptions({ queryKey: ['environments', 'customers', envId], queryFn: ({ signal }) => apiFetch(api.environments.customers, { params: { id: envId }, signal }) });
+
+/** Sign a customer out, or block / unblock them (customer access). */
+export function useCustomerAction(envId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({ customerId, action }: { customerId: string; action: 'sign_out' | 'block' | 'unblock' }) =>
+      action === 'sign_out'
+        ? apiFetch(api.environments.customerSignOut, { params: { id: envId, customerId } })
+        : apiFetch(api.environments.customerBlock, { params: { id: envId, customerId }, body: { blocked: action === 'block' } }),
+    onSuccess: () => void qc.invalidateQueries({ queryKey: ['environments', 'customers', envId] }),
+  });
+}
 export const writeSwitchesQuery = (serverId: string) => queryOptions({ queryKey: envKeys.matrix(serverId), queryFn: ({ signal }) => apiFetch(api.writeSwitches.get, { params: { id: serverId }, signal }) });
 
 function useInvalidate(serverId: string) {

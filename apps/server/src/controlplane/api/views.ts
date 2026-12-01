@@ -243,7 +243,15 @@ export class Views {
           ...state,
         };
       case 'login_exchange':
-        return { type: 'login_exchange', login: a.login!, connected, connectUrl: `${this.publicUrl}/oauth/upstream/${e.id}/connect`, ...state };
+        return {
+          type: 'login_exchange',
+          login: a.login!,
+          access: a.access ?? 'members',
+          connected,
+          // customers sign in again on the customer page (no Neurouter session); members on the Connect page
+          connectUrl: a.access === 'customers' ? `${this.publicUrl}/oauth/customer/${e.id}/connect` : `${this.publicUrl}/oauth/upstream/${e.id}/connect`,
+          ...state,
+        };
     }
   }
 

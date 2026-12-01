@@ -46,6 +46,8 @@ import { applyPosition, boundArgs, itemsOf, nextSignals, pagingPlan, splitArgs, 
 import { nounOf, pathId } from '../envelope/relations.js';
 import { NO_RESULT, v1Result } from '../envelope/v1.js';
 import type { TaskTracker } from '../tasks/tracker.js';
+import { upstreamConnectUrl } from '../../kernel/connect-url.js';
+import type { UpstreamAuthDescriptor } from '../../kernel/runtime-config.js';
 import type { ArgValidator } from './arg-validate.js';
 import { principalUserId, traceIdOf, type RunContext } from './context.js';
 import { errorResult, type ErrorEvents } from './errors.js';
@@ -221,12 +223,12 @@ export class Pipeline {
    * The connect URL when the environment signs each user in upstream (login_exchange, OAuth broker) and the
    * API just rejected that user's token; the token is expired so the next call refreshes or asks again.
    */
-  private async reconnectHint(ctx: RunContext, env: { id: string; auth: { type: string; forwardInboundToken?: boolean } }): Promise<string | null> {
+  private async reconnectHint(ctx: RunContext, env: { id: string; auth: UpstreamAuthDescriptor }): Promise<string | null> {
     const perUser = env.auth.type === 'login_exchange' || (env.auth.type === 'oauth_passthrough' && !env.auth.forwardInboundToken);
     const userId = principalUserId(ctx.principal);
     if (!perUser || !userId) return null;
     await this.d.upstreamStale?.(ctx.tenantId, env.id, userId).catch(() => undefined);
-    return `${this.d.publicUrl}/oauth/upstream/${env.id}/connect`;
+    return upstreamConnectUrl(this.d.publicUrl, env.id, env.auth);
   }
 
   private base(ctx: RunContext): Omit<AuditEventInput, 'id' | 'ts' | 'kind' | 'decision' | 'status'> {

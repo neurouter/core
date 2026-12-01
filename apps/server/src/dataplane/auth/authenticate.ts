@@ -113,7 +113,9 @@ export class McpAuthenticator {
     const row = await this.db
       .selectFrom('oauth_tokens as t')
       .innerJoin('users as u', 'u.id', 't.user_id')
-      .select(['t.id', 't.tenant_id', 't.revoked_at', 't.expires_at', 't.resource', 't.environment_id', 't.scopes', 't.client_id', 't.user_id', 't.family_id', 'u.status as ustatus', 'u.email'])
+      // a customer of this environment (customer access): the MCP route refuses it once the environment is members-only
+      .leftJoin('customer_identities as ci', (j) => j.onRef('ci.user_id', '=', 't.user_id').onRef('ci.environment_id', '=', 't.environment_id').onRef('ci.tenant_id', '=', 't.tenant_id'))
+      .select(['t.id', 't.tenant_id', 't.revoked_at', 't.expires_at', 't.resource', 't.environment_id', 't.scopes', 't.client_id', 't.user_id', 't.family_id', 'u.status as ustatus', 'u.email', 'u.name as uname', 'ci.id as customer_id'])
       .where('t.token_hash', '=', hmacSha256(this.opts.pepper, token))
       .where('t.kind', '=', 'access')
       .executeTakeFirst();
@@ -127,7 +129,7 @@ export class McpAuthenticator {
     const client = await this.db.selectFrom('oauth_clients').select(['status', 'client_name']).where('id', '=', row.client_id).executeTakeFirst();
     if (client?.status === 'blocked') return { ok: false, error: 'invalid_token', reason: 'client blocked' };
     if (await isClientBlocked(this.db, row.tenant_id, row.client_id)) return { ok: false, error: 'invalid_token', reason: 'client blocked in this organization' };
-    return { ok: true, credentialKey: row.family_id, principal: { type: 'user', userId: row.user_id, oauthTokenId: row.id, oauthClientId: row.client_id, scopes, familyId: row.family_id, name: row.email } };
+    return { ok: true, credentialKey: row.family_id, principal: { type: 'user', userId: row.user_id, oauthTokenId: row.id, oauthClientId: row.client_id, scopes, familyId: row.family_id, name: row.customer_id ? row.uname : row.email, ...(row.customer_id ? { customer: true } : {}) } };
   }
 
   /** `last_used_at` updated asynchronously, at most once a minute per credential. */

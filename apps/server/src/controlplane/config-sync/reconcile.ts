@@ -78,7 +78,7 @@ export function authDescriptor(a: YamlUpstreamAuth): UpstreamAuthDescriptor {
         ...(a.upstreamAudience ? { upstreamAudience: a.upstreamAudience } : {}),
       };
     case 'login_exchange':
-      return { type: 'login_exchange', login: a.login_exchange };
+      return { type: 'login_exchange', login: a.login_exchange, ...(a.access ? { access: a.access } : {}) };
   }
 }
 
