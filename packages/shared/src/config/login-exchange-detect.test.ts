@@ -6,7 +6,7 @@ const gql = (name: string, field: string, args: Record<string, string>, out: str
   name,
   binding: { type: 'graphql', operationType: op, resultPath: [field], document: `${op} X(${Object.entries(args).map(([a, t]) => `$${a}: ${t}`).join(', ')}) {\n  ${field} { x }\n}` },
   inputSchema: { properties: Object.fromEntries(Object.keys(args).map((a) => [a, {}])), required },
-  outputSchema: { properties: Object.fromEntries(out.map((p) => [p, {}])) },
+  outputSchema: { properties: Object.fromEntries(out.map((p) => [p, p === 'user' ? { type: 'object', properties: { id: { type: 'string' } } } : { type: 'string' }])) },
 });
 
 describe('login_exchange detection', () => {

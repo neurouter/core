@@ -9,7 +9,7 @@ import { EnvelopeService } from '../../kernel/secrets/envelope.service.js';
 import { EnvKeyring } from '../../kernel/secrets/keyring.js';
 import { FakeClock } from '../../test/fakes/context.js';
 import { createTestDatabases } from '../../test/fakes/test-db.js';
-import { jwtExpiresIn, loginCallUrl, readPath } from './login-exchange.js';
+import { exchangeLogin, jwtExpiresIn, LoginRejected, loginCallUrl, readPath } from './login-exchange.js';
 import { UpstreamOAuthService } from './upstream-oauth.service.js';
 
 /** A typical GraphQL login: `login(login, password) { token refreshToken }`, `refreshTokens(refreshToken)`. */
@@ -135,5 +135,20 @@ describe('login_exchange helpers', () => {
     expect(loginCallUrl('https://a.test/api/graphql', '/auth/login')).toBe('https://a.test/auth/login');
     expect(jwtExpiresIn(jwt(1_000_100), 1_000_000_000)).toBe(100);
     expect(jwtExpiresIn('opaque-token', 0)).toBeNull();
+  });
+
+  it('treats an error list in the payload (HTTP 200, null token) as a refused sign-in', async () => {
+    const cfg = LoginExchangeConfig.parse({
+      query: 'mutation ($username: String!, $password: String!) { customerAccessTokenCreate(input: { email: $username, password: $password }) { customerAccessToken { accessToken } } }',
+      tokenPath: 'data.customerAccessTokenCreate.customerAccessToken.accessToken',
+    });
+    const answer = (body: unknown) => (async () => new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } })) as never;
+    const env = { baseUrl: 'https://shop.test/api/graphql', headers: {} };
+    const refused = { data: { customerAccessTokenCreate: { customerAccessToken: null, customerUserErrors: [{ code: 'UNIDENTIFIED_CUSTOMER', message: 'Unidentified customer' }] } } };
+    await expect(exchangeLogin(answer(refused), env, cfg, { username: 'a@b.test', password: 'x' }, 0)).rejects.toThrow(new LoginRejected('Unidentified customer'));
+    const ok = { data: { customerAccessTokenCreate: { customerAccessToken: { accessToken: 'tok' }, customerUserErrors: [] } } };
+    await expect(exchangeLogin(answer(ok), env, cfg, { username: 'a@b.test', password: 'x' }, 0)).resolves.toMatchObject({ access_token: 'tok' });
+    // no token and no error list: a configuration problem, not the user's password
+    await expect(exchangeLogin(answer({ data: { customerAccessTokenCreate: null } }), env, cfg, { username: 'a@b.test', password: 'x' }, 0)).rejects.toThrow(/no token at/);
   });
 });
