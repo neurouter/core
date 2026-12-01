@@ -14,7 +14,7 @@ With per-user auth, every call runs as the person behind the agent: the API's ow
 Many APIs sign users in with a call such as `login(login, password) → { token, refreshToken }`. With `login_exchange`:
 
 - Each user signs in **once per environment** on Neurouter's sign-in page, `/oauth/upstream/{environmentId}/connect`. Neurouter posts the credentials to the API's login call, keeps the returned token (and refresh token) encrypted for that user and environment, and **never stores the password**.
-- **The OAuth flow chains into it.** When a user without a connection approves an MCP client, `/oauth/consent` first sends them to the sign-in page and then back to consent. The client finishes authorization already connected.
+- **Sign-in happens when the agent first needs it.** Approving an MCP client doesn't require the API sign-in; the consent page only offers it ("sign in now"). The first call that needs the user's account answers with a URL elicitation (`-32042`, MCP 2025-11-25) to clients that declare `elicitation.url`: the client shows the user the sign-in page, then retries. Other clients get `upstream_auth` with the sign-in link to pass on. The link names the user it is for (`?for=`), and the page refuses another account.
 - **API keys act as their owner.** A key's calls use the upstream sign-in of the user who created the key.
 - **Tokens are refreshed** with the API's refresh call before they expire: `expiresInPath`, or else a JWT's `exp`. They are also refreshed after the API rejects one (HTTP 401, or GraphQL `UNAUTHENTICATED`). When the refresh fails too, the agent gets `upstream_auth` with the sign-in link to give the user, never a request for a password.
 - **Agents never see credential operations.** The compiler hides sign-in, sign-out, token refresh/revoke and SSO-exchange operations (diagnostic `credential_operation_hidden`). Ordinary calls that merely mention auth stay visible: `createUser(email, password)` (no token in the result), `authorizePayment`, `updateLoginSettings`, `createApiToken(name)`.
@@ -84,3 +84,8 @@ GraphQL documents receive `$username` and `$password` (login) and `$refreshToken
 | Allow on the consent page does nothing | Fixed: the consent page's CSP `form-action` now names the client's redirect target, because browsers apply it to the redirect after the form post |
 | Agent says "Authentication required" and asks for a password | The environment's upstream auth is `none`, so the API sees no user. Configure `login_exchange` (or a service credential) |
 | `upstream_auth` with a sign-in link | The user's upstream sign-in is missing, expired or was revoked. The user opens the link and signs in again |
+
+## The MCP URL is also a setup page
+
+Opened in a browser (a `GET` that accepts `text/html`, without a credential), an MCP URL answers with a public page: the service's name and description, the URL to copy, and how to add it to Claude Code, Claude, ChatGPT, Cursor, VS Code or any other MCP client. It also says how sign-in works for that environment (customers: their account at the API; members: their Neurouter account). So a SaaS shares one link with its customers. MCP clients (event streams, any request with a credential) get the usual OAuth challenge.
+

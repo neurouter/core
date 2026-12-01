@@ -65,6 +65,11 @@ export interface RunContext {
   exposureOverride?: 'tools' | 'code';
   /** Eval reference session (`X-Neurouter-Reference`, eval keys): results without the overlay `include` projection (B7), and no rate limits (ground truth). */
   fullObjects?: boolean;
+  /**
+   * Set by the pipeline when a call needs the user to sign in to the API (per-user upstream sign-in): the MCP
+   * route then asks a client that supports URL elicitation to open the sign-in page (`-32042`).
+   */
+  signIn?: { needed: string | null };
   /** Negotiated agent contract of the session (contract-v2 §1); absent = 1 (console and internal callers). */
   contract?: ContractVersion;
   /** `exposure.outputSchema` in effect for this session. */

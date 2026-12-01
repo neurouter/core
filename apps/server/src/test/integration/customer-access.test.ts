@@ -8,6 +8,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { RunningServer } from '../../server.js';
 import { rawMcp } from '../fakes/golden.js';
 import { bootServer } from '../fakes/server.js';
+import { sha256 } from '../../kernel/lib/crypto.js';
 
 const SDL = `type User { id: ID! name: String! }
 type Account { token: String refreshToken: String user: User }
@@ -210,6 +211,38 @@ servers:
     expect(await stranger.text()).toContain('Connect from your AI agent first');
   });
 
+  it('a client that supports URL elicitation is asked to open the sign-in page (-32042), bound to that customer', async () => {
+    const gina = await signIn('gina');
+    await signIn('hank');
+    for (const [t, u] of tokens) if (u === 'gina') tokens.delete(t);
+    // without the capability: the tool error carries the link (unchanged)
+    expect((await me(gina.access!)).text).toContain(`/oauth/customer/${envId}/connect`);
+    const c = rawMcp(mcpUrl(), gina.access!);
+    await c.initialize({ elicitation: { url: {} } });
+    const r = (await c.call('me')) as Json;
+    expect(r.error?.code).toBe(-32042);
+    const el = r.error.data.elicitations[0];
+    expect(el).toMatchObject({ mode: 'url' });
+    expect(typeof el.elicitationId).toBe('string');
+    expect(el.message).toContain('Sign in to Helpdesk');
+    const url = new URL(el.url);
+    expect(url.pathname).toBe(`/oauth/customer/${envId}/connect`);
+    const ginaId = url.searchParams.get('for');
+    expect(ginaId).toBeTruthy();
+    // the page only renews gina's sign-in: another customer's account is refused
+    const get = await fetch(el.url);
+    const csrfCookie = get.headers.get('set-cookie')!.split(';')[0]!;
+    const html = await get.text();
+    expect(html).toContain(`name="for" value="${ginaId}"`);
+    const csrf = /name="csrf" value="([^"]+)"/.exec(html)![1]!;
+    const post = (login: string) => fetch(`${s.url}/oauth/customer/${envId}/connect`, { method: 'POST', headers: { cookie: csrfCookie, 'content-type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams({ csrf, for: ginaId!, username: login, password: 'right-password' }).toString() });
+    const wrong = await post('hank');
+    expect(await wrong.text()).toContain('different account than the one your AI agent uses');
+    expect((await post('gina')).status).toBe(200);
+    // the client retries: the same call now works
+    expect(JSON.stringify(await c.call('me'))).toContain('u-gina');
+  });
+
   it('blocking a customer ends their connections and refuses their sign-in; unblocking lets them connect again', async () => {
     const tenantId = (await s.services.dbs.main.db.selectFrom('environments').select('tenant_id').where('id', '=', envId).executeTakeFirstOrThrow()).tenant_id;
     const erin = await signIn('erin');
@@ -227,6 +260,57 @@ servers:
   it('a members-only environment keeps the Neurouter sign-in', async () => {
     const st = await start(`${s.url}/mcp/helpdesk/team`);
     expect(st.location).toMatch(/^\/auth\/login\?returnTo=/);
+  });
+
+  it('members: consent no longer forces the API sign-in; it offers it, and a link for another account is refused', async () => {
+    const db = s.services.dbs.main.db;
+    const admin = await s.services.users.ensureBootstrapAdmin();
+    const token = b64url(randomBytes(32));
+    const csrf = b64url(randomBytes(24));
+    const now = Date.now();
+    await db.insertInto('web_sessions').values({ id_hash: sha256(token), user_id: admin.id, csrf_token: csrf, created_at: now, expires_at: now + 3_600_000, last_seen_at: now, ip: null, user_agent: null, id_token_hint: null }).execute();
+    const cookie = `${s.config.cookieNames.session}=${token}`;
+    const verifier = b64url(randomBytes(48));
+    const q = new URLSearchParams({ response_type: 'code', client_id: clientId, redirect_uri: REDIRECT, code_challenge: b64url(createHash('sha256').update(verifier).digest()), code_challenge_method: 'S256', resource: `${s.url}/mcp/helpdesk/team`, scope: 'mcp:tools' });
+    const a = await fetch(`${s.url}/oauth/authorize?${q}`, { headers: { cookie }, redirect: 'manual' });
+    const loc = a.headers.get('location')!;
+    expect(loc).toMatch(/^\/oauth\/consent\?request=/);
+    const page = await fetch(`${s.url}${loc}`, { headers: { cookie }, redirect: 'manual' });
+    expect(page.status).toBe(200);
+    const html = await page.text();
+    expect(html).toContain('Allow <strong>Customer Agent</strong>');
+    expect(html).toContain('Your agent will ask for it the first time it needs Helpdesk');
+    const teamId = (await db.selectFrom('environments').select('id').where('slug', '=', 'team').executeTakeFirstOrThrow()).id;
+    const other = await fetch(`${s.url}/oauth/upstream/${teamId}/connect?for=someone-else`, { headers: { cookie }, redirect: 'manual' });
+    expect(other.status).toBe(403);
+    expect(await other.text()).toContain('for another Neurouter account');
+    const mine = await fetch(`${s.url}/oauth/upstream/${teamId}/connect?for=${admin.id}`, { headers: { cookie }, redirect: 'manual' });
+    expect(mine.status).toBe(200);
+    expect(await mine.text()).toContain('Sign in to Helpdesk');
+  });
+
+  it('the MCP URL opened in a browser is a public setup page; MCP clients still get the OAuth challenge', async () => {
+    const browser = { accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8' };
+    const page = await fetch(mcpUrl(), { headers: browser });
+    expect(page.status).toBe(200);
+    const html = await page.text();
+    expect(html).toContain('Use Helpdesk from your AI agent');
+    expect(html).toContain(`claude mcp add --transport http helpdesk ${mcpUrl()}`);
+    expect(html).toContain('sign in with your Helpdesk account');
+    const csp = page.headers.get('content-security-policy')!;
+    const nonce = /script-src 'nonce-([^']+)'/.exec(csp)![1]!;
+    expect(html).toContain(`<script nonce="${nonce}">`);
+    expect(csp).toContain("default-src 'none'");
+    // members-only: the Neurouter sign-in, then the API's when first needed
+    const team = await (await fetch(`${s.url}/mcp/helpdesk/team`, { headers: browser })).text();
+    expect(team).toContain('This service is for members of');
+    expect(team).toContain('later with your Helpdesk account when the agent first needs it');
+    // unknown service: a plain 404 page
+    expect((await fetch(`${s.url}/mcp/helpdesk/nope`, { headers: browser })).status).toBe(404);
+    // an MCP client (event stream, or any credential) is unchanged
+    const sse = await fetch(mcpUrl(), { headers: { accept: 'text/event-stream' } });
+    expect(sse.status).toBe(401);
+    expect(sse.headers.get('www-authenticate')).toContain('resource_metadata=');
   });
 
   it('switching the environment to members ends customer access (existing MCP tokens are refused)', async () => {

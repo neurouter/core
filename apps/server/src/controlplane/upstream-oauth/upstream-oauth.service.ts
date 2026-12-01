@@ -153,7 +153,7 @@ export class UpstreamOAuthService {
    * the customer is found or created and their API tokens stored. `existingOnly` (signing in again outside an
    * MCP authorization) refuses a first sign-in: a customer connects from their AI client first.
    */
-  async customerLogin(environmentId: string, creds: { username: string; password: string }, opts: { existingOnly?: boolean } = {}): Promise<{ ok: true; userId: string; tenantId: string } | { ok: false; rejected: string }> {
+  async customerLogin(environmentId: string, creds: { username: string; password: string }, opts: { existingOnly?: boolean; expectUserId?: string } = {}): Promise<{ ok: true; userId: string; tenantId: string } | { ok: false; rejected: string }> {
     const form = await this.customerForm(environmentId);
     const env = await this.environment(environmentId);
     if (!this.d.customers || env.auth.type !== 'login_exchange' || !env.auth.login) throw AppError.conflict('This environment is not open to customers');
@@ -174,6 +174,8 @@ export class UpstreamOAuthService {
         // tenant-scope: tenant-from-row (the environment's tenant)
         const known = await this.d.db.selectFrom('customer_identities').select('user_id').where('tenant_id', '=', env.tenant_id).where('environment_id', '=', env.id).where('subject', '=', subject).executeTakeFirst();
         if (!known || !(await this.d.customers.isActiveCustomer(env.tenant_id, env.id, known.user_id))) return { ok: false, rejected: known ? new CustomerBlocked().message : 'Connect from your AI agent first; this page only renews an existing connection.' };
+        // a link from an agent (URL elicitation) is for the customer who runs it: another account would not help that agent
+        if (opts.expectUserId && known.user_id !== opts.expectUserId) return { ok: false, rejected: 'You signed in with a different account than the one your AI agent uses.' };
       }
       const { userId } = await this.d.customers.signIn(env.tenant_id, env.id, subject, creds.username);
       await this.save(env.tenant_id, env.id, userId, tokens, null);

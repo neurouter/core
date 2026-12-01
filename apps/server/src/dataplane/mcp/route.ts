@@ -1,7 +1,7 @@
 import type { TenantRef, TenantResolver } from '../../kernel/tenancy/types.js';
 import { Readable } from 'node:stream';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
-import { createMcpHandler, inputRequired, inputResponse, ProtocolError, Server, type McpHttpHandler, type McpRequestContext, type ServerContext, type ServerEventBus } from '@modelcontextprotocol/server';
+import { createMcpHandler, inputRequired, inputResponse, ProtocolError, Server, UrlElicitationRequiredError, type McpHttpHandler, type McpRequestContext, type ServerContext, type ServerEventBus } from '@modelcontextprotocol/server';
 import { CONTRACT_VERSIONS, HEADER_BUILD, HEADER_CONTRACT, HEADER_EXPOSURE, HEADER_MOCK_STATE, HEADER_REFERENCE, META_CONTRACT, META_TASK_ID, type ContractVersion } from '@neurouter/shared';
 import type { AuditRecorder } from '../../kernel/audit/recorder.js';
 import { newId } from '../../kernel/lib/ids.js';
@@ -9,12 +9,14 @@ import type { Keyring } from '../../kernel/secrets/keyring.js';
 import { contractSetting, outputSchemaSetting, type RuntimeBundle, type RuntimeConfigSource } from '../../kernel/runtime-config.js';
 import type { McpAuthenticator } from '../auth/authenticate.js';
 import type { MockNamespaceBinder } from '../mock/namespace.js';
-import { originOf, RC_KEY, traceIdOf, type ClientInfo, type Principal, type RunContext, type TrafficOrigin } from '../pipeline/context.js';
+import { originOf, principalUserId, RC_KEY, traceIdOf, type ClientInfo, type Principal, type RunContext, type TrafficOrigin } from '../pipeline/context.js';
 import type { Confirmer, ConfirmOutcome, Pipeline } from '../pipeline/pipeline.js';
 import type { TaskTracker } from '../tasks/tracker.js';
 import { startCallTrace } from '../../kernel/observability/tracing.js';
 import { bearerChallenge, mcpUrl, protectedResourceMetadata } from './challenge.js';
-import { isCustomerAccess } from '../../kernel/connect-url.js';
+import { isCustomerAccess, signInLinkFor } from '../../kernel/connect-url.js';
+import { landingPage, wantsLandingPage } from './landing.js';
+import { randomBytes } from 'node:crypto';
 
 type McpParams = { tenant?: string; server: string; env: string };
 import type { Dispatcher } from './dispatch.js';
@@ -209,6 +211,12 @@ function makeConfirmer(d: McpRouteDeps, ctx: RunContext, c: ServerContext): Conf
   };
 }
 
+/** The client declared URL-mode elicitation (`capabilities.elicitation.url`, MCP 2025-11-25). */
+export function supportsUrlElicitation(caps: Record<string, unknown> | null | undefined): boolean {
+  const e = caps?.elicitation;
+  return !!e && typeof e === 'object' && !!(e as Record<string, unknown>).url;
+}
+
 export function buildServerFactory(d: McpRouteDeps) {
   return (mctx: McpRequestContext): Server => {
     const rc = (mctx.authInfo?.extra as Record<string, unknown> | undefined)?.[RC_KEY] as RequestCtx | undefined;
@@ -260,7 +268,7 @@ export function buildServerFactory(d: McpRouteDeps) {
         httpTraceparent: rc.traceparent,
         protocolVersion: base.client.protocolVersion,
       });
-      const ctx: RunContext = { ...base, traceparent: span.traceparent, spanId: span.spanId, trace: span };
+      const ctx: RunContext = { ...base, traceparent: span.traceparent, spanId: span.spanId, trace: span, signIn: { needed: null } };
       let error: string | null = null;
       try {
         const surface = buildSurface(ctx, surfaceOpts);
@@ -277,6 +285,15 @@ export function buildServerFactory(d: McpRouteDeps) {
           return out.result as never;
         }
         if ((out.result as { isError?: boolean }).isError) error = 'tool_error';
+        // the user must sign in to the API first: a client that supports URL elicitation opens the sign-in page
+        // itself (-32042, then the client retries); others get the link in the tool error
+        const needed = ctx.signIn?.needed;
+        const who = principalUserId(ctx.principal);
+        if (needed && who && supportsUrlElicitation(ctx.client.caps)) {
+          error = 'sign_in_required';
+          const name = b.server.name || b.server.slug;
+          throw new UrlElicitationRequiredError([{ mode: 'url', elicitationId: newId(), url: signInLinkFor(needed, who), message: `Sign in to ${name} to continue. Your password goes to ${name} only; the agent never sees it.` }], `Sign in to ${name} to continue`);
+        }
         return server.projectCallToolResult(out.result as never, undefined);
       } catch (err) {
         error ??= (err as Error).name || 'Error';
@@ -327,6 +344,40 @@ export async function mcpRoutes(app: FastifyInstance, d: McpRouteDeps): Promise<
       const found = await d.tenancy.forMcp({ tenantSlug, serverSlug, envSlug });
       const tenant = found && found.status !== 'deleted' && found.status !== 'pending_deletion' ? found : null;
       const bundle = tenant ? await d.runtime.get(tenant.id, serverSlug, envSlug) : null;
+      // a person opening the URL in a browser: how to add this service to an AI agent (no sign-in needed)
+      if (wantsLandingPage(req.method, header(req, 'accept'), authz)) {
+        const html = (status: number, body: string, nonce?: string) =>
+          reply
+            .status(status)
+            .header('content-type', 'text/html; charset=utf-8')
+            .header('cache-control', 'no-store')
+            .header('x-content-type-options', 'nosniff')
+            .header('content-security-policy', `default-src 'none'; style-src 'unsafe-inline'; ${nonce ? `script-src 'nonce-${nonce}'; ` : ''}base-uri 'none'; form-action 'none'; frame-ancestors 'none'`)
+            .send(body);
+        if (!bundle || bundle.environment.status !== 'active' || bundle.server.status !== 'active' || tenant!.status !== 'active') {
+          return html(404, '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Not found</title></head><body style="font:15px system-ui,sans-serif;padding:2rem"><p>There is no service at this address. Check the link you were given.</p></body></html>');
+        }
+        const nonce = randomBytes(16).toString('base64');
+        const auth = bundle.environment.auth;
+        return html(
+          200,
+          landingPage(
+            {
+              serverName: bundle.server.name,
+              serverSlug: bundle.server.slug,
+              description: bundle.server.description ?? '',
+              environmentName: bundle.environment.name ?? bundle.environment.slug,
+              production: bundle.environment.kind === 'prod',
+              organization: tenant!.name,
+              url: mcpUrl(d.publicUrl, serverSlug, envSlug, tenantSlug === null ? null : tenant!.slug),
+              access: isCustomerAccess(auth) ? 'customers' : 'members',
+              perUser: auth.type === 'login_exchange' || (auth.type === 'oauth_passthrough' && !auth.forwardInboundToken),
+            },
+            nonce,
+          ),
+          nonce,
+        );
+      }
       if (!bundle) {
         if (!authz) return reply.status(401).header('www-authenticate', challenge()).type('application/json').send({ error: 'unauthorized', error_description: 'Authentication required' });
         return reply.status(404).type('application/json').send({ error: 'not_found', error_description: `No MCP endpoint for server "${serverSlug.slice(0, 64)}" and environment "${envSlug.slice(0, 64)}". Copy the URL from the console's Connect page: a key works only on the endpoint it was made for.` });
