@@ -157,6 +157,8 @@ const str = (v: unknown): string | undefined => (typeof v === 'string' ? v : und
 export async function oauthRoutes(app: FastifyInstance, d: OAuthRouteDeps): Promise<void> {
   const issuer = d.publicUrl;
   const secure = d.publicUrl.startsWith('https://');
+  // Path=/ is required: on https the cookie is `__Host-neurouter_consent`, and browsers drop a `__Host-` cookie with any other path
+  const consentCookieOpts = (sameSite: 'strict' | 'lax') => ({ path: '/', httpOnly: true, secure, sameSite, maxAge: 600 });
   const asMetadata = async (_req: FastifyRequest, reply: FastifyReply) => reply.header('cache-control', 'public, max-age=3600').header('access-control-allow-origin', '*').send(authorizationServerMetadata(issuer, { dcrEnabled: await d.dcrEnabled() }));
   app.get('/.well-known/oauth-authorization-server', asMetadata);
   app.get('/.well-known/openid-configuration', asMetadata);
@@ -171,11 +173,11 @@ export async function oauthRoutes(app: FastifyInstance, d: OAuthRouteDeps): Prom
       case 'login':
         return reply.headers(NO_STORE).redirect(out.location, 302);
       case 'consent':
-        reply.setCookie(d.consentCookie, out.cookieValue, { path: '/oauth', httpOnly: true, secure, sameSite: 'strict', maxAge: 600 });
+        reply.setCookie(d.consentCookie, out.cookieValue, consentCookieOpts('strict'));
         return reply.headers(NO_STORE).redirect(out.location, 302);
       case 'customer':
         // lax: some clients open the authorize URL from another site (a strict cookie would be withheld on that first hop's redirect target)
-        reply.setCookie(d.consentCookie, out.cookieValue, { path: '/oauth', httpOnly: true, secure, sameSite: 'lax', maxAge: 600 });
+        reply.setCookie(d.consentCookie, out.cookieValue, consentCookieOpts('lax'));
         return reply.headers(NO_STORE).redirect(out.location, 302);
     }
   });
@@ -236,7 +238,7 @@ export async function oauthRoutes(app: FastifyInstance, d: OAuthRouteDeps): Prom
       const scopes = Array.isArray(b.scope) ? b.scope.filter((x): x is string => typeof x === 'string') : typeof b.scope === 'string' ? [b.scope] : [];
       try {
         const out = await d.authorization.decide(str(b.request) ?? '', { decision: b.decision === 'approve' ? 'approve' : 'deny', scopes, ...(str(b.csrf) ? { csrf: str(b.csrf)! } : {}) }, user, (req.cookies as Record<string, string | undefined>)[d.consentCookie], { ip: req.ip, userAgent: str(req.headers['user-agent']) ?? null });
-        reply.clearCookie(d.consentCookie, { path: '/oauth' });
+        reply.clearCookie(d.consentCookie, { path: '/', httpOnly: true, secure });
         return reply.headers(NO_STORE).redirect(out.redirectTo, 302);
       } catch (err) {
         if (err instanceof OAuthError) return errorPage(reply, err.status, err.error, err.description);
@@ -253,7 +255,7 @@ export async function oauthRoutes(app: FastifyInstance, d: OAuthRouteDeps): Prom
         const v = await d.authorization.customerCheck(id, str(b.csrf), cookie);
         if (b.decision !== 'approve') {
           const out = await d.authorization.customerDecide(id, { approve: false }, cookie, meta);
-          reply.clearCookie(d.consentCookie, { path: '/oauth' });
+          reply.clearCookie(d.consentCookie, { path: '/', httpOnly: true, secure });
           return reply.headers(NO_STORE).redirect(out.redirectTo, 302);
         }
         const f = await customerFormOf(v.environment.id);
@@ -270,7 +272,7 @@ export async function oauthRoutes(app: FastifyInstance, d: OAuthRouteDeps): Prom
         if (!out.ok) return sendCustomer(reply, 400, { ...view, error: `Sign-in failed: ${out.rejected}` });
         const scopes = Array.isArray(b.scope) ? b.scope.filter((x): x is string => typeof x === 'string') : typeof b.scope === 'string' ? [b.scope] : [];
         const done = await d.authorization.customerDecide(id, { approve: true, userId: out.userId, scopes }, cookie, meta);
-        reply.clearCookie(d.consentCookie, { path: '/oauth' });
+        reply.clearCookie(d.consentCookie, { path: '/', httpOnly: true, secure });
         return reply.headers(NO_STORE).redirect(done.redirectTo, 302);
       } catch (err) {
         if (err instanceof OAuthError) return errorPage(reply, err.status, err.error, err.description);
