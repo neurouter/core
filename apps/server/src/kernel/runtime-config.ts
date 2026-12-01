@@ -6,6 +6,7 @@ import {
   type ConfirmMode,
   type ContractVersion,
   type DiscoveryMode,
+  type EnvAccess,
   type EnvironmentKind,
   type ExposureMode,
   type KillSwitchKind,
@@ -85,6 +86,8 @@ export interface UpstreamAuthDescriptor {
   upstreamAudience?: string;
   /** `login_exchange`: the API's login call (per-user sign-in on the Connect page). */
   login?: LoginExchangeConfig;
+  /** `login_exchange`: who may connect; absent = `members`. */
+  access?: EnvAccess;
 }
 
 /** Basic YAML policy (§9.8). */

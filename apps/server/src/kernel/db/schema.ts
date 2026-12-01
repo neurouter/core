@@ -311,6 +311,18 @@ export interface EnvironmentsTable {
   updated_at: number;
 }
 
+/** A customer of an environment open to `customers` (0017): a membership-less user, keyed by the API's subject. */
+export interface CustomerIdentitiesTable {
+  id: string;
+  tenant_id: string;
+  environment_id: string;
+  user_id: string;
+  subject: string;
+  label: string;
+  created_at: number;
+  last_sign_in_at: number;
+}
+
 export interface UpstreamTokensTable {
   id: string;
   tenant_id: string;
@@ -1017,6 +1029,7 @@ export interface MainDB {
   tool_embeddings: ToolEmbeddingsTable;
   environments: EnvironmentsTable;
   upstream_tokens: UpstreamTokensTable;
+  customer_identities: CustomerIdentitiesTable;
   upstream_oauth_states: UpstreamOauthStatesTable;
   spec_previews: SpecPreviewsTable;
   api_keys: ApiKeysTable;
@@ -1087,6 +1100,7 @@ export const MAIN_TABLE_COLUMNS = {
   tools: ['seq', 'id', 'tenant_id', 'build_id', 'server_id', 'key', 'name', 'py_name', 'title', 'description', 'kind', 'write', 'hidden', 'pinned', 'deprecated', 'tags', 'def', 'def_hash', 'search_text'],
   tool_embeddings: ['tool_id', 'tenant_id', 'tool_seq', 'model_id', 'dims', 'text_hash', 'embedding', 'updated_at'],
   environments: ['id', 'tenant_id', 'server_id', 'slug', 'name', 'kind', 'base_url', 'build_id', 'auto_promote', 'auth', 'headers', 'writes', 'code_mode', 'limits', 'policies', 'discovery_override', 'allowed_hosts', 'allow_http', 'builtin', 'status', 'health', 'managed_by', 'config_path', 'config_line', 'created_at', 'updated_at'],
+  customer_identities: ['id', 'tenant_id', 'environment_id', 'user_id', 'subject', 'label', 'created_at', 'last_sign_in_at'],
   upstream_tokens: ['id', 'tenant_id', 'environment_id', 'user_id', 'dek_id', 'access_nonce', 'access_ciphertext', 'refresh_nonce', 'refresh_ciphertext', 'scopes', 'expires_at', 'status', 'created_at', 'updated_at'],
   upstream_oauth_states: ['state_hash', 'tenant_id', 'user_id', 'environment_id', 'code_verifier_enc', 'redirect_after', 'expires_at'],
   spec_previews: ['id', 'tenant_id', 'server_id', 'status', 'content', 'source_url', 'state', 'created_by', 'created_at', 'expires_at'],

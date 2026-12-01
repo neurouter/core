@@ -6,7 +6,7 @@ import type { TenantRef } from '../../kernel/tenancy/types.js';
 export type Principal =
   | { type: 'api_key'; userId: string; apiKeyId: string; scopes: Scope[]; profile: string | null; purpose: 'user' | 'eval'; name: string; rateLimit: { perMinute: number; burst: number } | null }
   /** An OAuth token, or a console user acting in the console (`via: console`: no token or client, both null). */
-  | { type: 'user'; userId: string; oauthTokenId: string | null; oauthClientId: string | null; scopes: Scope[]; familyId: string; name: string }
+  | { type: 'user'; userId: string; oauthTokenId: string | null; oauthClientId: string | null; scopes: Scope[]; familyId: string; name: string; /** a customer of the environment (no Neurouter account) */ customer?: boolean }
   | { type: 'external'; subject: string; issuer: string; scopes: Scope[]; bearer: string; name: string };
 
 export interface ClientInfo {

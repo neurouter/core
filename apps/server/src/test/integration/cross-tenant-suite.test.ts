@@ -93,6 +93,7 @@ const BODIES: Record<string, (f: Fixture) => unknown> = {
   'environments.setToolWrite': () => ({ enabled: true }),
   'environments.pinBuild': (f) => ({ buildId: f.build }),
   'environments.setSecret': () => ({ value: 'secret-value' }),
+  'environments.customerBlock': () => ({ blocked: true }),
   'environments.testDraft': () => ({ baseUrl: 'https://api.example.test', auth: { type: 'none' } }),
   'inbox.mergeNeedGroups': (f) => ({ intoGroupId: f.needGroup }),
   'evals.createTask': () => ({ key: 'xt-task', category: 'single', prompt: 'p' }),

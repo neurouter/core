@@ -34,7 +34,24 @@ export type AuthorizeOutcome =
   | { kind: 'error_page'; status: number; error: string; description: string }
   | { kind: 'redirect'; location: string }
   | { kind: 'login'; location: string }
-  | { kind: 'consent'; location: string; requestId: string; cookieValue: string };
+  | { kind: 'consent'; location: string; requestId: string; cookieValue: string }
+  /** customer access: the API's own sign-in, which is also the consent (no Neurouter account) */
+  | { kind: 'customer'; location: string; requestId: string; cookieValue: string };
+
+/** The customer sign-in + consent page of one authorization request. */
+export interface CustomerConsentView {
+  requestId: string;
+  csrfToken: string;
+  redirectUri: string;
+  tenantId: string;
+  client: ConsentView['client'];
+  server: { slug: string; name: string };
+  environment: { id: string; slug: string; name: string; kind: 'dev' | 'qa' | 'prod' };
+  scopes: ConsentView['scopes'];
+}
+
+/** Customer requests carry no user until the sign-in: their cookie binds the request to the browser instead. */
+const CUSTOMER_BINDING = 'customer';
 
 export interface ConsentView {
   requestId: string;
@@ -127,6 +144,15 @@ export class AuthorizationService {
     if (!target) return back('invalid_target', 'Unknown or disabled resource; expected an MCP endpoint of this server');
     const requested = parseScope(q.scope);
     if (!requested) return back('invalid_scope', 'Unsupported scope; supported: mcp:tools mcp:write mcp:code');
+    // customer access: the API's own sign-in identifies the user; no Neurouter session is needed (or used)
+    if (target.environment.access === 'customers') {
+      if (await isClientBlocked(this.db, target.tenantId, client.row.id)) return back('access_denied', 'This client has been blocked by an administrator');
+      const grantable = grantableScopes(target, await this.o.codeModeEnabled(target.tenantId));
+      const id = newId();
+      const params: AuthzParams = { redirect_uri: redirectUri, requested, grantable, state, code_challenge: q.code_challenge, resource: target.resource, environment_id: target.environment.id, server_id: target.server.id };
+      await this.db.insertInto('oauth_authz_requests').values({ id, tenant_id: target.tenantId, client_id: client.row.id, params: toJsonColumn(params), user_id: null, csrf_token: randomToken(16), expires_at: this.clock.now() + AUTHZ_REQUEST_TTL_MS }).execute();
+      return { kind: 'customer', location: `/oauth/customer?request=${id}`, requestId: id, cookieValue: this.consentCookieValue(id, CUSTOMER_BINDING) };
+    }
     if (!user) return { kind: 'login', location: this.o.loginUrl(resumeUrl) };
     // the signed-in user must belong to the resource's tenant; a client blocked by that tenant gets no code (G2, G14)
     if (!(await this.o.isMember(target.tenantId, user.id))) return page('access_denied', `You are not a member of the organization that owns ${target.server.slug}/${target.environment.slug}. Sign in with another account.`, 403);
@@ -147,6 +173,86 @@ export class AuthorizationService {
     const client = await this.clients.byRowId(r.client_id);
     if (!client) throw new OAuthError('invalid_client', 'Unknown client', 404);
     return { r, client, params: parseJsonColumn<AuthzParams>(r.params)! };
+  }
+
+  /** A customer request: no user yet, bound to the browser that started it by the consent cookie. */
+  private async customerRequest(requestId: string, consentCookie: string | undefined) {
+    // tenant-scope: tenant-from-row (the request's tenant drives every later check)
+    const r = await this.db.selectFrom('oauth_authz_requests').selectAll().where('id', '=', requestId).executeTakeFirst();
+    if (!r || r.user_id !== null) throw new OAuthError('invalid_request', 'Unknown authorization request; start again from your AI agent', 404);
+    if (Number(r.expires_at) <= this.clock.now()) throw new OAuthError('invalid_request', 'This sign-in expired; start again from your AI agent', 410);
+    if (!this.cookieMatches(consentCookie, requestId, CUSTOMER_BINDING)) throw new OAuthError('access_denied', 'This sign-in was started in another browser; start again from your AI agent', 403);
+    const client = await this.clients.byRowId(r.client_id);
+    if (!client) throw new OAuthError('invalid_client', 'Unknown client', 404);
+    const params = parseJsonColumn<AuthzParams>(r.params)!;
+    const target = await resolveResource(this.db, this.base(), params.resource);
+    if (!target || target.environment.access !== 'customers') throw new OAuthError('invalid_target', 'This service is no longer available', 410);
+    return { r, client, params, target };
+  }
+
+  async customerView(requestId: string, consentCookie: string | undefined): Promise<CustomerConsentView> {
+    const { r, client, params, target } = await this.customerRequest(requestId, consentCookie);
+    const v = this.scopeView(params);
+    const cimd = client.registration_type === 'cimd';
+    const redirectUris = parseJsonColumn<string[]>(client.redirect_uris) ?? [];
+    return {
+      requestId,
+      csrfToken: r.csrf_token,
+      redirectUri: params.redirect_uri,
+      tenantId: r.tenant_id,
+      client: { name: client.client_name, id: client.client_id, idHost: cimd ? new URL(client.client_id).host : null, verified: cimd, clientUri: client.client_uri, localhostOnly: redirectUris.length > 0 && redirectUris.every(isLoopbackRedirect), redirectHost: hostOf(params.redirect_uri) },
+      server: { slug: target.server.slug, name: target.server.name },
+      environment: { id: target.environment.id, slug: target.environment.slug, name: target.environment.name, kind: target.environment.kind },
+      scopes: v,
+    };
+  }
+
+  /** Checks a customer form post (cookie + request CSRF) before the sign-in is attempted. */
+  async customerCheck(requestId: string, csrf: string | undefined, consentCookie: string | undefined): Promise<CustomerConsentView> {
+    const v = await this.customerView(requestId, consentCookie);
+    if (!csrf || !timingSafeEqualStr(csrf, v.csrfToken)) throw new OAuthError('access_denied', 'The form expired; start again from your AI agent', 403);
+    return v;
+  }
+
+  /**
+   * Completes a customer request after their sign-in (or their Deny): single use; the customer (`userId`) was
+   * found or created by the API's own sign-in. Returns where to send the browser.
+   */
+  async customerDecide(requestId: string, decision: { approve: false } | { approve: true; userId: string; scopes: string[] }, consentCookie: string | undefined, meta: { ip?: string | null; userAgent?: string | null } = {}): Promise<{ redirectTo: string }> {
+    const { r, client, params } = await this.customerRequest(requestId, consentCookie);
+    const del = await this.db.deleteFrom('oauth_authz_requests').where('id', '=', requestId).where('tenant_id', '=', r.tenant_id).executeTakeFirst();
+    if (!Number(del.numDeletedRows)) throw new OAuthError('invalid_request', 'This sign-in was already completed', 409);
+    const base = { state: params.state, iss: this.o.issuer };
+    if (!decision.approve) {
+      this.audit.auth({ tenantId: r.tenant_id, userId: null, action: 'oauth.consent.deny', decision: 'denied_acl', status: 'blocked', reason: `customer · client ${client.client_id} → ${params.resource}`, ...meta });
+      return { redirectTo: withParams(params.redirect_uri, { error: 'access_denied', error_description: 'The user denied the request', ...base }) };
+    }
+    if (await isClientBlocked(this.db, r.tenant_id, client.id)) throw new OAuthError('access_denied', 'This client has been blocked by an administrator', 403);
+    const scopes = [...new Set(['mcp:tools', ...decision.scopes.filter((s): s is McpOAuthScope => params.grantable.includes(s as McpOAuthScope))])];
+    const now = this.clock.now();
+    await this.db
+      .insertInto('oauth_consents')
+      .values({ id: newId(), tenant_id: r.tenant_id, user_id: decision.userId, client_id: client.id, environment_id: params.environment_id, scopes: scopes.join(' '), redirect_uri: params.redirect_uri, created_at: now, revoked_at: null })
+      .onConflict((oc) => oc.columns(['user_id', 'client_id', 'environment_id']).doUpdateSet({ scopes: scopes.join(' '), redirect_uri: params.redirect_uri, created_at: now, revoked_at: null }))
+      .execute();
+    const code = await this.tokens.issueCode({ tenantId: r.tenant_id, clientRowId: client.id, userId: decision.userId, serverId: params.server_id, environmentId: params.environment_id, redirectUri: params.redirect_uri, codeChallenge: params.code_challenge, scopes, resource: params.resource });
+    this.audit.auth({ tenantId: r.tenant_id, userId: decision.userId, action: 'oauth.consent.approve', reason: `customer · client ${client.client_id} → ${params.resource} (${scopes.join(' ')})`, ...meta });
+    return { redirectTo: withParams(params.redirect_uri, { code, ...base }) };
+  }
+
+  private scopeView(params: AuthzParams): ConsentView['scopes'] {
+    const notes: Partial<Record<McpOAuthScope, string>> = { 'mcp:write': 'writes are off in this environment', 'mcp:code': 'code mode is off in this environment' };
+    return (['mcp:tools', 'mcp:write', 'mcp:code'] as McpOAuthScope[]).map((name) => {
+      const can = params.grantable.includes(name);
+      return {
+        name,
+        description: SCOPE_DESCRIPTIONS[name],
+        // mcp:tools always; mcp:write unchecked by default even when requested; mcp:code checked when requested
+        checked: name === 'mcp:tools' || (can && name === 'mcp:code' && params.requested.includes(name)),
+        disabled: name === 'mcp:tools' || !can,
+        ...(can ? {} : { note: notes[name] }),
+      };
+    });
   }
 
   async view(requestId: string, viewer: ConsoleSessionUser): Promise<ConsentView> {

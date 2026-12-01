@@ -1,6 +1,9 @@
 import type { Kysely } from 'kysely';
 import type { MainDB } from '../../kernel/db/schema.js';
 import type { TenantResolver } from '../../kernel/tenancy/types.js';
+import { isCustomerAccess } from '../../kernel/connect-url.js';
+import { parseJsonColumn } from '../../kernel/lib/json.js';
+import type { UpstreamAuthDescriptor } from '../../kernel/runtime-config.js';
 
 /** Former public base URLs (`NEUROUTER_RESOURCE_ALIASES`, spec §11 M4) and the current one. */
 export interface ResourceBase {
@@ -37,7 +40,7 @@ export interface ResolvedResource {
   resource: string;
   tenantId: string;
   server: { id: string; slug: string; name: string };
-  environment: { id: string; slug: string; name: string; kind: 'dev' | 'qa' | 'prod'; writesEnabled: boolean; codeMode: boolean };
+  environment: { id: string; slug: string; name: string; kind: 'dev' | 'qa' | 'prod'; writesEnabled: boolean; codeMode: boolean; /** customers: anyone who can sign in to the API connects (no Neurouter account) */ access: 'members' | 'customers' };
 }
 
 const SERVER_SEG = '[a-z][a-z0-9-]{1,38}[a-z0-9]';
@@ -75,7 +78,7 @@ export async function resolveResource(db: Kysely<MainDB>, base: ResourceBase & {
   const row = await db
     .selectFrom('environments as e')
     .innerJoin('servers as s', 's.id', 'e.server_id')
-    .select(['e.id as env_id', 'e.slug as env_slug', 'e.name as env_name', 'e.kind', 'e.writes', 'e.code_mode', 'e.status as env_status', 's.id as server_id', 's.slug as server_slug', 's.name as server_name', 's.status as server_status', 's.tenant_id'])
+    .select(['e.id as env_id', 'e.slug as env_slug', 'e.name as env_name', 'e.kind', 'e.writes', 'e.code_mode', 'e.auth', 'e.status as env_status', 's.id as server_id', 's.slug as server_slug', 's.name as server_name', 's.status as server_status', 's.tenant_id'])
     .where('s.tenant_id', '=', tenant.id)
     .where('e.tenant_id', '=', tenant.id)
     .where('s.slug', '=', serverSlug)
@@ -87,6 +90,6 @@ export async function resolveResource(db: Kysely<MainDB>, base: ResourceBase & {
     resource: `${publicUrl}/mcp/${tenantSlug === null ? '' : `${tenant.slug}/`}${row.server_slug}/${row.env_slug}`,
     tenantId: row.tenant_id,
     server: { id: row.server_id, slug: row.server_slug, name: row.server_name },
-    environment: { id: row.env_id, slug: row.env_slug, name: row.env_name, kind: row.kind, writesEnabled: writes?.enabled === true, codeMode: row.code_mode === 1 },
+    environment: { id: row.env_id, slug: row.env_slug, name: row.env_name, kind: row.kind, writesEnabled: writes?.enabled === true, codeMode: row.code_mode === 1, access: isCustomerAccess(parseJsonColumn<UpstreamAuthDescriptor>(row.auth)) ? 'customers' : 'members' },
   };
 }

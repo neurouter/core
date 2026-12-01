@@ -18,6 +18,7 @@ import type { SessionService } from '../auth/sessions.js';
 import type { ConfigSync } from '../config-sync/reconcile.js';
 import type { ApiKeysService } from '../keys/api-keys.service.js';
 import type { BuildsService } from '../servers/builds.service.js';
+import type { CustomersService } from '../customers/customers.service.js';
 import type { ServersService } from '../servers/servers.service.js';
 import type { GraphqlIntrospector, SpecFetcher } from '../servers/fetch-spec.js';
 import type { UsersService } from '../users/users.service.js';
@@ -56,6 +57,8 @@ export interface ApiContext {
   runtime: RuntimeConfigSource;
   servers: ServersService;
   builds: BuildsService;
+  /** Customers of environments open to customers. */
+  customers: Pick<CustomersService, 'list' | 'signOut' | 'setBlocked'>;
   fetchSpec: SpecFetcher;
   introspectGraphql: GraphqlIntrospector;
   configSync: ConfigSync;

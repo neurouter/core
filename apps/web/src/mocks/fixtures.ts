@@ -1008,6 +1008,14 @@ export function contractFixtures(db: MockDb, opts: { demo?: boolean; me?: Me } =
     },
     'environments.resetMock': () => null,
     'environments.detectLogin': () => ({ candidates: [] }),
+    'environments.customers': () => ({
+      items: [
+        { id: 'cus_demo1', label: 'maria@example.com', status: 'active', createdAt: iso(Date.now() - 6 * 86_400_000), lastSignInAt: iso(Date.now() - 2 * 86_400_000), lastUsedAt: iso(Date.now() - 3_600_000), connections: 2 },
+        { id: 'cus_demo2', label: 'j.okafor', status: 'blocked', createdAt: iso(Date.now() - 20 * 86_400_000), lastSignInAt: iso(Date.now() - 19 * 86_400_000), lastUsedAt: null, connections: 0 },
+      ],
+    }),
+    'environments.customerSignOut': () => null,
+    'environments.customerBlock': () => null,
     'environments.testDraft': async (ctx) => {
       const b = await body<{ baseUrl: string; auth: UpstreamAuthIn }>(ctx);
       if (/unreachable|\.invalid/.test(b.baseUrl)) return { ok: false, outcome: 'fail', latencyMs: null, credential: 'ok', detail: `${b.baseUrl} did not respond (timeout after 5 s).` };

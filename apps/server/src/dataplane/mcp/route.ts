@@ -14,6 +14,7 @@ import type { Confirmer, ConfirmOutcome, Pipeline } from '../pipeline/pipeline.j
 import type { TaskTracker } from '../tasks/tracker.js';
 import { startCallTrace } from '../../kernel/observability/tracing.js';
 import { bearerChallenge, mcpUrl, protectedResourceMetadata } from './challenge.js';
+import { isCustomerAccess } from '../../kernel/connect-url.js';
 
 type McpParams = { tenant?: string; server: string; env: string };
 import type { Dispatcher } from './dispatch.js';
@@ -341,6 +342,10 @@ export async function mcpRoutes(app: FastifyInstance, d: McpRouteDeps): Promise<
           .header('www-authenticate', challenge(auth.error === 'missing_token' ? undefined : auth.error))
           .type('application/json')
           .send({ error: auth.error === 'missing_token' ? 'unauthorized' : auth.error, error_description: auth.error === 'missing_token' ? 'Authentication required' : `The access token is invalid or not permitted${authWhy(auth.reason)}` });
+      }
+      // customer access ended (the environment is members-only again, or no longer signs users in itself)
+      if (auth.principal.type === 'user' && auth.principal.customer && !isCustomerAccess(bundle.environment.auth)) {
+        return reply.status(401).header('www-authenticate', challenge('invalid_token')).type('application/json').send({ error: 'invalid_token', error_description: 'This environment is no longer open to customers' });
       }
       if (tenant!.status === 'suspended') return reply.status(403).type('application/json').send({ error: 'tenant_suspended', error_description: 'This organization is suspended' });
       if (bundle.environment.status !== 'active' || bundle.server.status !== 'active') return reply.status(503).type('application/json').send({ error: 'environment_disabled' });

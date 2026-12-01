@@ -14,6 +14,8 @@ import { pack, unpack } from '../../kernel/secrets/envelope.js';
 import type { EnvelopeService } from '../../kernel/secrets/envelope.service.js';
 import { s256 } from '../oauth/pkce.js';
 import { exchangeLogin, exchangeRefresh, LoginRejected } from './login-exchange.js';
+import { CustomerBlocked, customerSubject, type CustomersService } from '../customers/customers.service.js';
+import { isCustomerAccess } from '../../kernel/connect-url.js';
 
 export const UPSTREAM_STATE_TTL_MS = 10 * 60_000;
 /** Refresh on use when the access token expires within this window. */
@@ -61,6 +63,8 @@ export class UpstreamOAuthService {
       pepper: string;
       /** Spec §3.5: the signed-in user must belong to the environment's tenant. */
       isMember: (tenantId: string, userId: string) => Promise<boolean>;
+      /** Customer access: finds or creates the customer for a sign-in. */
+      customers?: Pick<CustomersService, 'signIn' | 'isActiveCustomer'>;
       log: { warn: (o: object, m: string) => void; info: (o: object, m: string) => void };
     },
   ) {}
@@ -122,6 +126,62 @@ export class UpstreamOAuthService {
       }
       this.d.log.warn({ err: { message: (err as Error).message }, environmentId: env.id }, 'upstream login failed');
       return { ok: false, rejected: `Sign-in could not be completed (${(err as Error).message.slice(0, 120)}). Contact your Neurouter administrator.` };
+    }
+  }
+
+  /** The sign-in form of an environment open to customers (no Neurouter session: the API's own login decides). */
+  async customerForm(environmentId: string): Promise<{ tenantId: string; environment: { id: string; name: string; slug: string }; server: { name: string }; usernameLabel: string; host: string }> {
+    // tenant-scope: tenant-from-row (a public page: the environment id is the only input, and it must be open to customers)
+    const owner = await this.d.db.selectFrom('environments').select(['tenant_id', 'auth']).where('id', '=', environmentId).executeTakeFirst();
+    if (!owner || !isCustomerAccess(parseJsonColumn<UpstreamAuthDescriptor>(owner.auth))) throw AppError.notFound('Environment');
+    const env = await this.environment(environmentId);
+    if (env.status !== 'active') throw AppError.conflict('This service is not available right now');
+    // tenant-scope: tenant-from-row (same environment)
+    const srv = await this.d.db.selectFrom('environments as e').innerJoin('servers as s', 's.id', 'e.server_id').select(['s.name', 's.status']).where('e.id', '=', env.id).where('e.tenant_id', '=', env.tenant_id).executeTakeFirst();
+    if (srv?.status !== 'active') throw AppError.conflict('This service is not available right now');
+    let host = '';
+    try {
+      host = new URL(env.upstream.baseUrl).host;
+    } catch {
+      /* mock: or invalid */
+    }
+    return { tenantId: env.tenant_id, environment: { id: env.id, name: env.name, slug: env.slug }, server: { name: srv.name }, usernameLabel: env.auth.login?.usernameLabel ?? 'Username', host };
+  }
+
+  /**
+   * Customer sign-in: the API's login call decides who the customer is (its JWT `sub`, else the name typed);
+   * the customer is found or created and their API tokens stored. `existingOnly` (signing in again outside an
+   * MCP authorization) refuses a first sign-in: a customer connects from their AI client first.
+   */
+  async customerLogin(environmentId: string, creds: { username: string; password: string }, opts: { existingOnly?: boolean } = {}): Promise<{ ok: true; userId: string; tenantId: string } | { ok: false; rejected: string }> {
+    const form = await this.customerForm(environmentId);
+    const env = await this.environment(environmentId);
+    if (!this.d.customers || env.auth.type !== 'login_exchange' || !env.auth.login) throw AppError.conflict('This environment is not open to customers');
+    let tokens;
+    try {
+      tokens = await exchangeLogin(this.d.fetch(env.allow_http === 1), env.upstream, env.auth.login, creds, this.d.clock.now());
+    } catch (err) {
+      if (err instanceof LoginRejected) {
+        this.d.audit.auth({ tenantId: env.tenant_id, userId: null, action: 'customer.sign_in_rejected', reason: `environment ${env.id}` });
+        return { ok: false, rejected: err.message };
+      }
+      this.d.log.warn({ err: { message: (err as Error).message }, environmentId: env.id }, 'customer sign-in failed');
+      return { ok: false, rejected: `Sign-in could not be completed (${(err as Error).message.slice(0, 120)}). Contact ${form.server.name || 'the service'}'s support.` };
+    }
+    const subject = customerSubject(tokens.access_token, creds.username);
+    try {
+      if (opts.existingOnly) {
+        // tenant-scope: tenant-from-row (the environment's tenant)
+        const known = await this.d.db.selectFrom('customer_identities').select('user_id').where('tenant_id', '=', env.tenant_id).where('environment_id', '=', env.id).where('subject', '=', subject).executeTakeFirst();
+        if (!known || !(await this.d.customers.isActiveCustomer(env.tenant_id, env.id, known.user_id))) return { ok: false, rejected: known ? new CustomerBlocked().message : 'Connect from your AI agent first; this page only renews an existing connection.' };
+      }
+      const { userId } = await this.d.customers.signIn(env.tenant_id, env.id, subject, creds.username);
+      await this.save(env.tenant_id, env.id, userId, tokens, null);
+      this.d.audit.auth({ tenantId: env.tenant_id, userId, action: 'customer.sign_in', reason: `environment ${env.id}` });
+      return { ok: true, userId, tenantId: env.tenant_id };
+    } catch (err) {
+      if (err instanceof CustomerBlocked) return { ok: false, rejected: err.message };
+      throw err;
     }
   }
 

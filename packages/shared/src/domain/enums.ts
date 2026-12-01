@@ -61,6 +61,12 @@ export const ConfirmMode = z.enum(['none', 'elicit', 'deny_without_elicitation']
 export type ConfirmMode = z.infer<typeof ConfirmMode>;
 
 export const UpstreamAuthType = z.enum(['none', 'bearer', 'header', 'query', 'basic', 'oauth_passthrough', 'oauth_client_credentials', 'login_exchange']);
+/**
+ * Who may connect to an environment with per-user sign-in: `members` of the organization (a Neurouter
+ * account), or `customers`: anyone who can sign in to the API itself (no Neurouter account).
+ */
+export const EnvAccess = z.enum(['members', 'customers']);
+export type EnvAccess = z.infer<typeof EnvAccess>;
 export type UpstreamAuthType = z.infer<typeof UpstreamAuthType>;
 
 export const ToolKind = z.enum(['http', 'graphql', 'composite']);

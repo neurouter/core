@@ -38,7 +38,7 @@ export function authFromApi(a: UpstreamAuthIn): UpstreamAuthDescriptor {
         ...(a.upstreamAudience ? { upstreamAudience: a.upstreamAudience } : {}),
       };
     case 'login_exchange':
-      return { type: 'login_exchange', login: a.login };
+      return { type: 'login_exchange', login: a.login, access: a.access };
   }
 }
 
