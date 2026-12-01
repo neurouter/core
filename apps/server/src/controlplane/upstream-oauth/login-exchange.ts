@@ -54,6 +54,31 @@ function errorMessage(body: unknown, status: number): string {
   return (typeof m === 'string' && m.trim() ? m.trim() : `the API answered ${status}`).slice(0, 200);
 }
 
+/**
+ * A sign-in refused inside the payload (HTTP 200, no GraphQL `errors`, a null token and an `errors` /
+ * `userErrors` / `customerUserErrors` list next to it): Saleor, Shopify and most Relay-style APIs.
+ */
+function payloadErrorMessage(body: unknown): string | null {
+  const data = (body as { data?: unknown } | null)?.data;
+  const seen: unknown[] = [];
+  const visit = (v: unknown, depth: number): string | null => {
+    if (!v || typeof v !== 'object' || depth > 3 || seen.includes(v)) return null;
+    seen.push(v);
+    for (const [k, x] of Object.entries(v as Record<string, unknown>)) {
+      if (/errors$/i.test(k) && Array.isArray(x)) {
+        const m = x.map((e) => (e as { message?: unknown } | null)?.message).find((m) => typeof m === 'string' && m.trim());
+        if (typeof m === 'string') return m.trim().slice(0, 200);
+      }
+    }
+    for (const x of Object.values(v as Record<string, unknown>)) {
+      const m = Array.isArray(x) ? null : visit(x, depth + 1);
+      if (m) return m;
+    }
+    return null;
+  };
+  return visit(data, 0);
+}
+
 function tokensFrom(body: unknown, paths: { tokenPath: string; refreshTokenPath?: string | undefined; expiresInPath?: string | undefined }, nowMs: number): ExchangedTokens | null {
   const token = readPath(body, paths.tokenPath);
   if (typeof token !== 'string' || !token) return null;
@@ -90,6 +115,8 @@ export async function exchangeLogin(
   const t = status >= 200 && status < 300 ? tokensFrom(json, c, nowMs) : null;
   if (t) return t;
   if (status === 400 || status === 401 || status === 403 || (status >= 200 && status < 300 && (json as { errors?: unknown[] } | null)?.errors?.length)) throw new LoginRejected(errorMessage(json, status));
+  const refused = status >= 200 && status < 300 ? payloadErrorMessage(json) : null;
+  if (refused) throw new LoginRejected(refused);
   throw new Error(status >= 200 && status < 300 ? `the login response has no token at ${c.tokenPath}` : `the login call answered ${status}`);
 }
 
@@ -103,5 +130,7 @@ export async function exchangeRefresh(fetch: FetchLike, env: { baseUrl: string; 
   const t = status >= 200 && status < 300 ? tokensFrom(json, r, nowMs) : null;
   if (t) return t;
   if (status === 400 || status === 401 || status === 403 || (status >= 200 && status < 300 && (json as { errors?: unknown[] } | null)?.errors?.length)) throw new LoginRejected(errorMessage(json, status));
+  const refused = status >= 200 && status < 300 ? payloadErrorMessage(json) : null;
+  if (refused) throw new LoginRejected(refused);
   throw new Error(`the refresh call answered ${status}`);
 }
