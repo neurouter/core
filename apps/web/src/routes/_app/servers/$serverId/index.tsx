@@ -9,7 +9,7 @@ import { Button } from '@/components/ui/button';
 import { Skeleton } from '@/components/ui/skeleton';
 import { runsQuery } from '@/features/evals/queries';
 import { needGroupsQuery } from '@/features/inbox/queries';
-import { callsByModeQuery, dayRange, overviewQuery } from '@/features/overview/queries';
+import { callsByModeQuery, dayRange, errorsByModeQuery, overviewQuery } from '@/features/overview/queries';
 import { ReadinessCard } from '@/features/readiness/readiness-card';
 import { CallsChart, ChartLegend, callsByDay } from '@/features/servers/calls-chart';
 import { EnvMiniCard } from '@/features/servers/env-summary';
@@ -34,7 +34,9 @@ function ServerOverview() {
   // one 14-day range (today included) for the chart and the KPIs under it, so their counts agree
   const [range] = useState(() => dayRange(14, Date.now()));
   const chart = useQuery(callsByModeQuery(serverId, range));
-  const days = chart.data ? callsByDay(chart.data, range) : null;
+  const failed = useQuery(errorsByModeQuery(serverId, range));
+  // the bars wait for both series, so the red part never appears after the rest
+  const days = chart.data && (failed.data || failed.isError) ? callsByDay(chart.data, range, failed.data) : null;
   const metrics = useQuery(overviewQuery({ serverId, ...range }));
   const tools = useQuery(toolsQuery(serverId, {}));
   // a server with only the built-in mock still connects (to mock): the card was a skeleton forever (staging)
@@ -59,6 +61,9 @@ function ServerOverview() {
         </h2>
         <ChartLegend />
         <span className="text-[12.5px] text-muted-foreground">Last 14 days</span>
+        <Link to="/audit" search={{ server: serverId }} className="text-[13px] text-primary hover:underline">
+          Audit log
+        </Link>
       </div>
       {chart.isError ? (
         <ErrorState error={chart.error} onRetry={() => void chart.refetch()} />
@@ -124,7 +129,11 @@ function ServerOverview() {
             <tbody>
               {metrics.data.topTools.map((t) => (
                 <tr key={t.tool} className="border-t">
-                  <td className="px-5 py-2.5 font-mono text-[13px]">{t.tool}</td>
+                  <td className="px-5 py-2.5 font-mono text-[13px]">
+                    <Link to="/audit" search={{ server: serverId, tool: t.tool }} className="hover:underline" title={`${t.tool} calls in the audit log`}>
+                      {t.tool}
+                    </Link>
+                  </td>
                   <td className="px-2 py-2.5">{writeOf.has(t.tool) ? <WriteBadge write={!!writeOf.get(t.tool)} /> : null}</td>
                   <td className="px-2 py-2.5 text-right tabular-nums">{formatNumber(t.calls)}</td>
                   <td className="px-5 py-2.5 text-right text-muted-foreground tabular-nums">{formatPercent(t.errorRate, 1)}</td>
@@ -155,16 +164,17 @@ function ServerOverview() {
     <section aria-labelledby="wish-title" className="flex flex-col gap-2.5 rounded-xl border bg-card p-4">
       <div className="flex items-center">
         <h2 id="wish-title" className="flex-1 text-base font-semibold">
-          What agents wish they could do
+          Unmet needs
         </h2>
         <Link to="/inbox" search={{ server: serverId }} className="text-[13px] text-primary hover:underline">
           Inbox
         </Link>
       </div>
-      {needs.data?.items.length === 0 ? <p className="text-[13px] text-muted-foreground">No unmet needs reported.</p> : null}
-      {needs.data?.items.slice(0, phone ? 2 : 3).map((g) => (
+      {needs.data?.items.length === 0 ? <p className="text-[13px] text-muted-foreground">None reported by agents yet.</p> : null}
+      {needs.data?.items.slice(0, 3).map((g) => (
         <div key={g.id} className="flex items-center gap-2.5 text-[13.5px]">
-          <Link to="/inbox/needs/$groupId" params={{ groupId: g.id }} className="min-w-0 flex-1 hover:underline">
+          {/* one line each: agents describe needs in whole sentences; the full text is in the inbox and on hover */}
+          <Link to="/inbox/needs/$groupId" params={{ groupId: g.id }} className="min-w-0 flex-1 truncate hover:underline" title={g.label}>
             {g.label}
           </Link>
           <span className="rounded-full bg-muted px-2 py-px font-semibold tabular-nums">{g.count}</span>
@@ -188,7 +198,7 @@ function ServerOverview() {
             <CopyButton value={connect.data.mcpUrl} label="Copy" variant="outline" size="sm" />
           </div>
           <span className="text-[12.5px] text-muted-foreground">
-            Claude Code, Cursor and VS Code snippets in{' '}
+            Set up Claude Code, Claude, ChatGPT, Cursor or VS Code in{' '}
             <Link to="/connect" search={{ server: serverId }} className="text-primary hover:underline">
               Connect a client
             </Link>
