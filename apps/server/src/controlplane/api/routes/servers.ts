@@ -13,6 +13,7 @@ import { CONFIG_CHANGED, environmentRuntime, parseExposure, parseOpsTools } from
 import { requireTenant, requireUser, tenantOf } from '../../auth/guards.js';
 import { assertEnvRefsAllowed } from '../env-refs.js';
 import { assertCreateQuota } from '../quotas.js';
+import { isCustomerAccess } from '../../../kernel/connect-url.js';
 import { envRefDenialMessage } from '../../../kernel/secrets/env-refs.js';
 import type { TenantRef } from '../../../kernel/tenancy/types.js';
 import { assertConsoleManaged, assertWithinCodeCap, EnvironmentsService } from '../../environments/environments.service.js';
@@ -108,17 +109,26 @@ export function connectConfig(c: ApiContext, s: { slug: string; name: string; ex
   const jsonCfg = (extra: Record<string, string> = {}) => JSON.stringify({ mcpServers: { [name]: { url, headers: { Authorization: 'Bearer ${env:NEUROUTER_API_KEY}', ...extra } } } }, null, 2);
   const vscode = (extra: Record<string, string> = {}) => JSON.stringify({ inputs: [{ type: 'promptString', id: 'neurouter-key', description: 'Neurouter API key', password: true }], servers: { [name]: { type: 'http', url, headers: { Authorization: 'Bearer ${input:neurouter-key}', ...extra } } } }, null, 2);
   const curl = (extra = '') => `curl -s ${url} -H "${header}" -H "Content-Type: application/json" -H "Accept: application/json, text/event-stream"${extra} -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'`;
+  // sign-in snippets: no key; the client discovers OAuth from the 401 and opens a browser
+  const signInJson = (extra: Record<string, string> = {}) => JSON.stringify({ mcpServers: { [name]: { url, ...(Object.keys(extra).length ? { headers: extra } : {}) } } }, null, 2);
+  const signInVscode = (extra: Record<string, string> = {}) => JSON.stringify({ servers: { [name]: { type: 'http', url, ...(Object.keys(extra).length ? { headers: extra } : {}) } } }, null, 2);
+  const code = { 'X-Neurouter-Exposure': 'code' };
   return {
+    setupPageUrl: url,
+    access: isCustomerAccess(rt.auth) ? 'customers' : 'members',
     mcpUrl: url,
     resourceMetadataUrl: resourceMetadataUrl(c.config.publicUrl, s.slug, e.slug, tenantSlug),
     environment: { id: e.id, slug: e.slug, kind: e.kind },
     auth: { apiKey: true, oauth: true, externalAs: c.config.externalAs ? { issuer: c.config.externalAs.issuer } : null },
     summary: { exposure: exposure.mode, discovery: exposure.discovery, listedTools, codeMode, writesEnabled: rt.writes.enabled },
     clients: [
-      { id: 'claude-code', name: 'Claude Code', snippet: `claude mcp add --transport http ${name} ${url} --header "${header}"`, codeModeOnlySnippet: `claude mcp add --transport http ${name} ${url} --header "${codeHeader}"` },
-      { id: 'cursor', name: 'Cursor', snippet: jsonCfg(), codeModeOnlySnippet: jsonCfg({ 'X-Neurouter-Exposure': 'code' }) },
-      { id: 'vscode', name: 'VS Code', snippet: vscode(), codeModeOnlySnippet: vscode({ 'X-Neurouter-Exposure': 'code' }) },
-      { id: 'http', name: 'HTTP (curl)', snippet: curl(), codeModeOnlySnippet: curl(' -H "X-Neurouter-Exposure: code"') },
+      { id: 'claude-code', name: 'Claude Code', snippet: `claude mcp add --transport http ${name} ${url} --header "${header}"`, codeModeOnlySnippet: `claude mcp add --transport http ${name} ${url} --header "${codeHeader}"`, signInSnippet: `claude mcp add --transport http ${name} ${url}`, signInCodeModeOnlySnippet: `claude mcp add --transport http ${name} ${url} --header "X-Neurouter-Exposure: code"`, apiKey: true, steps: null },
+      // custom connectors: the URL only, and the app signs in (no API-key header); steps checked against the apps' docs, as on the setup page
+      { id: 'claude', name: 'Claude', snippet: url, codeModeOnlySnippet: url, signInSnippet: url, signInCodeModeOnlySnippet: null, apiKey: false, steps: ['Open Customize › Connectors, choose + Add, then Add custom connector.', `Name it ${s.name}, paste the URL, and choose Continue; sign in when asked.`, 'On Team and Enterprise plans an owner adds the connector under Organization settings › Connectors first; members then choose Connect.'] },
+      { id: 'chatgpt', name: 'ChatGPT', snippet: url, codeModeOnlySnippet: url, signInSnippet: url, signInCodeModeOnlySnippet: null, apiKey: false, steps: ['Open Plugins, choose +, then Add custom MCP server.', 'Paste the URL, set authentication to OAuth, and create it; sign in when asked.', 'Custom MCP servers need a ChatGPT plan that allows them (Business, Enterprise or Edu).'] },
+      { id: 'cursor', name: 'Cursor', snippet: jsonCfg(), codeModeOnlySnippet: jsonCfg(code), signInSnippet: signInJson(), signInCodeModeOnlySnippet: signInJson(code), apiKey: true, steps: null },
+      { id: 'vscode', name: 'VS Code', snippet: vscode(), codeModeOnlySnippet: vscode(code), signInSnippet: signInVscode(), signInCodeModeOnlySnippet: signInVscode(code), apiKey: true, steps: null },
+      { id: 'http', name: 'HTTP (curl)', snippet: curl(), codeModeOnlySnippet: curl(' -H "X-Neurouter-Exposure: code"'), signInSnippet: null, signInCodeModeOnlySnippet: null, apiKey: true, steps: null },
     ],
   };
 }

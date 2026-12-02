@@ -10,6 +10,8 @@ import { Skeleton } from '@/components/ui/skeleton';
 import { entitlementsQueryOptions } from '@/features/auth/queries';
 import { AgentSummary } from '@/features/connect/agent-summary';
 import { ClientSnippet } from '@/features/connect/client-snippet';
+import { SetupPageLink } from '@/features/connect/setup-page-link';
+import { Segmented } from '@/components/filters/segmented';
 import { environmentsQuery } from '@/features/environments/queries';
 import { keysQuery } from '@/features/keys/queries';
 import { connectQuery, opsToolsQuery, serverQuery, serversQuery } from '@/features/servers/queries';
@@ -18,8 +20,9 @@ import { CreateKeyDialog } from '@/features/keys/create-key-dialog';
 const search = z.object({
   server: z.string().optional().catch(undefined),
   env: z.string().optional().catch(undefined),
-  client: z.enum(['claude-code', 'cursor', 'vscode', 'http']).optional().catch(undefined),
+  client: z.enum(['claude-code', 'claude', 'chatgpt', 'cursor', 'vscode', 'http']).optional().catch(undefined),
   key: z.coerce.string().optional().catch(undefined),
+  auth: z.enum(['sign-in', 'api-key']).optional().catch(undefined),
 });
 
 export const Route = createFileRoute('/_app/connect')({
@@ -43,10 +46,11 @@ function ConnectPage() {
   const ops = useQuery({ ...opsToolsQuery(sid), enabled: !!sid });
   const plan = useQuery(entitlementsQueryOptions());
   const envKeys = keys.data?.items.filter((k) => k.environment.id === eid) ?? [];
+  const mode = f.auth === 'api-key' ? 'api-key' : 'sign-in';
   const set = (p: Partial<z.infer<typeof search>>) => void navigate({ search: (prev) => ({ ...prev, ...p }), replace: true });
   return (
     <>
-      <PageHeader title="Connect a client" description="Add a Neurouter server to Claude Code, Cursor, VS Code or any MCP client." />
+      <PageHeader title="Connect a client" description="Add a Neurouter server to Claude Code, Claude, ChatGPT, Cursor, VS Code or any MCP client. Clients sign in in a browser; an API key is for scripts and CI." />
       <div className="flex flex-wrap gap-3">
         <div className="flex min-w-0 max-w-full flex-col gap-1.5">
           <label htmlFor="c-server" className="text-sm font-medium">
@@ -82,13 +86,19 @@ function ConnectPage() {
               <span className="text-[12.5px] text-muted-foreground">MCP endpoint</span>
               <span className="font-mono text-[13px] break-all">{cfg.data.mcpUrl}</span>
             </div>
-            <ClientSnippet key={`${sid}-${eid}`} config={cfg.data} initialClient={f.client} onClientChange={(c) => set({ client: c })} />
-            <p className="text-[12.5px] text-muted-foreground">
-              Auth: {cfg.data.auth.apiKey ? 'API key' : ''}
-              {cfg.data.auth.apiKey && cfg.data.auth.oauth ? ' or ' : ''}
-              {cfg.data.auth.oauth ? 'OAuth sign-in (the client opens a browser)' : ''}.
-            </p>
-            {!envKeys.length ? (
+            <Segmented
+              label="How the client authenticates"
+              size="sm"
+              value={mode}
+              onChange={(v) => set({ auth: v === 'sign-in' ? undefined : v })}
+              options={[
+                { value: 'sign-in', label: 'Sign in with a browser' },
+                { value: 'api-key', label: 'API key' },
+              ]}
+            />
+            <ClientSnippet key={`${sid}-${eid}-${mode}`} config={cfg.data} mode={mode} initialClient={f.client} onClientChange={(c) => set({ client: c })} />
+            <SetupPageLink url={cfg.data.setupPageUrl} access={cfg.data.access} serverName={server.data?.name ?? 'this server'} />
+            {mode === 'sign-in' ? null : !envKeys.length ? (
               <div className="flex flex-wrap items-center gap-3 rounded-lg bg-brand-muted px-3 py-2.5 text-[13.5px]">
                 <KeyRoundIcon aria-hidden="true" className="size-4 text-primary" />
                 <span className="flex-1">No API key for this environment yet.</span>

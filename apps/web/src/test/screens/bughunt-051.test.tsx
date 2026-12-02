@@ -119,7 +119,7 @@ describe('not-found and retries', () => {
 
 describe('"What agents will see"', () => {
   const config = (summary: Partial<ConnectConfig['summary']>): ConnectConfig => ({
-    mcpUrl: 'https://x/mcp/s/dev', resourceMetadataUrl: 'https://x', environment: { id: 'e', slug: 'dev', kind: 'dev' }, auth: { apiKey: true, oauth: true, externalAs: null },
+    mcpUrl: 'https://x/mcp/s/dev', setupPageUrl: 'https://x/mcp/s/dev', access: 'members', resourceMetadataUrl: 'https://x', environment: { id: 'e', slug: 'dev', kind: 'dev' }, auth: { apiKey: true, oauth: true, externalAs: null },
     summary: { exposure: 'auto', discovery: 'auto', listedTools: 6, codeMode: true, writesEnabled: false, ...summary }, clients: [],
   });
   const ops: OpsToolRow[] = (['begin_task', 'end_task', 'report_unmet_need', 'log_decision', 'report_issue', 'explain_error', 'get_examples', 'whoami'] as const).map((n) => ({

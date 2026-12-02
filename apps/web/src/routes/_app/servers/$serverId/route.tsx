@@ -14,6 +14,7 @@ import { connectQuery, serverQuery } from '@/features/servers/queries';
 import { toolQuery } from '@/features/tools/queries';
 import { environmentsQuery } from '@/features/environments/queries';
 import { ClientSnippet } from '@/features/connect/client-snippet';
+import { SetupPageLink } from '@/features/connect/setup-page-link';
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from '@/components/ui/sheet';
 import { Skeleton } from '@/components/ui/skeleton';
 
@@ -99,15 +100,17 @@ function ConnectSheet({ serverId }: { serverId: string }) {
   const envs = useQuery({ ...environmentsQuery(serverId), enabled: !!connect });
   const env = envs.data?.items.find((e) => !e.isMock) ?? envs.data?.items[0];
   const cfg = useQuery({ ...connectQuery(serverId, env?.id), enabled: !!connect && !!env });
+  const server = useQuery(serverQuery(serverId));
   return (
     <Sheet open={!!connect} onOpenChange={(o) => !o && void navigate({ to: '.', search: (p: Record<string, unknown>) => ({ ...p, connect: undefined }) as never })}>
       <SheetContent className="w-full overflow-y-auto sm:max-w-xl">
         <SheetHeader>
           <SheetTitle>Connect a client</SheetTitle>
-          <SheetDescription>The server is live{env ? ` on ${env.slug}` : ''}. Add it to your agent with a key for one environment.</SheetDescription>
+          <SheetDescription>The server is live{env ? ` on ${env.slug}` : ''}. Add it to your agent; the agent signs in in a browser.</SheetDescription>
         </SheetHeader>
         <div className="flex flex-col gap-3 px-4 pb-6">
           {cfg.data ? <ClientSnippet config={cfg.data} /> : <Skeleton className="h-40" />}
+          {cfg.data ? <SetupPageLink url={cfg.data.setupPageUrl} access={cfg.data.access} serverName={server.data?.name ?? 'this server'} /> : null}
           <Link to="/connect" search={{ server: serverId }} className="text-[13.5px] text-primary hover:underline">
             More options and API keys
           </Link>
