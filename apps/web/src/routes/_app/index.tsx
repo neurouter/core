@@ -71,7 +71,7 @@ function EmptyOverview() {
       <ol className="grid gap-3 md:grid-cols-3" aria-label="How it works">
         {[
           ['1', 'Import', 'The spec becomes a curated set of MCP tools. Writes stay off until you enable them.'],
-          ['2', 'Connect', 'Create a key for one environment and add the server to Claude Code, Cursor or VS Code.'],
+          ['2', 'Connect', 'Add the server to Claude Code, Claude, ChatGPT, Cursor or VS Code. People sign in with a browser; scripts use an API key.'],
           ['3', 'Measure', 'Run an eval: generated tasks × models × tool and code mode give a 0–100 score.'],
         ].map(([n, title, text]) => (
           <li key={n} className="flex gap-3 rounded-xl border bg-card p-4">
