@@ -1,5 +1,5 @@
 import { GRAPHQL_ACCEPT, MOCK_PAGING_HEADER, shapeResponse, wrapStructured } from '@neurouter/compiler';
-import { graphqlCallUrl } from './graphql-url.js';
+import { graphqlCallUrl, graphqlVariables } from './graphql-url.js';
 import {
   META_CALL_ID,
   META_DRY_RUN,
@@ -602,7 +602,7 @@ export class Pipeline {
           const url = graphqlCallUrl(env.baseUrl, tool.binding.endpointPath);
           if (!hostAllowed(url, env.allowedHosts)) throw new RequestBuildError(`host ${url.host} is not in allowedHosts`, 'host_not_allowed');
           urlTemplate = url.pathname;
-          const variables = Object.fromEntries(tool.binding.variables.map((v) => [v.name, specArgs[v.arg]]).filter(([, v]) => v !== undefined));
+          const variables = graphqlVariables(tool, specArgs);
           const body = JSON.stringify({ query: tool.binding.document, variables });
           upstream = await this.traced(ctx, tool.name, (trace) => this.d.http.invoke(env.id, { method: 'POST', url, urlTemplate, headers: { accept: GRAPHQL_ACCEPT, 'content-type': 'application/json', 'user-agent': `neurouter/${this.d.version}`, ...lower(env.headers), ...cred.headers, ...trace }, body }, { timeoutMs: lim.timeoutMs, maxBytes: lim.maxResponseBytes, allowHttp: env.allowHttp, ...upstreamOpts, ...(opts.signal ? { signal: opts.signal } : {}) }));
         } else {
@@ -977,7 +977,7 @@ export class Pipeline {
       if (ctx.contract === 2) headers[MOCK_PAGING_HEADER] = 'tokens';
     } else if (tool.binding.type === 'graphql') {
       path = tool.binding.endpointPath ?? '/graphql';
-      body = { query: tool.binding.document, variables: Object.fromEntries(tool.binding.variables.map((v) => [v.name, specArgs[v.arg]]).filter(([, v]) => v !== undefined)) };
+      body = { query: tool.binding.document, variables: graphqlVariables(tool, specArgs) };
     }
     const res = await this.d.mock.handle({ ns, method, path, query, headers, body, mockModel: ctx.bundle.build.mockModel() });
     const json = res.body === undefined ? '' : JSON.stringify(res.body);
