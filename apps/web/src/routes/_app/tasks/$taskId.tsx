@@ -283,7 +283,7 @@ function RailSections({ rail, decs, writes, task, onCall }: { rail: 'decisions' 
           <span className="font-semibold">Related</span>
           {task.unmetNeeds.map((n) => (
             <Link key={n.id} to="/inbox/needs/$groupId" params={{ groupId: n.groupId }} className="text-[13px] text-primary hover:underline">
-              Unmet need: {n.intent}
+              Tool request: {n.intent}
             </Link>
           ))}
           {task.issues.map((i) => (
@@ -296,7 +296,7 @@ function RailSections({ rail, decs, writes, task, onCall }: { rail: 'decisions' 
               From an eval run
             </Link>
           ) : null}
-          {!task.unmetNeeds.length && !task.issues.length && !task.evalRunId ? <span className="text-[13px] text-muted-foreground">No unmet needs or issues reported.</span> : null}
+          {!task.unmetNeeds.length && !task.issues.length && !task.evalRunId ? <span className="text-[13px] text-muted-foreground">No tool requests or issues reported.</span> : null}
         </section>
       ) : null}
     </>

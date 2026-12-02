@@ -14,7 +14,7 @@ export const Route = createFileRoute('/_app/inbox/needs/$groupId')({
 function NeedPage() {
   const { groupId } = Route.useParams();
   const g = useQuery(needGroupQuery(groupId));
-  useSetCrumbs([{ label: 'Inbox', to: '/inbox' }, { label: g.data?.label ?? 'Unmet need' }]);
+  useSetCrumbs([{ label: 'Inbox', to: '/inbox' }, { label: g.data?.label ?? 'Tool request' }]);
   if (g.isError) return <ErrorState error={g.error} onRetry={() => void g.refetch()} />;
   return (
     <div className="max-w-3xl">

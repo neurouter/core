@@ -173,7 +173,7 @@ function Dashboard() {
           {!needs.data ? (
             <Skeleton className="h-24" />
           ) : !needs.data.items.some((g) => g.status === 'open' || g.status === 'planned') && !issues.data?.items.length ? (
-            <p className="py-2 text-[13.5px] text-muted-foreground">Nothing needs attention: no open unmet needs or issues.</p>
+            <p className="py-2 text-[13.5px] text-muted-foreground">Nothing needs attention: no open tool requests or issues.</p>
           ) : (
             <ul className="flex flex-col divide-y">
               {needs.data.items

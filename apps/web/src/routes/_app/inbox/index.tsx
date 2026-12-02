@@ -58,7 +58,7 @@ function InboxPage() {
         value={tab}
         onChange={(v) => void navigate({ search: (p) => ({ ...p, tab: v }) })}
         tabs={[
-          { value: 'needs', label: 'Unmet needs', count: needs.data?.items.length ?? summary.data?.needs.open },
+          { value: 'needs', label: 'Requested tools', count: needs.data?.items.length ?? summary.data?.needs.open },
           { value: 'issues', label: 'Issues', count: issues.data?.items.length ?? summary.data?.issues.open },
         ]}
       />
@@ -74,7 +74,7 @@ function InboxPage() {
             {needs.data && !needs.data.items.length ? (
               <EmptyState
                 icon={InboxIcon}
-                title="No unmet needs reported"
+                title="No tool requests from agents"
                 description={
                   <>
                     Agents report them with <code>report_unmet_need</code>. Make sure it is enabled in the server's Ops tools settings.
@@ -85,10 +85,10 @@ function InboxPage() {
             {needs.data?.items.length ? (
               <div className="overflow-x-auto rounded-xl border">
                 <table className="w-full text-[13.5px]">
-                  <caption className="sr-only">Unmet-need groups</caption>
+                  <caption className="sr-only">Tool requests, grouped</caption>
                   <thead>
                     <tr className="bg-muted/50 text-left text-muted-foreground">
-                      <th scope="col" className="px-4 py-2 font-medium">Need</th>
+                      <th scope="col" className="px-4 py-2 font-medium">Request</th>
                       <th scope="col" className="px-2 py-2 text-right font-medium">Reports</th>
                       <th scope="col" className="px-2 py-2 text-right font-medium">Keys</th>
                       <th scope="col" className="hidden px-2 py-2 font-medium sm:table-cell">14 days</th>
@@ -106,7 +106,7 @@ function InboxPage() {
             ) : null}
           </div>
           {wide && selected ? (
-            <aside aria-label="Selected need" className="flex min-w-[300px] flex-[1_1_340px] flex-col rounded-xl border border-brand-border p-4.5">
+            <aside aria-label="Selected request" className="flex min-w-[300px] flex-[1_1_340px] flex-col rounded-xl border border-brand-border p-4.5">
               <NeedGroupPanel groupId={selected} />
             </aside>
           ) : null}

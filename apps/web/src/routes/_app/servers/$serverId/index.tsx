@@ -164,13 +164,13 @@ function ServerOverview() {
     <section aria-labelledby="wish-title" className="flex flex-col gap-2.5 rounded-xl border bg-card p-4">
       <div className="flex items-center">
         <h2 id="wish-title" className="flex-1 text-base font-semibold">
-          Unmet needs
+          Agent-requested tools
         </h2>
         <Link to="/inbox" search={{ server: serverId }} className="text-[13px] text-primary hover:underline">
           Inbox
         </Link>
       </div>
-      {needs.data?.items.length === 0 ? <p className="text-[13px] text-muted-foreground">None reported by agents yet.</p> : null}
+      {needs.data?.items.length === 0 ? <p className="text-[13px] text-muted-foreground">No requests from agents yet.</p> : null}
       {needs.data?.items.slice(0, 3).map((g) => (
         <div key={g.id} className="flex items-center gap-2.5 text-[13.5px]">
           {/* one line each: agents describe needs in whole sentences; the full text is in the inbox and on hover */}
