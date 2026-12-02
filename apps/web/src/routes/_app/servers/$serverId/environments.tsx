@@ -22,6 +22,7 @@ import { serverQuery } from '@/features/servers/queries';
 import { ApiError } from '@/lib/api-client';
 import { formatRelative } from '@/lib/format';
 import { notifyError, notifySuccess } from '@/lib/notify';
+import { SetupPageLink } from '@/features/connect/setup-page-link';
 
 const search = z.object({ env: z.string().optional().catch(undefined) });
 
@@ -460,6 +461,7 @@ function EnvironmentForm({ serverId, env, onClose }: { serverId: string; env: En
         {authType === 'login_exchange' && !env.isMock ? <LoginExchangeFields envId={env.id} value={login} onChange={setLogin} locked={locked} /> : null}
         {authType === 'login_exchange' && !env.isMock ? <AccessFields value={access} onChange={setAccess} locked={locked} serverName={serverName} /> : null}
         {a.type === 'login_exchange' && a.access === 'customers' && authType === 'login_exchange' && !env.isMock ? <CustomersList envId={env.id} /> : null}
+        {!env.isMock ? <SetupPageLink url={env.mcpUrl} access={a.type === 'login_exchange' && a.access === 'customers' ? 'customers' : 'members'} serverName={serverName} /> : null}
         {((a.type === 'login_exchange' && a.access !== 'customers') || (a.type === 'oauth_passthrough' && a.connectUrl)) && authType === a.type && !env.isMock ? (
           <p className="text-[13px]">
             {a.connected ? 'You are signed in to this API.' : 'You are not signed in to this API yet.'}{' '}

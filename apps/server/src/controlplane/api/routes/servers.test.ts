@@ -43,7 +43,25 @@ describe('servers / specs / builds API', () => {
     expect(dl.body).toContain('openapi');
     const conn = await t.json(t.admin, { url: `/api/servers/${server.id}/connect` }, 200);
     expect(conn.mcpUrl).toBe('http://console.test/mcp/petstore/mock');
-    expect(conn.clients.map((x: any) => x.id)).toEqual(['claude-code', 'cursor', 'vscode', 'http']);
+    expect(conn.clients.map((x: any) => x.id)).toEqual(['claude-code', 'claude', 'chatgpt', 'cursor', 'vscode', 'http']);
+    // sign-in snippets carry no key (the client signs in in a browser); the key snippets keep the placeholder
+    expect(conn.setupPageUrl).toBe(conn.mcpUrl);
+    expect(conn.access).toBe('members');
+    const byId = Object.fromEntries(conn.clients.map((x: any) => [x.id, x]));
+    expect(byId['claude-code'].signInSnippet).toBe('claude mcp add --transport http petstore-mock http://console.test/mcp/petstore/mock');
+    expect(byId['claude-code'].signInCodeModeOnlySnippet).toContain('--header "X-Neurouter-Exposure: code"');
+    expect(JSON.parse(byId.cursor.signInSnippet)).toEqual({ mcpServers: { 'petstore-mock': { url: 'http://console.test/mcp/petstore/mock' } } });
+    expect(JSON.parse(byId.vscode.signInSnippet)).toEqual({ servers: { 'petstore-mock': { type: 'http', url: 'http://console.test/mcp/petstore/mock' } } });
+    for (const c of conn.clients) {
+      for (const sn of [c.signInSnippet, c.signInCodeModeOnlySnippet]) if (sn !== null) expect(sn).not.toMatch(/NEUROUTER_API_KEY|neurouter-key|Authorization/);
+      if (c.apiKey) expect(c.snippet).toMatch(/NEUROUTER_API_KEY|neurouter-key/);
+    }
+    // custom connectors in Claude and ChatGPT: paste the URL, sign in; never an API key
+    for (const id of ['claude', 'chatgpt']) {
+      expect(byId[id]).toMatchObject({ apiKey: false, signInSnippet: 'http://console.test/mcp/petstore/mock' });
+      expect(byId[id].steps.length).toBeGreaterThan(1);
+    }
+    expect(byId.http.signInSnippet).toBeNull();
     const ops = await t.json(t.admin, { method: 'PUT', url: `/api/servers/${server.id}/ops-tools`, payload: { whoami: false } }, 200);
     expect(ops.items.find((o: any) => o.name === 'neurouter_whoami').enabled).toBe(false);
     const r = await t.json(t.admin, { url: `/api/servers/${server.id}/readiness` }, 200);

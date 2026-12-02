@@ -113,7 +113,7 @@ export type ServerPatch = z.infer<typeof ServerPatch>;
 
 export const ServerDeleteQuery = z.object({ confirm: z.string().min(1) });
 
-export const ConnectClientId = z.enum(['claude-code', 'cursor', 'vscode', 'http']);
+export const ConnectClientId = z.enum(['claude-code', 'claude', 'chatgpt', 'cursor', 'vscode', 'http']);
 export const ConnectConfig = z.object({
   mcpUrl: z.string(),
   resourceMetadataUrl: z.string(),
@@ -121,7 +121,18 @@ export const ConnectConfig = z.object({
   auth: z.object({ apiKey: z.boolean(), oauth: z.boolean(), externalAs: z.object({ issuer: z.string() }).nullable() }),
   /** Short "what agents see" summary (exposure, discovery, writes). */
   summary: z.object({ exposure: ExposureMode, discovery: DiscoveryMode, listedTools: z.number().int(), codeMode: z.boolean(), writesEnabled: z.boolean() }),
-  clients: z.array(z.object({ id: ConnectClientId, name: z.string(), snippet: z.string(), codeModeOnlySnippet: z.string() })),
+  /**
+   * Per client: `snippet`/`codeModeOnlySnippet` authenticate with an API key (placeholder `NEUROUTER_API_KEY`);
+   * `signInSnippet`/`signInCodeModeOnlySnippet` add the server with no key, and the client signs in in a browser
+   * (MCP OAuth). Null where a client cannot sign in (plain HTTP), or has no code-mode-only variant.
+   * `apiKey`: the client can send an API key (Claude and ChatGPT connectors only sign in). `steps`: where to paste the
+   * snippet, for clients configured in an app's settings rather than a command or a file.
+   */
+  clients: z.array(z.object({ id: ConnectClientId, name: z.string(), snippet: z.string(), codeModeOnlySnippet: z.string(), signInSnippet: z.string().nullable(), signInCodeModeOnlySnippet: z.string().nullable(), apiKey: z.boolean(), steps: z.array(z.string()).nullable() })),
+  /** The public setup page to share with the people who connect (the MCP URL opened in a browser; no sign-in needed to read it). */
+  setupPageUrl: z.string(),
+  /** Who may connect: members of the organization, or the API's own customers (no Neurouter account). */
+  access: z.enum(['members', 'customers']),
 });
 export type ConnectConfig = z.infer<typeof ConnectConfig>;
 export const ConnectQuery = z.object({ environmentId: queryOptional(Id) });

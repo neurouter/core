@@ -289,6 +289,26 @@ servers:
     expect(await mine.text()).toContain('Sign in to Helpdesk');
   });
 
+  it("the console's connect config: the setup page link, and who may connect", async () => {
+    const db = s.services.dbs.main.db;
+    const admin = await s.services.users.ensureBootstrapAdmin();
+    const token = b64url(randomBytes(32));
+    const now = Date.now();
+    await db.insertInto('web_sessions').values({ id_hash: sha256(token), user_id: admin.id, csrf_token: b64url(randomBytes(24)), created_at: now, expires_at: now + 3_600_000, last_seen_at: now, ip: null, user_agent: null, id_token_hint: null }).execute();
+    const cookie = `${s.config.cookieNames.session}=${token}`;
+    const envs = await db.selectFrom('environments').innerJoin('servers', 'servers.id', 'environments.server_id').select(['environments.id', 'environments.slug', 'servers.id as server_id']).where('servers.slug', '=', 'helpdesk').execute();
+    for (const [slug, access] of [['live', 'customers'], ['team', 'members']] as const) {
+      const e = envs.find((x) => x.slug === slug)!;
+      const r = await fetch(`${s.url}/api/servers/${e.server_id}/connect?environmentId=${e.id}`, { headers: { cookie } });
+      expect(r.status).toBe(200);
+      const conn = (await r.json()) as { access: string; setupPageUrl: string; mcpUrl: string };
+      expect(conn.access).toBe(access);
+      expect(conn.setupPageUrl).toBe(conn.mcpUrl);
+      // the link is the public setup page
+      expect((await fetch(conn.setupPageUrl, { headers: { accept: 'text/html' } })).status).toBe(200);
+    }
+  });
+
   it('the MCP URL opened in a browser is a public setup page; MCP clients still get the OAuth challenge', async () => {
     const browser = { accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8' };
     const page = await fetch(mcpUrl(), { headers: browser });
