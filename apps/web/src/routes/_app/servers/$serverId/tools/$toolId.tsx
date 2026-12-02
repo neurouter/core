@@ -507,11 +507,11 @@ function UsageTab({ serverId, tool }: { serverId: string; tool: ToolDetail }) {
           </ul>
         </section>
         <section className="flex flex-col gap-2 rounded-xl border bg-card p-4">
-          <h2 className="text-base font-semibold">Issues and unmet needs</h2>
+          <h2 className="text-base font-semibold">Issues and tool requests</h2>
           <ul className="flex flex-col divide-y text-[13.5px]">
             {inbox.data?.items.map((i) => (
               <li key={i.id} className="flex items-center gap-2 py-2">
-                <Pill tone={i.kind === 'issue' ? 'warn' : 'brand'}>{i.kind === 'issue' ? 'Issue' : 'Need'}</Pill>
+                <Pill tone={i.kind === 'issue' ? 'warn' : 'brand'}>{i.kind === 'issue' ? 'Issue' : 'Request'}</Pill>
                 {i.kind === 'issue' ? (
                   <Link to="/inbox/issues/$issueId" params={{ issueId: i.id }} className="min-w-0 flex-1 truncate hover:underline">
                     {i.title}

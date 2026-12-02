@@ -19,7 +19,7 @@ describe('Calls per day: failed calls', () => {
 });
 
 describe('server Overview', () => {
-  it('shows failed calls in the chart, links to the audit log (the server, and each top tool), and a short Unmet needs card', async () => {
+  it('shows failed calls in the chart, links to the audit log (the server, and each top tool), and a short Agent-requested tools card', async () => {
     const { container } = await renderRoute('/servers/srv_acme_orders');
     const calls = (await screen.findByRole('heading', { name: 'Calls per day' })).closest('section')!;
     await within(calls).findByText('Failed');
@@ -33,7 +33,7 @@ describe('server Overview', () => {
     const top = (await screen.findByRole('heading', { name: 'Top tools' })).closest('section')!;
     const firstTool = (await within(top).findAllByRole('link'))[0]!;
     expect(firstTool.getAttribute('href')).toMatch(/^\/audit\?server=srv_acme_orders&tool=[a-z_]+$/);
-    expect(screen.getByRole('heading', { name: 'Unmet needs' })).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: 'Agent-requested tools' })).toBeInTheDocument();
     expect(screen.queryByText('What agents wish they could do')).toBeNull();
   });
 
