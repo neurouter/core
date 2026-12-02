@@ -31,6 +31,21 @@ TOKEN=$(npx tsx --conditions=@neurouter/source packages/cli/src/main.ts keys cre
 claude mcp add --transport http petstore http://localhost:3000/mcp/petstore/dev --header "Authorization: Bearer $TOKEN"
 ```
 
+### Connect a client
+
+Each server and environment is a remote MCP endpoint over Streamable HTTP. People sign in with OAuth 2.1 in a browser
+(no key to copy); API keys are for scripts and unattended agents. The console's **Connect** page shows the setup for
+each client, and opening an endpoint URL in a browser shows a setup page you can share.
+
+- **Claude Code**: `claude mcp add --transport http <name> <url>`, then `/mcp` to sign in.
+- **Cursor**, **VS Code**: a JSON block with the URL; the client signs in when it first connects.
+- **Claude** (web, desktop, mobile): Customize › Connectors › + Add › Add custom connector, paste the URL, sign in.
+- **ChatGPT**: Plugins › + › Add custom MCP server, paste the URL, authentication OAuth, sign in (plans that
+  allow custom MCP servers).
+
+Claude and ChatGPT reach the server from the internet, so they need a public HTTPS URL, not `localhost`.
+Details: [Connect clients](https://neurouter.com/docs/connecting-clients).
+
 Evals without an API key (deterministic stub provider, not a real model):
 
 ```bash
