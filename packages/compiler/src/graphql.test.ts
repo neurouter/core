@@ -1,4 +1,4 @@
-import { buildSchema, introspectionFromSchema } from 'graphql';
+import { buildSchema, graphql, introspectionFromSchema, parse, validate } from 'graphql';
 import { describe, expect, it } from 'vitest';
 import type { GraphqlBinding } from '@neurouter/shared';
 import { compileFile, compileText, COUNTRIES, read } from './test/fixtures.js';
@@ -90,5 +90,46 @@ describe('introspection responses', () => {
     expect(readIntrospectionResponse('{"errors":[{"message":"introspection disabled"}]}')).toMatchObject({ ok: false, reason: 'introspection_disabled' });
     expect(readIntrospectionResponse('<html></html>')).toMatchObject({ ok: false, reason: 'not_graphql' });
     expect(readIntrospectionResponse('{"data":null}')).toMatchObject({ ok: false, reason: 'not_graphql' });
+  });
+});
+
+describe('argument defaults are repeated on the operation variables', () => {
+  // an optional argument with a default (`includeDeleted: Boolean! = false`) must not become a required
+  // variable: a call that leaves it out was refused with `Variable "$includeDeleted" ... was not provided`
+  const SDL = `
+type Query {
+  profile(id: ID!, includeDeleted: Boolean! = false, status: Status = ACTIVE, page: Page = { size: 10 }, tags: [String!] = ["a"], note: String): Profile
+}
+enum Status { ACTIVE ARCHIVED }
+input Page { size: Int! after: String }
+type Profile { id: ID! }
+`;
+  const schema = buildSchema(SDL);
+  const run = (query: string, variableValues: Record<string, unknown>) => graphql({ schema, source: query, variableValues, rootValue: { profile: (a: Record<string, unknown>) => ({ id: JSON.stringify(a) }) } });
+
+  for (const [label, text] of [
+    ['SDL', SDL],
+    ['introspection', JSON.stringify({ data: introspectionFromSchema(schema) })],
+  ] as const) {
+    it(`declares each default on its variable (${label})`, async () => {
+      const r = await compileText(text);
+      const doc = (r.tools.find((t) => t.name === 'profile')!.binding as GraphqlBinding).document;
+      expect(doc).toContain('$id: ID!,');
+      expect(doc).toContain('$includeDeleted: Boolean! = false');
+      expect(doc).toContain('$status: Status = ACTIVE');
+      expect(doc).toContain('$page: Page = { size: 10 }');
+      expect(doc).toContain('$tags: [String!] = ["a"]');
+      expect(doc).toMatch(/\$note: String[,)]/);
+      expect(validate(schema, parse(doc))).toEqual([]);
+      // the API applies the defaults when the caller sends only the required argument
+      const res = await run(doc, { id: '1' });
+      expect(res.errors).toBeUndefined();
+      expect(JSON.parse((res.data as { profile: { id: string } }).profile.id)).toEqual({ id: '1', includeDeleted: false, status: 'ACTIVE', page: { size: 10 }, tags: ['a'] });
+    });
+  }
+
+  it('the document of a build compiled before this fix is refused when the argument is omitted (what the runtime defaults cover)', async () => {
+    const res = await run('query profile($id: ID!, $includeDeleted: Boolean!) { profile(id: $id, includeDeleted: $includeDeleted) { id } }', { id: '1' });
+    expect(res.errors?.[0]?.message).toMatch(/Variable "\$includeDeleted"/);
   });
 });

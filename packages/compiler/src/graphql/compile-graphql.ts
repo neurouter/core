@@ -3,6 +3,7 @@
  * root Query (read) and Mutation (write) types; subscriptions are skipped.
  */
 import {
+  astFromValue,
   buildClientSchema,
   buildSchema,
   getNamedType,
@@ -15,7 +16,9 @@ import {
   isObjectType,
   isScalarType,
   isUnionType,
+  print,
   valueFromASTUntyped,
+  type GraphQLArgument,
   type GraphQLField,
   type GraphQLInputType,
   type GraphQLNamedType,
@@ -160,8 +163,29 @@ export function selectionFor(type: GraphQLOutputType, depth: number, indent = ' 
   return { text: `{\n${lines.join('\n')}\n${indent}}`, schema: { type: 'object', ...(named.name ? { 'x-schema-name': named.name } : {}), properties: props } };
 }
 
+/**
+ * The GraphQL literal of an argument's default (`false`, `10`, `ACTIVE`, `{ a: 1 }`), or undefined. The variable
+ * must repeat it: `$includeDeleted: Boolean!` without `= false` is a required variable even though the argument
+ * is optional, so the API refuses a call that leaves it out.
+ */
+export function argDefaultLiteral(a: GraphQLArgument): string | undefined {
+  const d = a as unknown as { default?: { literal?: Parameters<typeof print>[0]; value?: unknown }; defaultValue?: unknown };
+  try {
+    if (d.default?.literal) return print(d.default.literal);
+    const v = d.default ? d.default.value : d.defaultValue;
+    if (v === undefined) return undefined;
+    const ast = astFromValue(v, a.type);
+    return ast ? print(ast) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export function buildDocument(opType: 'query' | 'mutation', opName: string, field: GraphQLField<unknown, unknown>, selection: string): string {
-  const vars = field.args.map((a) => `$${a.name}: ${gqlTypeString(a.type)}`);
+  const vars = field.args.map((a) => {
+    const dv = argDefaultLiteral(a);
+    return `$${a.name}: ${gqlTypeString(a.type)}${dv !== undefined ? ` = ${dv}` : ''}`;
+  });
   const callArgs = field.args.map((a) => `${a.name}: $${a.name}`);
   const sel = selection ? ` ${selection.trim()}` : '';
   return `${opType} ${opName}${vars.length ? `(${vars.join(', ')})` : ''} {\n  ${field.name}${callArgs.length ? `(${callArgs.join(', ')})` : ''}${sel}\n}`;
