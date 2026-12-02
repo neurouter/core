@@ -549,8 +549,11 @@ export function contractFixtures(db: MockDb, opts: { demo?: boolean; me?: Me } =
       const f = !sid || sid === 'srv_acme_orders' ? 1 : sid === 'srv_lumen' ? 0.3 : 0;
       const start = new Date(Date.now() - 13 * DAY);
       start.setUTCHours(0, 0, 0, 0);
-      const pts = (vals: number[]) => vals.map((v, i) => ({ t: iso(start.getTime() + i * DAY), v: Math.round(v * f) }));
-      return { metric: (q(ctx).get('metric') ?? 'calls') as 'calls', bucket: 'day', series: [{ key: 'tool', points: pts(tool) }, { key: 'code', points: pts(code) }] };
+      const metric = (q(ctx).get('metric') ?? 'calls') as 'calls' | 'errors';
+      // errors: a few percent of the calls, more on two days (a bad deploy and an upstream outage)
+      const rate = (i: number) => (metric === 'errors' ? (i === 9 ? 0.2 : i === 4 ? 0.12 : 0.03) : 1);
+      const pts = (vals: number[]) => vals.map((v, i) => ({ t: iso(start.getTime() + i * DAY), v: Math.round(v * f * rate(i)) }));
+      return { metric, bucket: 'day', series: [{ key: 'tool', points: pts(tool) }, { key: 'code', points: pts(code) }] };
     },
     'metrics.toolUsage': (ctx) => {
       const x = tool(p(ctx, 'id'));
@@ -1419,6 +1422,7 @@ export function contractFixtures(db: MockDb, opts: { demo?: boolean; me?: Me } =
       const from = Date.parse(sp.get('from') ?? '') || 0;
       const rows = auditRows(db).filter((r) => {
         if (sp.get('serverId') && r.server?.id !== sp.get('serverId')) return false;
+        if (sp.get('tool') && r.tool !== sp.get('tool')) return false;
         if (sp.get('environmentId') && r.environment?.id !== sp.get('environmentId')) return false;
         if (decisions.length && !decisions.includes(r.decision)) return false;
         if (kinds.length && !kinds.includes(r.kind)) return false;

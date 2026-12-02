@@ -1,7 +1,7 @@
 import { Link, Outlet, createFileRoute, useNavigate, useRouterState } from '@tanstack/react-router';
 import * as z from 'zod';
 import { useQuery } from '@tanstack/react-query';
-import { GaugeIcon, PlugIcon, RefreshCwIcon } from 'lucide-react';
+import { GaugeIcon, PlugIcon, RefreshCwIcon, ScrollTextIcon } from 'lucide-react';
 import { AreaError, guard } from '@/app/route-guards';
 import { GatedButton } from '@/components/app/gated';
 import { LinkTabs } from '@/components/app/link-tabs';
@@ -64,6 +64,9 @@ function ServerLayout() {
               </Button>
               <GatedButton cap="evals:run" variant="outline" size="lg" render={<Link to="/evals" search={{ server: s.id, new: 1 }} />} nativeButton={false}>
                 <GaugeIcon /> Run eval
+              </GatedButton>
+              <GatedButton cap="audit:read" variant="outline" size="lg" render={<Link to="/audit" search={{ server: s.id }} />} nativeButton={false}>
+                <ScrollTextIcon /> Audit log
               </GatedButton>
               <GatedButton cap="servers:write" variant="outline" size="lg" render={<Link to="/servers/$serverId/spec" params={{ serverId: s.id }} search={{ reimport: 1 }} />} nativeButton={false}>
                 <RefreshCwIcon /> Re-import spec

@@ -25,6 +25,13 @@ export const overviewQuery = (f: { serverId?: string; from?: string; to?: string
  * window (one day), which drew two points under a "Last 14 days" title and totals that did not match the
  * 14-day KPI next to it (0.5.0 staging).
  */
+/** Failed calls per day and mode (status other than ok): the same calls the overview's error rate counts. */
+export const errorsByModeQuery = (serverId: string | undefined, range: { from: string; to: string }) =>
+  queryOptions({
+    queryKey: metricsKeys.timeseries({ serverId, metric: 'errors', ...range }),
+    queryFn: ({ signal }) => apiFetch(api.metrics.timeseries, { query: { serverId, metric: 'errors', bucket: 'day', groupBy: 'mode', ...range }, signal }),
+  });
+
 export const callsByModeQuery = (serverId: string | undefined, range: { from: string; to: string }) =>
   queryOptions({
     queryKey: metricsKeys.timeseries({ serverId, metric: 'calls', ...range }),

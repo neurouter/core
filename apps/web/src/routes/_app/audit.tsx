@@ -35,6 +35,8 @@ const search = z.object({
   decision: z.enum(DECISIONS).optional().catch(undefined),
   source: z.enum(['agents', 'console']).optional().catch(undefined),
   q: z.string().optional().catch(undefined),
+  /** One tool, by exact name (links from a server's top tools). */
+  tool: z.string().optional().catch(undefined),
   event: z.string().optional().catch(undefined),
 });
 
@@ -81,7 +83,7 @@ function AuditPage() {
   const server = f.server ?? rememberedServer();
   const envs = useQuery({ ...environmentsQuery(server ?? ''), enabled: !!server });
   const decision = f.decision === 'blocked' ? BLOCKED : f.decision ? [f.decision] : undefined;
-  const filters = { ...(server ? { serverId: server } : {}), ...(f.env ? { environmentId: f.env } : {}), ...(decision ? { decision } : {}), ...(f.source === 'console' ? { via: 'console' as const } : {}), ...(f.source === 'agents' ? { kind: ['tool_call', 'script_run', 'ops_call'] } : {}), ...(f.q ? { q: f.q } : {}) };
+  const filters = { ...(server ? { serverId: server } : {}), ...(f.env ? { environmentId: f.env } : {}), ...(decision ? { decision } : {}), ...(f.source === 'console' ? { via: 'console' as const } : {}), ...(f.source === 'agents' ? { kind: ['tool_call', 'script_run', 'ops_call'] } : {}), ...(f.q ? { q: f.q } : {}), ...(f.tool ? { tool: f.tool } : {}) };
   const cursors = useCursorStack(JSON.stringify(filters));
   const list = useQuery(auditQuery({ ...filters, ...(cursors.cursor ? { cursor: cursors.cursor } : {}) }));
   const verify = useVerifyAudit();
@@ -129,6 +131,11 @@ function AuditPage() {
       <AuditWriterWarning />
       <Toolbar>
         <SearchInput label="Search the audit log" placeholder="Search tools, actions, arguments" value={f.q} onChange={(q) => set({ q })} className="w-64" />
+        {f.tool ? (
+          <button type="button" onClick={() => set({ tool: undefined })} className="inline-flex h-8 items-center gap-1.5 rounded-full border bg-muted/50 px-3 text-[13px]" aria-label={`Remove the filter tool ${f.tool}`}>
+            Tool: <span className="font-mono">{f.tool}</span> <span aria-hidden="true">×</span>
+          </button>
+        ) : null}
         <Segmented label="Decision" size="sm" value={f.decision ?? 'all'} onChange={(v) => set({ decision: v === 'all' ? undefined : v })} options={[{ value: 'all', label: 'All' }, { value: 'blocked', label: 'Blocked' }, { value: 'dry_run', label: 'Dry run' }, { value: 'confirmed', label: 'Confirmed' }]} />
         <Segmented label="Source" size="sm" value={f.source ?? 'all'} onChange={(v) => set({ source: v === 'all' ? undefined : v })} options={[{ value: 'all', label: 'All' }, { value: 'agents', label: 'Agents' }, { value: 'console', label: 'Console' }]} />
         {server && envs.data ? (
