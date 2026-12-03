@@ -971,7 +971,8 @@ export class Pipeline {
         const prev = query[k];
         query[k] = prev === undefined ? v : Array.isArray(prev) ? [...prev, v] : [prev, v];
       }
-      body = req.body !== undefined ? JSON.parse(req.body) : undefined;
+      // a form body goes as sent (the mock parses its bracket notation, as a form API does)
+      body = req.body === undefined ? undefined : req.headers['content-type'] === 'application/x-www-form-urlencoded' ? req.body : JSON.parse(req.body);
       Object.assign(headers, req.headers);
       // contract 2 follows the mock's next-page tokens, so they must be real ones
       if (ctx.contract === 2) headers[MOCK_PAGING_HEADER] = 'tokens';

@@ -32,8 +32,11 @@ export interface HttpBinding {
   method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE' | 'HEAD';
   pathTemplate: string;
   params: HttpParam[];
-  /** `arg` = the single `body` property when not spread; `spread` = body properties are top-level args. */
-  body?: { arg: string | null; contentType: 'application/json' | 'application/x-www-form-urlencoded' | 'multipart/form-data'; spread: boolean; properties?: string[] };
+  /**
+   * `arg` = the single `body` property when not spread; `spread` = body properties are top-level args.
+   * `encoding` = the spec's per-property form encoding (OpenAPI `encoding` style/explode), form bodies only.
+   */
+  body?: { arg: string | null; contentType: 'application/json' | 'application/x-www-form-urlencoded' | 'multipart/form-data'; spread: boolean; properties?: string[]; encoding?: Record<string, { style?: string; explode?: boolean }> };
   successStatuses: number[];
   responseContentType: string | null;
   pagination?: { style: 'link' | 'cursor' | 'offset' | 'page'; param?: string; nextPath?: string };

@@ -45,6 +45,22 @@ describe('OpenAPI pipeline', () => {
     expect((list.binding as HttpBinding).pagination).toEqual({ style: 'page', param: 'page' });
   });
 
+  it('keeps a form body encoding (style/explode only); JSON bodies and form bodies without one have none', async () => {
+    const form = (encoding?: unknown) => ({ schema: { type: 'object', properties: { meta: { type: 'object' }, ids: { type: 'array', items: { type: 'string' } }, name: { type: 'string' } } }, ...(encoding ? { encoding } : {}) });
+    const ok = { '200': { description: 'ok' } };
+    const r = await compileText(
+      spec31({
+        '/a': { post: { operationId: 'a', requestBody: { content: { 'application/x-www-form-urlencoded': form({ meta: { style: 'deepObject', explode: true }, ids: { style: 'form', explode: false }, name: { contentType: 'text/plain' } }) } }, responses: ok } },
+        '/b': { post: { operationId: 'b', requestBody: { content: { 'application/x-www-form-urlencoded': form() } }, responses: ok } },
+        '/c': { post: { operationId: 'c', requestBody: { content: { 'application/json': form({ meta: { style: 'deepObject' } }) } }, responses: ok } },
+      }),
+    );
+    const body = (name: string) => (r.tools.find((t) => t.name === name)!.binding as HttpBinding).body;
+    expect(body('a')?.encoding).toEqual({ meta: { style: 'deepObject', explode: true }, ids: { style: 'form', explode: false } });
+    expect(body('b')).not.toHaveProperty('encoding');
+    expect(body('c')).not.toHaveProperty('encoding');
+  });
+
   it('derives names from method + path when operationId is missing', async () => {
     const r = await compileText(spec31({ '/repos/{owner}/issues': { get: { summary: 'List issues', responses: { '200': { description: 'ok' } } } } }));
     expect(r.tools[0]!.name).toBe('get_repos_by_owner_issues');
