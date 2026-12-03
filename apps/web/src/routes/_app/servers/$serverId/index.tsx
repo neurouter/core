@@ -89,7 +89,17 @@ function ServerOverview() {
         ].map(([label, value]) => (
           <div key={label}>
             <div className="text-[12.5px] text-muted-foreground">{label}</div>
-            <div className="text-xl font-semibold tabular-nums">{k ? value : <Skeleton className="h-6 w-16" />}</div>
+            <div className="text-xl font-semibold tabular-nums">
+              {!k ? (
+                <Skeleton className="h-6 w-16" />
+              ) : label === 'Error rate' && k.errorRate ? (
+                <Link to="/audit" search={{ server: serverId, status: 'errors' }} className="hover:underline" title="Failed calls in the audit log">
+                  {value}
+                </Link>
+              ) : (
+                value
+              )}
+            </div>
           </div>
         ))}
       </div>
@@ -136,7 +146,15 @@ function ServerOverview() {
                   </td>
                   <td className="px-2 py-2.5">{writeOf.has(t.tool) ? <WriteBadge write={!!writeOf.get(t.tool)} /> : null}</td>
                   <td className="px-2 py-2.5 text-right tabular-nums">{formatNumber(t.calls)}</td>
-                  <td className="px-5 py-2.5 text-right text-muted-foreground tabular-nums">{formatPercent(t.errorRate, 1)}</td>
+                  <td className="px-5 py-2.5 text-right text-muted-foreground tabular-nums">
+                    {t.errorRate ? (
+                      <Link to="/audit" search={{ server: serverId, tool: t.tool, status: 'errors' }} className="hover:text-foreground hover:underline" title={`Failed ${t.tool} calls in the audit log`}>
+                        {formatPercent(t.errorRate, 1)}
+                      </Link>
+                    ) : (
+                      formatPercent(t.errorRate, 1)
+                    )}
+                  </td>
                 </tr>
               ))}
             </tbody>

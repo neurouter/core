@@ -3,6 +3,7 @@ import { Link, createFileRoute, useNavigate } from '@tanstack/react-router';
 import { useQuery } from '@tanstack/react-query';
 import * as z from 'zod';
 import { AlertTriangleIcon, DownloadIcon, FileTextIcon, ShieldCheckIcon } from 'lucide-react';
+import { AuditStatus } from '@neurouter/shared';
 import type { AuditDecision, AuditRow, AuditWriterStatus } from '@/contract';
 import { guard } from '@/app/route-guards';
 import { GatedButton } from '@/components/app/gated';
@@ -29,6 +30,8 @@ import { formatDateTime, formatDuration, formatRelative } from '@/lib/format';
 import { notifyError, notifySuccess } from '@/lib/notify';
 
 const DECISIONS = ['blocked', 'allowed', 'dry_run', 'confirmed'] as const;
+/** Every status but ok: the chart's Failed bars and the top tools' Errors (the Error rate figure also leaves out calls a policy denied). */
+const ERROR_STATUSES = AuditStatus.options.filter((s) => s !== 'ok');
 const search = z.object({
   server: z.string().optional().catch(undefined),
   env: z.string().optional().catch(undefined),
@@ -37,6 +40,8 @@ const search = z.object({
   q: z.string().optional().catch(undefined),
   /** One tool, by exact name (links from a server's top tools). */
   tool: z.string().optional().catch(undefined),
+  /** `errors`: every status but ok (ERROR_STATUSES). */
+  status: z.enum(['errors']).optional().catch(undefined),
   event: z.string().optional().catch(undefined),
 });
 
@@ -83,7 +88,7 @@ function AuditPage() {
   const server = f.server ?? rememberedServer();
   const envs = useQuery({ ...environmentsQuery(server ?? ''), enabled: !!server });
   const decision = f.decision === 'blocked' ? BLOCKED : f.decision ? [f.decision] : undefined;
-  const filters = { ...(server ? { serverId: server } : {}), ...(f.env ? { environmentId: f.env } : {}), ...(decision ? { decision } : {}), ...(f.source === 'console' ? { via: 'console' as const } : {}), ...(f.source === 'agents' ? { kind: ['tool_call', 'script_run', 'ops_call'] } : {}), ...(f.q ? { q: f.q } : {}), ...(f.tool ? { tool: f.tool } : {}) };
+  const filters = { ...(server ? { serverId: server } : {}), ...(f.env ? { environmentId: f.env } : {}), ...(decision ? { decision } : {}), ...(f.source === 'console' ? { via: 'console' as const } : {}), ...(f.source === 'agents' ? { kind: ['tool_call', 'script_run', 'ops_call'] } : {}), ...(f.q ? { q: f.q } : {}), ...(f.tool ? { tool: f.tool } : {}), ...(f.status === 'errors' ? { status: ERROR_STATUSES } : {}) };
   const cursors = useCursorStack(JSON.stringify(filters));
   const list = useQuery(auditQuery({ ...filters, ...(cursors.cursor ? { cursor: cursors.cursor } : {}) }));
   const verify = useVerifyAudit();
@@ -136,6 +141,7 @@ function AuditPage() {
             Tool: <span className="font-mono">{f.tool}</span> <span aria-hidden="true">×</span>
           </button>
         ) : null}
+        <Segmented label="Status" size="sm" value={f.status ?? 'all'} onChange={(v) => set({ status: v === 'all' ? undefined : v })} options={[{ value: 'all', label: 'All' }, { value: 'errors', label: 'Errors' }]} />
         <Segmented label="Decision" size="sm" value={f.decision ?? 'all'} onChange={(v) => set({ decision: v === 'all' ? undefined : v })} options={[{ value: 'all', label: 'All' }, { value: 'blocked', label: 'Blocked' }, { value: 'dry_run', label: 'Dry run' }, { value: 'confirmed', label: 'Confirmed' }]} />
         <Segmented label="Source" size="sm" value={f.source ?? 'all'} onChange={(v) => set({ source: v === 'all' ? undefined : v })} options={[{ value: 'all', label: 'All' }, { value: 'agents', label: 'Agents' }, { value: 'console', label: 'Console' }]} />
         {server && envs.data ? (
