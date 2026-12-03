@@ -7,7 +7,7 @@ import { buildNav } from '@/app/nav';
 
 describe('shell', () => {
   it('redirects unauthenticated users to the login page with returnTo', async () => {
-    const { router } = await renderRoute('/tasks?q=x', { me: null });
+    const { router } = await renderRoute('/traces?q=x', { me: null });
     await waitFor(() => expect(router.state.location.pathname).toBe('/auth/login'));
     expect(await screen.findByRole('button', { name: /sign in with acme sso/i })).toBeInTheDocument();
   });
@@ -33,8 +33,8 @@ describe('shell', () => {
   it('hides the server switcher when there is a single server', async () => {
     const db = createDb({ speed: 0 });
     db.servers = db.servers.slice(0, 1);
-    await renderRoute('/tasks', { db });
-    await screen.findByRole('heading', { level: 1, name: 'Tasks' });
+    await renderRoute('/traces', { db });
+    await screen.findByRole('heading', { level: 1, name: 'Traces' });
     expect(screen.queryByRole('button', { name: /^Server:/ })).not.toBeInTheDocument();
   });
 

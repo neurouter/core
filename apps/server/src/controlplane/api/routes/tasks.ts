@@ -67,7 +67,7 @@ export async function taskRoutes(app: FastifyInstance, c: ApiContext): Promise<v
     const [needs, issues, evalRun] = await Promise.all([
       db.selectFrom('unmet_needs').where('tenant_id', '=', tenantOf(req)).select(['id', 'group_id', 'intent', 'created_at']).where('task_id', '=', t.id).execute(),
       db.selectFrom('issues').where('tenant_id', '=', tenantOf(req)).select(['id', 'tool_name', 'problem', 'status', 'created_at']).where('task_id', '=', t.id).execute(),
-      db.selectFrom('eval_task_runs').where('tenant_id', '=', tenantOf(req)).select('run_id').where('task_id_neurouter', '=', t.id).executeTakeFirst(),
+      db.selectFrom('eval_task_runs').where('tenant_id', '=', tenantOf(req)).select(['run_id', 'id']).where('task_id_neurouter', '=', t.id).executeTakeFirst(),
     ]);
     return {
       ...(await tr.taskRow(t)),
@@ -78,6 +78,7 @@ export async function taskRoutes(app: FastifyInstance, c: ApiContext): Promise<v
       unmetNeeds: needs.map((n) => ({ id: n.id, groupId: n.group_id, intent: n.intent, createdAt: toIso(n.created_at) })),
       issues: issues.map((i) => ({ id: i.id, tool: i.tool_name, problem: i.problem, status: i.status, createdAt: toIso(i.created_at) })),
       evalRunId: evalRun?.run_id ?? null,
+      evalTaskRunId: evalRun?.id ?? null,
     };
   });
 

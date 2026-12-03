@@ -84,7 +84,7 @@ function ServerOverview() {
       <div className="grid grid-cols-3 gap-3 border-t pt-3.5">
         {[
           ['Calls (14 d)', formatNumber(days ? days.reduce((a, d) => a + d.tool + d.code, 0) : k?.calls)],
-          ['Task success', formatPercent(k?.taskSuccessRate, 0)],
+          ['Success rate', formatPercent(k?.taskSuccessRate, 0)],
           ['Error rate', formatPercent(k?.errorRate, 1)],
         ].map(([label, value]) => (
           <div key={label}>

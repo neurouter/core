@@ -42,10 +42,10 @@ describe('Report an issue button', () => {
   it('appends to a configured URL with a query string', async () => {
     const db = createDb({ speed: 0 });
     const base = contractFixtures(db, {})['auth.config'] as Record<string, unknown>;
-    await renderRoute('/tasks', { db, fixtures: { 'auth.config': { ...base, issueUrl: 'https://git.acme.example/ops/issues/new?labels=bug' } } });
+    await renderRoute('/traces', { db, fixtures: { 'auth.config': { ...base, issueUrl: 'https://git.acme.example/ops/issues/new?labels=bug' } } });
     const u = new URL((await issueLink()).getAttribute('href')!);
     expect(u.origin + u.pathname).toBe('https://git.acme.example/ops/issues/new');
     expect(u.searchParams.get('labels')).toBe('bug');
-    expect(u.searchParams.get('body')).toContain('- Page: /tasks\n');
+    expect(u.searchParams.get('body')).toContain('- Page: /traces\n');
   });
 });

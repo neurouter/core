@@ -74,7 +74,7 @@ export function CommandPalette({ me, open, onOpenChange, returnFocus }: { me: Me
     if (it.kind === 'page') void navigate({ to: it.to });
     else if (it.kind === 'server') void navigate({ to: '/servers/$serverId', params: { serverId: it.serverId } });
     else if (it.kind === 'tool') void navigate({ to: '/servers/$serverId/tools/$toolId', params: { serverId: it.serverId, toolId: it.toolId } });
-    else if (it.kind === 'task') void navigate({ to: '/tasks/$taskId', params: { taskId: it.taskId } });
+    else if (it.kind === 'task') void navigate({ to: '/traces/$traceId', params: { traceId: it.taskId } });
     else void navigate({ to: it.to, search: it.search as never });
   }
 
@@ -92,7 +92,7 @@ export function CommandPalette({ me, open, onOpenChange, returnFocus }: { me: Me
     { title: 'Pages', kind: 'page' },
     { title: 'Servers', kind: 'server' },
     { title: 'Tools', kind: 'tool' },
-    { title: 'Tasks', kind: 'task' },
+    { title: 'Traces', kind: 'task' },
     { title: 'Actions', kind: 'action' },
   ];
   const sections = SECTIONS.map((s) => ({ ...s, items: items.filter((i) => i.kind === s.kind) })).filter((s) => s.items.length);
@@ -123,7 +123,7 @@ export function CommandPalette({ me, open, onOpenChange, returnFocus }: { me: Me
             aria-controls={`${id}-list`}
             aria-activedescendant={activeItem ? `${id}-${activeItem.id}` : undefined}
             aria-autocomplete="list"
-            aria-label="Search tools, tasks and pages"
+            aria-label="Search tools, traces and pages"
             autoFocus
             value={q}
             onChange={(e) => {
@@ -131,7 +131,7 @@ export function CommandPalette({ me, open, onOpenChange, returnFocus }: { me: Me
               setActive(0);
             }}
             onKeyDown={onKeyDown}
-            placeholder="Search tools, tasks…"
+            placeholder="Search tools, traces…"
             className="h-12 min-w-0 flex-1 bg-transparent text-[15px] outline-none placeholder:text-muted-foreground"
           />
           {searching ? <Spinner className="text-muted-foreground" /> : null}

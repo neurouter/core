@@ -29,6 +29,8 @@ import { Route as AppSettingsAppearanceRouteImport } from './routes/_app/setting
 import { Route as AppSettingsMembersRouteImport } from './routes/_app/settings/members'
 import { Route as AppTasksIndexRouteImport } from './routes/_app/tasks/index'
 import { Route as AppTasksTaskIdRouteImport } from './routes/_app/tasks/$taskId'
+import { Route as AppTracesIndexRouteImport } from './routes/_app/traces/index'
+import { Route as AppTracesTraceIdRouteImport } from './routes/_app/traces/$traceId'
 import { Route as AppEvalsRunsRunIdRouteImport } from './routes/_app/evals/runs/$runId'
 import { Route as AppInboxIssuesIssueIdRouteImport } from './routes/_app/inbox/issues/$issueId'
 import { Route as AppInboxNeedsGroupIdRouteImport } from './routes/_app/inbox/needs/$groupId'
@@ -139,6 +141,16 @@ const AppTasksTaskIdRoute = AppTasksTaskIdRouteImport.update({
   path: '/tasks/$taskId',
   getParentRoute: () => AppRoute,
 } as any)
+const AppTracesIndexRoute = AppTracesIndexRouteImport.update({
+  id: '/traces/',
+  path: '/traces/',
+  getParentRoute: () => AppRoute,
+} as any)
+const AppTracesTraceIdRoute = AppTracesTraceIdRouteImport.update({
+  id: '/traces/$traceId',
+  path: '/traces/$traceId',
+  getParentRoute: () => AppRoute,
+} as any)
 const AppEvalsRunsRunIdRoute = AppEvalsRunsRunIdRouteImport.update({
   id: '/evals/runs/$runId',
   path: '/evals/runs/$runId',
@@ -210,11 +222,13 @@ export interface FileRoutesByFullPath {
   '/settings/appearance': typeof AppSettingsAppearanceRoute
   '/settings/members': typeof AppSettingsMembersRoute
   '/tasks/$taskId': typeof AppTasksTaskIdRoute
+  '/traces/$traceId': typeof AppTracesTraceIdRoute
   '/evals/': typeof AppEvalsIndexRoute
   '/inbox/': typeof AppInboxIndexRoute
   '/servers/': typeof AppServersIndexRoute
   '/settings/': typeof AppSettingsIndexRoute
   '/tasks/': typeof AppTasksIndexRoute
+  '/traces/': typeof AppTracesIndexRoute
   '/evals/runs/$runId': typeof AppEvalsRunsRunIdRoute
   '/inbox/issues/$issueId': typeof AppInboxIssuesIssueIdRoute
   '/inbox/needs/$groupId': typeof AppInboxNeedsGroupIdRoute
@@ -240,11 +254,13 @@ export interface FileRoutesByTo {
   '/settings/appearance': typeof AppSettingsAppearanceRoute
   '/settings/members': typeof AppSettingsMembersRoute
   '/tasks/$taskId': typeof AppTasksTaskIdRoute
+  '/traces/$traceId': typeof AppTracesTraceIdRoute
   '/evals': typeof AppEvalsIndexRoute
   '/inbox': typeof AppInboxIndexRoute
   '/servers': typeof AppServersIndexRoute
   '/settings': typeof AppSettingsIndexRoute
   '/tasks': typeof AppTasksIndexRoute
+  '/traces': typeof AppTracesIndexRoute
   '/evals/runs/$runId': typeof AppEvalsRunsRunIdRoute
   '/inbox/issues/$issueId': typeof AppInboxIssuesIssueIdRoute
   '/inbox/needs/$groupId': typeof AppInboxNeedsGroupIdRoute
@@ -273,11 +289,13 @@ export interface FileRoutesById {
   '/_app/settings/appearance': typeof AppSettingsAppearanceRoute
   '/_app/settings/members': typeof AppSettingsMembersRoute
   '/_app/tasks/$taskId': typeof AppTasksTaskIdRoute
+  '/_app/traces/$traceId': typeof AppTracesTraceIdRoute
   '/_app/evals/': typeof AppEvalsIndexRoute
   '/_app/inbox/': typeof AppInboxIndexRoute
   '/_app/servers/': typeof AppServersIndexRoute
   '/_app/settings/': typeof AppSettingsIndexRoute
   '/_app/tasks/': typeof AppTasksIndexRoute
+  '/_app/traces/': typeof AppTracesIndexRoute
   '/_app/evals/runs/$runId': typeof AppEvalsRunsRunIdRoute
   '/_app/inbox/issues/$issueId': typeof AppInboxIssuesIssueIdRoute
   '/_app/inbox/needs/$groupId': typeof AppInboxNeedsGroupIdRoute
@@ -306,11 +324,13 @@ export interface FileRouteTypes {
     | '/settings/appearance'
     | '/settings/members'
     | '/tasks/$taskId'
+    | '/traces/$traceId'
     | '/evals/'
     | '/inbox/'
     | '/servers/'
     | '/settings/'
     | '/tasks/'
+    | '/traces/'
     | '/evals/runs/$runId'
     | '/inbox/issues/$issueId'
     | '/inbox/needs/$groupId'
@@ -336,11 +356,13 @@ export interface FileRouteTypes {
     | '/settings/appearance'
     | '/settings/members'
     | '/tasks/$taskId'
+    | '/traces/$traceId'
     | '/evals'
     | '/inbox'
     | '/servers'
     | '/settings'
     | '/tasks'
+    | '/traces'
     | '/evals/runs/$runId'
     | '/inbox/issues/$issueId'
     | '/inbox/needs/$groupId'
@@ -368,11 +390,13 @@ export interface FileRouteTypes {
     | '/_app/settings/appearance'
     | '/_app/settings/members'
     | '/_app/tasks/$taskId'
+    | '/_app/traces/$traceId'
     | '/_app/evals/'
     | '/_app/inbox/'
     | '/_app/servers/'
     | '/_app/settings/'
     | '/_app/tasks/'
+    | '/_app/traces/'
     | '/_app/evals/runs/$runId'
     | '/_app/inbox/issues/$issueId'
     | '/_app/inbox/needs/$groupId'
@@ -535,6 +559,20 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AppTasksTaskIdRouteImport
       parentRoute: typeof AppRoute
     }
+    '/_app/traces/': {
+      id: '/_app/traces/'
+      path: '/traces'
+      fullPath: '/traces/'
+      preLoaderRoute: typeof AppTracesIndexRouteImport
+      parentRoute: typeof AppRoute
+    }
+    '/_app/traces/$traceId': {
+      id: '/_app/traces/$traceId'
+      path: '/traces/$traceId'
+      fullPath: '/traces/$traceId'
+      preLoaderRoute: typeof AppTracesTraceIdRouteImport
+      parentRoute: typeof AppRoute
+    }
     '/_app/evals/runs/$runId': {
       id: '/_app/evals/runs/$runId'
       path: '/evals/runs/$runId'
@@ -645,11 +683,13 @@ interface AppRouteChildren {
   AppSettingsAppearanceRoute: typeof AppSettingsAppearanceRoute
   AppSettingsMembersRoute: typeof AppSettingsMembersRoute
   AppTasksTaskIdRoute: typeof AppTasksTaskIdRoute
+  AppTracesTraceIdRoute: typeof AppTracesTraceIdRoute
   AppEvalsIndexRoute: typeof AppEvalsIndexRoute
   AppInboxIndexRoute: typeof AppInboxIndexRoute
   AppServersIndexRoute: typeof AppServersIndexRoute
   AppSettingsIndexRoute: typeof AppSettingsIndexRoute
   AppTasksIndexRoute: typeof AppTasksIndexRoute
+  AppTracesIndexRoute: typeof AppTracesIndexRoute
   AppEvalsRunsRunIdRoute: typeof AppEvalsRunsRunIdRoute
   AppInboxIssuesIssueIdRoute: typeof AppInboxIssuesIssueIdRoute
   AppInboxNeedsGroupIdRoute: typeof AppInboxNeedsGroupIdRoute
@@ -666,11 +706,13 @@ const AppRouteChildren: AppRouteChildren = {
   AppSettingsAppearanceRoute: AppSettingsAppearanceRoute,
   AppSettingsMembersRoute: AppSettingsMembersRoute,
   AppTasksTaskIdRoute: AppTasksTaskIdRoute,
+  AppTracesTraceIdRoute: AppTracesTraceIdRoute,
   AppEvalsIndexRoute: AppEvalsIndexRoute,
   AppInboxIndexRoute: AppInboxIndexRoute,
   AppServersIndexRoute: AppServersIndexRoute,
   AppSettingsIndexRoute: AppSettingsIndexRoute,
   AppTasksIndexRoute: AppTasksIndexRoute,
+  AppTracesIndexRoute: AppTracesIndexRoute,
   AppEvalsRunsRunIdRoute: AppEvalsRunsRunIdRoute,
   AppInboxIssuesIssueIdRoute: AppInboxIssuesIssueIdRoute,
   AppInboxNeedsGroupIdRoute: AppInboxNeedsGroupIdRoute,

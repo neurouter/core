@@ -113,8 +113,8 @@ function IssuePage() {
           </section>
           {i.task ? (
             <section className="flex flex-col gap-2 rounded-xl border bg-card p-4">
-              <h2 className="text-base font-semibold">Task</h2>
-              <Link to="/tasks/$taskId" params={{ taskId: i.task.id }} className="text-[13.5px] hover:underline">
+              <h2 className="text-base font-semibold">Trace</h2>
+              <Link to="/traces/$traceId" params={{ traceId: i.task.id }} className="text-[13.5px] hover:underline">
                 {i.task.goal ?? i.task.id}
               </Link>
               <OutcomeBadge outcome={i.task.outcome} status={i.task.status} framing={i.task.framing} />

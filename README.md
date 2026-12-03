@@ -11,6 +11,8 @@ Turn an OpenAPI or GraphQL API into a governed MCP server that AI agents can act
   executor process) that call the API tools as functions, with dry runs and planned changes.
 - **Ops tools**: `neurouter_begin_task`, `end_task`, `report_unmet_need`, `report_issue`,
   `explain_error`, … so agents frame their work and tell you what the API is missing.
+- **Traces**: each agent run as one trace (calls, scripts with their inner calls, decisions) with a timing
+  waterfall, linked from the audit log; eval traces also show the model's turns.
 - **Evals**: generated agent tasks run in tool and code mode, an agent-readiness score (0–100) and
   fix suggestions as overlay patches (`npx neurouter eval`, GitHub Action).
 

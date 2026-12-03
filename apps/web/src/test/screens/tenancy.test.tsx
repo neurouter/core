@@ -147,7 +147,7 @@ describe('organization switcher and no-organization state', () => {
 
   it('multi-tenant: lists the organizations and switching pins the new one to the tab', async () => {
     const db = dbAs('usr_maya', 'multi');
-    const { user, router } = await renderRoute('/tasks', { db });
+    const { user, router } = await renderRoute('/traces', { db });
     await user.click(await screen.findByRole('button', { name: 'Organization: Acme Corp' }));
     const items = await screen.findAllByRole('menuitem');
     expect(items.map((i) => i.textContent)).toEqual([expect.stringContaining('Acme Corp'), expect.stringContaining('Bluefin Labs')]);

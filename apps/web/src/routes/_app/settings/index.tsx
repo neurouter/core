@@ -362,7 +362,7 @@ function Retention() {
       </h2>
       <div className="flex flex-wrap gap-4">
         <div className="flex flex-col gap-1.5">
-          <Label htmlFor="r-tasks">Tasks and traces (days)</Label>
+          <Label htmlFor="r-tasks">Traces (days)</Label>
           <Input id="r-tasks" inputMode="numeric" className="w-28" value={tasks} disabled={gate.disabled} onChange={(e) => setTasks(e.target.value.replace(/\D/g, ''))} />
         </div>
         <div className="flex flex-col gap-1.5">

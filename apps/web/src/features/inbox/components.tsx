@@ -76,8 +76,8 @@ export function NeedGroupPanel({ groupId, heading = 'h2' }: { groupId: string; h
               {r.taskId ? (
                 <>
                   {' · '}
-                  <Link to="/tasks/$taskId" params={{ taskId: r.taskId }} className="text-primary hover:underline">
-                    task
+                  <Link to="/traces/$traceId" params={{ traceId: r.taskId }} className="text-primary hover:underline">
+                    trace
                   </Link>
                 </>
               ) : null}
@@ -123,8 +123,8 @@ export function NeedGroupPanel({ groupId, heading = 'h2' }: { groupId: string; h
           <CopyIcon /> Copy as Markdown
         </Button>
         {d.reports.items[0]?.taskId ? (
-          <Button variant="outline" size="sm" render={<Link to="/tasks/$taskId" params={{ taskId: d.reports.items[0].taskId }} />} nativeButton={false}>
-            Open a sample task
+          <Button variant="outline" size="sm" render={<Link to="/traces/$traceId" params={{ traceId: d.reports.items[0].taskId }} />} nativeButton={false}>
+            Open a sample trace
           </Button>
         ) : null}
       </div>
