@@ -2,7 +2,7 @@
 
 Turn an OpenAPI or GraphQL API into a governed MCP server that AI agents can actually use:
 
-- **Compiler**: OpenAPI 3.0/3.1 and GraphQL (SDL or introspection) → a curated tool model, with
+- **Compiler**: OpenAPI 3.0/3.1 (Swagger 2.0 is converted) and GraphQL (SDL or introspection) → a curated tool model, with
   overlays (rename, describe, hide, shape responses, composites) that survive spec re-imports.
 - **Data plane**: one stateless MCP endpoint per server and environment (`/mcp/{server}/{env}`,
   protocol 2026-07-28 plus the 2025-11-25 path), read-only by default, prod writes confirmed by the

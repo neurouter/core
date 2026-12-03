@@ -43,10 +43,13 @@ export type SpecRevisionDetail = z.infer<typeof SpecRevisionDetail>;
  */
 export const SAMPLE_SPEC_URL = 'https://acme.example.test/openapi.yaml';
 
-/** Spec source: a URL to fetch, or pasted / uploaded content (≤ 10 MiB). */
+/** The largest spec an import takes, by URL (bytes) or as pasted / uploaded content (characters): 16 MiB. */
+export const SPEC_MAX_BYTES = 16 * 1024 * 1024;
+
+/** Spec source: a URL to fetch, or pasted / uploaded content (≤ 16 MiB, as a URL import). */
 export const SpecSourceIn = z.union([
   z.object({ url: z.url({ protocol: /^https?$/ }) }),
-  z.object({ content: z.string().min(1).max(10 * 1024 * 1024), filename: z.string().max(255).optional() }),
+  z.object({ content: z.string().min(1).max(SPEC_MAX_BYTES), filename: z.string().max(255).optional() }),
 ]);
 export type SpecSourceIn = z.infer<typeof SpecSourceIn>;
 

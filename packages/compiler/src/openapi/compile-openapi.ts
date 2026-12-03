@@ -46,12 +46,18 @@ function titleFrom(summary: unknown, name: string): string {
   return words.charAt(0).toUpperCase() + words.slice(1);
 }
 
+/**
+ * The first media type of `content` that matches `prefer`, in that order (`+json`: any `*\/*+json`). A `?` suffix
+ * (`*\/*?`) matches only when the media type carries a schema.
+ */
 function pickMedia(content: unknown, prefer: string[]): { type: string; media: Obj } | null {
   if (!isObj(content)) return null;
-  for (const p of prefer) {
+  for (const raw of prefer) {
+    const needsSchema = raw.endsWith('?');
+    const p = needsSchema ? raw.slice(0, -1) : raw;
     for (const [type, media] of Object.entries(content)) {
       const base = type.split(';')[0]!.trim().toLowerCase();
-      if ((p === '+json' ? base.endsWith('+json') : base === p) && isObj(media)) return { type: base, media };
+      if ((p === '+json' ? base.endsWith('+json') : base === p) && isObj(media) && (!needsSchema || isObj(media.schema))) return { type: base, media };
     }
   }
   return null;
@@ -70,18 +76,74 @@ function formEncoding(encoding: unknown): NonNullable<HttpBinding['body']>['enco
   return Object.keys(out).length ? out : undefined;
 }
 
-/** Spec authors sometimes mark auth headers as parameters; those are the gateway's job (§8.2.5). */
-function authParamNames(doc: Obj): { header: Set<string>; query: Set<string>; cookie: Set<string> } {
-  const out = { header: new Set(['authorization', 'cookie', 'proxy-authorization']), query: new Set<string>(), cookie: new Set<string>() };
-  const schemes = isObj(doc.components) && isObj(doc.components.securitySchemes) ? doc.components.securitySchemes : {};
-  for (const s of Object.values(schemes)) {
-    if (isObj(s) && s.type === 'apiKey' && typeof s.name === 'string') {
-      const where = s.in === 'query' ? out.query : s.in === 'cookie' ? out.cookie : out.header;
-      where.add(s.name.toLowerCase());
+/**
+ * Response media types for the output schema, best first: JSON, then wildcards and JSON-ish types that declare a
+ * schema (many specs put the JSON schema under `*\/*`, e.g. springdoc's default). XML, CSV and other concrete
+ * non-JSON types get no output schema.
+ */
+const RESPONSE_MEDIA = ['application/json', '+json', 'text/json?', '*/*?', 'application/*?'];
+
+/**
+ * Credential parameters (§8.2.5). Spec authors often declare the credential as a parameter; the gateway sets it from
+ * the environment's auth (bearer, header, query, basic, OAuth), so the agent must neither see nor send it. A header,
+ * query or cookie parameter is a credential when:
+ *
+ * 1. scheme: it is the carrier of a declared security scheme: an `apiKey` scheme's `name` in its `in`; and always the
+ *    `Authorization`, `Proxy-Authorization` and `Cookie` headers (http, oauth2 and openIdConnect schemes);
+ * 2. name: a header or query parameter whose name is a credential by convention, whatever its description:
+ *    `access_token` (RFC 6750 §2.3), `oauth_token`, `api_key`, `apikey`, `auth_token`, `api_token` (also with `-` and an
+ *    `x-` prefix, so `X-API-Key`);
+ * 3. name + evidence: a header or query parameter named `token` or `key` only when its description calls it a
+ *    credential (authentication, authorization, credential, API key, access token, bearer, OAuth, secret) or a
+ *    security scheme's description names it in quotes (`` `key` ``). Both names are ordinary data in many APIs (a
+ *    cache key, a package or verification token), so the name alone never strips them.
+ *
+ * Path parameters are never stripped. Rules 2 and 3 also apply to the top-level fields of a form body, where Swagger
+ * 2.0 `formData` credentials end up after conversion (Slack's `token`).
+ */
+const CREDENTIAL_NAMES = new Set(['access_token', 'oauth_token', 'api_key', 'apikey', 'auth_token', 'api_token']);
+const CREDENTIAL_IF_DESCRIBED = new Set(['token', 'key']);
+const CREDENTIAL_DESCRIPTION_RE = /\b(auth\w*|credentials?|api[ _-]?key|access[ _-]?token|bearer|oauth\w*|secret)\b/i;
+
+type CredentialReason = 'scheme' | 'name' | 'description';
+
+class CredentialParams {
+  private readonly scheme = { header: new Set(['authorization', 'cookie', 'proxy-authorization']), query: new Set<string>(), cookie: new Set<string>() };
+  private readonly schemeText: string;
+
+  constructor(doc: Obj) {
+    const schemes = isObj(doc.components) && isObj(doc.components.securitySchemes) ? doc.components.securitySchemes : {};
+    const texts: string[] = [];
+    for (const s of Object.values(schemes)) {
+      if (!isObj(s)) continue;
+      if (typeof s.description === 'string') texts.push(s.description);
+      if (s.type === 'apiKey' && typeof s.name === 'string') {
+        const where = s.in === 'query' ? this.scheme.query : s.in === 'cookie' ? this.scheme.cookie : this.scheme.header;
+        where.add(s.name.toLowerCase());
+      }
     }
+    this.schemeText = texts.join('\n');
   }
-  return out;
+
+  /** Why the parameter is a credential, or null when it is not. `where` is the parameter's `in` ('body' for a form field). */
+  reason(where: string, name: string, description: unknown): CredentialReason | null {
+    const lname = name.toLowerCase();
+    if ((where === 'header' || where === 'query' || where === 'cookie') && this.scheme[where].has(lname)) return 'scheme';
+    if (where !== 'header' && where !== 'query' && where !== 'body') return null;
+    const norm = lname.replace(/-/g, '_').replace(/^x_/, '');
+    if (CREDENTIAL_NAMES.has(norm)) return 'name';
+    if (!CREDENTIAL_IF_DESCRIBED.has(norm)) return null;
+    if (typeof description === 'string' && CREDENTIAL_DESCRIPTION_RE.test(description)) return 'description';
+    if (this.schemeText && new RegExp(`[\`'"]${lname}[\`'"]`, 'i').test(this.schemeText)) return 'description';
+    return null;
+  }
 }
+
+const CREDENTIAL_WHY: Record<CredentialReason, string> = {
+  scheme: 'a security scheme or the Authorization/Cookie header',
+  name: 'a credential by its name',
+  description: 'a credential by its name and description',
+};
 
 function exampleOf(p: Obj, schema: Obj): unknown {
   if (p.example !== undefined) return p.example;
@@ -114,7 +176,15 @@ export function compileOpenApi(doc: Obj, opts: { maxTools: number }): OpenApiCom
   const apiVersion = typeof info.version === 'string' ? info.version : null;
   const servers = Array.isArray(doc.servers) ? doc.servers : [];
   const serverUrl = isObj(servers[0]) && typeof servers[0].url === 'string' ? servers[0].url : null;
-  const auth = authParamNames(doc);
+  const credentials = new CredentialParams(doc);
+  // stripped credentials, one diagnostic per parameter: `in:name` → reason and operations
+  const stripped = new Map<string, { where: string; name: string; reason: CredentialReason; ops: string[] }>();
+  const strip = (where: string, name: string, reason: CredentialReason, op: string) => {
+    const k = `${where}:${name}`;
+    const e = stripped.get(k) ?? { where, name, reason, ops: [] };
+    e.ops.push(op);
+    stripped.set(k, e);
+  };
   const globalSecurity = Array.isArray(doc.security) ? (doc.security as Array<Record<string, string[]>>) : [];
 
   const drafts: Array<Omit<ToolDef, 'name' | 'pySignature' | 'defHash'> & { baseName: string }> = [];
@@ -156,9 +226,9 @@ export function compileOpenApi(doc: Obj, opts: { maxTools: number }): OpenApiCom
       let missingExample = false;
       const plist = [...merged.values()].filter((p) => {
         const where = p.in as 'path' | 'query' | 'header' | 'cookie';
-        const lname = (p.name as string).toLowerCase();
-        if ((where === 'header' && auth.header.has(lname)) || (where === 'query' && auth.query.has(lname)) || (where === 'cookie' && auth.cookie.has(lname))) {
-          diagnostics.push({ severity: 'info', code: 'auth_param_stripped', message: `${METHOD} ${path}: ${where} parameter "${p.name}" is a credential and is set by the gateway`, pointer });
+        const reason = credentials.reason(where, p.name as string, p.description);
+        if (reason) {
+          strip(where, p.name as string, reason, `${METHOD} ${path}`);
           return false;
         }
         return ['path', 'query', 'header', 'cookie'].includes(where);
@@ -201,10 +271,26 @@ export function compileOpenApi(doc: Obj, opts: { maxTools: number }): OpenApiCom
           if (omitted.length) trimmedInputs.push(`${METHOD} ${path}`);
           const bodyRequired = rb.required === true;
           Object.assign(rootDefs, defs);
+          // credentials among the fields of a form body (Swagger 2.0 formData): the gateway sets them
+          let strippedFields = 0;
+          if (contentType !== 'application/json' && isObj(schema.properties)) {
+            const kept: Record<string, JsonSchema> = {};
+            for (const [k, v] of Object.entries(schema.properties as Record<string, JsonSchema>)) {
+              const reason = credentials.reason('body', k, isObj(v) ? v.description : undefined);
+              if (reason) {
+                strip('body', k, reason, `${METHOD} ${path}`);
+                strippedFields++;
+              } else kept[k] = v;
+            }
+            if (strippedFields) {
+              schema.properties = kept;
+              if (Array.isArray(schema.required)) schema.required = (schema.required as string[]).filter((r) => r in kept);
+            }
+          }
           const bodyProps = isObj(schema.properties) ? (schema.properties as Record<string, JsonSchema>) : null;
           const bodyExample = picked.media.example ?? (isObj(picked.media.examples) ? (Object.values(picked.media.examples)[0] as Obj | undefined)?.value : undefined) ?? (Array.isArray(schema.examples) ? schema.examples[0] : undefined);
           const clash = bodyProps ? Object.keys(bodyProps).some((k) => k in properties) : true;
-          const spread = !!bodyProps && (schema.type === 'object' || schema.type === undefined) && Object.keys(bodyProps).length <= MAX_SPREAD && Object.keys(bodyProps).length > 0 && !clash;
+          const spread = !!bodyProps && (schema.type === 'object' || schema.type === undefined) && Object.keys(bodyProps).length <= MAX_SPREAD && (Object.keys(bodyProps).length > 0 || strippedFields > 0) && !clash;
           const encoding = contentType === 'application/x-www-form-urlencoded' ? formEncoding(picked.media.encoding) : undefined;
           if (spread) {
             const req = new Set((schema.required as string[] | undefined) ?? []);
@@ -245,7 +331,7 @@ export function compileOpenApi(doc: Obj, opts: { maxTools: number }): OpenApiCom
         successStatuses.push(n);
         const res = resolver.deref<Obj>(rawRes);
         if (outputSchema || !isObj(res)) continue;
-        const media = pickMedia(res.content, ['application/json', '+json']);
+        const media = pickMedia(res.content, RESPONSE_MEDIA);
         if (media) {
           responseContentType = media.type;
           const { schema, defs, omitted, rootBytes } = resolver.convert(media.media.schema, { drop: 'writeOnly', limits: OUTPUT_SCHEMA_LIMITS });
@@ -314,6 +400,14 @@ export function compileOpenApi(doc: Obj, opts: { maxTools: number }): OpenApiCom
   }
 
   const listed = (xs: string[]) => `${xs.slice(0, 5).join(', ')}${xs.length > 5 ? ` and ${xs.length - 5} more` : ''}`;
+  for (const e of stripped.values()) {
+    const what = e.where === 'body' ? `form field "${e.name}"` : `${e.where} parameter "${e.name}"`;
+    diagnostics.push({
+      severity: 'info',
+      code: 'auth_param_stripped',
+      message: `${what} is ${CREDENTIAL_WHY[e.reason]}; the gateway sets credentials from the environment's auth, so it is not a tool argument (${e.ops.length} operation(s): ${listed(e.ops)})`,
+    });
+  }
   const kb = (n: number) => `${Math.round(n / 1024)} KB`;
   if (trimmedOutputs.length)
     diagnostics.push({ severity: 'info', code: 'output_schema_trimmed', message: `${trimmedOutputs.length} output schema(s) reference more components than fit in ${kb(OUTPUT_SCHEMA_LIMITS.maxBytes)}; the farthest are left open (any value): ${listed(trimmedOutputs)}` });

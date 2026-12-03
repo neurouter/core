@@ -3,7 +3,7 @@ import { Link, createFileRoute, useNavigate } from '@tanstack/react-router';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import * as z from 'zod';
 import { AlertCircleIcon, CheckIcon, CircleDashedIcon, FileUpIcon, LoaderCircleIcon, SparklesIcon, XIcon } from 'lucide-react';
-import { api, readinessBand, SAMPLE_SPEC_URL, type EnvironmentCreate, type LintRule, type SpecPreview, type UpstreamAuthIn } from '@/contract';
+import { api, readinessBand, SAMPLE_SPEC_URL, SPEC_MAX_BYTES, type EnvironmentCreate, type LintRule, type SpecPreview, type UpstreamAuthIn } from '@/contract';
 import { guard } from '@/app/route-guards';
 import { GatedButton, useGate } from '@/components/app/gated';
 import { ButtonTabs } from '@/components/app/link-tabs';
@@ -266,7 +266,7 @@ export function sourceErrorMessage(err: unknown): string {
     if (err.detail && (DETAIL_FIRST.has(reason) || !FETCH_MESSAGES[reason])) return reason === 'unreachable' ? `${sentence(err.detail)} Check the URL and that the Neurouter server can reach it.` : sentence(err.detail);
     return FETCH_MESSAGES[reason] ?? err.title;
   }
-  if (err.code === 'spec_unsupported') return err.detail ?? 'Unsupported spec. Swagger 2.0 must be converted to OpenAPI 3.x first.';
+  if (err.code === 'spec_unsupported') return err.detail ?? 'Unsupported spec. Use OpenAPI 3.x or Swagger 2.0.';
   if (err.isDemoReadOnly) return err.detail ?? 'The demo imports the sample spec only.';
   const diags = diagnosticsOf(err);
   if (diags.length) return [err.detail ?? err.title, ...diags.slice(0, 3).map((d) => d.message)].map(sentence).join(' ');
@@ -331,7 +331,7 @@ function SourceStep({ onCompiled }: { onCompiled: (previewId: string) => void })
             <div className="flex flex-col gap-1.5">
               <Label htmlFor="spec-url">Spec URL</Label>
               <Input id="spec-url" type="url" inputMode="url" placeholder="https://api.example.com/openapi.yaml" value={url} onChange={(e) => setUrl(e.target.value)} aria-describedby={error ? 'source-error' : undefined} aria-invalid={error ? true : undefined} />
-              <p className="text-[12.5px] text-muted-foreground">OpenAPI 3.0 or 3.1, YAML or JSON. Swagger 2.0 needs converting first.</p>
+              <p className="text-[12.5px] text-muted-foreground">OpenAPI 3.0 or 3.1 (Swagger 2.0 is converted), YAML or JSON.</p>
             </div>
           ) : null}
           {tab === 'graphql' ? (
@@ -352,7 +352,7 @@ function SourceStep({ onCompiled }: { onCompiled: (previewId: string) => void })
               <p className="text-[12.5px] text-muted-foreground">Sent with the introspection request only; never stored.</p>
             </div>
           ) : null}
-          {tab === 'upload' ? <FileDrop accept=".yaml,.yml,.json,.graphql,.gql" maxBytes={10 * 1024 * 1024} file={file} onFile={(f) => setFile(f)} onError={setError} /> : null}
+          {tab === 'upload' ? <FileDrop accept=".yaml,.yml,.json,.graphql,.gql" maxBytes={SPEC_MAX_BYTES} file={file} onFile={(f) => setFile(f)} onError={setError} /> : null}
           {tab === 'paste' ? (
             <div className="flex flex-col gap-1.5">
               <Label htmlFor="spec-paste">Spec</Label>

@@ -18,12 +18,38 @@ describe('servers / specs / builds API', () => {
     expect(list.items).toHaveLength(1);
   });
 
-  it('409 on a taken slug, 422 spec_unsupported for Swagger 2.0', async () => {
+  it('409 on a taken slug, 422 spec_unsupported for Swagger 1.x', async () => {
     const dup = await t.as(t.admin, { method: 'POST', url: '/api/servers', payload: { slug: 'petstore', name: 'x', source: { content: 'openapi: 3.0.0\ninfo: {title: x, version: "1"}\npaths: {}' } } });
     expect(dup.statusCode).toBe(409);
-    const sw = await t.as(t.admin, { method: 'POST', url: '/api/servers', payload: { slug: 'swag', name: 'x', source: { content: 'swagger: "2.0"\ninfo: {title: x, version: "1"}\npaths: {}' } } });
+    const sw = await t.as(t.admin, { method: 'POST', url: '/api/servers', payload: { slug: 'swag', name: 'x', source: { content: 'swagger: "1.2"\ninfo: {title: x, version: "1"}\npaths: {}' } } });
     expect(sw.statusCode).toBe(422);
     expect(JSON.parse(sw.body).code).toBe('spec_unsupported');
+  });
+
+  it('takes pasted specs up to 16 MiB, as a URL import (above the global 12 MiB body limit)', async () => {
+    const spec = (chars: number) => {
+      const head = 'openapi: 3.1.0\ninfo: {title: Big, version: "1"}\npaths:\n  /a:\n    get:\n      operationId: a\n      description: "';
+      return `${head}${'x'.repeat(chars - head.length - 2)}"\n`;
+    };
+    const big = await t.as(t.admin, { method: 'POST', url: '/api/spec-previews', payload: { source: { content: spec(15 * 1024 * 1024) } } });
+    expect(big.statusCode).toBe(202);
+    await t.s.services.jobs.idle();
+    const over = await t.as(t.admin, { method: 'POST', url: '/api/spec-previews', payload: { source: { content: spec(16 * 1024 * 1024 + 1) } } });
+    expect(over.statusCode).toBe(422);
+    expect(JSON.parse(over.body)).toMatchObject({ code: 'validation_failed', errors: [{ path: ['source', 'content'] }] });
+  }, 60_000);
+
+  it('imports Swagger 2.0 (converted; stored as openapi-3.0) through the preview and the direct create', async () => {
+    const content = 'swagger: "2.0"\ninfo: {title: Old, version: "1"}\nhost: api.old.test\npaths:\n  /items:\n    get:\n      operationId: listItems\n      summary: List items\n      responses:\n        "200": {description: ok, schema: {type: array, items: {type: object, properties: {id: {type: string}}}}}\n';
+    const acc = await t.json(t.admin, { method: 'POST', url: '/api/spec-previews', payload: { source: { content } } }, 202);
+    const p = await t.json(t.admin, { url: `/api/spec-previews/${acc.previewId}` }, 200);
+    expect(p).toMatchObject({ status: 'ready', kind: 'openapi', format: 'openapi-3.0', counts: { tools: 1 } });
+    expect(p.diagnostics).toContainEqual(expect.objectContaining({ severity: 'info', code: 'spec_converted' }));
+    const out = await t.json(t.admin, { method: 'POST', url: '/api/servers', payload: { slug: 'old-api', name: 'Old', source: { content } } }, 202);
+    await t.s.services.jobs.idle();
+    expect(out.server).toMatchObject({ slug: 'old-api', kind: 'openapi', specFormat: 'openapi-3.0' });
+    const d = await t.json(t.admin, { url: `/api/servers/${out.server.id}` }, 200);
+    expect(d.latestBuild.visibleCount).toBe(1);
   });
 
   it('server detail, update, builds, stubs, specs, connect, ops tools, readiness', async () => {

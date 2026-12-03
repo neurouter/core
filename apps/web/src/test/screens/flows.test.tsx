@@ -20,12 +20,12 @@ describe('import wizard', () => {
     expect((router.state.location.search as { step?: string }).step).toBe('readiness');
   });
 
-  it('pastes an OpenAPI spec and rejects Swagger 2.0 with a clear message', async () => {
+  it('pastes an OpenAPI spec and rejects Swagger 1.x with a clear message', async () => {
     const { user } = await renderRoute('/servers/new?tab=paste');
     const area = await screen.findByLabelText('Spec');
-    fireEvent.change(area, { target: { value: 'swagger: "2.0"\ninfo: {title: Old}\npaths: {}' } });
+    fireEvent.change(area, { target: { value: 'swagger: "1.2"\ninfo: {title: Old}\npaths: {}' } });
     await user.click(screen.getByRole('button', { name: 'Compile' }));
-    expect(await screen.findByText(/Swagger 2.0 is not supported/)).toBeInTheDocument();
+    expect(await screen.findByText(/Swagger 1.2 is not supported/)).toBeInTheDocument();
     fireEvent.change(area, { target: { value: 'openapi: 3.1.0\ninfo:\n  title: Pets\npaths:\n  /pets:\n    get:\n      operationId: listPets\n    post:\n      operationId: createPet\n' } });
     await user.click(screen.getByRole('button', { name: 'Compile' }));
     expect(await screen.findByText('OpenAPI 3.1 · 2 operations')).toBeInTheDocument();
