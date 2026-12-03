@@ -57,7 +57,6 @@ function pickMedia(content: unknown, prefer: string[]): { type: string; media: O
   return null;
 }
 
-/** Spec authors sometimes mark auth headers as parameters; those are the gateway's job (§8.2.5). */
 /** A form body's OpenAPI `encoding` (per property): only `style` and `explode`; undefined when none is set. */
 function formEncoding(encoding: unknown): NonNullable<HttpBinding['body']>['encoding'] {
   if (!isObj(encoding)) return undefined;
@@ -71,6 +70,7 @@ function formEncoding(encoding: unknown): NonNullable<HttpBinding['body']>['enco
   return Object.keys(out).length ? out : undefined;
 }
 
+/** Spec authors sometimes mark auth headers as parameters; those are the gateway's job (§8.2.5). */
 function authParamNames(doc: Obj): { header: Set<string>; query: Set<string>; cookie: Set<string> } {
   const out = { header: new Set(['authorization', 'cookie', 'proxy-authorization']), query: new Set<string>(), cookie: new Set<string>() };
   const schemes = isObj(doc.components) && isObj(doc.components.securitySchemes) ? doc.components.securitySchemes : {};
