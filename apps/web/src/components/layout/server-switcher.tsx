@@ -8,7 +8,7 @@ import { readStorage, writeStorage } from '@/lib/storage';
 export const SERVER_STORAGE_KEY = 'neurouter-console-server';
 
 /** Pages whose list is filtered by `?server=` (spec §5.3). */
-const FILTERED = ['/tasks', '/inbox', '/evals', '/audit'];
+const FILTERED = ['/traces', '/inbox', '/evals', '/audit'];
 
 export function rememberedServer(): string | undefined {
   return readStorage(SERVER_STORAGE_KEY) ?? undefined;

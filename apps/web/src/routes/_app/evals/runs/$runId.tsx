@@ -246,7 +246,7 @@ function AttemptTraces({ runs, task, model, mode }: { runs: TaskResultRow['cells
         return (
           <li key={a.attempt}>
             {a.trace === 'recorded' && a.taskId ? (
-              <Link to="/tasks/$taskId" params={{ taskId: a.taskId }} className={cn('hover:underline', a.passed ? 'text-primary' : 'text-destructive')} aria-label={`Trace of attempt ${a.attempt} (${outcome})`}>
+              <Link to="/traces/$traceId" params={{ traceId: a.taskId }} className={cn('hover:underline', a.passed ? 'text-primary' : 'text-destructive')} aria-label={`Trace of attempt ${a.attempt} (${outcome})`}>
                 {label}
               </Link>
             ) : (

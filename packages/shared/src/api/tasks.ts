@@ -117,6 +117,8 @@ export const TaskDetail = TaskRow.extend({
   unmetNeeds: z.array(TaskNeedRef),
   issues: z.array(TaskIssueRef),
   evalRunId: Id.nullable(),
+  /** The eval attempt that ran in this trace (its model-side transcript: evals.taskRun). */
+  evalTaskRunId: Id.nullable().optional(),
 });
 export type TaskDetail = z.infer<typeof TaskDetail>;
 

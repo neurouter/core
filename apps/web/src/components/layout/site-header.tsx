@@ -56,13 +56,13 @@ export function SiteHeader({ me }: { me: Me }) {
       ) : null}
       <button
         type="button"
-        aria-label="Search tools, tasks and pages"
+        aria-label="Search tools, traces and pages"
         aria-keyshortcuts="Meta+K Control+K"
         onClick={(e) => openPalette(e.currentTarget)}
         className="hidden h-8 w-60 items-center gap-2 rounded-lg border bg-background pr-1.5 pl-2.5 text-[13px] text-muted-foreground hover:bg-accent lg:inline-flex"
       >
         <SearchIcon className="size-4" aria-hidden="true" />
-        <span className="flex-1 text-left">Search tools, tasks…</span>
+        <span className="flex-1 text-left">Search tools, traces…</span>
         <Kbd>⌘K</Kbd>
       </button>
       <button type="button" aria-label="Search" onClick={(e) => openPalette(e.currentTarget)} className="inline-flex size-8 items-center justify-center rounded-lg text-muted-foreground hover:bg-accent lg:hidden">

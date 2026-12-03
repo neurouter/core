@@ -45,7 +45,7 @@ export const NAV: readonly NavGroupDef[] = [
     id: 'operate',
     label: 'Operate',
     items: [
-      { id: 'tasks', title: 'Tasks', to: '/tasks', icon: ListTreeIcon, capability: 'tasks:read' },
+      { id: 'tasks', title: 'Traces', to: '/traces', icon: ListTreeIcon, capability: 'tasks:read' },
       { id: 'inbox', title: 'Inbox', to: '/inbox', icon: InboxIcon, capability: 'inbox:read', badgeKey: 'inboxOpen', badgeLabel: 'open' },
     ],
   },

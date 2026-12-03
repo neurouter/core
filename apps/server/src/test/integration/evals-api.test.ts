@@ -54,6 +54,11 @@ describe('evals REST flow (stub provider)', () => {
     expect(runsOfCells.every((r: { trace: string }) => r.trace === 'recorded')).toBe(true);
     const traced = await t.json(t.admin, { url: `/api/tasks/${runsOfCells[0].taskId}` }, 200);
     expect(traced).toMatchObject({ origin: 'eval', evalRunId: run.id });
+    // the trace names its eval attempt, whose transcript is the model side of the trace
+    const firstRun = d.tasks.flatMap((x: { cells: Array<{ runs: Array<{ id: string; taskId: string | null }> }> }) => x.cells.flatMap((c) => c.runs)).find((r: { taskId: string | null }) => r.taskId === runsOfCells[0].taskId);
+    expect(traced.evalTaskRunId).toBe(firstRun.id);
+    const attempt = await t.json(t.admin, { url: `/api/eval-runs/${run.id}/task-runs/${traced.evalTaskRunId}` }, 200);
+    expect(attempt.neurouterTaskId).toBe(traced.id);
     // per-attempt eval keys: revoked when the attempt ends, hidden from the keys API
     const evalKeys = await db.selectFrom('api_keys').select(['id', 'revoked_at']).where('purpose', '=', 'eval').execute();
     expect(evalKeys.length).toBeGreaterThan(1);

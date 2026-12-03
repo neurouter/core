@@ -118,10 +118,10 @@ function ServerSettings() {
         <h2 id="ops-title" className="text-base font-semibold">
           Ops tools
         </h2>
-        <p className="text-[12.5px] text-muted-foreground">Tools that let agents frame tasks and report what they could not do. They feed task success and the inbox.</p>
+        <p className="text-[12.5px] text-muted-foreground">Tools that let agents frame tasks and report what they could not do. They feed the success rate and the inbox.</p>
         {framingOff ? (
           <div role="alert" className="flex items-center gap-2 rounded-lg border border-warning/40 bg-warning-muted px-3 py-2 text-[13.5px]">
-            <TriangleAlertIcon aria-hidden="true" className="size-4 text-warning" /> Task success rate needs begin_task and end_task.
+            <TriangleAlertIcon aria-hidden="true" className="size-4 text-warning" /> Success rate needs begin_task and end_task.
           </div>
         ) : null}
         <ul className="flex flex-col divide-y">

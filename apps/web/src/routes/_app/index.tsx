@@ -116,8 +116,8 @@ function Dashboard() {
         <ErrorState error={overview.error} onRetry={() => void overview.refetch()} />
       ) : (
         <div className="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-5">
-          <KpiCard label="Tasks" loading={!k} value={formatNumber(k?.tasks)} delta={k && prev ? computeDelta(k.tasks, prev.tasks, 'neutral') : null} vs="previous 7 days" />
-          <KpiCard label="Task success" loading={!k} value={formatPercent(k?.taskSuccessRate, 0)} delta={k && prev ? computeDelta(k.taskSuccessRate, prev.taskSuccessRate, 'higher-is-better', 'rate') : null} vs="previous 7 days" />
+          <KpiCard label="Traces" loading={!k} value={formatNumber(k?.tasks)} delta={k && prev ? computeDelta(k.tasks, prev.tasks, 'neutral') : null} vs="previous 7 days" />
+          <KpiCard label="Success rate" loading={!k} value={formatPercent(k?.taskSuccessRate, 0)} delta={k && prev ? computeDelta(k.taskSuccessRate, prev.taskSuccessRate, 'higher-is-better', 'rate') : null} vs="previous 7 days" />
           <KpiCard label="Tool calls" loading={!k} value={formatNumber(k?.calls)} delta={k && prev ? computeDelta(k.calls, prev.calls, 'neutral') : null} vs="previous 7 days" />
           <KpiCard label="Error rate" loading={!k} value={formatPercent(k?.errorRate, 1)} delta={k && prev ? computeDelta(k.errorRate, prev.errorRate, 'lower-is-better', 'rate') : null} vs="previous 7 days" />
           <KpiCard label="Open inbox items" loading={!inbox.data} value={formatNumber(inbox.data ? inbox.data.needs.open + inbox.data.issues.open : undefined)} className="col-span-2 md:col-span-1" />
@@ -203,10 +203,10 @@ function Dashboard() {
         <section aria-labelledby="recent-title" className="flex flex-col gap-2.5 rounded-xl border bg-card p-4 md:p-5">
           <div className="flex items-center">
             <h2 id="recent-title" className="flex-1 text-base font-semibold">
-              Recent tasks
+              Recent traces
             </h2>
-            <Link to="/tasks" className="text-[13px] text-primary hover:underline">
-              All tasks
+            <Link to="/traces" className="text-[13px] text-primary hover:underline">
+              All traces
             </Link>
           </div>
           {!overview.data ? (
@@ -215,8 +215,8 @@ function Dashboard() {
             <ul className="flex flex-col divide-y">
               {overview.data.recentTasks.map((t) => (
                 <li key={t.id} className="flex items-center gap-2.5 py-2 text-[13.5px]">
-                  <Link to="/tasks/$taskId" params={{ taskId: t.id }} className={`min-w-0 flex-1 truncate hover:underline ${t.goal ? '' : 'text-muted-foreground italic'}`}>
-                    {t.goal ?? t.inferredLabel?.goal ?? 'Inferred task'}
+                  <Link to="/traces/$traceId" params={{ traceId: t.id }} className={`min-w-0 flex-1 truncate hover:underline ${t.goal ? '' : 'text-muted-foreground italic'}`}>
+                    {t.goal ?? t.inferredLabel?.goal ?? 'Inferred trace'}
                   </Link>
                   <OutcomeBadge outcome={t.outcome} status={t.status} framing={t.framing} />
                   <span className="hidden text-xs text-muted-foreground sm:inline">{formatRelative(t.startedAt)}</span>
@@ -253,7 +253,7 @@ function Dashboard() {
       </section>
       <p className="text-xs text-muted-foreground">
         <ClipboardPasteIcon aria-hidden="true" className="mr-1 inline size-3" />
-        Tasks, tool calls and error rate cover the last 7 days. Records are kept for 30 days.
+        Traces, tool calls and error rate cover the last 7 days. Records are kept for 30 days.
       </p>
     </>
   );

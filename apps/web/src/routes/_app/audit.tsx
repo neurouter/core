@@ -7,6 +7,7 @@ import { AuditStatus } from '@neurouter/shared';
 import type { AuditDecision, AuditRow, AuditWriterStatus } from '@/contract';
 import { guard } from '@/app/route-guards';
 import { GatedButton } from '@/components/app/gated';
+import { CopyableMono } from '@/components/code/copy-button';
 import { JsonViewer } from '@/components/code/json-viewer';
 import { DataTable, type ColumnSpec } from '@/components/data-table/data-table';
 import { CursorPager } from '@/components/data-table/cursor-pager';
@@ -105,11 +106,11 @@ function AuditPage() {
     { id: 'latency', header: 'Latency', align: 'right', cell: (r) => <span className="text-muted-foreground tabular-nums">{formatDuration(r.latencyMs)}</span> },
     {
       id: 'task',
-      header: 'Task',
+      header: 'Trace',
       cell: (r) =>
         r.taskId ? (
-          <Link to="/tasks/$taskId" params={{ taskId: r.taskId }} className="text-[13px] text-primary hover:underline" onClick={(e) => e.stopPropagation()}>
-            task
+          <Link to="/traces/$traceId" params={{ traceId: r.taskId }} search={r.kind === 'tool_call' ? { call: r.id } : {}} className="text-[13px] text-primary hover:underline" aria-label={`Open the trace of this ${r.tool ?? r.kind} event`} onClick={(e) => e.stopPropagation()}>
+            trace
           </Link>
         ) : null,
     },
@@ -221,6 +222,21 @@ function EventDrawer({ id, onClose }: { id: string | undefined; onClose: () => v
                   <span className="text-[12.5px] text-muted-foreground">Policy trail</span>
                   <PolicyTrail steps={ev.data.policyTrail} />
                 </>
+              ) : null}
+              {ev.data.taskId || ev.data.traceId ? (
+                <div className="flex flex-col gap-1.5 text-[13px]">
+                  {ev.data.taskId ? (
+                    <Link to="/traces/$traceId" params={{ traceId: ev.data.taskId }} search={ev.data.kind === 'tool_call' ? { call: ev.data.id } : {}} className="self-start text-primary hover:underline">
+                      Open in its trace
+                    </Link>
+                  ) : null}
+                  {ev.data.traceId ? (
+                    <span className="flex items-center gap-2">
+                      <span className="text-muted-foreground">OpenTelemetry trace</span>
+                      <CopyableMono value={ev.data.traceId} display={`${ev.data.traceId.slice(0, 12)}…`} ariaLabel="Copy the OpenTelemetry trace id" />
+                    </span>
+                  ) : null}
+                </div>
               ) : null}
               <span className="text-xs text-muted-foreground">
                 seq {ev.data.chain.seq} · hash <span className="font-mono">{ev.data.chain.hash.slice(0, 12)}…</span>

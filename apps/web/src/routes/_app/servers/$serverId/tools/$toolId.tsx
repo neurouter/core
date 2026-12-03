@@ -492,11 +492,11 @@ function UsageTab({ serverId, tool }: { serverId: string; tool: ToolDetail }) {
       </section>
       <div className="flex flex-col gap-5">
         <section className="flex flex-col gap-2 rounded-xl border bg-card p-4">
-          <h2 className="text-base font-semibold">Recent tasks</h2>
+          <h2 className="text-base font-semibold">Recent traces</h2>
           <ul className="flex flex-col divide-y text-[13.5px]">
             {tasks.data?.items.map((t) => (
               <li key={t.id} className="flex items-center gap-2 py-2">
-                <Link to="/tasks/$taskId" params={{ taskId: t.id }} className="min-w-0 flex-1 truncate hover:underline">
+                <Link to="/traces/$traceId" params={{ traceId: t.id }} className="min-w-0 flex-1 truncate hover:underline">
                   {t.goal ?? t.inferredLabel?.goal ?? t.id}
                 </Link>
                 <OutcomeBadge outcome={t.outcome} status={t.status} framing={t.framing} />
