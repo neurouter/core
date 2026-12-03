@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import type { HttpBinding } from '@neurouter/shared';
+import { detectSpec, specFormatOf } from './compile.js';
 import { compileFile, compileText, GITHUB_FULL, GITHUB_OVERLAY, GITHUB_SUBSET, NOTES_SPEC, PETSTORE, spec31 } from './test/fixtures.js';
 
 describe('OpenAPI pipeline', () => {
@@ -23,11 +24,57 @@ describe('OpenAPI pipeline', () => {
     expect(r.hash).toMatch(/^[0-9a-f]{64}$/);
   });
 
-  it('rejects Swagger 2.0 with spec_unsupported', async () => {
-    const r = await compileText(JSON.stringify({ swagger: '2.0', info: { title: 'x', version: '1' }, paths: {} }));
+  it('converts Swagger 2.0 to OpenAPI 3.1 before compiling (info spec_converted)', async () => {
+    const swagger = [
+      'swagger: "2.0"',
+      'info: {title: Old Notes, version: "1.0"}',
+      'host: api.example.test',
+      'basePath: /v1',
+      'schemes: [https]',
+      'paths:',
+      '  /notes/{id}:',
+      '    get:',
+      '      operationId: getNote',
+      '      summary: Get a note',
+      '      produces: [application/json]',
+      '      parameters:',
+      '        - {name: id, in: path, required: true, type: string}',
+      '        - {name: fields, in: query, type: array, items: {type: string}, collectionFormat: csv}',
+      '      responses:',
+      "        '200': {description: ok, schema: {$ref: '#/definitions/Note'}}",
+      '  /notes:',
+      '    post:',
+      '      operationId: createNote',
+      '      summary: Create a note',
+      '      consumes: [application/x-www-form-urlencoded]',
+      '      parameters:',
+      '        - {name: title, in: formData, required: true, type: string}',
+      '      responses:',
+      "        '201': {description: created, schema: {$ref: '#/definitions/Note'}}",
+      'definitions:',
+      '  Note: {type: object, properties: {id: {type: string}, title: {type: string}}}',
+    ].join('\n');
+    const r = await compileText(swagger);
+    expect(r.ok).toBe(true);
+    expect(r.format).toBe('openapi-3.0');
+    expect(r.serverUrl).toBe('https://api.example.test/v1');
+    expect(r.diagnostics.find((d) => d.code === 'spec_converted')).toMatchObject({ severity: 'info', message: 'Swagger 2.0 was converted to OpenAPI 3.1.1 before compiling' });
+    expect(r.tools.map((t) => t.name)).toEqual(['get_note', 'create_note']);
+    const get = r.tools[0]!;
+    expect((get.binding as HttpBinding).params.map((p) => [p.arg, p.in])).toEqual([['id', 'path'], ['fields', 'query']]);
+    expect(get.outputSchema).toMatchObject({ type: 'object', properties: { id: { type: 'string' }, title: { type: 'string' } } });
+    const create = r.tools[1]!;
+    expect((create.binding as HttpBinding).body).toMatchObject({ contentType: 'application/x-www-form-urlencoded', spread: true, properties: ['title'] });
+    expect(create.inputSchema.required).toEqual(['title']);
+    expect(detectSpec(new TextEncoder().encode(swagger)).format).toBe('swagger-2.0');
+    expect(specFormatOf({ format: 'swagger-2.0' })).toBe('openapi-3.0');
+  });
+
+  it('rejects Swagger 1.x with spec_unsupported', async () => {
+    const r = await compileText(JSON.stringify({ swagger: '1.2', info: { title: 'x', version: '1' }, paths: {} }));
     expect(r.ok).toBe(false);
     expect(r.tools).toEqual([]);
-    expect(r.diagnostics[0]).toMatchObject({ severity: 'error', code: 'spec_unsupported' });
+    expect(r.diagnostics[0]).toMatchObject({ severity: 'error', code: 'spec_unsupported', message: 'Swagger 1.2 is not supported; use Swagger 2.0 or OpenAPI 3.x' });
   });
 
   it('reports garbage as spec_invalid without throwing', async () => {

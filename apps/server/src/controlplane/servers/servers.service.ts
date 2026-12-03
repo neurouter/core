@@ -1,6 +1,6 @@
 import { gzipSync } from 'node:zlib';
 import type { Kysely, Selectable } from 'kysely';
-import { detectSpec, type CompileResult } from '@neurouter/compiler';
+import { detectSpec, specFormatOf, type CompileResult } from '@neurouter/compiler';
 import { DEFAULT_OPS_TOGGLES, type OpsToolToggles, type OverlaySource, type SpecFormat } from '@neurouter/shared';
 import type { AuditRecorder } from '../../kernel/audit/recorder.js';
 import type { CoordinationStore } from '../../kernel/coordination/types.js';
@@ -42,10 +42,9 @@ export interface ServerCreateInput {
 
 export const SLUG_RE = /^[a-z][a-z0-9-]{1,38}[a-z0-9]$/;
 
-/** Format detection (§8.2 step 1); Swagger 2.0 is rejected by the compiler (A41). */
+/** Format detection (§8.2 step 1); Swagger 2.0 is stored as `openapi-3.0` and converted by every compile. */
 export function detectFormat(bytes: Uint8Array, hint?: SpecInput['formatHint']): SpecFormat {
-  const d = detectSpec(bytes, hint === 'openapi' ? undefined : (hint as never));
-  return (d.format ?? 'openapi-3.1') as SpecFormat;
+  return specFormatOf(detectSpec(bytes, hint === 'openapi' ? undefined : (hint as never))) ?? 'openapi-3.1';
 }
 
 /**

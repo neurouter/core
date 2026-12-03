@@ -41,11 +41,11 @@ test('GraphQL endpoint import → the environment step starts with the real endp
   await expect(page.getByText('https://api.shop.test').first()).toBeVisible();
 });
 
-test('upload YAML and GraphQL SDL; Swagger 2.0 is rejected', async ({ page }) => {
+test('upload YAML and GraphQL SDL; Swagger 1.x is rejected', async ({ page }) => {
   await page.goto('/servers/new?tab=upload');
-  await page.locator('input[type=file]').setInputFiles({ name: 'swagger.yaml', mimeType: 'text/yaml', buffer: Buffer.from('swagger: "2.0"\ninfo: {title: Old}\npaths: {}\n') });
+  await page.locator('input[type=file]').setInputFiles({ name: 'swagger.yaml', mimeType: 'text/yaml', buffer: Buffer.from('swagger: "1.2"\ninfo: {title: Old}\npaths: {}\n') });
   await page.getByRole('button', { name: 'Compile' }).click();
-  await expect(page.getByText(/Swagger 2.0 is not supported/)).toBeVisible();
+  await expect(page.getByText(/Swagger 1.2 is not supported/)).toBeVisible();
   await page.locator('input[type=file]').setInputFiles({ name: 'inventory.graphql', mimeType: 'text/plain', buffer: Buffer.from('type Query {\n  sku(id: ID!): Sku\n  skus: [Sku]\n}\ntype Mutation {\n  adjustStock(id: ID!, qty: Int!): Sku\n}\ntype Sku { id: ID! }\n') });
   await page.getByRole('button', { name: 'Compile' }).click();
   await expect(page.getByText('GraphQL SDL · 3 operations')).toBeVisible();

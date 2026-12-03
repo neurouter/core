@@ -56,6 +56,17 @@ export interface DetectedSpec {
   doc?: Obj;
   text: string;
   error?: string;
+  /** the format is recognised but not supported (Swagger 1.x): `spec_unsupported` rather than `spec_invalid` */
+  unsupported?: boolean;
+}
+
+/**
+ * The stored and reported format of a detected spec. Swagger 2.0 has no `SpecFormat` value of its own: it is
+ * converted to OpenAPI 3.1 by the same `upgrade()` as OpenAPI 3.0, so it is recorded as `openapi-3.0` (the
+ * stored spec keeps the original bytes, and every compile converts it again).
+ */
+export function specFormatOf(d: Pick<DetectedSpec, 'format'>): SpecFormat | null {
+  return d.format === 'swagger-2.0' ? 'openapi-3.0' : d.format;
 }
 
 /** Detects the spec format from raw bytes (JSON/YAML OpenAPI, Swagger, GraphQL SDL or introspection). */
@@ -86,7 +97,11 @@ export function detectSpec(bytes: Uint8Array, hint?: CompileInput['spec']['forma
     if (/\btype\s+\w+\s*\{/.test(text)) return { format: 'graphql-sdl', text };
     return { format: null, text, error: 'the document is not an object' };
   }
-  if (typeof doc.swagger === 'string' || typeof doc.swagger === 'number') return { format: 'swagger-2.0', text, doc };
+  if (typeof doc.swagger === 'string' || typeof doc.swagger === 'number') {
+    const v = String(doc.swagger);
+    if (v === '2' || v.startsWith('2.')) return { format: 'swagger-2.0', text, doc };
+    return { format: null, text, doc, error: `Swagger ${v} is not supported; use Swagger 2.0 or OpenAPI 3.x`, unsupported: true };
+  }
   if (typeof doc.openapi === 'string') {
     const v = doc.openapi;
     if (v.startsWith('3.0')) return { format: 'openapi-3.0', text, doc };
@@ -94,6 +109,21 @@ export function detectSpec(bytes: Uint8Array, hint?: CompileInput['spec']['forma
     return { format: null, text, doc, error: `unsupported OpenAPI version ${v}` };
   }
   return { format: null, text, doc, error: 'no "openapi" or "swagger" field, and not GraphQL' };
+}
+
+/**
+ * Swagger 2.0 `formData` parameters become a form request body whose schema lists the required fields, but the
+ * converter leaves `requestBody.required` unset, so required fields would be optional. In Swagger a required
+ * `formData` parameter makes the body required: mark it so.
+ */
+function requireFormBodies(doc: Obj): void {
+  const bodies = isObj(doc.components) && isObj(doc.components.requestBodies) ? Object.values(doc.components.requestBodies) : [];
+  for (const item of isObj(doc.paths) ? Object.values(doc.paths) : []) if (isObj(item)) for (const op of Object.values(item)) if (isObj(op)) bodies.push(op.requestBody);
+  for (const rb of bodies) {
+    if (!isObj(rb) || rb.required !== undefined || !isObj(rb.content)) continue;
+    const form = Object.entries(rb.content).find(([t]) => /^(application\/x-www-form-urlencoded|multipart\/form-data)\b/i.test(t))?.[1];
+    if (isObj(form) && isObj(form.schema) && Array.isArray(form.schema.required) && form.schema.required.length) rb.required = true;
+  }
 }
 
 const emptyLint: LintReport = { score: 0, rules: [], findings: [] };
@@ -127,9 +157,9 @@ export async function compile(input: CompileInput): Promise<CompileResult> {
   });
 
   const det = detectSpec(input.spec.bytes, input.spec.format);
-  if (det.format === 'swagger-2.0') return fail(null, { severity: 'error', code: 'spec_unsupported', message: 'Swagger 2.0 is not supported; convert it to OpenAPI 3.x', pointer: '/swagger' });
-  if (!det.format) return fail(null, { severity: 'error', code: 'spec_invalid', message: det.error ?? 'unrecognised spec format' });
-  const format = det.format;
+  if (!det.format) return fail(null, { severity: 'error', code: det.unsupported ? 'spec_unsupported' : 'spec_invalid', message: det.error ?? 'unrecognised spec format', ...(det.unsupported ? { pointer: '/swagger' } : {}) });
+  const swagger = det.format === 'swagger-2.0';
+  const format = specFormatOf(det)!;
 
   let base: { tools: ToolDef[]; operationCount: number; title: string; apiVersion: string | null; serverUrl: string | null };
   let gqlSchema: GraphQLSchema | null = null;
@@ -160,9 +190,15 @@ export async function compile(input: CompileInput): Promise<CompileResult> {
     }
     let upgraded: Obj | null;
     try {
+      // OpenAPI 3.0 and Swagger 2.0 go through the same upgrade (Swagger: formData → request bodies, host + basePath → servers, …)
       upgraded = format === 'openapi-3.0' ? ((upgrade(structuredClone(doc)).specification as Obj | null) ?? null) : doc;
     } catch (e) {
-      return fail(format, { severity: 'error', code: 'spec_invalid', message: `cannot upgrade the spec to OpenAPI 3.1: ${(e as Error).message}` });
+      return fail(format, { severity: 'error', code: 'spec_invalid', message: `cannot ${swagger ? 'convert the Swagger 2.0 spec' : 'upgrade the spec'} to OpenAPI 3.1: ${(e as Error).message}` });
+    }
+    if (swagger) {
+      if (!upgraded || typeof upgraded.openapi !== 'string' || !upgraded.openapi.startsWith('3.')) return fail(format, { severity: 'error', code: 'spec_invalid', message: 'cannot convert the Swagger 2.0 spec to OpenAPI 3.1' });
+      requireFormBodies(upgraded);
+      diagnostics.push({ severity: 'info', code: 'spec_converted', message: `Swagger ${String(doc.swagger)} was converted to OpenAPI ${upgraded.openapi} before compiling`, pointer: '/swagger' });
     }
     if (!upgraded || !isObj(upgraded.paths)) return fail(format, { severity: 'error', code: 'spec_invalid', message: 'the spec has no paths' });
     const out = compileOpenApi(upgraded, { maxTools });

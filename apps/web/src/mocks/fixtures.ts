@@ -215,7 +215,8 @@ function previewFromAcme(id: string): SpecPreview {
 /** Minimal "compiler" for pasted or uploaded specs: counts operations in OpenAPI YAML or GraphQL SDL. */
 function previewFromContent(id: string, content: string, filename?: string): SpecPreview | Response {
   const text = content.trim();
-  if (/^\s*["']?swagger["']?\s*:\s*["']?2/m.test(text)) return problem(422, 'spec_unsupported', 'Unsupported spec', 'Swagger 2.0 is not supported. Convert it to OpenAPI 3.x first (for example with swagger2openapi), then import it again.');
+  const swagger = /^\s*["']?swagger["']?\s*:\s*["']?(\d[\d.]*)/m.exec(text)?.[1];
+  if (swagger && !swagger.startsWith('2')) return problem(422, 'spec_unsupported', 'Unsupported spec', `Swagger ${swagger} is not supported; use Swagger 2.0 or OpenAPI 3.x`);
   const snake = (s: string) => s.replace(/([a-z0-9])([A-Z])/g, '$1_$2').replace(/[^a-zA-Z0-9]+/g, '_').replace(/^_|_$/g, '').toLowerCase();
   if (/(^|\n)\s*(type\s+(Query|Mutation)|schema\s*\{)/.test(text) || /\.(graphql|gql)$/.test(filename ?? '')) {
     const block = (name: string) => text.match(new RegExp(`type\\s+${name}\\s*\\{([\\s\\S]*?)\\}`))?.[1] ?? '';
@@ -232,8 +233,9 @@ function previewFromContent(id: string, content: string, filename?: string): Spe
   // like the server: content that does not compile is still a (failed) preview, with the compiler's diagnostics
   const unclosed = text.split('\n').findIndex((l) => (l.match(/[[{]/g)?.length ?? 0) > (l.match(/[\]}]/g)?.length ?? 0) && !/[[{]\s*$/.test(l));
   if (unclosed >= 0) return failedPreview(id, null, `not valid JSON or YAML: unclosed flow collection at line ${unclosed + 1}`);
-  if (!/^\s*["']?openapi["']?\s*:\s*["']?3/m.test(text)) return failedPreview(id, null, 'unrecognised spec format');
-  const format = /openapi["']?\s*:\s*["']?3\.0/.test(text) ? 'openapi-3.0' : 'openapi-3.1';
+  if (!swagger && !/^\s*["']?openapi["']?\s*:\s*["']?3/m.test(text)) return failedPreview(id, null, 'unrecognised spec format');
+  // like the compiler: Swagger 2.0 is converted and reported as OpenAPI 3.0
+  const format = swagger || /openapi["']?\s*:\s*["']?3\.0/.test(text) ? 'openapi-3.0' : 'openapi-3.1';
   const title = text.match(/title["']?\s*:\s*["']?([^"'\n,}]+)/)?.[1]?.trim() ?? 'Imported API';
   const ops: { method: string; path: string; opId: string | null }[] = [];
   let currentPath = '';
@@ -250,7 +252,9 @@ function previewFromContent(id: string, content: string, filename?: string): Spe
     name: snake(o.opId ?? `${o.method.toLowerCase()} ${o.path.replace(/[{}]/g, '')}`), title: o.opId ?? `${o.method} ${o.path}`, method: o.method, path: o.path, field: null, write: o.method !== 'GET', hidden: false,
     descriptionQuality: 'none' as const, suggestedHide: /\/admin\//.test(o.path) ? ['admin-only path'] : [],
   }));
-  return finish(id, 'openapi', format, title, tools);
+  const pv = finish(id, 'openapi', format, title, tools);
+  if (swagger) pv.diagnostics.unshift({ severity: 'info', code: 'spec_converted', message: `Swagger ${swagger} was converted to OpenAPI 3.1.1 before compiling`, pointer: '/swagger' });
+  return pv;
 }
 
 /**

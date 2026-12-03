@@ -45,7 +45,7 @@ export function buildProgram(): Command {
   program
     .command('compile')
     .description('Compile a spec (+ overlay) to the tool model and Python stubs')
-    .option('--spec <fileOrUrl>', 'OpenAPI 3.x / GraphQL SDL or introspection JSON')
+    .option('--spec <fileOrUrl>', 'OpenAPI 3.x or Swagger 2.0 / GraphQL SDL or introspection JSON')
     .option('--overlay <file>', 'overlay YAML')
     .option('--out <file>', 'write tools.json')
     .option('--stubs <dir>', 'write <namespace>.pyi files')
