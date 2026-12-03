@@ -26,6 +26,19 @@ describe('servers / specs / builds API', () => {
     expect(JSON.parse(sw.body).code).toBe('spec_unsupported');
   });
 
+  it('takes pasted specs up to 16 MiB, as a URL import (above the global 12 MiB body limit)', async () => {
+    const spec = (chars: number) => {
+      const head = 'openapi: 3.1.0\ninfo: {title: Big, version: "1"}\npaths:\n  /a:\n    get:\n      operationId: a\n      description: "';
+      return `${head}${'x'.repeat(chars - head.length - 2)}"\n`;
+    };
+    const big = await t.as(t.admin, { method: 'POST', url: '/api/spec-previews', payload: { source: { content: spec(15 * 1024 * 1024) } } });
+    expect(big.statusCode).toBe(202);
+    await t.s.services.jobs.idle();
+    const over = await t.as(t.admin, { method: 'POST', url: '/api/spec-previews', payload: { source: { content: spec(16 * 1024 * 1024 + 1) } } });
+    expect(over.statusCode).toBe(422);
+    expect(JSON.parse(over.body)).toMatchObject({ code: 'validation_failed', errors: [{ path: ['source', 'content'] }] });
+  }, 60_000);
+
   it('imports Swagger 2.0 (converted; stored as openapi-3.0) through the preview and the direct create', async () => {
     const content = 'swagger: "2.0"\ninfo: {title: Old, version: "1"}\nhost: api.old.test\npaths:\n  /items:\n    get:\n      operationId: listItems\n      summary: List items\n      responses:\n        "200": {description: ok, schema: {type: array, items: {type: object, properties: {id: {type: string}}}}}\n';
     const acc = await t.json(t.admin, { method: 'POST', url: '/api/spec-previews', payload: { source: { content } } }, 202);

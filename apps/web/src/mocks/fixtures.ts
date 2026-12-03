@@ -7,7 +7,7 @@ import { HttpResponse } from 'msw';
 import { ENV_TEST_DRAFT_BASE_URL } from '@/lib/env-test';
 import {
   INVITE_TTL_MS, LLM_PROVIDER_KINDS, Me, type Capability, type EndpointDef, type InviteRole, type MemberPatch, PROBLEM_CONTENT_TYPE, PROVIDER_ENV_KEYS, PROVIDER_LABELS, PROVIDER_MODELS, capabilitiesFor, providerForModel, problemType, readinessBand, type Badges, type EnvironmentDetail, type EvalRunRow, type OverlayDraft, type OverlayPatchOp, type ReadinessComponent,
-  type SpecPreview, SpecPreviewUpdate, type UpstreamAuthIn, type UpstreamAuthOut,
+  SPEC_MAX_BYTES, type SpecPreview, SpecPreviewUpdate, type UpstreamAuthIn, type UpstreamAuthOut,
 } from '@neurouter/shared';
 import {
   DAY, HOUR, MIN, auditRows, buildRow, createDb, draftChanges, effectiveEntry, entryYaml, generateTask, keyOf, matrixFrom, overlayYaml, parseToolId, readinessFor, serverDetail, serverRow, shapingPreview,
@@ -732,7 +732,7 @@ export function contractFixtures(db: MockDb, opts: { demo?: boolean; me?: Me } =
           ? previewFromAcme(id)
           : finish(id, src.graphqlEndpoint ? 'graphql' : 'openapi', src.graphqlEndpoint ? 'graphql-introspection' : 'openapi-3.1', 'Imported API', Array.from({ length: 12 }, (_, i) => ({ name: `operation_${i + 1}`, title: `operation${i + 1}`, method: 'GET', path: `/items/${i + 1}`, field: null, write: i % 4 === 0, hidden: false, descriptionQuality: 'short' as const, suggestedHide: [] })));
       } else if (src.content !== undefined) {
-        if (src.content.length > 10 * 1024 * 1024) return problem(502, 'spec_fetch_failed', 'Could not fetch the spec', 'The file is larger than 10 MB.', { reason: 'too_large' });
+        if (src.content.length > SPEC_MAX_BYTES) return problem(502, 'spec_fetch_failed', 'Could not fetch the spec', 'The file is larger than 16 MiB.', { reason: 'too_large' });
         pv = /title:\s*Acme Orders API/.test(src.content) ? previewFromAcme(id) : previewFromContent(id, src.content, src.filename);
       } else return problem(422, 'validation_failed', 'Validation failed', 'Give a URL, a file or pasted content.');
       if (pv instanceof Response) return pv;

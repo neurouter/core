@@ -3,7 +3,7 @@ import { createFileRoute, useNavigate } from '@tanstack/react-router';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import * as z from 'zod';
 import { DownloadIcon, RefreshCwIcon } from 'lucide-react';
-import { api, type SpecChangeSummary as Summary } from '@/contract';
+import { api, SPEC_MAX_BYTES, type SpecChangeSummary as Summary } from '@/contract';
 import { GatedButton } from '@/components/app/gated';
 import { keyName } from '@/components/app/labels';
 import { FileDrop } from '@/components/code/file-drop';
@@ -200,7 +200,7 @@ function ReimportDialog({ serverId, onClose }: { serverId: string; onClose: () =
               <Label htmlFor="ri-url">New URL (leave empty to refetch the stored URL)</Label>
               <Input id="ri-url" type="url" value={url} onChange={(e) => setUrl(e.target.value)} placeholder="https://…/openapi.yaml" />
             </div>
-            <FileDrop accept=".yaml,.yml,.json,.graphql,.gql" maxBytes={10 * 1024 * 1024} file={file} onFile={setFile} onError={setError} />
+            <FileDrop accept=".yaml,.yml,.json,.graphql,.gql" maxBytes={SPEC_MAX_BYTES} file={file} onFile={setFile} onError={setError} />
             {error ? <p role="alert" className="text-sm text-destructive">{error}</p> : null}
           </div>
         ) : detail.data ? (

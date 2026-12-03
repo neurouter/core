@@ -19,6 +19,7 @@ import type { TenantRef } from '../../../kernel/tenancy/types.js';
 import { assertConsoleManaged, assertWithinCodeCap, EnvironmentsService } from '../../environments/environments.service.js';
 import { tenantCodeMode, type ApiContext } from '../context.js';
 import { route } from '../routes.js';
+import { SPEC_ROUTE_BODY_LIMIT } from '../../servers/fetch-spec.js';
 
 const PREVIEW_TTL_MS = 24 * 3_600_000;
 
@@ -285,7 +286,7 @@ export async function serverRoutes(app: FastifyInstance, c: ApiContext): Promise
     await createEnvironments(req, server.id, body.environments);
     const jobId = await c.jobs.start(tenantOf(req), 'server_import', { serverId: server.id }, u.id, async () => ({ serverId: server.id, buildId: build.build.id, status: build.build.status }));
     return { server: await v.serverDetail(await c.servers.get(tenantOf(req), server.id)), jobId };
-  });
+  }, SPEC_ROUTE_BODY_LIMIT);
 
   route(app, 'servers.get', api.servers.get, async (req) => v.serverDetail(await serverOr404(c, req, req.params.id)));
 
@@ -393,7 +394,7 @@ export async function serverRoutes(app: FastifyInstance, c: ApiContext): Promise
     });
     reply.status(202);
     return { jobId, status: 'running' as const };
-  });
+  }, SPEC_ROUTE_BODY_LIMIT);
 
   route(app, 'specs.get', api.specs.get, async (req) => {
     const r = await db.selectFrom('spec_revisions').selectAll().where('id', '=', req.params.id).where('tenant_id', '=', tenantOf(req)).executeTakeFirst();
@@ -460,7 +461,7 @@ export async function serverRoutes(app: FastifyInstance, c: ApiContext): Promise
     const jobId = await c.jobs.start(tenantOf(req), 'spec_preview', { previewId: id }, u.id, async () => previewOut(id, expires, st));
     reply.status(202);
     return { jobId, status: 'running' as const, previewId: id };
-  });
+  }, SPEC_ROUTE_BODY_LIMIT);
 
   route(app, 'specs.draft', api.specs.draft, async (req) => {
     const p = await previewRow(req, req.params.id);

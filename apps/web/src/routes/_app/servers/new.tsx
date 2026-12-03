@@ -3,7 +3,7 @@ import { Link, createFileRoute, useNavigate } from '@tanstack/react-router';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import * as z from 'zod';
 import { AlertCircleIcon, CheckIcon, CircleDashedIcon, FileUpIcon, LoaderCircleIcon, SparklesIcon, XIcon } from 'lucide-react';
-import { api, readinessBand, SAMPLE_SPEC_URL, type EnvironmentCreate, type LintRule, type SpecPreview, type UpstreamAuthIn } from '@/contract';
+import { api, readinessBand, SAMPLE_SPEC_URL, SPEC_MAX_BYTES, type EnvironmentCreate, type LintRule, type SpecPreview, type UpstreamAuthIn } from '@/contract';
 import { guard } from '@/app/route-guards';
 import { GatedButton, useGate } from '@/components/app/gated';
 import { ButtonTabs } from '@/components/app/link-tabs';
@@ -352,7 +352,7 @@ function SourceStep({ onCompiled }: { onCompiled: (previewId: string) => void })
               <p className="text-[12.5px] text-muted-foreground">Sent with the introspection request only; never stored.</p>
             </div>
           ) : null}
-          {tab === 'upload' ? <FileDrop accept=".yaml,.yml,.json,.graphql,.gql" maxBytes={10 * 1024 * 1024} file={file} onFile={(f) => setFile(f)} onError={setError} /> : null}
+          {tab === 'upload' ? <FileDrop accept=".yaml,.yml,.json,.graphql,.gql" maxBytes={SPEC_MAX_BYTES} file={file} onFile={(f) => setFile(f)} onError={setError} /> : null}
           {tab === 'paste' ? (
             <div className="flex flex-col gap-1.5">
               <Label htmlFor="spec-paste">Spec</Label>

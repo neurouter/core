@@ -1,10 +1,16 @@
 import { GRAPHQL_ACCEPT, GRAPHQL_INTROSPECTION_QUERY, readIntrospectionResponse } from '@neurouter/compiler';
-import { SAMPLE_SPEC_URL } from '@neurouter/shared';
+import { SAMPLE_SPEC_URL, SPEC_MAX_BYTES } from '@neurouter/shared';
 import { SAMPLE_SPEC_YAML } from './sample-spec.js';
 import type { FetchLike } from '../../kernel/lib/net/safe-fetch.js';
 import { AppError } from '../../kernel/lib/errors.js';
 
-export const SPEC_MAX_BYTES = 16 * 1024 * 1024;
+export { SPEC_MAX_BYTES };
+/**
+ * Body limit of the routes that take spec `content` (create, preview, re-import): a spec as large as a URL import
+ * (`SPEC_MAX_BYTES`) grows by its JSON string escapes (about 8% for pretty-printed JSON specs such as GitHub's), so
+ * the routes allow 1.5× that; the global limit (12 MiB) stays as it is for every other route.
+ */
+export const SPEC_ROUTE_BODY_LIMIT = { bodyLimit: Math.ceil(SPEC_MAX_BYTES * 1.5) };
 export const SPEC_TIMEOUT_MS = 30_000;
 
 export type SpecFetcher = (url: string) => Promise<{ bytes: Uint8Array; contentType: string | null }>;
