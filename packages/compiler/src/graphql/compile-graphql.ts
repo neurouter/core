@@ -20,6 +20,7 @@ import {
   valueFromASTUntyped,
   type GraphQLArgument,
   type GraphQLField,
+  type GraphQLInputObjectType,
   type GraphQLInputType,
   type GraphQLNamedType,
   type GraphQLOutputType,
@@ -27,6 +28,7 @@ import {
 } from 'graphql';
 import { isCredentialOperation, type Diagnostic, type GraphqlBinding, type JsonSchema, type ToolDef } from '@neurouter/shared';
 import { toToolName, uniquify, destructiveVerb } from '../naming.js';
+import { OMITTED_KEY } from '../openapi/schema.js';
 import { isObj } from '../util.js';
 
 export interface GraphqlCompileOutput {
@@ -76,22 +78,223 @@ function scalarSchema(name: string): JsonSchema {
   }
 }
 
-function inputTypeSchema(t: GraphQLInputType, depth = 0): JsonSchema {
-  if (isNonNullType(t)) return inputTypeSchema(t.ofType, depth);
-  if (isListType(t)) return { type: 'array', items: inputTypeSchema(t.ofType as GraphQLInputType, depth) };
-  if (isEnumType(t)) return { type: 'string', enum: t.getValues().map((v) => v.name), ...(t.description ? { description: t.description } : {}) };
-  if (isScalarType(t)) return scalarSchema(t.name);
-  if (isInputObjectType(t)) {
-    if (depth > 6) return { type: 'object' };
-    const props: Record<string, JsonSchema> = {};
-    const required: string[] = [];
-    for (const f of Object.values(t.getFields())) {
-      props[f.name] = { ...inputTypeSchema(f.type, depth + 1), ...(f.description ? { description: f.description } : {}) };
-      if (isNonNullType(f.type) && argDefault(f as never) === undefined) required.push(f.name);
-    }
-    return { type: 'object', title: t.name, properties: props, ...(required.length ? { required } : {}), additionalProperties: false };
+/**
+ * Budget for one tool's input schema (the arguments plus `$defs`). Past it, the input types farthest from the
+ * arguments become open stubs. `maxNodes` stays below the gateway's argument validator limit (2000 subschemas).
+ */
+export const GRAPHQL_INPUT_LIMITS = { maxBytes: 64 * 1024, maxNodes: 1500 };
+/** Fields one tool's generated selection set may hold; past it, nested objects are no longer selected. */
+export const GRAPHQL_SELECTION_LIMIT = 400;
+
+/** Input object types that can contain themselves (a cycle in the input type graph, e.g. `where: { and: [Where] }`). */
+export function recursiveInputTypes(schema: GraphQLSchema): Set<string> {
+  const edges = new Map<string, string[]>();
+  for (const t of Object.values(schema.getTypeMap())) {
+    if (!isInputObjectType(t)) continue;
+    edges.set(t.name, [...new Set(Object.values(t.getFields()).map((f) => getNamedType(f.type)).filter(isInputObjectType).map((u) => u.name))]);
   }
-  return {};
+  // Tarjan's strongly connected components, iterative (deep type chains must not exhaust the stack)
+  const index = new Map<string, number>();
+  const low = new Map<string, number>();
+  const onStack = new Set<string>();
+  const stack: string[] = [];
+  const out = new Set<string>();
+  let next = 0;
+  for (const root of edges.keys()) {
+    if (index.has(root)) continue;
+    const work: Array<{ v: string; i: number }> = [{ v: root, i: 0 }];
+    index.set(root, next);
+    low.set(root, next++);
+    stack.push(root);
+    onStack.add(root);
+    while (work.length) {
+      const top = work[work.length - 1]!;
+      const succ = edges.get(top.v) ?? [];
+      if (top.i < succ.length) {
+        const w = succ[top.i++]!;
+        if (!index.has(w)) {
+          index.set(w, next);
+          low.set(w, next++);
+          stack.push(w);
+          onStack.add(w);
+          work.push({ v: w, i: 0 });
+        } else if (onStack.has(w)) low.set(top.v, Math.min(low.get(top.v)!, index.get(w)!));
+        continue;
+      }
+      work.pop();
+      if (work.length) {
+        const parent = work[work.length - 1]!.v;
+        low.set(parent, Math.min(low.get(parent)!, low.get(top.v)!));
+      }
+      if (low.get(top.v) !== index.get(top.v)) continue;
+      const scc: string[] = [];
+      for (;;) {
+        const w = stack.pop()!;
+        onStack.delete(w);
+        scc.push(w);
+        if (w === top.v) break;
+      }
+      if (scc.length > 1 || (edges.get(top.v) ?? []).includes(top.v)) for (const w of scc) out.add(w);
+    }
+  }
+  return out;
+}
+
+/** Subschemas as the gateway's argument validator counts them (every object and array). */
+function nodeCount(v: unknown): number {
+  if (!v || typeof v !== 'object') return 0;
+  let n = 1;
+  for (const x of Array.isArray(v) ? v : Object.values(v)) n += nodeCount(x);
+  return n;
+}
+
+const jsonBytes = (v: unknown) => Buffer.byteLength(JSON.stringify(v));
+
+/** An input object left out of a schema: any object is accepted (the API still validates it). */
+function inputStub(name: string): JsonSchema {
+  return { type: 'object', title: name, description: `A ${name} object (schema omitted: too large to include)`, [OMITTED_KEY]: name };
+}
+
+export interface InputSchemaResult {
+  /** the tool's input schema: the arguments, `required`, and `$defs` when types are shared or recursive */
+  schema: JsonSchema;
+  /** input types replaced by open stubs to keep the schema within GRAPHQL_INPUT_LIMITS */
+  omitted: string[];
+}
+
+/**
+ * The input schema of a field's arguments. Input objects are inlined where they occur once; a type that is
+ * recursive or used more than once below the arguments goes to `$defs` once and is referenced
+ * (`#/$defs/<Name>`), so a schema grows with the number of input types, never exponentially. Over
+ * GRAPHQL_INPUT_LIMITS, the `$defs` farthest from the arguments become open stubs; if the arguments alone are
+ * still too large, every nested type is referenced, and last the arguments' own input objects become stubs.
+ */
+export function argumentSchemas(args: readonly GraphQLArgument[], recursive: Set<string>, limits = GRAPHQL_INPUT_LIMITS): InputSchemaResult {
+  // nested uses of each input type (below the argument roots), each type expanded once
+  const uses = new Map<string, number>();
+  const expanded = new Set<string>();
+  const count = (t: GraphQLInputObjectType): void => {
+    for (const f of Object.values(t.getFields())) {
+      const u = getNamedType(f.type);
+      if (!isInputObjectType(u)) continue;
+      uses.set(u.name, (uses.get(u.name) ?? 0) + 1);
+      if (!expanded.has(u.name)) {
+        expanded.add(u.name);
+        count(u);
+      }
+    }
+  };
+  for (const a of args) {
+    const r = getNamedType(a.type);
+    if (isInputObjectType(r)) count(r);
+  }
+  const required = args.filter((a) => isNonNullType(a.type) && argDefault(a as never) === undefined).map((a) => a.name);
+  const assemble = (properties: Record<string, JsonSchema>, defs: Record<string, JsonSchema>): JsonSchema => ({
+    type: 'object',
+    properties,
+    ...(required.length ? { required } : {}),
+    additionalProperties: false,
+    ...(Object.keys(defs).length ? { $defs: defs } : {}),
+  });
+  const fits = (schema: JsonSchema) => jsonBytes(schema) <= limits.maxBytes && nodeCount(schema) <= limits.maxNodes;
+
+  const build = (mode: 'inline' | 'refs' | 'stubs'): InputSchemaResult | null => {
+    const queue: GraphQLInputObjectType[] = [];
+    const queued = new Set<string>();
+    const stubbedRoots: string[] = [];
+    const shared = (n: string) => mode !== 'inline' || recursive.has(n) || (uses.get(n) ?? 0) > 1;
+    const emit = (t: GraphQLInputType, nested: boolean): JsonSchema => {
+      if (isNonNullType(t)) return emit(t.ofType, nested);
+      if (isListType(t)) return { type: 'array', items: emit(t.ofType as GraphQLInputType, nested) };
+      if (isEnumType(t)) return { type: 'string', enum: t.getValues().map((v) => v.name), ...(t.description ? { description: t.description } : {}) };
+      if (isScalarType(t)) return scalarSchema(t.name);
+      if (isInputObjectType(t)) {
+        if (mode === 'stubs' && !nested) {
+          if (!stubbedRoots.includes(t.name)) stubbedRoots.push(t.name);
+          return inputStub(t.name);
+        }
+        if (nested && shared(t.name)) {
+          if (!queued.has(t.name)) {
+            queued.add(t.name);
+            queue.push(t);
+          }
+          return { $ref: `#/$defs/${t.name}` };
+        }
+        return body(t);
+      }
+      return {};
+    };
+    const body = (t: GraphQLInputObjectType): JsonSchema => {
+      const props: Record<string, JsonSchema> = {};
+      const req: string[] = [];
+      for (const f of Object.values(t.getFields())) {
+        props[f.name] = { ...emit(f.type, true), ...(f.description ? { description: f.description } : {}) };
+        if (isNonNullType(f.type) && argDefault(f as never) === undefined) req.push(f.name);
+      }
+      return { type: 'object', title: t.name, ...(t.description ? { description: t.description } : {}), properties: props, ...(req.length ? { required: req } : {}), additionalProperties: false };
+    };
+    const properties: Record<string, JsonSchema> = {};
+    for (const a of args) {
+      const dv = argDefault(a as never);
+      properties[a.name] = { ...emit(a.type, false), ...(a.description ? { description: a.description } : {}), ...(dv !== undefined && dv !== null && !(typeof dv === 'object' && Object.keys(dv).length === 0) ? { default: dv } : {}) };
+    }
+    // Every referenced type gets a `$defs` entry: its full schema while the budget lasts (breadth-first from the
+    // arguments, so nearer types keep theirs), else an open stub. Sizes are counted as they serialize inside the
+    // assembled schema (`,"$defs":{…}`, one `"Name":…,` per entry), stubs reserved when a reference is made.
+    const entry = (name: string, v: JsonSchema) => jsonBytes(v) + name.length + 4;
+    const stubs = new Map<string, JsonSchema>();
+    const reserve = (from: number) => {
+      let b = 0;
+      for (let i = from; i < queue.length; i++) {
+        const n = queue[i]!.name;
+        const st = inputStub(n);
+        stubs.set(n, st);
+        b += entry(n, st);
+      }
+      return { bytes: b, nodes: queue.length - from };
+    };
+    const root = assemble(properties, {});
+    const r0 = reserve(0);
+    let bytes = jsonBytes(root) + (queue.length ? 11 : 0) + r0.bytes;
+    let nodes = nodeCount(root) + (queue.length ? 1 : 0) + r0.nodes;
+    // the arguments alone do not fit: the caller retries with fewer types inline
+    if (mode !== 'stubs' && (bytes > limits.maxBytes || nodes > limits.maxNodes)) return null;
+    const full = new Map<string, JsonSchema>();
+    for (let i = 0; i < queue.length; i++) {
+      const t = queue[i]!;
+      const before = queue.length;
+      const b = body(t);
+      const extra = reserve(before);
+      const dBytes = entry(t.name, b) - entry(t.name, stubs.get(t.name)!) + extra.bytes;
+      const dNodes = nodeCount(b) - 1 + extra.nodes;
+      if (bytes + dBytes > limits.maxBytes || nodes + dNodes > limits.maxNodes) {
+        // keep the stub; forget the references only this body made
+        for (const u of queue.splice(before)) {
+          queued.delete(u.name);
+          stubs.delete(u.name);
+        }
+        continue;
+      }
+      full.set(t.name, b);
+      bytes += dBytes;
+      nodes += dNodes;
+    }
+    const defs: Record<string, JsonSchema> = {};
+    const omitted: string[] = [...stubbedRoots];
+    for (const t of queue) {
+      const f = full.get(t.name);
+      defs[t.name] = f ?? stubs.get(t.name)!;
+      if (!f) omitted.push(t.name);
+    }
+    return { schema: assemble(properties, defs), omitted };
+  };
+
+  // the arguments alone too large with their input types inlined: reference every nested type instead;
+  // still too large: the arguments' own input objects become stubs
+  let r = build('inline');
+  if (!r || !fits(r.schema)) r = build('refs');
+  if (!r || !fits(r.schema)) r = build('stubs')!;
+  return r;
 }
 
 function gqlTypeString(t: GraphQLInputType): string {
@@ -113,11 +316,20 @@ interface Selected {
   schema: JsonSchema;
 }
 
-/** Generates a selection set to `depth` levels (scalars + enums; objects recurse; connections detected). */
-export function selectionFor(type: GraphQLOutputType, depth: number, indent = '  '): Selected {
+/** Fields a selection set may still add (`trimmed`: some were left out). */
+export interface SelectionBudget {
+  left: number;
+  trimmed: boolean;
+}
+
+/**
+ * Generates a selection set to `depth` levels (scalars + enums; objects recurse; connections detected), with at
+ * most `budget.left` fields: once spent, further fields and nested objects are left out (`budget.trimmed`).
+ */
+export function selectionFor(type: GraphQLOutputType, depth: number, indent = '  ', budget: SelectionBudget = { left: GRAPHQL_SELECTION_LIMIT, trimmed: false }): Selected {
   const inner = isNonNullType(type) ? type.ofType : type;
   if (isListType(inner)) {
-    const s = selectionFor(inner.ofType as GraphQLOutputType, depth, indent);
+    const s = selectionFor(inner.ofType as GraphQLOutputType, depth, indent, budget);
     return { text: s.text, schema: { type: 'array', items: s.schema } };
   }
   const named = inner as GraphQLNamedType;
@@ -133,8 +345,13 @@ export function selectionFor(type: GraphQLOutputType, depth: number, indent = ' 
   const connection = isConnection(named);
   for (const f of Object.values(fields)) {
     if (f.args.some((a) => isNonNullType(a.type))) continue;
+    if (budget.left <= 0) {
+      budget.trimmed = true;
+      break;
+    }
     const fNamed = getNamedType(f.type);
     if (isLeafType(fNamed)) {
+      budget.left--;
       lines.push(`${indent}  ${f.name}`);
       props[f.name] = selectionFor(f.type, 0).schema;
       continue;
@@ -146,12 +363,14 @@ export function selectionFor(type: GraphQLOutputType, depth: number, indent = ' 
       const piFields = isObjectType(pi) ? pi.getFields() : {};
       const pick = ['hasNextPage', 'endCursor'].filter((n) => n in piFields);
       if (pick.length) {
+        budget.left--;
         lines.push(`${indent}  pageInfo { ${pick.join(' ')} }`);
         props.pageInfo = { type: 'object', properties: Object.fromEntries(pick.map((n) => [n, n === 'hasNextPage' ? { type: 'boolean' } : { type: 'string' }])) };
       }
       continue;
     }
-    const sub = selectionFor(f.type, connection && f.name === 'edges' ? Math.max(depth, 2) : childDepth, `${indent}  `);
+    budget.left--;
+    const sub = selectionFor(f.type, connection && f.name === 'edges' ? Math.max(depth, 2) : childDepth, `${indent}  `, budget);
     if (!sub.text) continue;
     lines.push(`${indent}  ${f.name} ${sub.text}`);
     props[f.name] = sub.schema;
@@ -191,10 +410,21 @@ export function buildDocument(opType: 'query' | 'mutation', opName: string, fiel
   return `${opType} ${opName}${vars.length ? `(${vars.join(', ')})` : ''} {\n  ${field.name}${callArgs.length ? `(${callArgs.join(', ')})` : ''}${sel}\n}`;
 }
 
+function errorText(e: unknown): string {
+  return (e instanceof Error ? e.message : String(e)).split('\n')[0]!.slice(0, 300);
+}
+
+function listed(items: string[]): string {
+  return `${items.slice(0, 10).join(', ')}${items.length > 10 ? `, … ${items.length - 10} more` : ''}`;
+}
+
 export function compileGraphql(schema: GraphQLSchema, opts: { selectionDepth: number; endpointPath: string; maxTools: number }): GraphqlCompileOutput {
   const diagnostics: Diagnostic[] = [];
   const drafts: Array<Omit<ToolDef, 'name' | 'pySignature' | 'defHash'> & { baseName: string; field: GraphQLField<unknown, unknown> }> = [];
   let operationCount = 0;
+  const recursive = recursiveInputTypes(schema);
+  const trimmedInputs: string[] = [];
+  const trimmedSelections: string[] = [];
   const sub = schema.getSubscriptionType();
   if (sub) diagnostics.push({ severity: 'info', code: 'subscriptions_skipped', message: `Subscription fields (${Object.keys(sub.getFields()).length}) are not exposed as tools` });
   for (const [rootType, root] of [
@@ -206,49 +436,53 @@ export function compileGraphql(schema: GraphQLSchema, opts: { selectionDepth: nu
       operationCount++;
       const opType = rootType === 'Query' ? 'query' : 'mutation';
       const baseName = toToolName(field.name);
-      const props: Record<string, JsonSchema> = {};
-      const required: string[] = [];
-      for (const a of field.args) {
-        const dv = argDefault(a as never);
-        props[a.name] = { ...inputTypeSchema(a.type), ...(a.description ? { description: a.description } : {}), ...(dv !== undefined && dv !== null && !(typeof dv === 'object' && Object.keys(dv).length === 0) ? { default: dv } : {}) };
-        if (isNonNullType(a.type) && dv === undefined) required.push(a.name);
+      try {
+        const input = argumentSchemas(field.args, recursive);
+        if (input.omitted.length) trimmedInputs.push(`${rootType}.${field.name}`);
+        const budget: SelectionBudget = { left: GRAPHQL_SELECTION_LIMIT, trimmed: false };
+        const sel = selectionFor(field.type, opts.selectionDepth, '  ', budget);
+        if (budget.trimmed) trimmedSelections.push(`${rootType}.${field.name}`);
+        const outSchema: JsonSchema = sel.schema.type === 'array' ? { type: 'object', properties: { items: sel.schema }, 'x-neurouter-wrapped': 'items' } : sel.schema.type === 'object' ? sel.schema : { type: 'object', properties: { data: sel.schema }, 'x-neurouter-wrapped': 'data' };
+        const binding: GraphqlBinding = {
+          type: 'graphql',
+          operationType: opType,
+          document: buildDocument(opType, baseName, field, sel.text),
+          variables: field.args.map((a) => ({ arg: a.name, name: a.name })),
+          resultPath: [field.name],
+          endpointPath: opts.endpointPath,
+        };
+        const write = opType === 'mutation';
+        const desc = field.description?.trim() || `${rootType}.${field.name}`;
+        if (!field.description) diagnostics.push({ severity: 'warning', code: 'description_missing', message: `${rootType}.${field.name} has no description` });
+        const words = baseName.split('_').join(' ');
+        drafts.push({
+          baseName,
+          field,
+          pyName: '',
+          title: words.charAt(0).toUpperCase() + words.slice(1),
+          description: desc.length > 1024 ? `${desc.slice(0, 1023)}…` : desc,
+          kind: 'graphql',
+          inputSchema: input.schema,
+          outputSchema: outSchema,
+          binding,
+          risk: { readOnly: !write, destructive: write && destructiveVerb(field.name) !== null, idempotent: !write, openWorld: true, write },
+          tags: [],
+          hidden: false,
+          pinned: false,
+          deprecated: field.deprecationReason != null,
+          examples: [],
+          sourceRef: { rootType, field: field.name },
+          overlayApplied: [],
+          key: `graphql:${rootType}.${field.name}`,
+        });
+      } catch (e) {
+        // one field the compiler cannot handle must not take the whole schema down
+        diagnostics.push({ severity: 'error', code: 'tool_compile_failed', message: `${rootType}.${field.name} could not be compiled: ${errorText(e)}`, pointer: `/${rootType}/${field.name}` });
       }
-      const sel = selectionFor(field.type, opts.selectionDepth);
-      const outSchema: JsonSchema = sel.schema.type === 'array' ? { type: 'object', properties: { items: sel.schema }, 'x-neurouter-wrapped': 'items' } : sel.schema.type === 'object' ? sel.schema : { type: 'object', properties: { data: sel.schema }, 'x-neurouter-wrapped': 'data' };
-      const binding: GraphqlBinding = {
-        type: 'graphql',
-        operationType: opType,
-        document: buildDocument(opType, baseName, field, sel.text),
-        variables: field.args.map((a) => ({ arg: a.name, name: a.name })),
-        resultPath: [field.name],
-        endpointPath: opts.endpointPath,
-      };
-      const write = opType === 'mutation';
-      const desc = field.description?.trim() || `${rootType}.${field.name}`;
-      if (!field.description) diagnostics.push({ severity: 'warning', code: 'description_missing', message: `${rootType}.${field.name} has no description` });
-      const words = baseName.split('_').join(' ');
-      drafts.push({
-        baseName,
-        field,
-        pyName: '',
-        title: words.charAt(0).toUpperCase() + words.slice(1),
-        description: desc.length > 1024 ? `${desc.slice(0, 1023)}…` : desc,
-        kind: 'graphql',
-        inputSchema: { type: 'object', properties: props, ...(required.length ? { required } : {}), additionalProperties: false },
-        outputSchema: outSchema,
-        binding,
-        risk: { readOnly: !write, destructive: write && destructiveVerb(field.name) !== null, idempotent: !write, openWorld: true, write },
-        tags: [],
-        hidden: false,
-        pinned: false,
-        deprecated: field.deprecationReason != null,
-        examples: [],
-        sourceRef: { rootType, field: field.name },
-        overlayApplied: [],
-        key: `graphql:${rootType}.${field.name}`,
-      });
     }
   }
+  if (trimmedInputs.length) diagnostics.push({ severity: 'info', code: 'input_schema_trimmed', message: `${trimmedInputs.length} tool input schema(s) reference more input types than fit in ${GRAPHQL_INPUT_LIMITS.maxBytes / 1024} KB or ${GRAPHQL_INPUT_LIMITS.maxNodes} subschemas; the farthest are left open (any object): ${listed(trimmedInputs)}` });
+  if (trimmedSelections.length) diagnostics.push({ severity: 'info', code: 'selection_trimmed', message: `${trimmedSelections.length} generated selection set(s) reached ${GRAPHQL_SELECTION_LIMIT} fields; nested objects past it are not selected (an overlay \`graphql.selection\` can pick them): ${listed(trimmedSelections)}` });
   if (drafts.length > opts.maxTools) {
     diagnostics.push({ severity: 'error', code: 'too_many_tools', message: `The schema has ${drafts.length} root fields; the limit is ${opts.maxTools}.` });
     drafts.length = opts.maxTools;
