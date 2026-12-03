@@ -46,12 +46,18 @@ function titleFrom(summary: unknown, name: string): string {
   return words.charAt(0).toUpperCase() + words.slice(1);
 }
 
+/**
+ * The first media type of `content` that matches `prefer`, in that order (`+json`: any `*\/*+json`). A `?` suffix
+ * (`*\/*?`) matches only when the media type carries a schema.
+ */
 function pickMedia(content: unknown, prefer: string[]): { type: string; media: Obj } | null {
   if (!isObj(content)) return null;
-  for (const p of prefer) {
+  for (const raw of prefer) {
+    const needsSchema = raw.endsWith('?');
+    const p = needsSchema ? raw.slice(0, -1) : raw;
     for (const [type, media] of Object.entries(content)) {
       const base = type.split(';')[0]!.trim().toLowerCase();
-      if ((p === '+json' ? base.endsWith('+json') : base === p) && isObj(media)) return { type: base, media };
+      if ((p === '+json' ? base.endsWith('+json') : base === p) && isObj(media) && (!needsSchema || isObj(media.schema))) return { type: base, media };
     }
   }
   return null;
@@ -69,6 +75,13 @@ function formEncoding(encoding: unknown): NonNullable<HttpBinding['body']>['enco
   }
   return Object.keys(out).length ? out : undefined;
 }
+
+/**
+ * Response media types for the output schema, best first: JSON, then wildcards and JSON-ish types that declare a
+ * schema (many specs put the JSON schema under `*\/*`, e.g. springdoc's default). XML, CSV and other concrete
+ * non-JSON types get no output schema.
+ */
+const RESPONSE_MEDIA = ['application/json', '+json', 'text/json?', '*/*?', 'application/*?'];
 
 /**
  * Credential parameters (§8.2.5). Spec authors often declare the credential as a parameter; the gateway sets it from
@@ -318,7 +331,7 @@ export function compileOpenApi(doc: Obj, opts: { maxTools: number }): OpenApiCom
         successStatuses.push(n);
         const res = resolver.deref<Obj>(rawRes);
         if (outputSchema || !isObj(res)) continue;
-        const media = pickMedia(res.content, ['application/json', '+json']);
+        const media = pickMedia(res.content, RESPONSE_MEDIA);
         if (media) {
           responseContentType = media.type;
           const { schema, defs, omitted, rootBytes } = resolver.convert(media.media.schema, { drop: 'writeOnly', limits: OUTPUT_SCHEMA_LIMITS });

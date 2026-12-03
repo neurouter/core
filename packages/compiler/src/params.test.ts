@@ -157,6 +157,30 @@ describe('parameters and bodies', () => {
     ]);
   });
 
+  it('takes the output schema from */* or application/* when JSON is not declared, and prefers JSON', async () => {
+    const obj = (p: string) => ({ type: 'object', properties: { [p]: { type: 'string' } } });
+    const res = (content: Record<string, unknown>) => ({ get: { operationId: Object.keys(content).join('_').replace(/\W+/g, '_') || 'none', responses: { '200': { description: 'ok', content } } } });
+    const r = await compileText(
+      spec31({
+        '/a': res({ '*/*': { schema: obj('star') } }),
+        '/b': res({ 'application/xml': { schema: obj('xml') }, 'application/*': { schema: obj('app') } }),
+        '/c': res({ '*/*': { schema: obj('star') }, 'application/json;charset=UTF-8': { schema: obj('json') } }),
+        '/d': res({ '*/*': {}, 'text/csv': { schema: { type: 'string' } } }),
+        '/e': res({ 'application/xml': { schema: obj('xml') } }),
+        '/f': res({ 'application/vnd.api+json': { schema: obj('vnd') }, '*/*': { schema: obj('star') } }),
+      }),
+    );
+    const out = r.tools.map((t) => [(t.binding as HttpBinding).responseContentType, Object.keys((t.outputSchema as { properties?: object } | undefined)?.properties ?? {})]);
+    expect(out).toEqual([
+      ['*/*', ['star']],
+      ['application/*', ['app']],
+      ['application/json', ['json']],
+      ['*/*', []],
+      ['application/xml', []],
+      ['application/vnd.api+json', ['vnd']],
+    ]);
+  });
+
   it('keeps recursive schemas as $defs references', async () => {
     const r = await compileText(
       spec31(
