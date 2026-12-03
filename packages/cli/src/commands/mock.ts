@@ -23,7 +23,7 @@ export async function cmdMock(o: { spec: string; port: string; seed: string }): 
       } catch {
         body = raw;
       }
-      void handleMockRequest(model as never, store, 'cli', { method: req.method ?? 'GET', path: url.pathname, query, body }).then((out) => {
+      void handleMockRequest(model as never, store, 'cli', { method: req.method ?? 'GET', path: url.pathname, query, body, headers: { 'content-type': req.headers['content-type'] ?? '' } }).then((out) => {
         res.writeHead(out.status, out.headers);
         res.end(out.body === undefined || out.status === 204 ? undefined : JSON.stringify(out.body));
       });

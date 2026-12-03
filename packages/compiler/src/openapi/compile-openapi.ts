@@ -57,6 +57,19 @@ function pickMedia(content: unknown, prefer: string[]): { type: string; media: O
   return null;
 }
 
+/** A form body's OpenAPI `encoding` (per property): only `style` and `explode`; undefined when none is set. */
+function formEncoding(encoding: unknown): NonNullable<HttpBinding['body']>['encoding'] {
+  if (!isObj(encoding)) return undefined;
+  const out: NonNullable<NonNullable<HttpBinding['body']>['encoding']> = {};
+  for (const [k, e] of Object.entries(encoding)) {
+    if (!isObj(e)) continue;
+    const style = typeof e.style === 'string' ? e.style : undefined;
+    const explode = typeof e.explode === 'boolean' ? e.explode : undefined;
+    if (style !== undefined || explode !== undefined) out[k] = { ...(style !== undefined ? { style } : {}), ...(explode !== undefined ? { explode } : {}) };
+  }
+  return Object.keys(out).length ? out : undefined;
+}
+
 /** Spec authors sometimes mark auth headers as parameters; those are the gateway's job (§8.2.5). */
 function authParamNames(doc: Obj): { header: Set<string>; query: Set<string>; cookie: Set<string> } {
   const out = { header: new Set(['authorization', 'cookie', 'proxy-authorization']), query: new Set<string>(), cookie: new Set<string>() };
@@ -192,6 +205,7 @@ export function compileOpenApi(doc: Obj, opts: { maxTools: number }): OpenApiCom
           const bodyExample = picked.media.example ?? (isObj(picked.media.examples) ? (Object.values(picked.media.examples)[0] as Obj | undefined)?.value : undefined) ?? (Array.isArray(schema.examples) ? schema.examples[0] : undefined);
           const clash = bodyProps ? Object.keys(bodyProps).some((k) => k in properties) : true;
           const spread = !!bodyProps && (schema.type === 'object' || schema.type === undefined) && Object.keys(bodyProps).length <= MAX_SPREAD && Object.keys(bodyProps).length > 0 && !clash;
+          const encoding = contentType === 'application/x-www-form-urlencoded' ? formEncoding(picked.media.encoding) : undefined;
           if (spread) {
             const req = new Set((schema.required as string[] | undefined) ?? []);
             for (const [k, v] of Object.entries(bodyProps)) {
@@ -203,7 +217,7 @@ export function compileOpenApi(doc: Obj, opts: { maxTools: number }): OpenApiCom
                 else missingExample = true;
               }
             }
-            body = { arg: null, contentType, spread: true, properties: Object.keys(bodyProps) };
+            body = { arg: null, contentType, spread: true, properties: Object.keys(bodyProps), ...(encoding ? { encoding } : {}) };
           } else {
             const argName = 'body' in properties ? 'request_body' : 'body';
             const s: Obj = { ...schema };
@@ -215,7 +229,7 @@ export function compileOpenApi(doc: Obj, opts: { maxTools: number }): OpenApiCom
               if (bodyExample !== undefined) exampleArgs[argName] = bodyExample;
               else missingExample = true;
             }
-            body = { arg: argName, contentType, spread: false };
+            body = { arg: argName, contentType, spread: false, ...(encoding ? { encoding } : {}) };
           }
         }
       }

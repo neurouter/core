@@ -5,6 +5,7 @@
 import type { JsonSchema } from '@neurouter/shared';
 import { isObj, type Obj } from '../util.js';
 import { generateValue, hashSeed, MOCK_SCALE_PAGE_MAX, mockDataVersionOf, mockScaleOf, seededFaker, type MockDataVersion } from './generate.js';
+import { formBodyToObject, isFormContentType } from './form.js';
 import { handleGraphqlMock } from './graphql.js';
 import type { MockModel, MockOperation, MockResource, OpenApiMockModel } from './model.js';
 import { asStateStore, DEFAULT_SEED, MockLimitError, newItem, toMockNs, type MockNs, type MockStateStore, type MockStore } from './store.js';
@@ -159,7 +160,9 @@ export async function handleMockRequest(model: MockModel, store: MockStateStore 
     try {
       // real next-page tokens by default (0.5.1); `placeholder` keeps the generated value of the 0.1–0.5 mock
       const realTokens = !Object.entries(req.headers ?? {}).some(([k, v]) => k.toLowerCase() === MOCK_PAGING_HEADER && v === 'placeholder');
-      return await dispatch(model, asStateStore(store), toMockNs(namespace), c.op, params, query, req.body, realTokens);
+      // a form body (bracket notation, as the data plane sends it) is read the way a form API reads it
+      const body = typeof req.body === 'string' && isFormContentType(req.headers) ? formBodyToObject(req.body, c.op.requestSchema) : req.body;
+      return await dispatch(model, asStateStore(store), toMockNs(namespace), c.op, params, query, body, realTokens);
     } catch (err) {
       if (err instanceof MockLimitError) return problem(err.status, err.status === 507 ? 'Insufficient Storage' : 'Payload Too Large', err.message, { code: err.code });
       throw err;

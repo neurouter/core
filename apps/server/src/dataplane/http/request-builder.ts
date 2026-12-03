@@ -42,9 +42,40 @@ export function toSpecArgs(tool: ToolDef, args: Record<string, unknown>): Record
 
 const PRIMITIVE = (v: unknown) => (typeof v === 'string' ? v : typeof v === 'number' || typeof v === 'boolean' ? String(v) : JSON.stringify(v));
 
-/** OpenAPI query serialization (form/explode default; spaceDelimited/pipeDelimited; deepObject). */
+/**
+ * Bracket notation, the way Rails/PHP-style form APIs (Stripe) read nested values: `a[b]=1`, `a[0][c]=2`,
+ * `a[]=x&a[]=y` (an array of scalars), nested to any depth. Null and undefined values are left out.
+ */
+export function appendBracketed(qs: URLSearchParams, key: string, value: unknown): void {
+  if (value === undefined || value === null) return;
+  if (Array.isArray(value)) {
+    const scalars = value.every((v) => v === null || typeof v !== 'object');
+    value.forEach((v, i) => appendBracketed(qs, scalars ? `${key}[]` : `${key}[${i}]`, v));
+  } else if (typeof value === 'object') {
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) appendBracketed(qs, `${key}[${k}]`, v);
+  } else qs.append(key, PRIMITIVE(value));
+}
+
+/**
+ * An `application/x-www-form-urlencoded` body. A property with an OpenAPI `encoding` style other than
+ * deepObject is serialized like a query parameter of that style; deepObject, and every property the spec gives
+ * no encoding for, use bracket notation for objects and arrays. Flat values are `name=value`.
+ */
+export function serializeFormBody(payload: Record<string, unknown>, encoding?: Record<string, { style?: string; explode?: boolean }>): string {
+  const f = new URLSearchParams();
+  for (const [k, v] of Object.entries(payload)) {
+    const e = encoding?.[k];
+    const style = e ? (e.style ?? 'form') : 'deepObject';
+    if (style === 'deepObject') appendBracketed(f, k, v);
+    else serializeQuery(f, k, v, style, e?.explode ?? style === 'form');
+  }
+  return f.toString();
+}
+
+/** OpenAPI query serialization (form/explode default; spaceDelimited/pipeDelimited; deepObject, nested in brackets). */
 export function serializeQuery(qs: URLSearchParams, name: string, value: unknown, style = 'form', explode = true): void {
   if (value === undefined || value === null) return;
+  if (style === 'deepObject' && typeof value === 'object') return appendBracketed(qs, name, value);
   if (Array.isArray(value)) {
     if (style === 'form' && explode) for (const v of value) qs.append(name, PRIMITIVE(v));
     else qs.append(name, value.map(PRIMITIVE).join(style === 'spaceDelimited' ? ' ' : style === 'pipeDelimited' ? '|' : ','));
@@ -52,8 +83,7 @@ export function serializeQuery(qs: URLSearchParams, name: string, value: unknown
   }
   if (typeof value === 'object') {
     const entries = Object.entries(value as Record<string, unknown>);
-    if (style === 'deepObject') for (const [k, v] of entries) qs.append(`${name}[${k}]`, PRIMITIVE(v));
-    else if (explode) for (const [k, v] of entries) qs.append(k, PRIMITIVE(v));
+    if (explode) for (const [k, v] of entries) qs.append(k, PRIMITIVE(v));
     else qs.append(name, entries.flatMap(([k, v]) => [k, PRIMITIVE(v)]).join(','));
     return;
   }
@@ -137,9 +167,7 @@ export function buildHttpRequest(
     }
     if (payload !== undefined) {
       if (b.body.contentType === 'application/x-www-form-urlencoded') {
-        const f = new URLSearchParams();
-        for (const [k, v] of Object.entries((payload ?? {}) as Record<string, unknown>)) if (v !== undefined && v !== null) f.append(k, PRIMITIVE(v));
-        body = f.toString();
+        body = serializeFormBody((payload ?? {}) as Record<string, unknown>, b.body.encoding);
         headers['content-type'] = 'application/x-www-form-urlencoded';
       } else {
         body = JSON.stringify(payload);
