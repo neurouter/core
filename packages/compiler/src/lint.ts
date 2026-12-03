@@ -5,7 +5,7 @@
 import type { LintFinding, LintReport, LintRule, LintRuleResult, ToolDef } from '@neurouter/shared';
 import { describeTool, destructiveProblem, firstSentenceProblem, hasMoreWithoutCursor, proseEnums, type CheckedExample } from './describe.js';
 import { destructiveVerb, isVerb } from './naming.js';
-import { countFields, schemaDepth } from './openapi/schema.js';
+import { countFields, defRefName, defsOf } from './openapi/schema.js';
 import { isObj } from './util.js';
 
 export const LINT_WEIGHTS: Record<LintRule, number> = {
@@ -54,6 +54,37 @@ function isListTool(t: ToolDef): boolean {
   if (o['x-neurouter-wrapped'] === 'items') return true;
   if (isObj(o.properties)) return Object.values(o.properties).some((v) => isObj(v) && v.type === 'array');
   return false;
+}
+
+/**
+ * Nesting depth of an input schema (objects and arrays), following `#/$defs` references; a reference back into its
+ * own chain counts 0. Each `$defs` entry is measured once, so densely linked recursive inputs (GraphQL filters with
+ * `and`/`or` and links to other filters) take linear time instead of one walk per path.
+ */
+export function inputDepth(root: unknown): number {
+  const defs = defsOf(root);
+  const memo = new Map<string, number>();
+  const onPath = new Set<string>();
+  const walk = (s: unknown): number => {
+    if (!isObj(s)) return 0;
+    const n = defRefName(s.$ref);
+    if (n !== null) {
+      if (onPath.has(n)) return 0;
+      const hit = memo.get(n);
+      if (hit !== undefined) return hit;
+      onPath.add(n);
+      const d = walk(defs[n]);
+      onPath.delete(n);
+      memo.set(n, d);
+      return d;
+    }
+    let max = 0;
+    if (isObj(s.properties)) for (const v of Object.values(s.properties)) max = Math.max(max, 1 + walk(v));
+    if (s.items) max = Math.max(max, 1 + walk(s.items));
+    for (const k of ['oneOf', 'anyOf', 'allOf']) if (Array.isArray(s[k])) for (const x of s[k] as unknown[]) max = Math.max(max, walk(x));
+    return max;
+  };
+  return walk(root);
 }
 
 export function lint(tools: ToolDef[], opts: LintOptions = {}): LintReport {
@@ -193,7 +224,14 @@ export function lint(tools: ToolDef[], opts: LintOptions = {}): LintReport {
     if (verb && classified++ < MAX_FINDINGS_PER_RULE)
       findings.push({ rule: 'writes_marked', severity: 'info', tool: t.name, message: `marked destructive because it ${verb}s (name/summary); set risk.destructive in the overlay if that is wrong` });
   }
-  perTool('schema_depth', (t) => (schemaDepth(t.inputSchema) > 4 ? `input schema nests ${schemaDepth(t.inputSchema)} levels (> 4)` : null), 'input schemas nest ≤ 4 levels');
+  perTool(
+    'schema_depth',
+    (t) => {
+      const d = inputDepth(t.inputSchema);
+      return d > 4 ? `input schema nests ${d} levels (> 4)` : null;
+    },
+    'input schemas nest ≤ 4 levels',
+  );
 
   perTool('destructive_marked', (t) => destructiveProblem(t), 'destructive writes are marked and name what they destroy');
   {

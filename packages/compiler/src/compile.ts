@@ -1,6 +1,7 @@
 /**
  * `compile()`: spec bytes (+ overlay YAML) → tool model, diagnostics, stubs, mock model, lint and
- * build hash (backend spec §8). Never throws for spec problems.
+ * build hash (backend spec §8). Never throws: spec problems, and unexpected failures on spec content
+ * (`compile_failed`), are returned as diagnostics.
  */
 import { upgrade, validate } from '@scalar/openapi-parser';
 import { parse as parseYaml } from 'yaml';
@@ -129,6 +130,43 @@ function requireFormBodies(doc: Obj): void {
 const emptyLint: LintReport = { score: 0, rules: [], findings: [] };
 
 export async function compile(input: CompileInput): Promise<CompileResult> {
+  try {
+    return await compileUnsafe(input);
+  } catch (e) {
+    // a compiler bug on unusual spec content (deep recursion, a library throwing) becomes a diagnostic, not a crash
+    const specHash = sha256Hex(input.spec.bytes);
+    const overlayHash = input.overlay ? sha256Hex(input.overlay) : '';
+    const message = (e instanceof Error ? e.message : String(e)).split('\n')[0]!.slice(0, 300);
+    let format: SpecFormat | null;
+    try {
+      const f = detectSpec(input.spec.bytes, input.spec.format).format;
+      format = f === 'swagger-2.0' ? null : f;
+    } catch {
+      format = null;
+    }
+    return {
+      format,
+      title: '',
+      apiVersion: null,
+      serverUrl: null,
+      operationCount: 0,
+      tools: [],
+      baseTools: [],
+      diagnostics: [{ severity: 'error', code: 'compile_failed', message: `The compiler failed on this spec: ${message}. Please report it with the spec.`, pointer: '' }],
+      orphanedOverlayKeys: [],
+      profiles: {},
+      pythonStubs: {},
+      mockModel: null,
+      lint: emptyLint,
+      specHash,
+      overlayHash,
+      hash: buildHash(specHash, overlayHash),
+      ok: false,
+    };
+  }
+}
+
+async function compileUnsafe(input: CompileInput): Promise<CompileResult> {
   const specHash = sha256Hex(input.spec.bytes);
   const overlayText = input.overlay ?? '';
   const overlayHash = overlayText ? sha256Hex(overlayText) : '';

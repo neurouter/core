@@ -241,40 +241,49 @@ export async function checkExamples(tools: ToolDef[], model: MockModel | null): 
   const openapi = model?.kind === 'openapi' ? model : null;
   for (const t of tools) {
     if (t.hidden) continue;
-    const candidates: Array<{ arguments: Record<string, unknown>; source: CheckedExample['source'] }> = t.examples.filter((e) => isObj(e.arguments)).map((e) => ({ arguments: e.arguments, source: e.source === 'spec' ? 'spec' : 'overlay' }));
-    const synth = synthesizeExample(t, model);
-    if (synth && !candidates.some((c) => JSON.stringify(c.arguments) === JSON.stringify(synth))) candidates.push({ arguments: synth, source: 'synthesized' });
-    let first: CheckedExample | null = null;
-    let curatedProblem: string | undefined;
-    for (const c of candidates) {
-      const problems = exampleProblems(t, c.arguments);
-      let ex: CheckedExample;
-      if (problems.length) ex = { ...c, runs: false, conforms: null, problem: `does not match the input schema: ${problems.join('; ')}` };
-      else if (t.kind === 'composite' || t.binding.type !== 'http' || !openapi) ex = { ...c, runs: null, conforms: null };
-      else {
-        const r = await runOnMock(t, c.arguments, openapi, store);
-        if (r.status < 200 || r.status >= 300) {
-          const detail = isObj(r.body) && typeof r.body.detail === 'string' ? `: ${r.body.detail.slice(0, 120)}` : '';
-          ex = { ...c, runs: false, conforms: null, problem: `the mock answered ${r.status}${detail}` };
-        } else {
-          const value = shapeResponse(r.body ?? null, t.shaping, { limits: false }).value;
-          // a list's schema is the wrapped form clients see as structuredContent ({items: [...]})
-          const shaped = isObj(t.outputSchema) && typeof t.outputSchema['x-neurouter-wrapped'] === 'string' ? wrapStructured(value) : value;
-          const v = t.outputSchema ? validator(t.outputSchema) : null;
-          const conforms = v ? v(shaped) : null;
-          ex = { ...c, runs: true, conforms, ...(conforms === false ? { problem: `the response does not match the output schema: ${(v!.errors ?? []).slice(0, 2).map((e) => `${e.instancePath || '/'} ${e.message}`).join('; ')}` } : {}) };
-        }
-      }
-      first ??= ex;
-      if (ex.runs !== false) {
-        out.set(t.name, curatedProblem ? { ...ex, curatedProblem } : ex);
-        break;
-      }
-      if (c.source !== 'synthesized' && !curatedProblem) curatedProblem = `${JSON.stringify(c.arguments).slice(0, 120)} fails: ${ex.problem ?? 'error'}`;
+    try {
+      await checkOne(t, model, openapi, store, out);
+    } catch (e) {
+      // an example that cannot be checked (a schema the validator chokes on) is reported, not thrown
+      out.set(t.name, { arguments: {}, source: 'synthesized', runs: false, conforms: null, problem: `the example could not be checked: ${(e instanceof Error ? e.message : String(e)).split('\n')[0]!.slice(0, 200)}` });
     }
-    if (!out.has(t.name) && first) out.set(t.name, first);
   }
   return out;
+}
+
+async function checkOne(t: ToolDef, model: MockModel | null, openapi: OpenApiMockModel | null, store: MemoryMockStateStore, out: Map<string, CheckedExample>): Promise<void> {
+  const candidates: Array<{ arguments: Record<string, unknown>; source: CheckedExample['source'] }> = t.examples.filter((e) => isObj(e.arguments)).map((e) => ({ arguments: e.arguments, source: e.source === 'spec' ? 'spec' : 'overlay' }));
+  const synth = synthesizeExample(t, model);
+  if (synth && !candidates.some((c) => JSON.stringify(c.arguments) === JSON.stringify(synth))) candidates.push({ arguments: synth, source: 'synthesized' });
+  let first: CheckedExample | null = null;
+  let curatedProblem: string | undefined;
+  for (const c of candidates) {
+    const problems = exampleProblems(t, c.arguments);
+    let ex: CheckedExample;
+    if (problems.length) ex = { ...c, runs: false, conforms: null, problem: `does not match the input schema: ${problems.join('; ')}` };
+    else if (t.kind === 'composite' || t.binding.type !== 'http' || !openapi) ex = { ...c, runs: null, conforms: null };
+    else {
+      const r = await runOnMock(t, c.arguments, openapi, store);
+      if (r.status < 200 || r.status >= 300) {
+        const detail = isObj(r.body) && typeof r.body.detail === 'string' ? `: ${r.body.detail.slice(0, 120)}` : '';
+        ex = { ...c, runs: false, conforms: null, problem: `the mock answered ${r.status}${detail}` };
+      } else {
+        const value = shapeResponse(r.body ?? null, t.shaping, { limits: false }).value;
+        // a list's schema is the wrapped form clients see as structuredContent ({items: [...]})
+        const shaped = isObj(t.outputSchema) && typeof t.outputSchema['x-neurouter-wrapped'] === 'string' ? wrapStructured(value) : value;
+        const v = t.outputSchema ? validator(t.outputSchema) : null;
+        const conforms = v ? v(shaped) : null;
+        ex = { ...c, runs: true, conforms, ...(conforms === false ? { problem: `the response does not match the output schema: ${(v!.errors ?? []).slice(0, 2).map((e) => `${e.instancePath || '/'} ${e.message}`).join('; ')}` } : {}) };
+      }
+    }
+    first ??= ex;
+    if (ex.runs !== false) {
+      out.set(t.name, curatedProblem ? { ...ex, curatedProblem } : ex);
+      break;
+    }
+    if (c.source !== 'synthesized' && !curatedProblem) curatedProblem = `${JSON.stringify(c.arguments).slice(0, 120)} fails: ${ex.problem ?? 'error'}`;
+  }
+  if (!out.has(t.name) && first) out.set(t.name, first);
 }
 
 // ---------------------------------------------------------------- descriptions
