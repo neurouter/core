@@ -45,4 +45,20 @@ describe('server Overview', () => {
     expect(cells.length).toBeGreaterThan(0);
     for (const c of cells) expect(c.textContent).toBe('create_refund');
   });
+
+  it('the audit log shows only failed calls with status=errors', async () => {
+    const { container } = await renderRoute('/audit?server=srv_acme_orders&status=errors');
+    await screen.findByRole('radio', { name: 'Errors', checked: true });
+    await screen.findAllByText(/error|timeout|blocked|invalid args|cancelled|limit exceeded/, { selector: 'tbody span' });
+    const statuses = [...container.querySelectorAll('tbody span.inline-flex')].map((e) => e.textContent?.trim());
+    expect(statuses.length).toBeGreaterThan(0);
+    expect(statuses).not.toContain('ok');
+  });
+
+  it('server Overview: the Error rate and a failing tool\'s Errors open the failed calls', async () => {
+    await renderRoute('/servers/srv_acme_orders');
+    const links = (await screen.findAllByTitle(/^Failed .*calls in the audit log$/)).map((a) => a.getAttribute('href'));
+    expect(links).toContain('/audit?server=srv_acme_orders&status=errors');
+    expect(links.some((h) => /^\/audit\?server=srv_acme_orders&tool=[a-z_]+&status=errors$/.test(h ?? ''))).toBe(true);
+  });
 });

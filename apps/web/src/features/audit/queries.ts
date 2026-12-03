@@ -2,7 +2,7 @@ import { keepPreviousData, queryOptions, useMutation } from '@tanstack/react-que
 import { AuditVerifyResult, api } from '@/contract';
 import { apiFetch } from '@/lib/api-client';
 
-export type AuditFilters = { serverId?: string; environmentId?: string; decision?: string[]; kind?: string[]; tool?: string; q?: string; via?: 'console' | 'direct' | 'script' | 'call_tool' | 'eval'; from?: string; to?: string; taskId?: string; cursor?: string };
+export type AuditFilters = { serverId?: string; environmentId?: string; decision?: string[]; kind?: string[]; status?: string[]; tool?: string; q?: string; via?: 'console' | 'direct' | 'script' | 'call_tool' | 'eval'; from?: string; to?: string; taskId?: string; cursor?: string };
 
 export const auditKeys = { list: (f: AuditFilters) => ['audit', 'list', f] as const, detail: (id: string) => ['audit', 'detail', id] as const, status: ['audit', 'status'] as const };
 /** The audit writer of the instance that answered (polled: a stuck writer is the thing to notice). */
