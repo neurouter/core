@@ -125,10 +125,41 @@ describe('task seed state: nested collections and explicit order', () => {
       ['refund_2', 76],
     ]);
     expect((await get('/v1/charges/demo/refunds/refund_2')).body).toMatchObject({ id: 'refund_2', amount: 76 });
+    // `charge` only names the scope here (this refund schema has no such field): it is not written into the items
+    expect((await get('/v1/charges/demo/refunds')).body.data.some((x) => 'charge' in x)).toBe(false);
     const { store: s2, ns: ns2, get: get2 } = await setup();
     // the seed sets created: its values decide the order, not the seed's position
     await applySeedState(m, s2, ns2, { topups: [{ id: 'topup_1', created: 5 }, { id: 'topup_2', created: 9 }] });
     expect((await get2('/v1/topups')).body.data.map((t) => t.id)).toEqual(['topup_2', 'topup_1']);
+  });
+});
+
+describe('seeded scopes match case-insensitively', () => {
+  it('reaches items seeded under octocat/Hello-World as Octocat/hello-world (memory store)', async () => {
+    const pull = { type: 'object', properties: { number: { type: 'integer' }, title: { type: 'string' }, state: { type: 'string', enum: ['open', 'closed'] } } };
+    const repo = [{ name: 'owner', in: 'path', required: true, schema: { type: 'string' } }, { name: 'repo', in: 'path', required: true, schema: { type: 'string' } }];
+    const spec = JSON.stringify({
+      openapi: '3.0.0',
+      info: { title: 'Git', version: '1' },
+      paths: {
+        '/repos/{owner}/{repo}/pulls': { get: { operationId: 'pulls/list', parameters: [...repo, { name: 'state', in: 'query', schema: { type: 'string', enum: ['open', 'closed', 'all'] } }], responses: { '200': { description: 'ok', content: { 'application/json': { schema: { type: 'array', items: { $ref: '#/components/schemas/pull' } } } } } } } },
+        '/repos/{owner}/{repo}/pulls/{pull_number}': { get: { operationId: 'pulls/get', parameters: [...repo, { name: 'pull_number', in: 'path', required: true, schema: { type: 'integer' } }], responses: { '200': { description: 'ok', content: { 'application/json': { schema: { $ref: '#/components/schemas/pull' } } } } } } },
+      },
+      components: { schemas: { pull } },
+    });
+    const m = (await compileText(spec)).mockModel as OpenApiMockModel;
+    const store = new MemoryMockStateStore();
+    const ns = toMockNs('eval:run:case');
+    await applySeedState(m, store, ns, { '/repos/{owner}/{repo}/pulls': [{ owner: 'octocat', repo: 'Hello-World', number: 1, title: 'Amazing new feature', state: 'open' }] });
+    for (const path of ['/repos/octocat/Hello-World/pulls?state=open', '/repos/Octocat/hello-world/pulls?state=open', '/repos/OCTOCAT/HELLO-WORLD/pulls']) {
+      const res = await handleMockRequest(m, store, ns, { method: 'GET', path });
+      expect((res.body as Array<Record<string, unknown>>).map((p) => [p.number, p.title]), path).toEqual([[1, 'Amazing new feature']]);
+    }
+    expect((await handleMockRequest(m, store, ns, { method: 'GET', path: '/repos/octocat/hello-world/pulls/1' })).body).toMatchObject({ title: 'Amazing new feature' });
+    // a write under one spelling is read under another
+    const r = m.resources['/repos/{owner}/{repo}/pulls']!;
+    await store.create(ns, r, { owner: 'Octocat', repo: 'HELLO-world' }, () => ({ number: 2, title: 'Second' }));
+    expect((await store.list(ns, r, { owner: 'octocat', repo: 'Hello-World' })).map((p) => p.number)).toEqual([1, 2]);
   });
 });
 

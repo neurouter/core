@@ -148,8 +148,12 @@ export async function applySeedState(model: MockModel, store: MockStateStore, ns
     const byId = new Map((await store.list(ns, r, e.scope)).map((it) => [idOf(it), it]));
     const cScope = e.canonical ? Object.fromEntries(e.canonical.scopeParams.map((p) => [p, e.scope[p]!])) : {};
     if (e.canonical) for (const it of await store.list(ns, e.canonical, cScope)) if (!byId.has(idOf(it))) byId.set(idOf(it), it);
-    const scopeFields = Object.fromEntries(Object.entries(e.scope).filter(([p]) => isObj(r.itemSchema.properties) && p in (r.itemSchema.properties as Obj)));
-    const items = e.items.map((s, i) => {
+    const inSchema = (p: string) => isObj(r.itemSchema.properties) && p in (r.itemSchema.properties as Obj);
+    const scopeFields = Object.fromEntries(Object.entries(e.scope).filter(([p]) => inSchema(p)));
+    // a scope param an item names only to pick its scope (GitHub `owner`/`repo` on a pull) is not an item field
+    const own = (s: Obj) => Object.fromEntries(Object.entries(s).filter(([k]) => !r.scopeParams.includes(k) || inSchema(k)));
+    const items = e.items.map((s0, i) => {
+      const s = own(s0);
       // an item without an id gets the seeded id of its position (`topup_1`, 1)
       const raw = s[r.idField] ?? (r.idType === 'integer' ? i + 1 : `${r.name}_${i + 1}`);
       const id = r.idType === 'integer' && typeof raw === 'string' && /^\d+$/.test(raw) ? Number(raw) : raw;

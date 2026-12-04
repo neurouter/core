@@ -220,7 +220,17 @@
           }
         }
       ],
-      "seedState": {},
+      "seedState": {
+        "/repos/{owner}/{repo}/pulls": [
+          {
+            "owner": "octocat",
+            "repo": "Hello-World",
+            "number": 1,
+            "title": "Amazing new feature",
+            "state": "open"
+          }
+        ]
+      },
       "tags": [],
       "enabled": true
     },
@@ -311,7 +321,20 @@
           }
         }
       ],
-      "seedState": {},
+      "seedState": {
+        "/repos/{owner}/{repo}/assignees": [
+          {
+            "owner": "octocat",
+            "repo": "Hello-World",
+            "login": "colin93"
+          },
+          {
+            "owner": "octocat",
+            "repo": "Hello-World",
+            "login": "thad41"
+          }
+        ]
+      },
       "tags": [],
       "enabled": true
     },
@@ -355,7 +378,15 @@
           }
         }
       ],
-      "seedState": {},
+      "seedState": {
+        "/repos/{owner}/{repo}/branches": [
+          {
+            "owner": "octocat",
+            "repo": "Hello-World",
+            "name": "a"
+          }
+        ]
+      },
       "tags": [],
       "enabled": true
     },
@@ -448,7 +479,17 @@
           }
         }
       ],
-      "seedState": {},
+      "seedState": {
+        "/repos/{owner}/{repo}/milestones": [
+          {
+            "owner": "octocat",
+            "repo": "Hello-World",
+            "number": 1,
+            "title": "v1.0",
+            "state": "open"
+          }
+        ]
+      },
       "tags": [],
       "enabled": true
     },
@@ -475,9 +516,7 @@
         },
         {
           "type": "answer_contains",
-          "anyOf": [
-            "Beneficium sophismata caecus cotidie"
-          ]
+          "from": "ref[0].data.content"
         },
         {
           "type": "framing"
@@ -744,7 +783,17 @@
           }
         }
       ],
-      "seedState": {},
+      "seedState": {
+        "/repos/{owner}/{repo}/pulls": [
+          {
+            "owner": "octocat",
+            "repo": "Hello-World",
+            "number": 1,
+            "title": "Amazing new feature",
+            "state": "open"
+          }
+        ]
+      },
       "tags": [],
       "enabled": true
     },
@@ -805,7 +854,15 @@
           }
         }
       ],
-      "seedState": {},
+      "seedState": {
+        "/repos/{owner}/{repo}/branches": [
+          {
+            "owner": "octocat",
+            "repo": "Hello-World",
+            "name": "a"
+          }
+        ]
+      },
       "tags": [],
       "enabled": true
     },

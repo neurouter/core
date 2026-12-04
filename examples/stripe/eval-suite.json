@@ -338,7 +338,31 @@
           "toolKey": "operationId:GetChargesChargeRefunds"
         }
       ],
-      "seedState": {},
+      "seedState": {
+        "charge_refunds": [
+          {
+            "id": "refund_1",
+            "charge": "demo",
+            "amount": 17,
+            "created": 92,
+            "status": "closed"
+          },
+          {
+            "id": "refund_2",
+            "charge": "demo",
+            "amount": 76,
+            "created": 46,
+            "status": "closed"
+          },
+          {
+            "id": "refund_3",
+            "charge": "demo",
+            "amount": 35,
+            "created": 25,
+            "status": "closed"
+          }
+        ]
+      },
       "tags": [],
       "enabled": true
     },

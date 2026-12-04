@@ -75,14 +75,21 @@ export function itemJson(r: MockResource, item: Obj): { json: string; bytes: num
   return { json, bytes };
 }
 
-/** `name=value&…` over the resource's scope params (the collection's partition key). */
-export function scopeKeyOf(r: MockResource, scope: MockScope): string {
-  return r.scopeParams.map((p) => `${p}=${scope[p] ?? ''}`).join('&');
+/**
+ * `name=value&…` over the resource's scope params (the collection's partition key). Scope values match
+ * case-insensitively (`Octocat/hello-world` reaches the items seeded under `octocat/Hello-World`, as GitHub names
+ * do); the items keep the casing they were created or seeded with. `exactCase`: the key before 0.6.9.
+ */
+export function scopeKeyOf(r: MockResource, scope: MockScope, exactCase = false): string {
+  return r.scopeParams.map((p) => `${p}=${exactCase ? (scope[p] ?? '') : String(scope[p] ?? '').toLowerCase()}`).join('&');
 }
 
-/** `<resource.key>|<scopeKey>`, or its sha256 hex when longer than 200 chars (DB key column). */
-export function collectionKeyOf(r: MockResource, scope: MockScope): string {
-  const key = `${r.key}|${scopeKeyOf(r, scope)}`;
+/**
+ * `<resource.key>|<scopeKey>`, or its sha256 hex when longer than 200 chars (DB key column). `exactCase`: the
+ * case-sensitive key collections were stored under before 0.6.9 (the DB store still reads those).
+ */
+export function collectionKeyOf(r: MockResource, scope: MockScope, exactCase = false): string {
+  const key = `${r.key}|${scopeKeyOf(r, scope, exactCase)}`;
   return key.length > 200 ? sha256Hex(key) : key;
 }
 

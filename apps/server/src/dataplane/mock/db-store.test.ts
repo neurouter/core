@@ -199,4 +199,20 @@ describe.each(['sqlite', 'pglite'] as const)('DbMockStateStore on %s', (dialect)
     expect(await count('mock_items', n)).toBe(20);
     now = start;
   });
+
+  it('matches scope values case-insensitively, keeps the items as written, and still reads exact-case keys stored before', async () => {
+    const pulls: MockResource = { key: '/repos/{owner}/{repo}/pulls', name: 'pull', itemSchema: { type: 'object', properties: { number: { type: 'integer' }, title: { type: 'string' }, repo: { type: 'string' } } }, idField: 'number', idType: 'integer', scopeParams: ['owner', 'repo'], defaultScope: {} };
+    const n = ns(`eval:${newId()}:case`);
+    await store.create(n, pulls, { owner: 'octocat', repo: 'Hello-World' }, (id) => ({ number: id, title: 'Amazing new feature', repo: 'Hello-World' }));
+    const other = await store.list(n, pulls, { owner: 'Octocat', repo: 'hello-world' });
+    expect(other).toHaveLength(21);
+    expect(other[20]).toEqual({ number: 21, title: 'Amazing new feature', repo: 'Hello-World' });
+    expect(await count('mock_collections', n)).toBe(1);
+    // a collection stored under the exact-case key (before 0.6.9) is still found under that spelling
+    const legacy = '/repos/{owner}/{repo}/pulls|owner=octocat&repo=Hello-World';
+    for (const table of ['mock_collections', 'mock_items'] as const) await db.updateTable(table).set({ collection_key: legacy }).where('namespace', '=', n.name).execute();
+    expect((await store.list(n, pulls, { owner: 'octocat', repo: 'Hello-World' })).map((p) => p.number)).toContain(21);
+    expect(await store.get(n, pulls, { owner: 'octocat', repo: 'Hello-World' }, '21')).toMatchObject({ title: 'Amazing new feature' });
+    expect(await count('mock_collections', n)).toBe(1);
+  });
 });

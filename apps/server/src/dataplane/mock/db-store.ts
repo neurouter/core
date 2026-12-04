@@ -45,18 +45,29 @@ export class DbMockStateStore implements MockStateStore {
   /** The collection's key, seeding it (namespace row + 20 items) on first use. */
   private async ensure(ns: MockNs, r: MockResource, scope: MockScope): Promise<string> {
     const key = collectionKeyOf(r, scope);
-    const row = await this.db
-      .selectFrom('mock_collections')
-      .select('last_used_at')
-      .where('tenant_id', '=', ns.tenantId)
-      .where('environment_id', '=', ns.environmentId)
-      .where('namespace', '=', ns.name)
-      .where('collection_key', '=', key)
-      .executeTakeFirst();
+    const lookup = (k: string) =>
+      this.db
+        .selectFrom('mock_collections')
+        .select('last_used_at')
+        .where('tenant_id', '=', ns.tenantId)
+        .where('environment_id', '=', ns.environmentId)
+        .where('namespace', '=', ns.name)
+        .where('collection_key', '=', k)
+        .executeTakeFirst();
     const now = this.clock();
+    const row = await lookup(key);
     if (row) {
       if (now - row.last_used_at > TOUCH_MS) await this.touch(ns, key, now);
       return key;
+    }
+    // a collection stored before scope values matched case-insensitively keeps its (exact-case) key
+    const legacy = collectionKeyOf(r, scope, true);
+    if (legacy !== key) {
+      const old = await lookup(legacy);
+      if (old) {
+        if (now - old.last_used_at > TOUCH_MS) await this.touch(ns, legacy, now);
+        return legacy;
+      }
     }
     const kind = namespaceKind(ns.name);
     const ttl = TTL[kind];
