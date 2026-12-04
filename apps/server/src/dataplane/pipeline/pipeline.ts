@@ -677,7 +677,7 @@ export class Pipeline {
     let listFit: ListFitNotes | null = null;
     let fieldsNote: (FieldsCheck & { fellBack: boolean }) | null = null;
     // contract 2: where the upstream's next page starts (read from the raw body, before shaping drops keys)
-    const signals = plan?.list ? nextSignals(plan, specArgs, body, upstream.headers, env.isMock ? MOCK_BASE : env.baseUrl, sizeDefault(tool, plan)) : null;
+    const signals = plan?.list ? nextSignals(plan, specArgs, body, upstream.headers, env.isMock ? MOCK_BASE : env.baseUrl, sizeDefault(tool, plan), position?.k === 'p' ? position.b : undefined) : null;
     try {
       // scripts get whole (shaped) values: no maxItems/maxBytes on inner calls; the script reduces the data
       // and run_script's result-size limit bounds what it returns. Tool-mode results keep both limits.

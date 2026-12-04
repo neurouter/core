@@ -355,9 +355,13 @@ export function linkQuery(url: string, baseUrl: string): Record<string, string |
  * (cursor APIs) or the last id (`starting_after`), then page/offset arithmetic. An explicit `has_more`/total decides
  * `more`; an API that declares `Link` headers and sent no `rel=next` is on its last page; other page/offset APIs
  * without a signal are assumed to have more when the page is full. An empty page is final.
+ *
+ * Page-number APIs without a page size: `seen` (carried in the page cursor, `p.b`) is the number of items on the pages
+ * before this one, so a total still decides past page 2 when the pages differ in length. Without it, the earlier
+ * pages are assumed to be as long as this one.
  */
-export function nextSignals(plan: PagingPlan, specArgs: Record<string, unknown>, body: unknown, headers: Record<string, string>, baseUrl: string, sizeDefault: number | undefined): NextSignals {
-  const items = itemsOf(body) ?? [];
+export function nextSignals(plan: PagingPlan, specArgs: Record<string, unknown>, body: unknown, headers: Record<string, string>, baseUrl: string, sizeDefault: number | undefined, seen?: number): NextSignals {
+  const items = itemsOf(body, plan.listKey) ?? [];
   const count = items.length;
   const total = upstreamTotal(body);
   const sig = bodySignals(body, plan.nextPath);
@@ -365,7 +369,7 @@ export function nextSignals(plan: PagingPlan, specArgs: Record<string, unknown>,
   const offset = plan.offset ? Math.max(0, Number(specArgs[plan.offset.spec] ?? 0) || 0) : null;
   const size = plan.size ? Number(specArgs[plan.size.spec] ?? sizeDefault) || undefined : undefined;
   const first = (plan.cursor ? specArgs[plan.cursor.spec] === undefined : true) && (pageNo === null || pageNo === 1) && !offset;
-  const before = offset ?? (pageNo !== null && size ? (pageNo - 1) * size : first ? 0 : null);
+  const before = offset ?? (pageNo !== null && size ? (pageNo - 1) * size : first ? 0 : pageNo !== null ? (seen ?? (pageNo - 1) * count) : null);
   const link = linkNext(headers.link) ?? sig.url ?? null;
   const linkQ = link ? linkQuery(link, baseUrl) : null;
 
@@ -387,7 +391,7 @@ export function nextSignals(plan: PagingPlan, specArgs: Record<string, unknown>,
       const id = last && typeof last === 'object' ? (last as Record<string, unknown>).id : undefined;
       if (typeof id === 'string' || typeof id === 'number') next = { k: 'u', v: String(id) };
     } else if (plan.cursor && sig.token) next = { k: 'u', v: sig.token };
-    else if (plan.page && pageNo !== null) next = { k: 'p', n: sig.page ?? pageNo + 1 };
+    else if (plan.page && pageNo !== null) next = { k: 'p', n: sig.page ?? pageNo + 1, ...(!size && before !== null ? { b: before + count } : {}) };
     else if (plan.offset && offset !== null) next = { k: 'o', n: offset + count };
   }
   return { more, next, total, first };
