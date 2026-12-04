@@ -19,6 +19,21 @@ const STRIPE = spec('Stripe probe', {
   '/customers/{customer}': { get: { operationId: 'GetCustomersCustomer', parameters: [{ name: 'customer', in: 'path', required: true, schema: { type: 'string' } }], responses: { 200: ok200 } } },
   '/balance': { get: { operationId: 'GetBalance', parameters: [{ name: 'expand', in: 'query', schema: { type: 'string' } }], responses: { 200: ok200 } } },
 });
+/** PRH-like: a bulk zip of every company (no parameters) next to a JSON search; the probe must not download the zip. */
+const BULK = spec('Bulk probe', {
+  '/all_companies': { get: { operationId: 'GetAllCompanies', responses: { 200: { description: 'zip', content: { 'application/zip': { schema: { type: 'string', format: 'binary' } } } } } } },
+  '/exports': { get: { operationId: 'listExports', responses: { 200: ok200 } } },
+  '/companies': { get: { operationId: 'GetCompanies', parameters: [{ name: 'name', in: 'query', schema: { type: 'string' } }], responses: { 200: ok200 } } },
+});
+/** Slack-like: errors come as HTTP 200 `{"ok": false, "error": …}`. */
+const OK_FALSE = spec('Ok-false probe', {
+  '/users.list': {
+    get: {
+      operationId: 'users_list',
+      responses: { 200: { description: 'ok', content: { 'application/json': { schema: { type: 'object', properties: { ok: { type: 'boolean' }, error: { type: 'string' }, members: { type: 'array', items: { type: 'object' } } } } } } } },
+    },
+  },
+});
 /** No GET the probe can call: a write and a read by id. */
 const NO_READ = spec('No read probe', {
   '/things': { post: { operationId: 'createThing', requestBody: { content: { 'application/json': { schema: { type: 'object' } } } }, responses: { 200: ok200 } } },
@@ -46,6 +61,9 @@ describe('REST Test connection (real upstream)', () => {
         return res.end('{"error":"down"}');
       }
       if (req.method === 'GET' && path === '/api/v3/store/inventory') return res.end('{"available":3}');
+      if (req.method === 'GET' && path === '/prh/companies') return res.end('{"totalResults":0,"companies":[]}');
+      if (req.method === 'GET' && path === '/slack/users.list') return res.end('{"ok":false,"error":"not_authed"}');
+      if (req.method === 'GET' && path === '/slack-bad/users.list') return res.end('{"ok":false,"error":"invalid_cursor","needed":"x"}');
       if (req.method === 'GET' && path === '/v1/customers') {
         res.statusCode = req.headers.authorization ? 200 : 401;
         return res.end(req.headers.authorization ? '{"data":[]}' : '{"error":{"message":"You did not provide an API key."}}');
@@ -116,6 +134,28 @@ describe('REST Test connection (real upstream)', () => {
     const refused = await test(e.id, { baseUrl: `http://127.0.0.1:${closedPort}/v1` });
     expect(refused).toMatchObject({ ok: false, outcome: 'fail', latencyMs: null });
     expect(refused.detail).toBeTruthy();
+  });
+
+  it('skips a bulk download (zip response, an export by name) and probes a JSON read', async () => {
+    const e = await env(await server('bulk-probe', BULK), `${base}/prh`);
+    hits.length = 0;
+    const r = await test(e.id);
+    expect(hits).toEqual(['GET /prh/companies']);
+    expect(r).toMatchObject({ ok: true, outcome: 'ok', status: 200 });
+    expect(r.detail).toContain('(GetCompanies) answered 200');
+  });
+
+  it('an error in a 200 body: an auth error is expected (no credential sent); another error is a warning that names it', async () => {
+    const id = await server('okfalse-probe', OK_FALSE);
+    const e = await env(id, `${base}/slack`);
+    hits.length = 0;
+    const r = await test(e.id);
+    expect(hits).toEqual(['GET /slack/users.list']);
+    expect(r).toMatchObject({ ok: true, outcome: 'ok', status: 200 });
+    expect(r.detail).toBe(`GET ${base}/slack/users.list (users_list) answered 200 with the error not_authed: the API is reachable and asks for a credential (the probe sends none, so this says nothing about the configured one).`);
+    const bad = await test(e.id, { baseUrl: `${base}/slack-bad` });
+    expect(bad).toMatchObject({ ok: true, outcome: 'warning', status: 200 });
+    expect(bad.detail).toContain('answered 200 with the error invalid_cursor');
   });
 
   it('no GET the probe can call: HEAD of the base URL, where a 404 is a warning (reachable) that says what was probed', async () => {

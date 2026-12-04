@@ -259,7 +259,7 @@ function sameValue(item: unknown, wanted: string): boolean {
 
 /**
  * Filters, sorts and returns the items a list request selects: equality filters (comma lists, `all`
- * = no filter), range filters (`amount[gte]=50`, `created[lt]=…`, also `amount.gte`), and the sort
+ * = no filter), array filters (every value given is in the item's array), range filters (`amount[gte]=50`, `created[lt]=…`, also `amount.gte`), and the sort
  * params (`sort=updated&direction=asc`; dates map to `<field>_at`). Without a sort param the
  * insertion order stands (data version 2 seeds newest first).
  */
@@ -269,6 +269,15 @@ export function applyListQuery(op: MockOperation, all: Obj[], query: MockRequest
     const wanted = queryValues(query, param);
     if (!wanted.length || wanted.includes('all')) continue;
     items = items.filter((it) => wanted.some((w) => sameValue(it[field], w)));
+  }
+  for (const [param, field] of Object.entries(op.arrayFilters ?? {})) {
+    const wanted = queryValues(query, param);
+    if (!wanted.length) continue;
+    items = items.filter((it) => {
+      const arr = it[field];
+      if (!Array.isArray(arr)) return false;
+      return wanted.every((w) => arr.some((el) => (isObj(el) ? ['name', 'id', 'key', 'slug'].some((k) => el[k] !== undefined && sameValue(el[k], w)) : sameValue(el, w))));
+    });
   }
   for (const [param, field] of Object.entries(op.rangeFilters ?? {})) {
     for (const opName of RANGE_OPS) {

@@ -90,6 +90,35 @@ export function serializeQuery(qs: URLSearchParams, name: string, value: unknown
   qs.append(name, PRIMITIVE(value));
 }
 
+const sameServer = (a: string, b: string): boolean => {
+  try {
+    const x = new URL(a);
+    const y = new URL(b);
+    return x.origin === y.origin && x.pathname.replace(/\/+$/, '') === y.pathname.replace(/\/+$/, '');
+  } catch {
+    return false;
+  }
+};
+
+/**
+ * The base URL a call to `tool` uses: the operation's own server (OpenAPI path- or operation-level `servers`) while
+ * the environment points at the API's server, else the environment's base URL (an override wins).
+ */
+export function callBaseUrl(tool: ToolDef, envBaseUrl: string): string {
+  const b = tool.binding;
+  if (b.type !== 'http' || !b.server || !b.server.base) return envBaseUrl;
+  return sameServer(envBaseUrl, b.server.base) ? b.server.url : envBaseUrl;
+}
+
+/** True when the allowlist is the default one: only the base URL's host. */
+function isDefaultAllowlist(baseUrl: string, allowedHosts: readonly string[]): boolean {
+  try {
+    return allowedHosts.length === 1 && allowedHosts[0]!.toLowerCase() === new URL(baseUrl).host.toLowerCase();
+  } catch {
+    return false;
+  }
+}
+
 export function hostAllowed(url: URL, allowedHosts: readonly string[]): boolean {
   const host = url.host.toLowerCase();
   const hostname = url.hostname.toLowerCase();
@@ -114,10 +143,11 @@ export function buildHttpRequest(
   const b = tool.binding;
   if (b.type !== 'http') throw new RequestBuildError('not an HTTP tool', 'invalid_args');
   let base: URL;
+  const baseUrl = callBaseUrl(tool, env.baseUrl);
   try {
-    base = new URL(env.baseUrl);
+    base = new URL(baseUrl);
   } catch {
-    throw new RequestBuildError(`invalid base URL ${env.baseUrl}`, 'bad_base_url');
+    throw new RequestBuildError(`invalid base URL ${baseUrl}`, 'bad_base_url');
   }
   const consumed = new Set<string>();
   let path = b.pathTemplate;
@@ -148,7 +178,10 @@ export function buildHttpRequest(
   for (const [k, v] of Object.entries(env.credentials.headers)) headers[k.toLowerCase()] = v;
   const q = qs.toString();
   if (q) url.search = q;
-  if (!hostAllowed(url, env.allowedHosts)) throw new RequestBuildError(`host ${url.host} is not in this environment's allowedHosts`, 'host_not_allowed');
+  // an operation's own server (from the spec, while the environment points at the API's server) is allowed with the
+  // default allowlist (the base URL's host); an environment that lists its hosts must list it too
+  const allowed = baseUrl !== env.baseUrl && isDefaultAllowlist(env.baseUrl, env.allowedHosts) ? [...env.allowedHosts, base.host] : env.allowedHosts;
+  if (!hostAllowed(url, allowed)) throw new RequestBuildError(`host ${url.host} is not in this environment's allowedHosts`, 'host_not_allowed');
 
   let body: string | undefined;
   if (b.body) {

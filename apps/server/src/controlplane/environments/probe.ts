@@ -31,6 +31,17 @@ export function operationProbeVerdict(url: string, status: number, operation: st
 }
 
 /**
+ * "Test connection" when the operation answered 2xx with an error in its body (Slack: 200 `{"ok": false, "error":
+ * "not_authed"}`). The API is reachable; an auth error is expected (the probe sends no credential), any other error is
+ * a warning that names it.
+ */
+export function probeBodyErrorVerdict(url: string, status: number, operation: string, err: { code: string | null; status: number }): ProbeVerdict {
+  const where = `GET ${url} (${operation}) answered ${status} with the error ${err.code ?? '(no code)'}`;
+  if (err.status === 401 || err.status === 403) return pass(`${where}: the API is reachable and ${CREDENTIAL}.`);
+  return { ok: true, outcome: 'warning', detail: `${where}: the API is reachable, but the probe's call failed (it sends no arguments). Check that tool calls work.` };
+}
+
+/**
  * "Test connection" on a REST environment whose build has no read operation the probe can call: a HEAD request to
  * the base URL. OK for 2xx, 3xx, 401/403 and 405 (HEAD not allowed). A 404 is a warning, not a failure: many APIs
  * have nothing at the base path itself (`https://petstore3.swagger.io/api/v3`), so it proves the host answers, not that

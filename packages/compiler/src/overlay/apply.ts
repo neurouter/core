@@ -9,6 +9,7 @@ import { documentWithSelection } from '../graphql/compile-graphql.js';
 import { uniquify } from '../naming.js';
 import { clone, isObj } from '../util.js';
 import { cleanDescription } from '../openapi/compile-openapi.js';
+import { errorRuleProblem } from '../error-body.js';
 
 export interface ApplyResult {
   tools: ToolDef[];
@@ -161,7 +162,11 @@ function applyEntry(tool: ToolDef, selector: string, e: OverlayToolEntry, ctx: C
   }
   if (e.tags) tool.tags = [...new Set([...tool.tags, ...e.tags])];
   if (e.args) applyArgs(tool, selector, e.args, ctx);
-  if (e.response) tool.shaping = { ...(tool.shaping ?? {}), ...e.response };
+  if (e.response) {
+    const { error, ...shaping } = e.response;
+    if (Object.keys(shaping).length || error === undefined) tool.shaping = { ...(tool.shaping ?? {}), ...shaping };
+    if (error !== undefined) applyErrorRule(tool, selector, error, ctx);
+  }
   if (e.examples) tool.examples = e.examples.map((x) => ({ ...(x.title ? { title: x.title } : {}), arguments: x.arguments, source: 'overlay' as const }));
   if (e.idempotencyHeader && tool.binding.type === 'http') (tool.binding as HttpBinding).idempotencyHeader = e.idempotencyHeader;
   if (e.readBack) tool.readBack = typeof e.readBack === 'string' ? { tool: e.readBack } : { tool: e.readBack.tool, ...(e.readBack.label?.length ? { label: e.readBack.label } : {}) };
@@ -174,6 +179,26 @@ function applyEntry(tool: ToolDef, selector: string, e: OverlayToolEntry, ctx: C
     }
   }
   if (!tool.overlayApplied.includes(selector)) tool.overlayApplied.push(selector);
+}
+
+/** `response.error`: the rule for errors in 2xx bodies (`false` drops a detected one). HTTP tools only. */
+function applyErrorRule(tool: ToolDef, selector: string, error: NonNullable<NonNullable<OverlayToolEntry['response']>['error']>, ctx: Ctx): void {
+  const overlayPath = `tools["${selector}"].response.error`;
+  if (tool.binding.type !== 'http') {
+    ctx.diagnostics.push({ severity: 'warning', code: 'overlay_error_rule', message: `${selector}: response.error applies only to HTTP tools`, overlayPath, line: ctx.lineOf(selector) });
+    return;
+  }
+  const b = tool.binding as HttpBinding;
+  if (error === false) {
+    delete b.errorBody;
+    return;
+  }
+  const problem = errorRuleProblem(error);
+  if (problem) {
+    ctx.diagnostics.push({ severity: 'error', code: 'overlay_error_rule', message: `${selector}: response.error ${problem}`, overlayPath, line: ctx.lineOf(selector) });
+    return;
+  }
+  b.errorBody = { when: error.when, ...(error.code ? { code: error.code } : {}), ...(error.message ? { message: error.message } : {}), ...(error.status ? { status: error.status } : {}), source: 'overlay' };
 }
 
 /** Spec examples use pre-overlay argument names; map them to the agent-visible names. */

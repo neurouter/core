@@ -24,6 +24,9 @@ describe('contract-2 script API', () => {
     expect(api.stubs).toContain('Irreversible.');
     expect(api.typeStubs).toContain('class _nr_f_acme_list_orders:');
     expect(api.typeStubs).toMatch(/def pages\(self, args: dict\[str, Any\] \| None = None, max_items: int = 500, \*, .*\) -> list\[_nr_t_acme\.Order\]/);
+    // the type check takes a number for a string argument (the gateway sends it as text); the stubs keep `str`
+    expect(api.typeStubs).toContain('def __call__(self, *, order_id: str | float) ->');
+    expect(api.stubs).toContain('def get_order(*, order_id: str) ->');
   });
 
   it('GitHub subset (agent-ready overlay) .pyi golden', async () => {

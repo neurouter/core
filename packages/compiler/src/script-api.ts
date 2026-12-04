@@ -235,14 +235,17 @@ export function scriptApi(tools: ToolDef[], ns: string, opts: ScriptApiOptions =
   const alias = `_nr_t_${ns}`;
   const names = new Set(reg.classes.map((c) => /^(?:class ([A-Za-z_][A-Za-z0-9_]*)|([A-Za-z_][A-Za-z0-9_]*) = TypedDict)/.exec(c)).map((m) => m?.[1] ?? m?.[2]).filter((x): x is string => Boolean(x)));
   const q = (s: string) => qualify(s, names, alias);
+  // the gateway reads a number for a string argument as its text (Open-Meteo's string `latitude`), so the type
+  // check takes one too; the stubs agents read keep the spec's type
+  const loose = (type: string) => (type === 'str' ? 'str | float' : type === 'str | None' ? 'str | float | None' : type);
   const fnClasses = parts.map(({ t, p, list }) => {
     const cls = `_nr_f_${ns}_${p.fn}`;
-    const args = paramList(p.params.map((x) => ({ ...x, type: q(x.type) })));
+    const args = paramList(p.params.map((x) => ({ ...x, type: loose(q(x.type)) })));
     const body = [`    def __call__(self${args.length ? `, *, ${args.join(', ')}` : ''}) -> ${q(p.ret)}: ...`];
     if (list) {
       const hasCursor = p.params.some((x) => x.py === 'cursor');
       const pageArgs = [...args, ...(hasCursor ? [] : ['cursor: str | None = None'])];
-      const optional = p.params.map((x) => `${x.py}: ${q(x.type).replace(/ \| None$/, '')} | None = None`);
+      const optional = p.params.map((x) => `${x.py}: ${loose(q(x.type)).replace(/ \| None$/, '')} | None = None`);
       body.push(`    def page(self, *, ${pageArgs.join(', ')}) -> _nr_Result: ...`);
       body.push(`    def pages(self, args: dict[str, Any] | None = None, max_items: int = 500${optional.length ? `, *, ${optional.join(', ')}` : ''}) -> list[${q(itemType.get(t.name) ?? 'Any')}]: ...`);
     }

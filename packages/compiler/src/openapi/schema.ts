@@ -182,8 +182,10 @@ export class SchemaResolver {
           budget.left -= pk.length + 4;
           this.estimate(pv, stack, depth + 1, budget);
         }
-      } else if (k === 'items' || k === 'not' || (k === 'additionalProperties' && isObj(v))) this.estimate(v, stack, depth + 1, budget);
-      else if ((k === 'allOf' || k === 'anyOf' || k === 'oneOf' || k === 'prefixItems') && Array.isArray(v)) for (const x of v) this.estimate(x, stack, depth + 1, budget);
+      } else if (k === 'items' || k === 'not' || (k === 'additionalProperties' && isObj(v))) {
+        if (Array.isArray(v)) for (const x of v) this.estimate(x, stack, depth + 1, budget);
+        else this.estimate(v, stack, depth + 1, budget);
+      } else if ((k === 'allOf' || k === 'anyOf' || k === 'oneOf' || k === 'prefixItems') && Array.isArray(v)) for (const x of v) this.estimate(x, stack, depth + 1, budget);
       else budget.left -= plainSize(v);
       if (budget.left < 0) throw new Over();
     }
@@ -317,6 +319,9 @@ export class SchemaResolver {
           break;
         }
         case 'items':
+          if (Array.isArray(v)) Object.assign(out, this.tupleItems(raw, v, depth, stack, ctx));
+          else out[k] = this.walk(v, depth + 1, stack, ctx);
+          break;
         case 'not':
           out[k] = this.walk(v, depth + 1, stack, ctx);
           break;
@@ -359,6 +364,36 @@ export class SchemaResolver {
       if (req.size) out.required = [...req];
     }
     return out;
+  }
+
+  /**
+   * Draft-4 / Swagger 2.0 array-valued `items` (`items: [A, B]`), which JSON Schema 2020-12 spells `prefixItems`.
+   * Three readings, from the schema around it:
+   * - a real tuple (`type: array` with `additionalItems` set, or `minItems` = `maxItems` = the member count):
+   *   `prefixItems` (and `items` from `additionalItems`);
+   * - a list (`type: array` otherwise): `items` is the member, or `anyOf` the members (most such specs mean "a list
+   *   of A or B");
+   * - no array type at all (Slack's `objs_conversation`, `objs_user`: the members are alternative object shapes):
+   *   the schema itself is `anyOf` the members.
+   * Walking the array as one schema (before 0.3.3) made `{items:{}}`, so object schemas were lost.
+   */
+  private tupleItems(raw: Obj, members: unknown[], depth: number, stack: string[], ctx: WalkCtx): Obj {
+    const walked = members.map((x) => this.walk(x, depth + 1, stack, ctx));
+    const types = Array.isArray(raw.type) ? (raw.type as unknown[]) : [raw.type];
+    const isArray = types.includes('array');
+    const one = (xs: Obj[]): Obj => (xs.length === 1 ? xs[0]! : { anyOf: xs });
+    if (!walked.length) return isArray ? { items: {} } : {};
+    if (isArray) {
+      const fixed = typeof raw.minItems === 'number' && raw.minItems === members.length && raw.maxItems === members.length;
+      if (raw.additionalItems !== undefined || fixed) {
+        const rest = raw.additionalItems === undefined || raw.additionalItems === true ? null : this.walk(raw.additionalItems, depth + 1, stack, ctx);
+        return { prefixItems: walked, ...(fixed && rest === null ? { items: { not: {} } } : rest !== null ? { items: rest } : {}) };
+      }
+      return { items: one(walked) };
+    }
+    // the members are the schema's alternatives (merged into anyOf the schema already has, if any)
+    if (Array.isArray(raw.anyOf) || Array.isArray(raw.oneOf)) return { allOf: [one(walked)] };
+    return walked.length === 1 ? walked[0]! : { anyOf: walked };
   }
 
   /** `readOnly`/`writeOnly` set on a referenced component (the reference itself carries no flag). */

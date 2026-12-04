@@ -1,4 +1,4 @@
-import { GRAPHQL_ACCEPT, MOCK_PAGING_HEADER, shapeResponse, wrapStructured } from '@neurouter/compiler';
+import { GRAPHQL_ACCEPT, MOCK_PAGING_HEADER, matchErrorBody, shapeResponse, wrapStructured } from '@neurouter/compiler';
 import { graphqlCallUrl, graphqlVariables } from './graphql-url.js';
 import {
   META_CALL_ID,
@@ -412,7 +412,9 @@ export class Pipeline {
       step('arguments', 'fail', check.errors.slice(0, 3).join('; '));
       return fail('allowed', 'invalid_args', 'invalid_args', `Invalid arguments for ${tool.name}:\n- ${check.errors.join('\n- ')}`, { errors: check.errors.join('; '), schema: JSON.stringify(tool.inputSchema).slice(0, 1500) }, { spec: { issues: check.issues, ...(own ? { args: agentArgs, extraArgs } : {}) } });
     }
-    step('arguments', 'pass');
+    // numbers and booleans for string parameters (and the reverse) are sent as the schema types them
+    if (check.value) args = check.value;
+    step('arguments', 'pass', check.coerced?.length ? `coerced ${check.coerced.join(', ')}` : undefined);
 
     // 6 policies (incl. built-in no-raw-urls and data-flow rules over the task history)
     const pol = evaluatePolicies(ctx.bundle.environment.policies, tool, args, this.d.tracker.callHistory(ctx.taskId), new Date(this.d.now()));
@@ -633,6 +635,35 @@ export class Pipeline {
     // 12 response: status mapping, redact/shaping/truncation, untrusted scan
     const upstreamMeta = { upstreamStatus: upstream.status, upstreamLatencyMs: upstream.latencyMs };
     const st = upstream.status;
+    // an error the API reports in a 2xx body (Slack: 200 `{"ok": false, "error": "missing_scope"}`): an error envelope,
+    // audited as failed. Not on the mock: its generated bodies are not the API's verdicts.
+    const bodyError = !env.isMock && st >= 200 && st < 300 && tool.binding.type === 'http' && tool.binding.errorBody ? matchErrorBody(tool.binding.errorBody, upstream.body) : null;
+    if (bodyError) {
+      const what = bodyError.code ?? 'an error';
+      const desc = `${bodyError.message && bodyError.message !== bodyError.code ? `${what}: ${bodyError.message}` : what}${bodyError.details.length ? ` (${bodyError.details.join('; ')})` : ''}`;
+      const full = `The API answered ${st} but reported ${desc} for ${tool.name}.`;
+      const message = full.length > 200 ? `${full.slice(0, 199)}…` : full;
+      // the envelope message names the API's error (the status-based default would say "refused (200)")
+      const a = { audit: upstreamMeta, spec: { upstream: { status: st, body: upstream.body }, text: message } };
+      const d = { status: `${what} in a ${st} response`, detail: desc.slice(0, 300), upstreamCode: bodyError.code };
+      const bs = bodyError.status;
+      step('response', 'fail', `error in a ${st} body: ${what}`);
+      if (bs === 401 || bs === 403) {
+        if (bs === 401) {
+          const reconnect = await this.reconnectHint(ctx, env);
+          if (reconnect) return fail(decision, 'tool_error', 'upstream_auth_required', `${message} Your sign-in to this API expired or was revoked. Ask the user to reconnect: ${reconnect}`, { ...d, connectUrl: reconnect }, a);
+        }
+        return fail(decision, 'tool_error', 'upstream_auth', message, d, a);
+      }
+      if (bs === 404) return fail(decision, 'tool_error', 'upstream_not_found', message, d, a);
+      if (bs === 409) return fail(decision, 'tool_error', 'upstream_conflict', message, d, a);
+      if (bs === 429) {
+        const retryAfterMs = upstreamRetryAfterMs(429, upstream.headers, this.d.now()) || undefined;
+        return fail(decision, 'tool_error', 'upstream_rate_limited', message, { ...d, retryAfterSec: retryAfterMs ? Math.ceil(retryAfterMs / 1000) : 60 }, { ...a, ...(retryAfterMs ? { retryAfterMs } : {}) });
+      }
+      if (bs >= 500) return fail(decision, 'upstream_error', 'upstream_error', message, d, a);
+      return fail(decision, 'tool_error', 'upstream_validation', message, d, a);
+    }
     if (st < 200 || st >= 300 || (tool.binding.type === 'http' && tool.binding.successStatuses.length && !tool.binding.successStatuses.includes(st) && st >= 300)) {
       const excerpt = compactJson(upstream.body).slice(0, 1024);
       const retryAfterMs = upstreamRetryAfterMs(st, upstream.headers, this.d.now()) || undefined;

@@ -327,7 +327,7 @@ export class Dispatcher {
       const message = `Invalid arguments for ${t.name}:\n- ${check.errors.join('\n- ')}`;
       return { kind: 'reply', result: errorResult(message, null, 'invalid_args'), draft: errorDraft({ code: 'invalid_args', message, tool: t, name: t.name, args, issues: check.issues }), tool: t };
     }
-    const inputs = applyArgTransforms(t, args);
+    const inputs = check.value ?? applyArgTransforms(t, args);
     for (const [k, v] of Object.entries((t.inputSchema.properties ?? {}) as Record<string, { default?: unknown }>)) if (inputs[k] === undefined && v?.default !== undefined) inputs[k] = v.default;
     const r = await this.d.scripts.run({ ...ctx, mode: 'code' }, { code: t.binding.script, mode: 'execute', inputs, ...(confirm ? { confirm } : {}) }, confirmer, signal, { allowWithoutScope: true, callAs: { name: t.name, args } });
     if (r.inputRequired) return { kind: 'input_required', result: r.inputRequired };

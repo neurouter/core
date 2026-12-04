@@ -42,6 +42,31 @@ export interface HttpBinding {
   pagination?: { style: 'link' | 'cursor' | 'offset' | 'page'; param?: string; nextPath?: string };
   idempotencyHeader?: string;
   security: Array<Record<string, string[]>>;
+  /**
+   * The operation's own server (OpenAPI path- or operation-level `servers`), when it differs from the API's server
+   * (`base`, the URL the import offers as the environment's base URL). Calls go to `url` while the environment's
+   * base URL is `base`; an environment pointing elsewhere (a proxy, a sandbox) wins.
+   */
+  server?: { url: string; base: string | null };
+  /** An error the API reports in a 2xx response body (overlay `response.error`, or detected at compile time). */
+  errorBody?: ErrorBodyRule;
+}
+
+/**
+ * An error carried by a 2xx response (Slack: HTTP 200 `{"ok": false, "error": "missing_scope"}`). Paths are dot paths
+ * into the response body (`error`, `$.error`, `meta.code`).
+ */
+export interface ErrorBodyRule {
+  /** `<path> == <literal>`, `<path> != <literal>`, or `<path>` alone (present and not null, false, 0 or ""). Literals: JSON scalars, or a bare word as a string. */
+  when: string;
+  /** path of the API's error code */
+  code?: string;
+  /** path of the API's error message (default: the code) */
+  message?: string;
+  /** the API's error code → the HTTP status it is treated as (401/403 auth, 404, 409, 422, 429, 5xx); default: from the code's wording */
+  status?: Record<string, number>;
+  /** `overlay` (`response.error`) or `detected` (a success schema with a boolean `ok` and a string `error`) */
+  source: 'overlay' | 'detected';
 }
 
 export interface GraphqlBinding {

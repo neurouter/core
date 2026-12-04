@@ -4,7 +4,7 @@ import { compile, type MockModel } from '@neurouter/compiler';
 import type { HttpBinding, ToolDef } from '@neurouter/shared';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { InProcessMock } from '../mock/mock-upstream.js';
-import { appendBracketed, buildHttpRequest, serializeFormBody, serializeQuery } from './request-builder.js';
+import { appendBracketed, buildHttpRequest, callBaseUrl, serializeFormBody, serializeQuery } from './request-builder.js';
 
 /** Four Stripe operations, parameters and request bodies verbatim from Stripe's spec (see the fixture's info.description). */
 const STRIPE = resolve(import.meta.dirname, '../../test/fixtures/stripe-form.openapi.json');
@@ -112,5 +112,27 @@ describe('mock round trip', () => {
     const res = await mock.handle({ ns: { tenantId: 't1', environmentId: 'e1', name: 'env' }, method: req.method, path: req.url.pathname, query: {}, headers: req.headers, body: req.body, mockModel });
     expect(res.status).toBe(200);
     expect(res.body).toMatchObject({ customer: 'cus_1', items: [{ price: 'price_1', quantity: 2 }, { price: 'price_2', quantity: 1 }] });
+  });
+});
+
+describe('operation servers (P1-15)', () => {
+  const t = (server?: HttpBinding['server']) =>
+    ({ name: 'air', binding: { type: 'http', method: 'GET', pathTemplate: '/v1/air', params: [], successStatuses: [200], responseContentType: 'application/json', security: [], ...(server ? { server } : {}) } }) as unknown as ToolDef;
+  const env = (baseUrl: string, allowedHosts: string[]) => ({ baseUrl, headers: {}, allowedHosts, credentials: { headers: {}, query: {} } });
+  const server = { url: 'https://air.example.com/api', base: 'https://api.example.com/api' };
+
+  it('calls the operation\'s server while the environment points at the API\'s server (trailing slash ignored)', () => {
+    expect(callBaseUrl(t(server), 'https://api.example.com/api/')).toBe('https://air.example.com/api');
+    expect(buildHttpRequest(t(server), {}, env('https://api.example.com/api/', ['api.example.com']), 'test').url.href).toBe('https://air.example.com/api/v1/air');
+  });
+
+  it('an environment pointing elsewhere wins; tools without a server use the base URL', () => {
+    expect(buildHttpRequest(t(server), {}, env('https://sandbox.example.com/api', ['sandbox.example.com']), 'test').url.href).toBe('https://sandbox.example.com/api/v1/air');
+    expect(buildHttpRequest(t(), {}, env('https://api.example.com/api', ['api.example.com']), 'test').url.href).toBe('https://api.example.com/api/v1/air');
+  });
+
+  it('the operation\'s host is allowed with the default allowlist only; an explicit allowlist must name it', () => {
+    expect(() => buildHttpRequest(t(server), {}, env('https://api.example.com/api', ['api.example.com', 'other.example.com']), 'test')).toThrow(/air\.example\.com is not in this environment's allowedHosts/);
+    expect(buildHttpRequest(t(server), {}, env('https://api.example.com/api', ['api.example.com', 'air.example.com']), 'test').url.host).toBe('air.example.com');
   });
 });
