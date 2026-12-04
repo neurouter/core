@@ -311,7 +311,10 @@ export function createServices(input: ServiceInputs) {
       ? new WorkerEmbedder({ model: config.env.EMBEDDINGS_MODEL, dtype: config.env.EMBEDDINGS_DTYPE, dims: config.env.EMBEDDINGS_DIMS, modelsDir: config.modelsDir, allowRemote: config.env.EMBEDDINGS_ALLOW_REMOTE, log: logger, onReady: () => indexer?.kick() })
       : disabledEmbedder(config.env.EMBEDDINGS_MODEL, config.env.EMBEDDINGS_DIMS));
   const vectorIndex = createVectorIndex(db, dbs.main.dialect);
-  indexer = new SearchIndexer({ db, embedder, vectors: vectorIndex, clock, coord, log: logger });
+  // R-02: one document per embedding call. Batches are padded to their longest document, and ONNX Runtime keeps
+  // the peak: indexing Stripe's 612 tools grew the process by ~2 GB with batches of 16 and ~210 MB one by one
+  // (which was also faster: 18 s vs 49 s, no padding)
+  indexer = new SearchIndexer({ db, embedder, vectors: vectorIndex, clock, coord, log: logger, batchSize: 1 });
   const search = new ToolSearchService(db, new KeywordIndex(db, dbs.main.dialect), vectorIndex, embedder, logger, { weakSimilarity: input.weakSimilarity !== undefined ? input.weakSimilarity : weakSimilarityFloor(config.env.EMBEDDINGS_MODEL, config.env.EMBEDDINGS_DTYPE, config.env.EMBEDDINGS_WEAK_SIMILARITY) });
 
   /* ---------------------------------------------------------------- data plane */
