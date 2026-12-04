@@ -178,8 +178,9 @@ reported in the inbox).
 Some APIs answer HTTP 200 for failures and say so in the body: Slack's `{"ok": false, "error": "missing_scope",
 "needed": "channels:read"}`. Neurouter turns such a body into an error envelope (code, message, `retry`, the upstream
 body under `upstream`) and audits the call as failed. The compiler detects Slack's pattern by itself: a success
-schema with a top-level boolean `ok` next to a string `error` (in the success schema or an error response), or an
-error response whose `ok` can only be `false` (info diagnostic `error_body_detected`). For any other API, describe
+schema with a top-level boolean `ok` (in every shape, when the schema is a choice of shapes) next to a string `error`
+(in the success schema or an error response), or an error response whose `ok` can only be `false` (info diagnostic
+`error_body_detected`). For any other API, describe
 the error in the overlay:
 
 ```yaml

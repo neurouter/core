@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { listSlot, schemaListKey } from './list-shape.js';
+import { listSlot, namesOneObject, schemaListKey, toolListKey } from './list-shape.js';
 
 const arr = (items: Record<string, unknown> = { type: 'object' }) => ({ type: 'array', items });
 const obj = (properties: Record<string, unknown>, extra: Record<string, unknown> = {}) => ({ type: 'object', properties, ...extra });
@@ -65,5 +65,51 @@ describe('the list rule: the value as a fallback', () => {
 
   it("a schema's key finds the items even when the value carries undeclared keys", () => {
     expect(listSlot({ id: 'req_1', members, extra: [1] }, 'members')).toEqual({ items: members, key: 'members' });
+  });
+});
+
+describe('the list rule with several arrays (P1-03: facets, a count that names its array)', () => {
+  const record = obj({ id: { type: 'string' }, title: { type: 'string' } });
+  const facet = obj({ value: { type: 'string' }, count: { type: 'integer' } });
+  it('a search response {resultCount, records[], facets[], status}: facets describe the results, records are the content', () => {
+    // a library search API's schema declares both arrays; its responses carry only records unless facets are asked for
+    const search = obj({ resultCount: { type: 'integer' }, records: arr(record), facets: arr(facet), resumptionToken: obj({ token: { type: 'string' } }), status: { type: 'string' } });
+    expect(schemaListKey(search)).toEqual({ key: 'records' });
+    const records = [{ id: 'a', title: 'Seitsemän veljestä' }, { id: 'b', title: 'Kalevala, a poem compiled from oral folklore' }];
+    expect(listSlot({ resultCount: 2, records, facets: [{ value: 'x', count: 1 }], status: 'OK' })).toEqual({ items: records, key: 'records' });
+  });
+
+  it('an array a count names is the content (recordCount ↔ records, total_items ↔ items, num_results ↔ results)', () => {
+    expect(schemaListKey(obj({ recordCount: { type: 'integer' }, records: arr(record), tags: arr(record) }))).toEqual({ key: 'records' });
+    expect(schemaListKey(obj({ total_items: { type: 'integer' }, items: arr(record), related: arr(record) }))).toEqual({ key: 'items' });
+    expect(schemaListKey(obj({ num_results: { type: 'integer' }, results: arr(record), warnings: arr(record) }))).toEqual({ key: 'results' });
+  });
+
+  it('two content arrays no count tells apart stay no list; an identity key still wins', () => {
+    expect(schemaListKey(obj({ available: arr(), pending: arr(), livemode: { type: 'boolean' } }))).toBe(false);
+    expect(schemaListKey(obj({ total: { type: 'integer' }, records: arr(), others: arr() }))).toBe(false);
+    expect(schemaListKey(obj({ id: { type: 'integer' }, recordCount: { type: 'integer' }, records: arr(record), facets: arr(facet) }))).toBe(false);
+    expect(listSlot({ a: [1], b: [2], facets: [] })).toBeNull();
+  });
+});
+
+describe('a URL that names one object returns that object (toolListKey)', () => {
+  const tool = (pathTemplate: string, outputSchema: Record<string, unknown>, query: string[] = []) => ({
+    binding: { type: 'http' as const, method: 'GET' as const, pathTemplate, params: query.map((n) => ({ name: n, in: 'query' as const, arg: n, required: false })), successStatuses: [200], responseContentType: 'application/json', security: [] },
+    outputSchema,
+  });
+  // GitHub GET /repos/{owner}/{repo}/git/trees/{tree_sha}: no id key, one array of objects
+  const tree = obj({ sha: { type: 'string' }, url: { type: 'string' }, truncated: { type: 'boolean' }, tree: arr(obj({ path: { type: 'string' } })) });
+  it('a wrapper-shaped object at …/{param} without paging parameters is no list', () => {
+    expect(schemaListKey(tree)).toEqual({ key: 'tree' });
+    expect(toolListKey(tool('/repos/{owner}/{repo}/git/trees/{tree_sha}', tree))).toBe(false);
+    expect(toolListKey(tool('/2010-04-01/Accounts/{Sid}.json', tree))).toBe(false);
+    expect(namesOneObject(tool('/repos/{owner}/{repo}/git/trees/{tree_sha}', tree))).toBe(true);
+  });
+
+  it('a bare array, a collection path, or paging parameters keep the list', () => {
+    expect(toolListKey(tool('/live-trains/station/{station}', arr()))).toEqual({ key: null });
+    expect(toolListKey(tool('/repos/{owner}/{repo}/git/trees', tree))).toEqual({ key: 'tree' });
+    expect(toolListKey(tool('/repos/{owner}/{repo}/compare/{basehead}', tree, ['page', 'per_page']))).toEqual({ key: 'tree' });
   });
 });

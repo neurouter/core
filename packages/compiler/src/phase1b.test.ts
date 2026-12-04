@@ -156,3 +156,60 @@ describe('P1b-10: the purpose skips a scope line after the summary', () => {
     expect(leadSentences(byName(r.tools, 'get_sections_for_project').description)).toMatch(/^Returns the compact records/);
   });
 });
+
+describe('P1b-05: mock ids satisfy the id field and the path parameter (pattern, format, length)', () => {
+  const SID = '^AC[0-9a-fA-F]{32}$';
+  /** Twilio accounts: the list's `sid` and the fetch's `{Sid}` declare the SID pattern. */
+  const ACCOUNTS = spec31({
+    '/2010-04-01/Accounts.json': {
+      get: { operationId: 'ListAccount', summary: 'List accounts', parameters: [{ name: 'PageSize', in: 'query', schema: { type: 'integer' } }], responses: { '200': json({ type: 'object', properties: { accounts: { type: 'array', items: { $ref: '#/components/schemas/Account' } }, next_page_uri: { type: ['string', 'null'] } } }) } },
+      post: { operationId: 'CreateAccount', summary: 'Create an account', responses: { '201': json({ $ref: '#/components/schemas/Account' }) } },
+    },
+    '/2010-04-01/Accounts/{Sid}.json': {
+      parameters: [{ name: 'Sid', in: 'path', required: true, schema: { type: 'string', minLength: 34, maxLength: 34, pattern: SID } }],
+      get: { operationId: 'FetchAccount', summary: 'Fetch an account', responses: { '200': json({ $ref: '#/components/schemas/Account' }) } },
+    },
+    '/widgets': { get: { operationId: 'ListWidgets', summary: 'List widgets', responses: { '200': json({ type: 'array', items: { $ref: '#/components/schemas/Widget' } }) } } },
+    '/widgets/{id}': {
+      parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }],
+      get: { operationId: 'GetWidget', summary: 'Get a widget', responses: { '200': json({ $ref: '#/components/schemas/Widget' }) } },
+    },
+  }, {
+    schemas: {
+      Account: { type: 'object', properties: { sid: { type: 'string', pattern: SID }, friendly_name: { type: 'string' } } },
+      Widget: { type: 'object', properties: { id: { type: 'string' }, name: { type: 'string' } } },
+    },
+  });
+
+  it('list → fetch works with ids that match the SID pattern (was `account_1`); created items get one too', async () => {
+    const r = await compileText(ACCOUNTS);
+    const model = buildMockModel(r.tools);
+    const store = new MockStore();
+    const list = await handleMockRequest(model, store, 'tw', { method: 'GET', path: '/2010-04-01/Accounts.json' });
+    const sids = (list.body as { accounts: Array<{ sid: string }> }).accounts.map((a) => a.sid);
+    expect(sids.length).toBeGreaterThan(1);
+    for (const sid of sids) expect(sid).toMatch(new RegExp(SID));
+    expect(new Set(sids).size).toBe(sids.length);
+    const one = await handleMockRequest(model, store, 'tw', { method: 'GET', path: `/2010-04-01/Accounts/${sids[1]}.json` });
+    expect(one.status, JSON.stringify(one.body)).toBe(200);
+    expect((one.body as { sid: string }).sid).toBe(sids[1]);
+    const created = await handleMockRequest(model, store, 'tw', { method: 'POST', path: '/2010-04-01/Accounts.json', body: { friendly_name: 'x' } });
+    expect((created.body as { sid: string }).sid).toMatch(new RegExp(SID));
+    // deterministic: another store seeds the same ids
+    const again = await handleMockRequest(model, new MockStore(), 'tw', { method: 'GET', path: '/2010-04-01/Accounts.json' });
+    expect((again.body as { accounts: Array<{ sid: string }> }).accounts.map((a) => a.sid)).toEqual(sids);
+  });
+
+  it('a path parameter that declares a format (uuid) gets ids in it; ids without constraints keep `widget_1`', async () => {
+    const r = await compileText(ACCOUNTS);
+    const model = buildMockModel(r.tools);
+    const store = new MockStore();
+    const ids = ((await handleMockRequest(model, store, 'w', { method: 'GET', path: '/widgets' })).body as Array<{ id: string }>).map((w) => w.id);
+    for (const id of ids) expect(id).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
+    expect((await handleMockRequest(model, store, 'w', { method: 'GET', path: `/widgets/${ids[0]}` })).status).toBe(200);
+    // the fixture above declares no constraint on Message sids
+    const tw = buildMockModel((await compileText(TWILIO_LIKE)).tools);
+    const msgs = await handleMockRequest(tw, new MockStore(), 'tw', { method: 'GET', path: '/2010-04-01/Accounts/AC123/Messages.json' });
+    expect((msgs.body as { messages: Array<{ sid: string }> }).messages[0]!.sid).toBe('message_1');
+  });
+});

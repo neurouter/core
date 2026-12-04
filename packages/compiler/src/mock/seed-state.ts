@@ -21,7 +21,7 @@
 import { isObj, type Obj } from '../util.js';
 import { hashSeed, mockDataVersionOf } from './generate.js';
 import type { MockModel, MockResource, OpenApiMockModel } from './model.js';
-import { DEFAULT_SEED, defaultScopeValue, newItem, type MockNs, type MockScope, type MockStateStore } from './store.js';
+import { DEFAULT_SEED, defaultScopeValue, mockIdOf, newItem, type MockNs, type MockScope, type MockStateStore } from './store.js';
 
 /** Keys of a seed state that are settings, not collections. */
 export const SEED_STATE_SETTINGS = new Set(['mockScale']);
@@ -155,7 +155,7 @@ export async function applySeedState(model: MockModel, store: MockStateStore, ns
     const items = e.items.map((s0, i) => {
       const s = own(s0);
       // an item without an id gets the seeded id of its position (`topup_1`, 1)
-      const raw = s[r.idField] ?? (r.idType === 'integer' ? i + 1 : `${r.name}_${i + 1}`);
+      const raw = s[r.idField] ?? mockIdOf(r, i + 1);
       const id = r.idType === 'integer' && typeof raw === 'string' && /^\d+$/.test(raw) ? Number(raw) : raw;
       const base = byId.get(String(id)) ?? newItem(r, hashSeed(nsSeed, r.key, 'seed_state', String(id)), i + 1, e.scope, dv);
       return { ...base, ...scopeFields, ...s, [r.idField]: id } as Obj;

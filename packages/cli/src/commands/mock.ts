@@ -25,7 +25,7 @@ export async function cmdMock(o: { spec: string; port: string; seed: string }): 
       }
       void handleMockRequest(model as never, store, 'cli', { method: req.method ?? 'GET', path: url.pathname, query, body, headers: { 'content-type': req.headers['content-type'] ?? '' } }).then((out) => {
         res.writeHead(out.status, out.headers);
-        res.end(out.body === undefined || out.status === 204 ? undefined : JSON.stringify(out.body));
+        res.end(out.body === undefined || out.status === 204 ? undefined : typeof out.body === 'string' && !/json/i.test(out.headers?.['content-type'] ?? '') ? out.body : JSON.stringify(out.body));
       });
     });
   });

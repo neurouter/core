@@ -91,6 +91,9 @@ export const GRAPHQL_INPUT_LIMITS = { maxBytes: 64 * 1024, maxNodes: 1500, maxDe
 /** Fields one tool's generated selection set may hold; past it, nested objects are no longer selected. */
 export const GRAPHQL_SELECTION_LIMIT = 400;
 
+/** The description's note on a tool whose default selection reached `GRAPHQL_SELECTION_LIMIT`. */
+export const TRIMMED_NOTE = 'Default fields leave out some nested objects (selection limit); name the ones you need in `fields`.';
+
 /** Input object types that can contain themselves (a cycle in the input type graph, e.g. `where: { and: [Where] }`). */
 export function recursiveInputTypes(schema: GraphQLSchema): Set<string> {
   const edges = new Map<string, string[]>();
@@ -397,6 +400,11 @@ export function isListWrapper(t: GraphQLNamedType): boolean {
  * Below the root, lists of objects and connections (relations that can hold any number of rows, e.g. every
  * timetable row of every station) are not selected: they make a list query slow or time out upstream, and an agent
  * asks for them with `fields`. The root's own list, and the list of a root that wraps one, are selected.
+ *
+ * What the budget never cuts (R-03): a connection's page info and counts are selected before its rows, whatever the
+ * rows spend (without `pageInfo` a list reports itself complete after its first page), and an object's own scalars
+ * (its ids and names) are chosen before its nested objects. Fields are emitted in schema order, so a selection the
+ * budget does not reach is the same as before.
  */
 export function selectionFor(type: GraphQLOutputType, depth: number, indent = '  ', budget: SelectionBudget = { left: GRAPHQL_SELECTION_LIMIT, trimmed: false }, nested = false): Selected {
   const inner = isNonNullType(type) ? type.ofType : type;
@@ -413,46 +421,62 @@ export function selectionFor(type: GraphQLOutputType, depth: number, indent = ' 
   if (isUnionType(named)) return { text: `{\n${indent}  __typename\n${indent}}`, schema: { type: 'object', properties: { __typename: { type: 'string' } } } };
   if (!(isObjectType(named) || isInterfaceType(named))) return { text: '{ __typename }', schema: { type: 'object' } };
   const fields = named.getFields();
-  const lines: string[] = [];
-  const props: Record<string, JsonSchema> = {};
   const connection = isConnection(named);
   // a connection's rows: `nodes` when it has them, else `edges` (never both)
   const rows = connectionList(named);
   // the one list of a root list wrapper (a connection's rows) is the result itself
   const ownList = !nested && isListWrapper(named);
-  for (const f of Object.values(fields)) {
-    if (f.args.some((a) => isNonNullType(a.type))) continue;
-    if (connection && (f.name === 'edges' || f.name === 'nodes') && f.name !== rows) continue;
-    if (!isLeafType(getNamedType(f.type)) && (isObjectList(f.type) || isConnection(getNamedType(f.type))) && !(ownList && isObjectList(f.type)) && !(connection && f.name === rows)) continue;
+  const candidates = Object.values(fields).filter((f) => {
+    if (f.args.some((a) => isNonNullType(a.type))) return false;
+    if (connection && (f.name === 'edges' || f.name === 'nodes') && f.name !== rows) return false;
+    if (!isLeafType(getNamedType(f.type)) && (isObjectList(f.type) || isConnection(getNamedType(f.type))) && !(ownList && isObjectList(f.type)) && !(connection && f.name === rows)) return false;
+    return true;
+  });
+  const chosen = new Map<string, { line: string; schema: JsonSchema }>();
+  // 1. a connection's page info: always, before anything spends the budget
+  const pageInfo = connection ? candidates.find((f) => f.name === 'pageInfo') : undefined;
+  if (pageInfo) {
+    const pi = getNamedType(pageInfo.type);
+    const piFields = isObjectType(pi) ? pi.getFields() : {};
+    const pick = ['hasNextPage', 'endCursor'].filter((n) => n in piFields);
+    if (pick.length) {
+      budget.left--;
+      chosen.set('pageInfo', { line: `${indent}  pageInfo { ${pick.join(' ')} }`, schema: { type: 'object', properties: Object.fromEntries(pick.map((n) => [n, n === 'hasNextPage' ? { type: 'boolean' } : { type: 'string' }])) } });
+    }
+  }
+  // 2. scalars (a connection's counts, an item's ids and names) while the budget lasts
+  for (const f of candidates) {
+    if (f === pageInfo || !isLeafType(getNamedType(f.type))) continue;
+    // a connection's own scalars (`totalCount`) are page metadata: kept like its page info
+    if (budget.left <= 0 && !connection) {
+      budget.trimmed = true;
+      break;
+    }
+    budget.left--;
+    chosen.set(f.name, { line: `${indent}  ${f.name}`, schema: selectionFor(f.type, 0).schema });
+  }
+  // 3. nested objects (a connection's rows first) with what is left
+  const objects = candidates.filter((f) => f !== pageInfo && !isLeafType(getNamedType(f.type)));
+  if (connection) objects.sort((a, b) => Number(b.name === rows) - Number(a.name === rows));
+  for (const f of objects) {
     if (budget.left <= 0) {
       budget.trimmed = true;
       break;
     }
-    const fNamed = getNamedType(f.type);
-    if (isLeafType(fNamed)) {
-      budget.left--;
-      lines.push(`${indent}  ${f.name}`);
-      props[f.name] = selectionFor(f.type, 0).schema;
-      continue;
-    }
-    const childDepth = connection && (f.name === rows || f.name === 'pageInfo') ? depth : depth - 1;
-    if (childDepth <= 0 && !(connection && f.name === 'pageInfo')) continue;
-    if (connection && f.name === 'pageInfo') {
-      const pi = fNamed as GraphQLNamedType;
-      const piFields = isObjectType(pi) ? pi.getFields() : {};
-      const pick = ['hasNextPage', 'endCursor'].filter((n) => n in piFields);
-      if (pick.length) {
-        budget.left--;
-        lines.push(`${indent}  pageInfo { ${pick.join(' ')} }`);
-        props.pageInfo = { type: 'object', properties: Object.fromEntries(pick.map((n) => [n, n === 'hasNextPage' ? { type: 'boolean' } : { type: 'string' }])) };
-      }
-      continue;
-    }
+    const childDepth = connection && f.name === rows ? depth : depth - 1;
+    if (childDepth <= 0) continue;
     budget.left--;
     const sub = selectionFor(f.type, connection && f.name === 'edges' ? Math.max(depth, 2) : childDepth, `${indent}  `, budget, true);
     if (!sub.text) continue;
-    lines.push(`${indent}  ${f.name} ${sub.text}`);
-    props[f.name] = sub.schema;
+    chosen.set(f.name, { line: `${indent}  ${f.name} ${sub.text}`, schema: sub.schema });
+  }
+  const lines: string[] = [];
+  const props: Record<string, JsonSchema> = {};
+  for (const f of candidates) {
+    const c = chosen.get(f.name);
+    if (!c) continue;
+    lines.push(c.line);
+    props[f.name] = c.schema;
   }
   if (lines.length === 0) {
     lines.push(`${indent}  __typename`);
@@ -531,7 +555,11 @@ export function compileGraphql(schema: GraphQLSchema, opts: { selectionDepth: nu
           endpointPath: opts.endpointPath,
         };
         const write = opType === 'mutation';
-        const desc = field.description?.trim() || `${rootType}.${field.name}`;
+        // a selection the budget cut is said where the agent reads (every cut is signalled): the tool's description
+        const note = budget.trimmed ? `\n${TRIMMED_NOTE}` : '';
+        const own = field.description?.trim() || `${rootType}.${field.name}`;
+        const max = 1024 - note.length;
+        const desc = `${own.length > max ? `${own.slice(0, max - 1)}…` : own}${note}`;
         if (!field.description) diagnostics.push({ severity: 'warning', code: 'description_missing', message: `${rootType}.${field.name} has no description` });
         const words = baseName.split('_').join(' ');
         drafts.push({
@@ -539,7 +567,7 @@ export function compileGraphql(schema: GraphQLSchema, opts: { selectionDepth: nu
           field,
           pyName: '',
           title: words.charAt(0).toUpperCase() + words.slice(1),
-          description: desc.length > 1024 ? `${desc.slice(0, 1023)}…` : desc,
+          description: desc,
           kind: 'graphql',
           inputSchema: input.schema,
           outputSchema: outSchema,

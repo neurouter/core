@@ -34,6 +34,13 @@ describe('ArgValidator coercion (P1-14)', () => {
     expect(check({ latitude: '1', hourly: 'temperature_2m', ids: '7', nested: { code: 42 } })).toMatchObject({ ok: true, value: { latitude: '1', hourly: ['temperature_2m'], ids: [7], nested: { code: '42' } } });
   });
 
+  it('a list of scalars for a string argument is its comma list (multiple Open-Meteo coordinates)', () => {
+    expect(check({ latitude: [60.17, 61.5] })).toEqual({ ok: true, value: { latitude: '60.17,61.5' }, coerced: ['/latitude'] });
+    expect(check({ latitude: ['60.17', 61.5], flag: [true] })).toMatchObject({ ok: true, value: { latitude: '60.17,61.5', flag: 'true' } });
+    // not: a nested field, an empty list, a list of objects or lists, a string that holds a comma
+    for (const args of [{ latitude: '1', nested: { code: [1, 2] } }, { latitude: [] }, { latitude: [{ a: 1 }] }, { latitude: [[1]] }, { latitude: ['a,b', 'c'] }]) expect(check(args).ok, JSON.stringify(args)).toBe(false);
+  });
+
   it('the caller\'s object is not changed', () => {
     const args = { latitude: 60.17 };
     check(args);

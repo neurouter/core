@@ -146,19 +146,52 @@ function topProps(s: unknown): Obj {
 }
 
 /**
- * Slack's pattern, conservatively: the success schema has a top-level boolean `ok`, and a string `error` sits next
- * to it, in the success schema or in an error response's schema that has the boolean `ok` too (Slack declares
- * `{ok: false, error}` under `default`), or an error response's `ok` can only be `false`. Anything else is left to
- * an overlay rule.
+ * The top-level properties of each shape a success schema allows: the schema's own, or, for a schema that is a
+ * choice of shapes (a draft-4 tuple converted to `anyOf`: Slack's `pins.list`, `reactions.get`, `users.identity`),
+ * each branch's. A schema wrapped for MCP (`x-neurouter-wrapped`) is read through the wrapper. Empty when a branch
+ * is not an object with properties.
+ */
+function successShapes(success: unknown): Obj[] {
+  if (!isObj(success)) return [];
+  const defs = isObj(success.$defs) ? success.$defs : {};
+  const deref = (s: unknown): unknown => {
+    for (let i = 0; i < 8 && isObj(s) && typeof s.$ref === 'string' && s.$ref.startsWith('#/$defs/'); i++) s = defs[s.$ref.slice('#/$defs/'.length)];
+    return s;
+  };
+  let s = deref(success);
+  const wrapped = isObj(s) ? s['x-neurouter-wrapped'] : undefined;
+  if (isObj(s) && typeof wrapped === 'string' && isObj(topProps(s)[wrapped])) s = deref(topProps(s)[wrapped]);
+  if (!isObj(s)) return [];
+  if (isObj(s.properties) && Object.keys(s.properties).length) return [s.properties];
+  const branches = Array.isArray(s.anyOf) ? s.anyOf : Array.isArray(s.oneOf) ? s.oneOf : null;
+  if (!branches?.length) return [];
+  const shapes = branches.map((b) => topProps(deref(b)));
+  return shapes.every((p) => Object.keys(p).length) ? shapes : [];
+}
+
+/** Whether a success schema declares a top-level `ok` (in any shape it allows): worth reading its error schemas. */
+export function declaresOk(success: JsonSchema | undefined): boolean {
+  return successShapes(success).some((p) => 'ok' in p);
+}
+
+/**
+ * Slack's pattern, conservatively: the success schema has a top-level boolean `ok` (in every shape it allows, when
+ * it is a choice of shapes), and a string `error` sits next to it, in the success schema or in an error response's
+ * schema that has the boolean `ok` too (Slack declares `{ok: false, error}` under `default`), or an error response's
+ * `ok` can only be `false`. Anything else is left to an overlay rule.
  */
 export function detectErrorBody(success: JsonSchema | undefined, errorSchemas: JsonSchema[]): ErrorBodyRule | null {
-  const ok = topProps(success).ok;
-  if (!isBooleanSchema(ok)) return null;
-  // `ok` that can only be false is not a success flag
-  if (isObj(ok) && Array.isArray(ok.enum) && !ok.enum.includes(true)) return null;
+  const shapes = successShapes(success);
+  if (!shapes.length) return null;
+  for (const props of shapes) {
+    const ok = props.ok;
+    if (!isBooleanSchema(ok)) return null;
+    // `ok` that can only be false is not a success flag
+    if (isObj(ok) && Array.isArray(ok.enum) && !ok.enum.includes(true)) return null;
+  }
   // an error schema whose `ok` can only be false says the same without declaring `error` (73 of Slack's 174 methods)
   const onlyFalse = (s: unknown) => isObj(s) && Array.isArray(s.enum) && s.enum.length > 0 && s.enum.every((x) => x === false);
-  const hasError = isStringSchema(topProps(success).error) || errorSchemas.some((s) => isBooleanSchema(topProps(s).ok) && (isStringSchema(topProps(s).error) || onlyFalse(topProps(s).ok)));
+  const hasError = shapes.some((p) => isStringSchema(p.error)) || errorSchemas.some((s) => isBooleanSchema(topProps(s).ok) && (isStringSchema(topProps(s).error) || onlyFalse(topProps(s).ok)));
   if (!hasError) return null;
   return { when: 'ok == false', code: 'error', source: 'detected' };
 }

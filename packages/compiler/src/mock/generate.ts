@@ -298,6 +298,54 @@ function formatValue(format: string, f: Faker): string | null {
   return null;
 }
 
+/**
+ * A pattern faker's `fromRegExp` can generate, widened so ids rarely collide: an open quantifier (`{2,}`, `+`, `*`)
+ * becomes 12 repetitions (`[UW][A-Z0-9]{2,}` would otherwise give 2-character ids). The result is checked against the
+ * original pattern by the caller.
+ */
+function idPatternBody(pattern: string): string {
+  return pattern
+    .replace(/^\^/, '')
+    .replace(/\$$/, '')
+    .replace(/\{(\d+),\}/g, (_, n: string) => `{${Math.max(Number(n), 12)}}`)
+    .replace(/([\]\w)])[+*]/g, '$1{12}');
+}
+
+/**
+ * The string id of mock item `index` (1-based) of a resource named `name`: `${name}_${index}` (`account_1`) when it
+ * satisfies every schema in `constraints` (the id field's and the id path parameter's `pattern`, `format`,
+ * `minLength`, `maxLength`), else a value generated to satisfy them all (Twilio `^AC[0-9a-fA-F]{32}$`, a `uuid`),
+ * so an id a list returns is one the item's fetch accepts. Deterministic per (name, index); `${name}_${index}` when no
+ * value fits.
+ */
+export function mockIdString(name: string, index: number, constraints: readonly JsonSchema[] = []): string {
+  const plain = `${name}_${index}`;
+  const fits = (v: string | null): boolean => v !== null && constraints.every((c) => stringFits(c, v));
+  if (fits(plain)) return plain;
+  // lengths only: the plain id padded (`account_000000001`) or its name cut, keeping the index
+  const min = Math.max(0, ...constraints.map((c) => (typeof c.minLength === 'number' ? c.minLength : 0)));
+  const max = Math.min(Infinity, ...constraints.map((c) => (typeof c.maxLength === 'number' ? c.maxLength : Infinity)));
+  const tail = `_${index}`;
+  const sized = plain.length < min ? `${name}_${String(index).padStart(min - name.length - 1, '0')}` : plain.length > max && max > tail.length ? `${name.slice(0, max - tail.length)}${tail}` : null;
+  if (sized !== null && fits(sized)) return sized;
+  for (let attempt = 0; attempt < 16; attempt++) {
+    const f = seededFaker(hashSeed('mock-id', name, index, attempt));
+    for (const c of constraints) {
+      let v: string | null = null;
+      if (typeof c.format === 'string') v = formatValue(c.format, f);
+      if (!fits(v) && typeof c.pattern === 'string') {
+        try {
+          v = f.helpers.fromRegExp(idPatternBody(c.pattern));
+        } catch {
+          v = null;
+        }
+      }
+      if (v !== null && fits(v)) return v;
+    }
+  }
+  return plain;
+}
+
 const sentence = (p: string) => (/[.!?]$/.test(p) ? p : `${p}.`);
 const cap = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
 const PERSON_RES = /^(user|customer|owner|member|person|contact|employee|author|collaborator|cardholder|individual|assignee|reviewer|maintainer|admin|subscriber|recipient|beneficiary|person_)/;

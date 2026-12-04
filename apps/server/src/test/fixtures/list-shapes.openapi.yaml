@@ -81,6 +81,55 @@ paths:
                   resultCount: { type: integer }
                   records: { type: array, items: { $ref: '#/components/schemas/Record' } }
                   status: { type: string }
+  /library/search:
+    get:
+      operationId: librarySearch
+      summary: Search the records (the schema declares facets next to the records)
+      parameters:
+        - { name: lookfor, in: query, schema: { type: string } }
+        - { name: page, in: query, schema: { type: integer, minimum: 1 } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 0, maximum: 100, default: 20 } }
+      responses:
+        '200':
+          description: The matching records
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  resultCount: { type: integer }
+                  records: { type: array, items: { $ref: '#/components/schemas/Record' } }
+                  facets: { type: array, items: { type: object, properties: { value: { type: string }, count: { type: integer } } } }
+                  status: { type: string }
+  /git/trees/{tree_sha}:
+    get:
+      operationId: gitGetTree
+      summary: Get a tree (one object with one array of entries, no id key)
+      parameters:
+        - { name: tree_sha, in: path, required: true, schema: { type: string } }
+      responses:
+        '200':
+          description: The tree
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  sha: { type: string }
+                  url: { type: string }
+                  truncated: { type: boolean }
+                  tree: { type: array, items: { type: object, properties: { path: { type: string }, type: { type: string } } } }
+  /description:
+    get:
+      operationId: getDescription
+      summary: Describe a company form code (plain text)
+      parameters:
+        - { name: code, in: query, required: true, schema: { type: string } }
+      responses:
+        '200':
+          description: The description
+          content:
+            text/plain: {}
   /companies:
     get:
       operationId: getCompanies
