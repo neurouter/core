@@ -141,3 +141,15 @@ describe('import wizard: Basic auth (P1b-04)', () => {
     expect(env!.auth).toEqual({ type: 'basic', username: 'AC_test', secretRef: 'env:API_TOKEN' });
   });
 });
+
+describe('import wizard: the credential type from the spec (P1b-14)', () => {
+  it('an OpenAPI hint prefills Basic, bearer or the apiKey header; the environment stays opt-in', async () => {
+    const { envDraftFromHint } = await import('@/routes/_app/servers/new');
+    const hint = (auth: { type: 'header' | 'bearer' | 'basic' | 'query'; headerName: string } | null) => ({ source: 'openapi_servers' as const, baseUrl: 'https://api.example.test', endpointPath: null, auth: auth && { ...auth, secretRef: null } });
+    expect(envDraftFromHint(hint({ type: 'basic', headerName: 'Authorization' }))).toMatchObject({ add: false, baseUrl: 'https://api.example.test', authType: 'basic', secretRef: '' });
+    expect(envDraftFromHint(hint({ type: 'bearer', headerName: 'Authorization' }))).toMatchObject({ add: false, authType: 'bearer' });
+    expect(envDraftFromHint(hint({ type: 'header', headerName: 'X-Key' }))).toMatchObject({ add: false, authType: 'header', headerName: 'X-Key' });
+    expect(envDraftFromHint(hint({ type: 'query', headerName: 'api_key' }))).toMatchObject({ add: false, authType: 'header', headerName: 'X-Api-Key' });
+    expect(envDraftFromHint(hint(null))).toMatchObject({ add: false, authType: 'header' });
+  });
+});

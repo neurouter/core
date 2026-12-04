@@ -19,6 +19,60 @@ export interface OpenApiCompileOutput {
   title: string;
   apiVersion: string | null;
   serverUrl: string | null;
+  /** The credential the API's security schemes ask for (environment hint); null without a usable scheme. */
+  authHint: AuthHint | null;
+}
+
+/**
+ * How an environment would send the API's credential, from its security schemes: `bearer` (http bearer, OAuth 2,
+ * OpenID Connect: the token goes in `Authorization: Bearer`), `basic` (http basic), `header` or `query` (an apiKey
+ * scheme, with the header or parameter name).
+ */
+export interface AuthHint {
+  type: 'bearer' | 'basic' | 'header' | 'query';
+  /** the header (`header`) or query parameter (`query`) that carries the key; null for bearer and basic */
+  name: string | null;
+}
+
+/** One security scheme as an `AuthHint`, or null for a scheme an environment cannot fill (cookie, mutual TLS, …). */
+function schemeHint(s: unknown): AuthHint | null {
+  if (!isObj(s)) return null;
+  if (s.type === 'http' && typeof s.scheme === 'string') {
+    const scheme = s.scheme.toLowerCase();
+    return scheme === 'bearer' ? { type: 'bearer', name: null } : scheme === 'basic' ? { type: 'basic', name: null } : null;
+  }
+  if (s.type === 'apiKey' && typeof s.name === 'string' && s.name) {
+    if (s.in === 'header') return /^authorization$/i.test(s.name) ? { type: 'bearer', name: null } : { type: 'header', name: s.name };
+    if (s.in === 'query') return { type: 'query', name: s.name };
+    return null;
+  }
+  if (s.type === 'oauth2' || s.type === 'openIdConnect') return { type: 'bearer', name: null };
+  return null;
+}
+
+/**
+ * The scheme an environment should use (P1b-14): of the schemes the operations require (their own `security`, else
+ * the document's), the one most operations accept; a direct credential (http, apiKey) before an OAuth flow, whose
+ * token the user has to obtain first. Without requirements, the only scheme the document declares.
+ */
+export function authHintOf(doc: Obj, requirements: Array<Array<Record<string, string[]>>>): AuthHint | null {
+  const schemes = isObj(doc.components) && isObj(doc.components.securitySchemes) ? doc.components.securitySchemes : {};
+  const counts = new Map<string, number>();
+  for (const reqs of requirements) {
+    const names = new Set(reqs.filter(isObj).flatMap((r) => Object.keys(r)));
+    for (const n of names) counts.set(n, (counts.get(n) ?? 0) + 1);
+  }
+  if (!counts.size) {
+    const declared = Object.keys(schemes);
+    if (declared.length === 1) counts.set(declared[0]!, 1);
+  }
+  const direct = (n: string) => (isObj(schemes[n]) && (schemes[n].type === 'http' || schemes[n].type === 'apiKey') ? 1 : 0);
+  const ranked = [...counts.entries()].sort((a, b) => direct(b[0]) - direct(a[0]) || b[1] - a[1] || a[0].localeCompare(b[0]));
+  for (const [n] of ranked) {
+    const h = schemeHint(schemes[n]);
+    if (h) return h;
+  }
+  return null;
 }
 
 export function cleanDescription(summary: unknown, description: unknown, fallback: string): { text: string; fromSpec: boolean } {
@@ -514,5 +568,6 @@ export function compileOpenApi(doc: Obj, opts: { maxTools: number }): OpenApiCom
   const { names, collided } = uniquify(drafts.map((d) => d.baseName));
   for (const i of collided) diagnostics.push({ severity: 'warning', code: 'name_collision', message: `Tool name "${drafts[i]!.baseName}" is used more than once; renamed to "${names[i]}"`, pointer: (drafts[i]!.sourceRef as { pointer: string }).pointer });
   const tools: ToolDef[] = drafts.map(({ baseName: _b, ...d }, i) => ({ ...d, name: names[i]!, pySignature: '', defHash: '' }));
-  return { tools, diagnostics, operationCount, title, apiVersion, serverUrl };
+  const authHint = authHintOf(doc, drafts.map((d) => (d.binding.type === 'http' ? d.binding.security : [])));
+  return { tools, diagnostics, operationCount, title, apiVersion, serverUrl, authHint };
 }

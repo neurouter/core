@@ -140,15 +140,19 @@ export type PreviewToolRow = z.infer<typeof PreviewToolRow>;
  * What the import already knows about the real upstream, for the wizard's environment step: a GraphQL
  * endpoint that was just introspected (origin as base URL; the URL path is the server's GraphQL
  * `endpointPath`; the introspection header as the credential, a reference only), or an absolute
- * OpenAPI `servers[0].url`. Null when the spec gives nothing usable.
+ * OpenAPI `servers[0].url` with the credential type its security schemes ask for. Null when the spec gives nothing usable.
  */
 export const PreviewEnvironmentHint = z.object({
   source: z.enum(['graphql_endpoint', 'openapi_servers']),
   baseUrl: z.string(),
   /** GraphQL: the path tool calls POST to (appended to the environment's base URL). */
   endpointPath: z.string().nullable(),
-  /** The header the introspection request sent; `secretRef` only when it came from a reference (literal values are never kept). */
-  auth: z.object({ type: z.enum(['header', 'bearer']), headerName: z.string(), secretRef: z.string().nullable() }).nullable(),
+  /**
+   * GraphQL: the header the introspection request sent; `secretRef` only when it came from a reference (literal values
+   * are never kept). OpenAPI: the credential the spec's security schemes ask for (`headerName` is the apiKey header,
+   * or for `query` the parameter; `Authorization` for bearer and basic), never with a `secretRef`.
+   */
+  auth: z.object({ type: z.enum(['header', 'bearer', 'basic', 'query']), headerName: z.string(), secretRef: z.string().nullable() }).nullable(),
 });
 export type PreviewEnvironmentHint = z.infer<typeof PreviewEnvironmentHint>;
 

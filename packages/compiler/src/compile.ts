@@ -12,7 +12,7 @@ import { checkExamples } from './describe.js';
 import { lint } from './lint.js';
 import { applyMockOrder, buildMockModel, type MockModel } from './mock/model.js';
 import { pyIdent } from './naming.js';
-import { compileOpenApi } from './openapi/compile-openapi.js';
+import { compileOpenApi, type AuthHint } from './openapi/compile-openapi.js';
 import { applyOverlay, matchesSelector } from './overlay/apply.js';
 import { parseOverlay, selectorLine } from './overlay/parse.js';
 import { shapeOutputSchema } from './shape.js';
@@ -26,6 +26,8 @@ export interface CompileResult {
   apiVersion: string | null;
   /** `servers[0].url` of an OpenAPI spec (informational) */
   serverUrl: string | null;
+  /** the credential an OpenAPI spec's security schemes ask for (environment hint; absent in results cached before 0.6.10) */
+  authHint?: AuthHint | null;
   operationCount: number;
   /** all tools after the overlay, hidden ones included (`hidden: true`) */
   tools: ToolDef[];
@@ -221,7 +223,7 @@ async function compileUnsafe(input: CompileInput, hooks: CompileHooks): Promise<
   const swagger = det.format === 'swagger-2.0';
   const format = specFormatOf(det)!;
 
-  let base: { tools: ToolDef[]; operationCount: number; title: string; apiVersion: string | null; serverUrl: string | null };
+  let base: { tools: ToolDef[]; operationCount: number; title: string; apiVersion: string | null; serverUrl: string | null; authHint: AuthHint | null };
   let gqlSchema: GraphQLSchema | null = null;
   let mockModel: MockModel | null;
   if (format === 'graphql-sdl' || format === 'graphql-introspection') {
@@ -237,7 +239,7 @@ async function compileUnsafe(input: CompileInput, hooks: CompileHooks): Promise<
     const endpointPath = input.spec.graphql?.endpointPath ?? '/graphql';
     const out = compileGraphql(gqlSchema, { selectionDepth: input.spec.graphql?.selectionDepth ?? 2, endpointPath, maxTools });
     diagnostics.push(...out.diagnostics);
-    base = { tools: out.tools, operationCount: out.operationCount, title: out.title, apiVersion: null, serverUrl: null };
+    base = { tools: out.tools, operationCount: out.operationCount, title: out.title, apiVersion: null, serverUrl: null, authHint: null };
     mockModel = { kind: 'graphql', schemaText: det.text, format, endpointPath };
   } else {
     const doc = det.doc!;
@@ -313,6 +315,7 @@ async function compileUnsafe(input: CompileInput, hooks: CompileHooks): Promise<
     title: base.title,
     apiVersion: base.apiVersion,
     serverUrl: base.serverUrl,
+    authHint: base.authHint,
     operationCount: base.operationCount,
     tools,
     baseTools,

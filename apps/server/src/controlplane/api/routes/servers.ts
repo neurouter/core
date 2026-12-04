@@ -1,7 +1,7 @@
 import { mcpUrl, resourceMetadataUrl } from '../../../kernel/lib/mcp-url.js';
 import { gunzipSync } from 'node:zlib';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
-import { COMPILER_VERSION, diffSpecs, parseOverlay, applyOverlayPatch, type CompileResult, type CompileStage } from '@neurouter/compiler';
+import { COMPILER_VERSION, diffSpecs, parseOverlay, applyOverlayPatch, type AuthHint, type CompileResult, type CompileStage } from '@neurouter/compiler';
 import { api, OPS_TOOLS, parseSecretRef, SAMPLE_SPEC_URL, OPS_VISIBILITY, readinessBand, type ConnectConfig, type EnvironmentCreate, type OpsTool, type PreviewEnvironmentHint, type SpecPreview, type SpecSourceIn, type ToolDef } from '@neurouter/shared';
 import { toIso } from '../../../kernel/lib/clock.js';
 import { AppError } from '../../../kernel/lib/errors.js';
@@ -179,9 +179,9 @@ interface PreviewState {
  * The real upstream as far as the import knows it (`SpecPreview.environmentHint`): the introspected
  * GraphQL endpoint (origin + endpointPath, and the header it was introspected with: a reference is
  * offered as is, a literal value only by its header name), else an absolute, untemplated OpenAPI
- * `servers[0].url`.
+ * `servers[0].url` with the credential its security schemes ask for (P1b-14: the type and header name, no secret).
  */
-export function environmentHintOf(endpoint: GraphqlEndpointSource | null, headers: ReadonlyArray<{ name: string; value: string }>, endpointPath: string | undefined, serverUrl: string | null): PreviewEnvironmentHint | null {
+export function environmentHintOf(endpoint: GraphqlEndpointSource | null, headers: ReadonlyArray<{ name: string; value: string }>, endpointPath: string | undefined, serverUrl: string | null, authHint: AuthHint | null = null): PreviewEnvironmentHint | null {
   if (endpoint) {
     const literal = headers[0];
     const auth: PreviewEnvironmentHint['auth'] = endpoint.headerRef
@@ -194,7 +194,8 @@ export function environmentHintOf(endpoint: GraphqlEndpointSource | null, header
   if (!serverUrl || !/^https?:\/\/[^/]/i.test(serverUrl) || serverUrl.includes('{')) return null;
   try {
     const u = new URL(serverUrl);
-    return { source: 'openapi_servers', baseUrl: (u.origin + u.pathname).replace(/\/+$/, ''), endpointPath: null, auth: null };
+    const auth: PreviewEnvironmentHint['auth'] = authHint ? { type: authHint.type, headerName: authHint.name ?? 'Authorization', secretRef: null } : null;
+    return { source: 'openapi_servers', baseUrl: (u.origin + u.pathname).replace(/\/+$/, ''), endpointPath: null, auth };
   } catch {
     return null;
   }
@@ -529,7 +530,7 @@ export async function serverRoutes(app: FastifyInstance, c: ApiContext): Promise
         const title = previewTitle(r.title, endpointHost);
         const slug = slugify(title || '');
         const diff: SpecPreview['diff'] = prevTools ? (diffSpecs(prevTools, r.tools, []) as never) : null;
-        st = { ...base, name: title || null, slug, environmentHint: environmentHintOf(endpoint, headers, graphql?.endpointPath, r.serverUrl), probeTools: c.ports.probeTools(r.tools), result: previewFrom(r, slug, c.clock.now() - t0, diff, stages) };
+        st = { ...base, name: title || null, slug, environmentHint: environmentHintOf(endpoint, headers, graphql?.endpointPath, r.serverUrl, r.authHint ?? null), probeTools: c.ports.probeTools(r.tools), result: previewFrom(r, slug, c.clock.now() - t0, diff, stages) };
         // Finish (servers.create from this preview) reuses this compile when the slug and the overlay stay the same
         wizardCompiles.put(wizardKey(bytes, slug ?? 'preview', format, graphql, undefined), compiled);
       } catch (err) {
