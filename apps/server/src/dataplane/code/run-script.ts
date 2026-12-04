@@ -1084,10 +1084,12 @@ export function runScriptDescriptionV2(ctx: RunContext, tools: ToolDef[]): strin
  * incomplete. A direct call (`ns.list_x(…)`) without a page size returns the upstream's first page only; a
  * `.page()` / `.pages(max_items=…)` walk
  * whose last `next_cursor` was never followed stopped early (the max_items cap, or the script did not page on).
+ * Items are counted per walk (a cursor chain from its first page), so two walks over one list do not add up.
  */
 export class ListReads {
   private readonly firstPageOnly = new Map<string, number>();
-  private readonly open = new Map<string, { cursors: Set<string>; items: number }>();
+  /** per function: each open walk's next cursor → the items that walk read so far (empty: every walk read to the end) */
+  private readonly open = new Map<string, Map<string, number>>();
 
   seen(fn: string, paged: boolean, cursor: string | null, page: { count: number; has_more: boolean; next_cursor: string | null } | null, sized = false): void {
     if (!page) return;
@@ -1095,18 +1097,18 @@ export class ListReads {
       if (page.has_more && cursor === null && !sized) this.firstPageOnly.set(fn, page.count);
       return;
     }
-    const o = this.open.get(fn) ?? { cursors: new Set<string>(), items: 0 };
-    if (cursor) o.cursors.delete(cursor);
-    o.items += page.count;
-    if (page.has_more && page.next_cursor) o.cursors.add(page.next_cursor);
-    this.open.set(fn, o);
+    const walks = this.open.get(fn) ?? new Map<string, number>();
+    const before = cursor ? (walks.get(cursor) ?? 0) : 0;
+    if (cursor) walks.delete(cursor);
+    if (page.has_more && page.next_cursor) walks.set(page.next_cursor, before + page.count);
+    this.open.set(fn, walks);
   }
 
   /** One sentence per list function, at most 3. */
   notes(): string[] {
     const out: string[] = [];
-    for (const [fn, n] of this.firstPageOnly) if (!(this.open.get(fn)?.cursors.size === 0)) out.push(`${fn}(…) returned its first page only (${n} items; more exist): ${fn}.pages(…) reads all.`);
-    for (const [fn, o] of this.open) if (o.cursors.size) out.push(`${fn} pages stopped after ${o.items} items while more exist (max_items, or no .next()).`);
+    for (const [fn, n] of this.firstPageOnly) if (!(this.open.get(fn)?.size === 0)) out.push(`${fn}(…) returned its first page only (${n} items; more exist): ${fn}.pages(…) reads all.`);
+    for (const [fn, walks] of this.open) if (walks.size) out.push(`${fn} pages stopped after ${Math.max(...walks.values())} items while more exist (max_items, or no .next()).`);
     return out.slice(0, 3);
   }
 }
