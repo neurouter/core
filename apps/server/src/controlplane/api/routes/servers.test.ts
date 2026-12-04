@@ -135,16 +135,51 @@ describe('servers / specs / builds API', () => {
     await t.s.services.jobs.idle();
   });
 
-  it('P1-22: a preview compiling elsewhere (another replica) cannot be edited or turned into a server', async () => {
-    const content = 'openapi: 3.1.0\ninfo: {title: Slow, version: "1"}\npaths:\n  /a:\n    get: {operationId: a, responses: {"200": {description: ok}}}\n';
+  // a `compiling` row with no compile in this process: another replica's, live (fresh heartbeat) or lost (stale)
+  const foreignCompiling = async (title: string, heartbeatAgoMs: number) => {
+    const content = `openapi: 3.1.0\ninfo: {title: ${title}, version: "1"}\npaths:\n  /a:\n    get: {operationId: a, responses: {"200": {description: ok}}}\n`;
     const { previewId: id } = await t.json(t.admin, { method: 'POST', url: '/api/spec-previews', payload: { source: { content } } }, 202);
     await t.s.services.jobs.idle();
     const db = t.s.services.dbs.main.db;
     const row = await db.selectFrom('spec_previews').selectAll().where('id', '=', id).executeTakeFirstOrThrow();
     const st = JSON.parse(String(row.state));
-    await db.updateTable('spec_previews').set({ state: JSON.stringify({ ...st, result: { ...st.result, status: 'compiling' } }), status: 'compiling' }).where('id', '=', id).execute();
-    expect((await t.as(t.admin, { method: 'PATCH', url: `/api/spec-previews/${id}`, payload: { name: 'x' } })).statusCode).toBe(409);
-    expect((await t.as(t.admin, { method: 'POST', url: '/api/servers', payload: { previewId: id, slug: 'never-made', name: 'x' } })).statusCode).toBe(409);
+    const stages = st.result.stages.map((x: any) => (x.name === 'fetch' || x.name === 'parse' ? x : x.name === 'validate' ? { ...x, status: 'running', durationMs: null } : { ...x, status: 'pending', durationMs: null }));
+    await db.updateTable('spec_previews').set({ state: JSON.stringify({ ...st, heartbeatAt: row.created_at - heartbeatAgoMs, result: { ...st.result, status: 'compiling', stages } }), status: 'compiling' }).where('id', '=', id).execute();
+    return id as string;
+  };
+
+  it('P1-22: a preview another replica is still compiling (fresh heartbeat) answers 409 preview_compiling', async () => {
+    const id = await foreignCompiling('Slow', 10_000);
+    const edit = await t.as(t.admin, { method: 'PATCH', url: `/api/spec-previews/${id}`, payload: { name: 'x' } });
+    expect(edit.statusCode).toBe(409);
+    expect(JSON.parse(edit.body)).toMatchObject({ code: 'conflict', reason: 'preview_compiling' });
+    const finish = await t.as(t.admin, { method: 'POST', url: '/api/servers', payload: { previewId: id, slug: 'never-made', name: 'x' } });
+    expect(finish.statusCode).toBe(409);
+    expect(JSON.parse(finish.body).reason).toBe('preview_compiling');
+    // reading it does not start a second compile either
+    expect((await t.json(t.admin, { url: `/api/spec-previews/${id}` }, 200)).status).toBe('compiling');
+  });
+
+  it('P1-22: an orphaned compile (its replica stopped) is compiled again: Finish succeeds', async () => {
+    const id = await foreignCompiling('Orphan Pets', 4 * 60_000);
+    const created = await t.json(t.admin, { method: 'POST', url: '/api/servers', payload: { previewId: id, slug: 'orphan-pets', name: 'Orphan Pets' } }, 201);
+    expect(created).toMatchObject({ slug: 'orphan-pets', toolCount: 1, latestBuild: { status: 'ok' } });
+    await t.s.services.jobs.idle();
+  });
+
+  it('P1-22: polling an orphaned preview compiles it again and it becomes ready', async () => {
+    const id = await foreignCompiling('Polled Pets', 4 * 60_000);
+    const first = await t.json(t.admin, { url: `/api/spec-previews/${id}` }, 200);
+    expect(['compiling', 'ready']).toContain(first.status);
+    let p = first;
+    for (let i = 0; i < 50 && p.status === 'compiling'; i++) {
+      await new Promise((r) => setTimeout(r, 50));
+      p = await t.json(t.admin, { url: `/api/spec-previews/${id}` }, 200);
+    }
+    expect(p).toMatchObject({ status: 'ready', title: 'Polled Pets', counts: { tools: 1 } });
+    expect(p.stages.every((x: any) => x.status === 'ok')).toBe(true);
+    // and an overlay edit works on it
+    expect((await t.as(t.admin, { method: 'PATCH', url: `/api/spec-previews/${id}`, payload: { name: 'Polled' } })).statusCode).toBe(200);
   });
 
   it('viewer can read but not write; anonymous is 401', async () => {

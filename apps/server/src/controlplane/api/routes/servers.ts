@@ -32,11 +32,15 @@ const PREVIEW_SYNC_WAIT_MS = 2_000;
  * it here instead of failing while the spec compiles. A preview compiling on another replica still answers 409.
  */
 const previewCompiles = new Map<string, Promise<unknown>>();
-const settledPreview = async (id: string): Promise<void> => {
-  await previewCompiles.get(id)?.catch(() => undefined);
-};
-/** A preview still compiling after this long lost its compile (a restart): shown as failed. */
-const PREVIEW_STALE_MS = 15 * 60_000;
+/**
+ * A `compiling` preview whose compile wrote nothing for this long, and that no compile in this process owns, lost
+ * its compile (its replica stopped: scale to zero, a deploy, an OOM). The compile beats every
+ * PREVIEW_HEARTBEAT_MS, so a live compile on another replica is never older than that.
+ */
+const PREVIEW_ORPHANED_MS = 3 * 60_000;
+const PREVIEW_HEARTBEAT_MS = 30_000;
+/** The 409 a call gets while another replica is still compiling the preview: the console waits and retries. */
+const previewCompiling = () => new AppError('conflict', 'The spec is still compiling', { extensions: { reason: 'preview_compiling' } });
 const STAGES = ['fetch', 'parse', 'validate', 'normalize', 'generate'] as const;
 
 export const OPS_TITLES: Record<OpsTool | 'read_result', { title: string; description: string }> = {
@@ -173,6 +177,8 @@ interface PreviewState {
   /** Set when the spec came from introspecting a live endpoint. */
   graphqlEndpoint?: GraphqlEndpointSource;
   overlayYaml: string;
+  /** When the running compile last wrote (P1-22): an older `compiling` row with no compile here was orphaned. */
+  heartbeatAt?: number;
   /** Prefill for the wizard's environment step (absent on previews stored before 0.4.0). */
   environmentHint?: PreviewEnvironmentHint | null;
   /** The tools the wizard's Test connection probes (0.5.2): kept so a test does not compile the spec again. */
@@ -286,11 +292,10 @@ export async function serverRoutes(app: FastifyInstance, c: ApiContext): Promise
       await assertEnvRefsAllowed(c.envRefs, req, e.auth, ['environments', i, 'auth']);
     }
     if ('previewId' in body) {
-      await settledPreview(body.previewId);
-      const p = await db.selectFrom('spec_previews').selectAll().where('id', '=', body.previewId).where('tenant_id', '=', tenantOf(req)).executeTakeFirst();
-      if (!p || p.expires_at <= c.clock.now() || !p.content) throw AppError.notFound('Spec preview');
+      const p = await settledPreviewRow(req, body.previewId);
+      if (!p.content) throw AppError.notFound('Spec preview');
       const st = parseJsonColumn<PreviewState>(p.state)!;
-      if (st.result.status === 'compiling') throw AppError.conflict('The spec is still compiling');
+      if (st.result.status === 'compiling') throw previewCompiling();
       // P1-22: the preview's compile when nothing changed since (same slug and overlay); else compile once here and
       // leave the result for the build below (which takes it from the cache instead of compiling again)
       const key = wizardKey(p.content, body.slug, st.format, st.graphql, st.overlayYaml || undefined);
@@ -476,6 +481,93 @@ export async function serverRoutes(app: FastifyInstance, c: ApiContext): Promise
     return p;
   };
 
+  /**
+   * The preview row once no compile this process can wait for is running: this process's compile, or an orphaned
+   * one compiled again here. A row still `compiling` after this belongs to a live compile on another replica.
+   */
+  const settledPreviewRow = async (req: FastifyRequest, id: string) => {
+    const p = await previewRow(req, id);
+    const running = await previewCompile(p, parseJsonColumn<PreviewState>(p.state)!);
+    if (!running) return p;
+    await running.done.catch(() => undefined);
+    return previewRow(req, id);
+  };
+
+  /**
+   * Compiles a preview off the request thread (P1-22) and keeps its row current: every stage as it runs, a
+   * heartbeat while one runs long, then the result. Finish reuses the result through `wizardCompiles`.
+   */
+  const startPreviewCompile = (a: { id: string; tenantId: string; expires: number; bytes: Uint8Array; base: Omit<PreviewState, 'result'>; stages: SpecPreview['stages']; endpoint: GraphqlEndpointSource | null; headers: Array<{ name: string; value: string }>; prevTools: ToolDef[] | null }): Promise<SpecPreview> => {
+    const { id, tenantId, expires, bytes, base, stages, endpoint, headers, prevTools } = a;
+    const { format, graphql } = base;
+    const endpointHost = endpoint ? new URL(endpoint.url).hostname : null;
+    const save = async (st: PreviewState) => {
+      await db.updateTable('spec_previews').where('tenant_id', '=', tenantId).set({ state: toJsonColumn({ ...st, heartbeatAt: c.clock.now() }), status: st.result.status }).where('id', '=', id).execute();
+    };
+    let writes = Promise.resolve();
+    const progress = () => {
+      const snapshot = structuredClone(stages);
+      writes = writes.then(() => save({ ...base, result: compilingResult(snapshot, null) })).catch((err: unknown) => c.logger.warn({ err, previewId: id }, 'preview progress not saved'));
+    };
+    const stageStart = new Map<CompileStage, number>();
+    const onStage = (name: CompileStage, status: 'running' | 'ok') => {
+      const row = stages.find((x) => x.name === name)!;
+      if (status === 'running') stageStart.set(name, c.clock.now());
+      Object.assign(row, { status, durationMs: status === 'ok' ? c.clock.now() - (stageStart.get(name) ?? c.clock.now()) : null });
+      progress();
+    };
+    const run = async (): Promise<SpecPreview> => {
+      const t0 = c.clock.now();
+      // one stage of a very large spec can run for minutes: the heartbeat tells other replicas this compile is alive
+      const beat = setInterval(progress, PREVIEW_HEARTBEAT_MS);
+      beat.unref();
+      let st: PreviewState;
+      try {
+        // off the request thread (a large spec keeps a CPU busy for 20 s+), named for the slug the wizard suggests
+        const r = await compileOffThread({ input: compileInput(bytes, 'preview', format, graphql), namespaceFromTitle: { graphqlEndpointHost: endpointHost } }, { onStage, log: c.logger });
+        const title = previewTitle(r.title, endpointHost);
+        const slug = slugify(title || '');
+        const diff: SpecPreview['diff'] = prevTools ? (diffSpecs(prevTools, r.tools, []) as never) : null;
+        st = { ...base, name: title || null, slug, environmentHint: environmentHintOf(endpoint, headers, graphql?.endpointPath, r.serverUrl), probeTools: c.ports.probeTools(r.tools), result: previewFrom(r, slug, c.clock.now() - t0, diff, stages) };
+        // Finish (servers.create from this preview) reuses this compile when the slug and the overlay stay the same
+        wizardCompiles.put(wizardKey(bytes, slug ?? 'preview', format, graphql, undefined), r);
+      } catch (err) {
+        c.logger.warn({ err, previewId: id }, 'spec preview failed');
+        st = { ...base, result: { ...compilingResult(finishedStages(stages, false), null), status: 'failed', diagnostics: [{ severity: 'error', code: 'compile_failed', message: `The import failed: ${(err as Error).message.slice(0, 300)}` }] } };
+      } finally {
+        clearInterval(beat);
+      }
+      await writes;
+      await save(st);
+      return previewOut(id, expires, st);
+    };
+    const done = run();
+    previewCompiles.set(id, done);
+    void done.catch(() => undefined).finally(() => previewCompiles.delete(id));
+    return done;
+  };
+
+  /**
+   * A `compiling` preview whose compile is gone (its replica stopped) is compiled again here, from the stored spec.
+   * Returns the running compile (this process's, resumed or not), or null when another replica plausibly still
+   * compiles it (a fresh row) or the preview is not compiling.
+   */
+  const previewCompile = async (p: { id: string; tenant_id: string; server_id: string | null; created_at: number; expires_at: number; content: Buffer | null }, st: PreviewState): Promise<{ done: Promise<SpecPreview> } | null> => {
+    if (st.result.status !== 'compiling' || !p.content) return null;
+    const own = previewCompiles.get(p.id) as Promise<SpecPreview> | undefined;
+    if (own) return { done: own };
+    if ((st.heartbeatAt ?? p.created_at) > c.clock.now() - PREVIEW_ORPHANED_MS) return null;
+    c.logger.info({ previewId: p.id }, 'spec preview compile was orphaned: compiling it again');
+    const { result, heartbeatAt: _beat, ...base } = st;
+    const stages: SpecPreview['stages'] = STAGES.map((name) => (name === 'fetch' ? (result.stages.find((x) => x.name === 'fetch') ?? { name, status: 'ok', durationMs: null }) : { name, status: 'pending', durationMs: null }));
+    const prevTools = p.server_id ? await (async () => {
+      const s = await c.servers.get(p.tenant_id, p.server_id!).catch(() => null);
+      return s?.latest_build_id ? (await v.buildTools(s.latest_build_id)).map((t) => t.def) : [];
+    })() : null;
+    // the one-off introspection headers were never stored: the hint keeps a stored header reference only
+    return { done: startPreviewCompile({ id: p.id, tenantId: p.tenant_id, expires: p.expires_at, bytes: p.content, base, stages, endpoint: st.graphqlEndpoint ?? null, headers: [], prevTools }) };
+  };
+
   route(app, 'specs.preview', api.specs.preview, async (req, reply) => {
     const u = requireUser(req);
     const body = req.body;
@@ -489,8 +581,6 @@ export async function serverRoutes(app: FastifyInstance, c: ApiContext): Promise
     const format = endpoint ? 'graphql-introspection' : body.format;
     // tool calls go where the schema came from: the endpoint URL's path, unless graphql.endpointPath is set
     const graphql = endpoint && !body.graphql?.endpointPath ? { ...body.graphql, endpointPath: new URL(endpoint.url).pathname } : body.graphql;
-    // an introspection result carries no API title: name the draft after the endpoint's host
-    const endpointHost = endpoint ? new URL(endpoint.url).hostname : null;
     const tenantId = tenantOf(req);
     const id = newId();
     const expires = c.clock.now() + PREVIEW_TTL_MS;
@@ -501,42 +591,9 @@ export async function serverRoutes(app: FastifyInstance, c: ApiContext): Promise
       const s = await serverOr404(c, req, body.serverId!);
       return s.latest_build_id ? (await v.buildTools(s.latest_build_id)).map((t) => t.def) : [];
     })() : null;
-    await db.insertInto('spec_previews').values({ id, tenant_id: tenantId, server_id: body.serverId ?? null, status: 'compiling', content: Buffer.from(src.bytes), source_url: src.sourceUrl, state: toJsonColumn({ ...base, result: compilingResult(stages, null) }), created_by: u.id, created_at: c.clock.now(), expires_at: expires }).execute();
-    const save = async (st: PreviewState) => {
-      await db.updateTable('spec_previews').where('tenant_id', '=', tenantId).set({ state: toJsonColumn(st), status: st.result.status }).where('id', '=', id).execute();
-    };
-    let writes = Promise.resolve();
-    const stageStart = new Map<CompileStage, number>();
-    const onStage = (name: CompileStage, status: 'running' | 'ok') => {
-      const row = stages.find((x) => x.name === name)!;
-      if (status === 'running') stageStart.set(name, c.clock.now());
-      Object.assign(row, { status, durationMs: status === 'ok' ? c.clock.now() - (stageStart.get(name) ?? c.clock.now()) : null });
-      const snapshot = structuredClone(stages);
-      writes = writes.then(() => save({ ...base, result: compilingResult(snapshot, null) })).catch((err: unknown) => c.logger.warn({ err, previewId: id }, 'preview progress not saved'));
-    };
-    const run = async (): Promise<SpecPreview> => {
-      const t0 = c.clock.now();
-      let st: PreviewState;
-      try {
-        // off the request thread (a large spec keeps a CPU busy for 20 s+), named for the slug the wizard suggests
-        const r = await compileOffThread({ input: compileInput(src.bytes, 'preview', format, graphql), namespaceFromTitle: { graphqlEndpointHost: endpointHost } }, { onStage, log: c.logger });
-        const title = previewTitle(r.title, endpointHost);
-        const slug = slugify(title || '');
-        const diff: SpecPreview['diff'] = prevTools ? (diffSpecs(prevTools, r.tools, []) as never) : null;
-        st = { ...base, name: title || null, slug, environmentHint: environmentHintOf(endpoint, headers, graphql?.endpointPath, r.serverUrl), probeTools: c.ports.probeTools(r.tools), result: previewFrom(r, slug, c.clock.now() - t0, diff, stages) };
-        // Finish (servers.create from this preview) reuses this compile when the slug and the overlay stay the same
-        wizardCompiles.put(wizardKey(src.bytes, slug ?? 'preview', format, graphql, undefined), r);
-      } catch (err) {
-        c.logger.warn({ err, previewId: id }, 'spec preview failed');
-        st = { ...base, result: { ...compilingResult(finishedStages(stages, false), null), status: 'failed', diagnostics: [{ severity: 'error', code: 'compile_failed', message: `The import failed: ${(err as Error).message.slice(0, 300)}` }] } };
-      }
-      await writes;
-      await save(st);
-      return previewOut(id, expires, st);
-    };
-    const done = run();
-    previewCompiles.set(id, done);
-    void done.catch(() => undefined).finally(() => previewCompiles.delete(id));
+    await db.insertInto('spec_previews').values({ id, tenant_id: tenantId, server_id: body.serverId ?? null, status: 'compiling', content: Buffer.from(src.bytes), source_url: src.sourceUrl, state: toJsonColumn({ ...base, heartbeatAt: c.clock.now(), result: compilingResult(stages, null) }), created_by: u.id, created_at: c.clock.now(), expires_at: expires }).execute();
+    // an introspection result carries no API title: the draft is named after the endpoint's host
+    const done = startPreviewCompile({ id, tenantId, expires, bytes: src.bytes, base, stages, endpoint, headers, prevTools });
     const jobId = await c.jobs.start(tenantId, 'spec_preview', { previewId: id }, u.id, () => done);
     // a small spec compiles in well under a second: answer with it ready, as before; a large one answers at once
     if (src.bytes.byteLength < OFF_THREAD_MIN_BYTES) await Promise.race([done.catch(() => undefined), new Promise((r) => setTimeout(r, PREVIEW_SYNC_WAIT_MS).unref())]);
@@ -547,17 +604,18 @@ export async function serverRoutes(app: FastifyInstance, c: ApiContext): Promise
   route(app, 'specs.draft', api.specs.draft, async (req) => {
     const p = await previewRow(req, req.params.id);
     const st = parseJsonColumn<PreviewState>(p.state)!;
-    if (st.result.status === 'compiling' && p.created_at < c.clock.now() - PREVIEW_STALE_MS) {
-      st.result = { ...st.result, status: 'failed', stages: finishedStages(st.result.stages, false), diagnostics: [{ severity: 'error', code: 'compile_failed', message: 'The compile did not finish (the server may have restarted). Import the spec again.' }] };
+    // an orphaned compile starts again here; the wizard's polling then shows its stages
+    if (await previewCompile(p, st)) {
+      const fresh = await previewRow(req, req.params.id);
+      return previewOut(fresh.id, fresh.expires_at, parseJsonColumn<PreviewState>(fresh.state)!);
     }
     return previewOut(p.id, p.expires_at, st);
   });
 
   route(app, 'specs.draftUpdate', api.specs.draftUpdate, async (req) => {
-    await settledPreview(req.params.id);
-    const p = await previewRow(req, req.params.id);
+    const p = await settledPreviewRow(req, req.params.id);
     const st = parseJsonColumn<PreviewState>(p.state)!;
-    if (st.result.status === 'compiling') throw AppError.conflict('The spec is still compiling');
+    if (st.result.status === 'compiling') throw previewCompiling();
     const b = req.body;
     if (b.slug) {
       if (await c.servers.bySlug(tenantOf(req), b.slug)) throw AppError.conflict(`A server named "${b.slug}" already exists`);

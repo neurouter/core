@@ -27,6 +27,7 @@ import { BAND_LABEL } from '@/features/readiness/score';
 import { ModeRecommendation } from '@/features/readiness/mode-recommendation';
 import { ScoreRing } from '@/features/readiness/score-ring';
 import { PlanLimitAlert, usePlanLimit } from '@/features/plan/plan-limit';
+import { retryWhileCompiling } from '@/features/servers/preview-wait';
 import { isValidSlug, slugify } from '@/features/servers/slug';
 import { useMe } from '@/hooks/use-me';
 import { useNow } from '@/hooks/use-now';
@@ -403,7 +404,9 @@ function SourceStep({ onCompiled }: { onCompiled: (previewId: string) => void })
 function useDraftUpdate(previewId: string) {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: (body: { name?: string; slug?: string; overlayOps?: { op: 'set'; selector: string; field: 'name' | 'hidden'; value: unknown }[] }) => apiFetch(api.specs.draftUpdate, { params: { id: previewId }, body }),
+    // a preview still compiling on another replica: show its progress (the draft query polls it) and retry once it settles
+    mutationFn: (body: { name?: string; slug?: string; overlayOps?: { op: 'set'; selector: string; field: 'name' | 'hidden'; value: unknown }[] }) =>
+      retryWhileCompiling(previewId, () => apiFetch(api.specs.draftUpdate, { params: { id: previewId }, body }), (pv) => pv && qc.setQueryData(['spec-preview', previewId], pv)),
     onSuccess: (pv) => qc.setQueryData(['spec-preview', previewId], pv),
   });
 }
@@ -970,12 +973,14 @@ function ReadinessStep({ preview, serverId, runId, onBack, onState }: { preview:
   const qc = useQueryClient();
   const evalGate = useGate('evals:run', 'evals.createRun');
   const env = useMemo<EnvDraft>(() => loadEnvDraft(preview), [preview.id]); // eslint-disable-line react-hooks/exhaustive-deps -- read once per preview
+  // P1-22: Finish while the server still compiles the preview (another replica, or again after one stopped)
+  const [compiling, setCompiling] = useState<SpecPreview | null>(null);
   const createServer = useMutation({
     // nested in `finish` / `startRun`: the outer mutation reports a refusal, once (0.5.3: the toast showed twice)
     meta: { handlesForbidden: true },
     mutationFn: async () => {
       if (serverId) return serverId;
-      const res = await apiFetch(api.servers.create, { body: { previewId: preview.id, slug: preview.slug ?? preview.suggestedSlug ?? 'imported-api', name: preview.name ?? preview.title ?? 'Imported API', environments: toEnvironmentCreate(env) } });
+      const res = await retryWhileCompiling(preview.id, () => apiFetch(api.servers.create, { body: { previewId: preview.id, slug: preview.slug ?? preview.suggestedSlug ?? 'imported-api', name: preview.name ?? preview.title ?? 'Imported API', environments: toEnvironmentCreate(env) } }), (pv) => setCompiling(pv && pv.status === 'compiling' ? pv : null));
       const server = 'server' in res ? res.server : res;
       // the connection passed in step 4: check it once more on the real environment, so its health is
       // recorded and the server page does not say "Unknown" right after a successful test (0.5.0 staging)
@@ -1119,6 +1124,12 @@ function ReadinessStep({ preview, serverId, runId, onBack, onState }: { preview:
             {finish.isPending ? 'Creating the server…' : 'Finish'}
           </Button>
         </div>
+        {compiling ? (
+          <div role="status" aria-label="The spec is still compiling" className="flex flex-col gap-1.5">
+            <p className="text-[13px] text-muted-foreground">The server is still compiling this spec. The server is created as soon as it is done.</p>
+            <CompileProgress stages={compiling.stages} slow={false} onCancel={() => undefined} />
+          </div>
+        ) : null}
         <p className="text-[12.5px] text-muted-foreground">
           Evals use your own OpenAI, Anthropic or Gemini API key (Settings › Models). A quick eval costs roughly 120k tokens.
           {evalGate.reason ? ` ${evalGate.reason}.` : ''}
