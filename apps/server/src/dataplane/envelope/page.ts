@@ -106,18 +106,30 @@ export function listView(t: ToolDef, args: Record<string, unknown>, value: unkno
 }
 
 /**
- * `truncated` for an object Neurouter clipped to its byte budget: the clipped paths, and the same call with `fields`
- * naming them (a projection that small is not clipped). Only when that would repeat this very call (one value over
- * the 64 KB tool-mode cap) does `next` fall back to the stored value (`neurouter_read_result`, unlisted).
+ * `truncated` for any cut Neurouter made that the list fit did not already mark: every cut is signalled, never
+ * silent (a GeoJSON FeatureCollection cut to 193 of 807 features used to come back with `truncated: null`).
+ * - Clipped values (`cut.fields`): the clipped paths, and the same call with `fields` naming them (a projection that
+ *   small is not clipped). Only when that would repeat this very call does `next` fall back to the stored value.
+ * - Items cut from a list inside the value: how many, and the rest: the page cursor when the call has one, else the
+ *   stored value from the first item not shown (`neurouter_read_result`, unlisted; arrays are read by item).
+ * Null only when nothing was cut.
  */
-export function clippedView(cut: ShapeCut, t: ToolDef, args: Record<string, unknown>, fieldsArg: string, handle: string | null): Truncated | null {
-  if (!cut.fields?.length) return null;
-  const fields = clippedFields(cut.fields).slice(0, 20);
+export function clippedView(cut: ShapeCut, t: ToolDef, args: Record<string, unknown>, fieldsArg: string, handle: string | null, page?: { next_cursor: string | null; cursorArg: string | null }): Truncated | null {
   const omitted_bytes = Math.max(0, cut.totalBytes - cut.returnedBytes);
-  const current = Array.isArray(args[fieldsArg]) ? (args[fieldsArg] as string[]) : null;
-  const same = current !== null && fields.every((f) => current.includes(f));
-  if (same) return handle ? { fields: cut.fields.slice(0, 20), omitted_bytes, next: { tool: opsMcpName(READ_RESULT), args: { handle } } } : null;
-  return { fields: cut.fields.slice(0, 20), omitted_bytes, next: { tool: t.name, args: { ...args, [fieldsArg]: fields } } };
+  const stored = (offset?: number): Truncated['next'] | null => (handle ? { tool: opsMcpName(READ_RESULT), args: { handle, ...(offset ? { offset } : {}) } } : null);
+  if (cut.fields?.length) {
+    const fields = clippedFields(cut.fields).slice(0, 20);
+    const current = Array.isArray(args[fieldsArg]) ? (args[fieldsArg] as string[]) : null;
+    const same = current !== null && fields.every((f) => current.includes(f));
+    const next = same ? stored() : { tool: t.name, args: { ...args, [fieldsArg]: fields } };
+    return next ? { fields: cut.fields.slice(0, 20), omitted_bytes, next } : null;
+  }
+  const cutItems = cut.totalItems !== undefined && cut.returnedItems !== undefined && cut.totalItems > cut.returnedItems;
+  if (!cutItems && omitted_bytes === 0) return null;
+  const rest = Object.fromEntries(Object.entries(args).filter(([k]) => k !== page?.cursorArg));
+  const next = page?.next_cursor && page.cursorArg ? { tool: t.name, args: { ...rest, [page.cursorArg]: page.next_cursor } } : stored(cutItems ? cut.returnedItems : undefined);
+  if (!next) return null;
+  return { ...(cutItems ? { items_omitted: cut.totalItems! - cut.returnedItems! } : {}), omitted_bytes, next };
 }
 
 /** `0 matches. Widen: list_orders({"status":"refunded"})`: the same call without its most specific filter. */
