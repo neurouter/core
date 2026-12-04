@@ -1,4 +1,5 @@
 import { GRAPHQL_ACCEPT, MOCK_PAGING_HEADER, matchErrorBody, shapeResponse, wrapStructured } from '@neurouter/compiler';
+import { classifyCallFailure } from './call-failure.js';
 import { graphqlCallUrl, graphqlDocument, graphqlVariables } from './graphql-url.js';
 import {
   META_CALL_ID,
@@ -27,7 +28,7 @@ import { hashCanonical } from '../../kernel/lib/jcs.js';
 import { newId } from '../../kernel/lib/ids.js';
 import type { Metrics } from '../../kernel/observability/metrics.js';
 import type { CredentialResolver } from '../http/credentials.js';
-import { InvokeError, type HttpInvoker, type MockUpstream, type UpstreamResponse } from '../http/invoker.js';
+import type { HttpInvoker, MockUpstream, UpstreamResponse } from '../http/invoker.js';
 import { buildHttpRequest, RequestBuildError, toSpecArgs, applyArgTransforms, hostAllowed } from '../http/request-builder.js';
 import type { RateLimiter } from '../rate-limit/limiter.js';
 import { sleepFor, takePaced, type PaceBudget } from '../rate-limit/pacer.js';
@@ -622,15 +623,21 @@ export class Pipeline {
         if (err.code === 'host_not_allowed') return fail('denied_policy', 'blocked', 'policy_denied', err.message, { policy: 'allowed-hosts', message: err.message });
         return fail(decision, 'invalid_args', 'invalid_args', err.message, { errors: err.message });
       }
-      // anything else than an HTTP invoke failure is Neurouter's own (the mock, credential resolution, a bug): never
-      // reported as the API being unreachable
-      if (!(err instanceof InvokeError)) {
-        const detail = (err instanceof Error ? err.message : String(err)).split('\n')[0]!.slice(0, 300);
+      // network-shaped failures (also from outside the invoker, e.g. a token endpoint) stay transport errors to retry;
+      // a token endpoint refusing the client credentials is an auth error; anything else (every exception on the
+      // mock path, a bug) is Neurouter's own and never reported as the API being unreachable
+      const failure = classifyCallFailure(err, { mock: env.isMock });
+      if (failure.kind === 'internal') {
         step('upstream', 'fail', 'internal');
         this.d.log.warn({ err, tool: tool.name, mock: env.isMock }, 'tool call failed inside Neurouter');
-        return fail(decision, 'tool_error', 'internal_error', `Neurouter failed while calling ${env.isMock ? 'the mock of ' : ''}${tool.name} (an internal error, not the API): ${detail}`, { detail, mock: env.isMock });
+        return fail(decision, 'tool_error', 'internal_error', `Neurouter failed while calling ${env.isMock ? 'the mock of ' : ''}${tool.name} (an internal error, not the API): ${failure.detail}`, { detail: failure.detail, mock: env.isMock });
       }
-      const ie = err;
+      if (failure.kind === 'credential_rejected') {
+        step('routing', 'fail', 'token_rejected');
+        const message = `The token endpoint of ${envLabel(ctx)} refused its client credentials (${failure.message}); ${tool.name} was not called. An operator must fix the environment's credential.`;
+        return fail(decision, 'tool_error', 'upstream_auth', message, { status: failure.status }, { spec: { text: message } });
+      }
+      const ie = failure.error;
       step('upstream', 'fail', ie.kind);
       if (ie.kind === 'cancelled') {
         record(decision, 'cancelled', { errorCode: 'cancelled' });

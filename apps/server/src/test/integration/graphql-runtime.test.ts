@@ -86,9 +86,20 @@ describe('GraphQL runtime: @defer schemas, paging, fields', () => {
         '    environments:',
         '      - { slug: mock, kind: dev, baseUrl: "mock:" }',
         `      - { slug: live, kind: dev, baseUrl: "http://127.0.0.1:${port}/graphql", allowHttp: true }`,
+        // client-credentials environments whose token endpoint fails in each way (see upstreamFetch below)
+        ...['reset', 'abort', 'bad'].map((k) => `      - { slug: cc-${k}, kind: dev, baseUrl: "https://api.test/graphql", auth: { type: oauth_client_credentials, oauth_client_credentials: { tokenUrl: "https://auth.test/${k}", clientId: app, clientSecret: "env:NR_GQL_RUNTIME_CC_SECRET" } } }`),
       ].join('\n'),
     );
-    s = await bootServer({ NEUROUTER_CONFIG: join(dir, 'neurouter.yaml'), NEUROUTER_EXECUTOR_MODE: 'off', UPSTREAM_ALLOW_PRIVATE_NETWORKS: 'true' });
+    process.env.NR_GQL_RUNTIME_CC_SECRET = 'cc-secret';
+    // the upstream fetch: token endpoints fail (connection reset, abort, 400); everything else goes to the network
+    const upstreamFetch = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (url === 'https://auth.test/reset') throw Object.assign(new TypeError('fetch failed'), { cause: Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' }) });
+      if (url === 'https://auth.test/abort') throw new DOMException('This operation was aborted', 'AbortError');
+      if (url === 'https://auth.test/bad') return new Response(JSON.stringify({ error: 'invalid_client' }), { status: 400, headers: { 'content-type': 'application/json' } });
+      return fetch(input, init);
+    };
+    s = await bootServer({ NEUROUTER_CONFIG: join(dir, 'neurouter.yaml'), NEUROUTER_EXECUTOR_MODE: 'off', UPSTREAM_ALLOW_PRIVATE_NETWORKS: 'true' }, undefined, { upstreamFetch });
     mock = rawMcp(`${s.url}/mcp/rail/mock`, await keyFor(s, 'rail', 'mock', ['tools:read']), { headers: V2 });
     await mock.initialize();
     live = rawMcp(`${s.url}/mcp/rail/live`, await keyFor(s, 'rail', 'live', ['tools:read']), { headers: V2 });
@@ -137,6 +148,21 @@ describe('GraphQL runtime: @defer schemas, paging, fields', () => {
     } finally {
       m.handle = original;
     }
+  });
+
+  it('token endpoint failures: a reset connection or an abort is a transport error to retry; a 400 is an auth error', async () => {
+    for (const k of ['reset', 'abort']) {
+      const c = rawMcp(`${s.url}/mcp/rail/cc-${k}`, await keyFor(s, 'rail', `cc-${k}`, ['tools:read']), { headers: V2 });
+      await c.initialize();
+      const env = await call(c, 'stations', { limit: 2 });
+      expect(env.ok).toBe(false);
+      expect(env.error, k).toMatchObject({ code: 'upstream_error', retry: 'yes', message: 'The API is unreachable (transport).' });
+    }
+    const c = rawMcp(`${s.url}/mcp/rail/cc-bad`, await keyFor(s, 'rail', 'cc-bad', ['tools:read']), { headers: V2 });
+    await c.initialize();
+    const env = await call(c, 'stations', { limit: 2 });
+    expect(env.error).toMatchObject({ code: 'upstream_auth', retry: 'no' });
+    expect(env.error.message).toContain('refused its client credentials (token endpoint answered 400 (invalid_client)); stations was not called');
   });
 
   it('live: limit maps to take, the cursor to skip; Relay first/after follows pageInfo.endCursor', async () => {
