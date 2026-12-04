@@ -339,6 +339,8 @@ export function mockIdString(name: string, index: number, constraints: readonly 
         } catch {
           v = null;
         }
+        // faker's generator has no alternation (Twilio messages `^(SM|MM)[0-9a-fA-F]{32}$`)
+        if (!fits(v)) v = sampleRegex(c.pattern, f);
       }
       if (v !== null && fits(v)) return v;
     }
@@ -391,8 +393,25 @@ function realisticString(name: string, schema: JsonSchema, ctx: GenCtx): string 
   if (n === 'sku') return `SKU-${f.string.alphanumeric({ length: 6, casing: 'upper' })}`;
   if (n === 'note' || n === 'notes' || n === 'memo' || n === 'statement_descriptor') return sentence(f.hacker.phrase());
   if (n === 'company') return f.company.name();
+  // by item index, so an item's zone and its abbreviation agree
+  if (n === 'timezone' || n === 'time_zone' || n === 'tz' || n.endsWith('_timezone')) return TIMEZONES[ctx.index % TIMEZONES.length]![0];
+  if (n === 'timezone_abbreviation' || n === 'tz_abbreviation') return TIMEZONES[ctx.index % TIMEZONES.length]![1];
+  // a bare `time` / `date` (Open-Meteo `hourly.time`): an ISO timestamp or date, not a word
+  if (n === 'time' || n === 'datetime' || n === 'timestamp' || n.endsWith('_time') || n.endsWith('_datetime')) return recentByIndex(ctx).toISOString().slice(0, 16);
+  if (n === 'date' || n.endsWith('_date')) return recentByIndex(ctx).toISOString().slice(0, 10);
   return null;
 }
+
+const TIMEZONES: Array<[string, string]> = [
+  ['Europe/Helsinki', 'EET'],
+  ['Europe/Berlin', 'CET'],
+  ['Europe/London', 'GMT'],
+  ['America/New_York', 'EST'],
+  ['America/Los_Angeles', 'PST'],
+  ['Asia/Tokyo', 'JST'],
+  ['Australia/Sydney', 'AEDT'],
+  ['UTC', 'UTC'],
+];
 
 function heuristicString(name: string, schema: JsonSchema, ctx: GenCtx): string {
   const f = ctx.faker;
@@ -457,11 +476,186 @@ function stringFor(name: string, schema: JsonSchema, ctx: GenCtx): string {
 function fromPattern(pattern: string, ctx: GenCtx): string | null {
   // faker understands a subset of regex syntax; anchors are implied
   const body = pattern.replace(/^\^/, '').replace(/\$$/, '');
+  let v: string | null;
   try {
-    return ctx.faker.helpers.fromRegExp(body);
+    v = ctx.faker.helpers.fromRegExp(body);
+  } catch {
+    v = null;
+  }
+  // version 2: what faker cannot generate (alternation, `(?:…)`), the own generator does
+  if ((ctx.dv ?? MOCK_DATA_VERSION) === 1) return v;
+  const re = patternOf({ pattern });
+  return re && (v === null || !re.test(v)) ? (sampleRegex(pattern, ctx.faker) ?? v) : v;
+}
+
+const RE_WORD = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_';
+const RE_PRINTABLE = `${RE_WORD}-.`;
+/** Repetitions of an open quantifier (`+`, `*`, `{2,}`), as `idPatternBody` widens them. */
+const RE_OPEN = 12;
+type ReNode = { set: string } | { alt: ReItem[][] };
+type ReItem = { node: ReNode; min: number; max: number };
+
+/**
+ * A string matching a JSON Schema `pattern`: literals, escapes (`\d`, `\w`, `\s`, `\.`, `\uXXXX`), character classes
+ * with ranges and negation, groups with alternation (`(SM|MM)`, `(?:…)`, named groups) and quantifiers (open ones repeat
+ * `RE_OPEN` times). Anchors are dropped. null for syntax it does not generate (lookaround, backreferences); the
+ * caller checks the result against the pattern.
+ */
+export function sampleRegex(pattern: string, f: Faker): string | null {
+  const s = pattern;
+  let i = 0;
+  const fail = (): never => {
+    throw new Error('unsupported');
+  };
+  const range = (a: number, b: number): string => {
+    let out = '';
+    for (let c = a; c <= b && out.length < 256; c++) out += String.fromCodePoint(c);
+    return out;
+  };
+  const escape = (inClass: boolean): string | null => {
+    const c = s[i++] ?? fail();
+    switch (c) {
+      case 'd':
+        return '0123456789';
+      case 'w':
+        return RE_WORD;
+      case 's':
+        return ' ';
+      case 'D':
+        return 'abcxyz';
+      case 'W':
+        return '-';
+      case 'S':
+        return 'abcxyz';
+      case 'n':
+        return '\n';
+      case 't':
+        return '\t';
+      case 'r':
+        return '\r';
+      case 'b':
+      case 'B':
+        return inClass && c === 'b' ? '\b' : null;
+      case 'x':
+      case 'u': {
+        const m = c === 'u' && s[i] === '{' ? /^\{([0-9a-fA-F]+)\}/.exec(s.slice(i)) : new RegExp(`^([0-9a-fA-F]{${c === 'x' ? 2 : 4}})`).exec(s.slice(i));
+        if (!m) return c;
+        i += m[0].length;
+        return String.fromCodePoint(parseInt(m[1]!, 16));
+      }
+    }
+    if (/[1-9]/.test(c) || (c === 'k' && !inClass)) fail();
+    return c;
+  };
+  const charClass = (): string => {
+    const negate = s[i] === '^';
+    if (negate) i++;
+    let set = '';
+    let first = true;
+    while (i < s.length && (s[i] !== ']' || first)) {
+      first = false;
+      let lo: string | null;
+      if (s[i] === '\\') {
+        i++;
+        lo = escape(true);
+        if (lo === null || lo.length !== 1) {
+          set += lo ?? '';
+          continue;
+        }
+      } else lo = s[i++]!;
+      if (s[i] === '-' && s[i + 1] !== undefined && s[i + 1] !== ']') {
+        i++;
+        let hi = s[i++]!;
+        if (hi === '\\') hi = escape(true) ?? fail();
+        set += range(lo.codePointAt(0)!, hi.codePointAt(0)!);
+      } else set += lo;
+    }
+    if (s[i] !== ']') fail();
+    i++;
+    if (!negate) return set || fail();
+    const out = [...RE_PRINTABLE].filter((c) => !set.includes(c)).join('');
+    return out || fail();
+  };
+  const quant = (): [number, number] => {
+    let q: [number, number] = [1, 1];
+    const c = s[i];
+    if (c === '?') q = [0, 1];
+    else if (c === '*') q = [0, -1];
+    else if (c === '+') q = [1, -1];
+    else if (c === '{') {
+      const m = /^\{(\d+)(,(\d*))?\}/.exec(s.slice(i));
+      if (!m) return q;
+      i += m[0].length;
+      const lo = Number(m[1]);
+      q = [lo, m[2] === undefined ? lo : m[3] ? Number(m[3]) : -1];
+      if (s[i] === '?' || s[i] === '+') i++;
+      return q;
+    } else return q;
+    i++;
+    if (s[i] === '?' || s[i] === '+') i++;
+    return q;
+  };
+  const atom = (): ReNode | null => {
+    const c = s[i++]!;
+    if (c === '^' || c === '$') return null;
+    if (c === '(') {
+      if (s[i] === '?') {
+        if (s[i + 1] === ':') i += 2;
+        else if (s[i + 1] === '<' && s[i + 2] !== '=' && s[i + 2] !== '!') {
+          const end = s.indexOf('>', i);
+          if (end < 0) fail();
+          i = end + 1;
+        } else fail();
+      }
+      const a = alt();
+      if (s[i] !== ')') fail();
+      i++;
+      return { alt: a };
+    }
+    if (c === '[') return { set: charClass() };
+    if (c === '\\') {
+      const e = escape(false);
+      return e === null ? null : { set: e };
+    }
+    if (c === '.') return { set: RE_WORD };
+    if (c === '*' || c === '+' || c === '?' || c === ')') fail();
+    return { set: c };
+  };
+  const seq = (): ReItem[] => {
+    const items: ReItem[] = [];
+    while (i < s.length && s[i] !== '|' && s[i] !== ')') {
+      const node = atom();
+      const [min, max] = quant();
+      if (node) items.push({ node, min, max });
+    }
+    return items;
+  };
+  const alt = (): ReItem[][] => {
+    const out = [seq()];
+    while (s[i] === '|') {
+      i++;
+      out.push(seq());
+    }
+    return out;
+  };
+  let tree: ReItem[][];
+  try {
+    tree = alt();
+    if (i < s.length) return null;
   } catch {
     return null;
   }
+  const gen = (a: ReItem[][], depth: number): string => {
+    if (depth > 20) return '';
+    const branch = a[f.number.int({ min: 0, max: a.length - 1 })]!;
+    let out = '';
+    for (const it of branch) {
+      const n = Math.min(1000, it.max < 0 ? Math.max(it.min, RE_OPEN) : f.number.int({ min: it.min, max: Math.max(it.min, it.max) }));
+      for (let k = 0; k < n; k++) out += 'set' in it.node ? [...it.node.set][f.number.int({ min: 0, max: [...it.node.set].length - 1 })]! : gen(it.node.alt, depth + 1);
+    }
+    return out;
+  };
+  return gen(tree, 0);
 }
 
 /** Version 2: timestamps that decrease with the item index (item 1 is the newest), within the last ~120 days. */
@@ -472,6 +666,28 @@ function recentByIndex(ctx: GenCtx): Date {
 
 const MONEY_RE = /(^|_)(amount|price|total|subtotal|balance|fee|cost|unit_amount|amount_due|amount_paid|amount_remaining|tax)(_|$)/;
 const EPOCH_RE = /^(created|updated|expires_at|arrival_date|available_on|date|period_start|period_end|canceled_at|ended_at|start_date|due_date|paid_at|finalized_at)$/;
+
+const MEASURES: Array<[RegExp, number, number]> = [
+  [/^(lat|latitude)$|_(lat|latitude)$/, -60, 70],
+  [/^(lon|lng|long|longitude)$|_(lon|lng|longitude)$/, -180, 180],
+  [/(^|_)(elevation|altitude)(_|$)/, 0, 2500],
+  [/(probability|humidity|percent|percentage|cloud_?cover)/, 0, 100],
+  [/(^|_)(temperature|temp|dew_point)(_|$)/, -20, 35],
+  [/(^|_)(wind_?speed|wind_?gusts?)(_|$)/, 0, 25],
+  [/(^|_)(wind_?direction|bearing|heading|course)(_|$)/, 0, 359],
+  [/(^|_)(precipitation|rain|showers|snowfall|snow_depth)(_|$)/, 0, 20],
+  [/(^|_)pressure(_|$)/, 950, 1050],
+];
+
+/**
+ * Version 2: a value in the physical range of a measurement the name gives away (`latitude` -60..70, `longitude`
+ * -180..180, `*_probability` 0..100, `temperature_2m` -20..35); `utc_offset_seconds` is whole hours. null = no opinion.
+ */
+function measured(n: string, f: Faker, integer: boolean): number | null {
+  if (/(^|_)utc_offset(_seconds)?$/.test(n)) return f.number.int({ min: -10, max: 12 }) * 3600;
+  for (const [re, lo, hi] of MEASURES) if (re.test(n)) return integer ? f.number.int({ min: lo, max: hi }) : Math.round(f.number.float({ min: lo, max: hi }) * 100) / 100;
+  return null;
+}
 
 function numberFor(name: string, schema: JsonSchema, ctx: GenCtx, integer: boolean): number {
   const f = ctx.faker;
@@ -487,6 +703,9 @@ function numberFor(name: string, schema: JsonSchema, ctx: GenCtx, integer: boole
       const v = Math.floor(recentByIndex(ctx).getTime() / 1000);
       if (numberFits(schema, v, true)) return v;
     }
+    // measurements with a known physical range (coordinates, percentages, temperatures), unless the schema says otherwise
+    const known = measured(n, f, integer);
+    if (known !== null && numberFits(schema, known, integer)) return known;
   }
   const intRef = integer && isRefName(name);
   if (intRef && numberFits(schema, 1, true)) {

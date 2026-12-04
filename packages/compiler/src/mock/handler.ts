@@ -7,7 +7,7 @@ import { isObj, type Obj } from '../util.js';
 import { generateValue, hashSeed, MOCK_SCALE_PAGE_MAX, mockDataVersionOf, mockScaleOf, seededFaker, type MockDataVersion } from './generate.js';
 import { formBodyToObject, isFormContentType } from './form.js';
 import { handleGraphqlMock } from './graphql.js';
-import type { MockModel, MockOperation, MockResource, OpenApiMockModel } from './model.js';
+import { objectProps, type MockModel, type MockOperation, type MockResource, type OpenApiMockModel } from './model.js';
 import { asStateStore, DEFAULT_SEED, MockLimitError, mockIdOf, newItem, toMockNs, type MockNs, type MockStateStore, type MockStore } from './store.js';
 import { defsOf, derefSchema, withDefs } from '../openapi/schema.js';
 
@@ -214,6 +214,7 @@ function statelessList(op: MockOperation, nsSeed: number, params: Record<string,
   const itemSchema = isObj(arr.items) ? withDefs(derefSchema(arr.items, defs), defs) : {};
   const seed = hashSeed(nsSeed, op.method, op.pathTemplate, seedParams(params), 'items');
   const items = Array.from({ length: STATELESS_LIST_ITEMS }, (_, i) => generateValue(itemSchema, 'item', { faker: seededFaker(hashSeed(seed, i)), defs, depth: 1, index: i + 1, dv }) as Obj);
+  uniqueIds(items, itemSchema, seed, defs, dv);
   const p = op.paging;
   const limit = Math.max(1, Math.min(p.maxLimit ?? 1000, Number(firstQuery(query, p.limit) ?? p.defaultLimit ?? 20) || (p.defaultLimit ?? 20)));
   let offset = 0;
@@ -229,6 +230,22 @@ function statelessList(op: MockOperation, nsSeed: number, params: Record<string,
   if (more && p.page) headers.link = `<?${p.page}=${Math.floor(offset / limit) + 2}&${p.limit ?? 'per_page'}=${limit}>; rel="next"`;
   if (!op.listWrapper) return { status: op.successStatus, headers, body: page };
   return { status: op.successStatus, headers, body: listEnvelope(op, nsSeed, page, items.length, more, !realTokens ? undefined : more && p.cursor ? issueToken(p, offset + page.length) : null, dv, !realTokens ? undefined : more ? nextQuery(p, offset + page.length, limit) : null) };
+}
+
+/**
+ * Generated items of one list have distinct `id`s (a short pattern or a word could repeat: 48 of 50 unique): a
+ * repeated id is generated again with another seed, and as a last resort gets the item's index appended.
+ */
+function uniqueIds(items: Obj[], itemSchema: JsonSchema, seed: number, defs: Obj, dv: MockDataVersion): void {
+  const idSchema = isObj(itemSchema.properties) ? (itemSchema.properties as Obj).id : undefined;
+  if (!isObj(idSchema)) return;
+  const seen = new Set<string>();
+  items.forEach((it, i) => {
+    if (!isObj(it) || it.id === undefined || it.id === null || typeof it.id === 'object') return;
+    for (let attempt = 0; seen.has(String(it.id)) && attempt < 8; attempt++) it.id = generateValue(idSchema, 'id', { faker: seededFaker(hashSeed(seed, i, 'id', attempt)), defs, depth: 2, index: i + 1, dv }) as Obj[string];
+    if (seen.has(String(it.id))) it.id = typeof it.id === 'number' ? Math.max(...[...seen].map(Number).filter(Number.isFinite), 0) + 1 : `${String(it.id)}${i + 1}`;
+    seen.add(String(it.id));
+  });
 }
 
 /** The query of the next page's URL (`?offset=40&limit=20`, `?page=3&per_page=20`), or null when the list does not page that way. */
@@ -285,7 +302,9 @@ export async function handleMockRequest(model: MockModel, store: MockStateStore 
       const realTokens = !Object.entries(req.headers ?? {}).some(([k, v]) => k.toLowerCase() === MOCK_PAGING_HEADER && v === 'placeholder');
       // a form body (bracket notation, as the data plane sends it) is read the way a form API reads it
       const body = typeof req.body === 'string' && isFormContentType(req.headers) ? formBodyToObject(req.body, c.op.requestSchema) : req.body;
-      return await dispatch(model, asStateStore(store), toMockNs(namespace), c.op, params, query, body, realTokens);
+      const ns = toMockNs(namespace);
+      const res = await dispatch(model, asStateStore(store), ns, c.op, params, query, body, realTokens);
+      return mockDataVersionOf(ns.name) >= 2 ? withSelectedFields(model, c.op, query, res) : res;
     } catch (err) {
       if (err instanceof MockLimitError) return problem(err.status, err.status === 507 ? 'Insufficient Storage' : 'Payload Too Large', err.message, { code: err.code });
       throw err;
@@ -295,6 +314,41 @@ export async function handleMockRequest(model: MockModel, store: MockStateStore 
 }
 
 const RANGE_OPS = ['gt', 'gte', 'lt', 'lte'] as const;
+
+/**
+ * Data version 2: a field selection (Finna `field[]=id&field[]=title`, `fields=id,title`) keeps only those fields of
+ * each item, as the API returns them. Only plain field names of the item are applied: a Google-style mask
+ * (`files(id,name)`, `nextPageToken`) or a name the item does not have leaves the response as it is.
+ */
+function withSelectedFields(model: OpenApiMockModel, op: MockOperation, query: Record<string, string | string[] | undefined>, res: MockResponse): MockResponse {
+  if (!op.fieldsParam || res.status !== 200 || res.body === null || typeof res.body !== 'object') return res;
+  const want = queryValues(query, op.fieldsParam).flatMap((v) => v.split(',')).map((v) => v.trim()).filter(Boolean);
+  if (!want.length || !want.every((f) => /^[A-Za-z_][\w-]*$/.test(f))) return res;
+  const resource = op.resource ? model.resources[op.resource] : undefined;
+  const wrapped = op.listWrapper && isObj(res.body) && Array.isArray(res.body[op.listWrapper.arrayProp]);
+  const items: unknown[] = Array.isArray(res.body) ? res.body : wrapped ? ((res.body as Obj)[op.listWrapper!.arrayProp] as unknown[]) : [res.body];
+  const known = new Set(Object.keys(resource ? objectProps(resource.itemSchema) : itemProps(op, wrapped || Array.isArray(res.body))));
+  if (!want.every((f) => known.has(f))) return res;
+  // an item generated without any of the fields (compact nested objects) stays whole rather than empty
+  const pick = (it: unknown) => (isObj(it) && want.some((f) => f in it) ? Object.fromEntries(want.filter((f) => f in it).map((f) => [f, it[f]])) : it);
+  if (Array.isArray(res.body)) return { ...res, body: res.body.map(pick) };
+  if (wrapped) return { ...res, body: { ...(res.body as Obj), [op.listWrapper!.arrayProp]: items.map(pick) } };
+  return { ...res, body: pick(res.body) };
+}
+
+/** The item properties of an op's response: of its list's items, or of the object it returns. */
+function itemProps(op: MockOperation, list: boolean): Obj {
+  const schema = op.responseSchema;
+  if (!schema) return {};
+  const defs = defsOf(schema);
+  let s: unknown = schema;
+  if (list && op.listWrapper) s = isObj(op.listWrapper.schema.properties) ? (op.listWrapper.schema.properties as Obj)[op.listWrapper.arrayProp] : null;
+  if (list && isObj(s)) {
+    const arr = derefSchema(s, defs);
+    s = arr.items;
+  }
+  return isObj(s) ? objectProps(withDefs(derefSchema(s, defs), defs) as JsonSchema) : {};
+}
 
 /** The body of a text response: a string its schema generates, else a few lines of words (deterministic per call). */
 function mockText(op: MockOperation, faker: ReturnType<typeof seededFaker>, dv: MockDataVersion): string {
