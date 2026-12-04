@@ -241,9 +241,9 @@ fresh namespace where each named collection holds exactly those items:
   `created`, newest first) and no seed item sets it, the generated values of that field are reassigned to match.
 - **Nested collections** are seeded in the scope their items name (`"charge": "demo"`), else the default scope; their
   objects are also written to the top-level collection that holds their state. A scope param that is not a field of the
-  item (`owner`, `repo` on a GitHub pull) only picks the scope and is not written into the item. Scope values are
-  matched as written: name the scope the prompt names (`"owner": "octocat", "repo": "Hello-World"`), since the
-  default scope (`octocat/hello-world`) is another collection than `octocat/Hello-World`.
+  item (`owner`, `repo` on a GitHub pull) only picks the scope and is not written into the item. Scope values match
+  case-insensitively in every namespace (0.6.9): an agent asking for `Octocat/hello-world` reaches the items seeded under
+  `octocat/Hello-World`, which keep the casing they were seeded with.
 - A seed that cannot be applied (a key that names no collection or several, items that are not objects, repeated ids,
   mixed scopes, a GraphQL mock) rejects the task at calibration with the reason.
 
