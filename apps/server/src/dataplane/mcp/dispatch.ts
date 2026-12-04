@@ -22,7 +22,7 @@ import { agentInputSchema, listedTools, visibleTools, type Surface } from './sur
 import { BATCH_MAX, readCallShape } from './call-shape.js';
 import type { ErrorInfo } from '../envelope/types.js';
 import { joinHints } from '../envelope/hint.js';
-import { adaptiveCount, coverage, matchCount, matchLabel, parseSearchArgs, scopeTie, SEARCH_DEPTH, SEARCH_MAX_LIMIT, serverWords, WEAK_COVERAGE, type MatchLabel } from './search-answer.js';
+import { adaptiveCount, coverage, matchCount, matchLabel, parseSearchArgs, scopeTie, SEARCH_DEPTH, searchPageTotal, SEARCH_MAX_LIMIT, serverWords, WEAK_COVERAGE, type MatchLabel } from './search-answer.js';
 import { pagingPlan } from '../paging/plan.js';
 import type { ErrorEvents } from '../pipeline/errors.js';
 import { listFiltersOn } from '../paging/where.js';
@@ -457,10 +457,9 @@ export class Dispatcher {
       urgent.push(`Cut to ${budget} chars: ${f.detailed < f.tools.length ? `full detail for the top ${f.detailed} only` : 'shorter docs'}${f.omitted ? `, ${f.omitted} more hits omitted` : ''}. Use a narrower query or a smaller limit; truncated.next shows one tool in full.`);
     }
     const count = outs.reduce((n, o) => n + (o.group.shown as number), 0);
-    const hasMore = outs.some((o) => o.more > 0);
     const capped = outs.some((o) => o.total >= SEARCH_DEPTH);
     // no cursor continues a search answer (more.next does): has_more stays false so it never points at a null cursor
-    const page: NonNullable<Draft['page']> = { count, total: hasMore ? (capped ? null : outs.reduce((n, o) => n + o.total, 0)) : count, has_more: false, next_cursor: null };
+    const page: NonNullable<Draft['page']> = { count, total: searchPageTotal(outs.map((o) => ({ total: o.total, shown: o.group.shown as number, more: o.more })), capped), has_more: false, next_cursor: null };
     if (!count) page.scope = batch ? { queries, limit } : { query: queries[0], limit };
     // similarity: structuredContent only (the text item, which most clients give the model, leaves it out)
     const withSimilarity = (o: (typeof outs)[number]) => ({ ...o.group, tools: (o.group.tools as Array<Record<string, unknown>>).map((t) => ({ ...t, similarity: o.similarity.get(t.name as string) ?? null })) });

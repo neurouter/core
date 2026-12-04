@@ -211,3 +211,14 @@ export function scopeTie(hits: readonly RankedHit[]): { tools: string[]; differs
   const label = (s: NonNullable<ReturnType<typeof scopeSplit>>) => `${SCOPE_LABELS[s.head] ?? `/${s.scope}`}${s.params.length ? ` (${s.params.join(', ')})` : ''}`;
   return { tools: group.map((g) => g.name), differs_by: `scope: ${group.map((g) => `${g.name} → ${label(g.split)}`).join('; ')}` };
 }
+
+/**
+ * `page.total` of a search answer: the hits shown when no group has more; else the sum over the groups of their
+ * matches, at least what each shows (a weak group counts only its hits over the floor in `total_matches` but may show
+ * more), so the total is never below `page.count`; null when a group hit the search depth (the count is unknown).
+ */
+export function searchPageTotal(groups: Array<{ total: number; shown: number; more: number }>, capped: boolean): number | null {
+  const count = groups.reduce((n, g) => n + g.shown, 0);
+  if (!groups.some((g) => g.more > 0)) return count;
+  return capped ? null : groups.reduce((n, g) => n + Math.max(g.total, g.shown), 0);
+}

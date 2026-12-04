@@ -1,7 +1,7 @@
 import type { ToolDef } from '@neurouter/shared';
 import { describe, expect, it } from 'vitest';
 import { joinHints } from '../envelope/hint.js';
-import { adaptiveCount, coverage, matchCount, matchLabel, parseSearchArgs, scopeSplit, scopeTie, serverWords, type RankedHit } from './search-answer.js';
+import { adaptiveCount, coverage, matchCount, matchLabel, parseSearchArgs, scopeSplit, scopeTie, searchPageTotal, serverWords, type RankedHit } from './search-answer.js';
 import { weakSimilarityFloor, DEFAULT_EMBEDDING_MODEL } from '../search/model-profiles.js';
 
 function tool(name: string, method: string, path: string): ToolDef {
@@ -146,5 +146,21 @@ describe('hint', () => {
     expect(joinHints(['A'.repeat(150), 'B'.repeat(60), 'C.'], 200)).toBe(`${'A'.repeat(150)} C.`);
     expect(joinHints(['A'.repeat(250)], 200)).toHaveLength(200);
     expect(joinHints([], 200)).toBeUndefined();
+  });
+});
+
+describe('P1-23: search_tools page.total with queries', () => {
+  it('is never below page.count: a weak group that shows more hits than it counts as matches adds what it shows', () => {
+    // queries[0] strong (5 shown of 6 matches: more), queries[1] weak (1 shown, 0 over the floor)
+    const groups = [
+      { total: 6, shown: 5, more: 1 },
+      { total: 0, shown: 1, more: 0 },
+    ];
+    expect(searchPageTotal(groups, false)).toBe(7);
+    expect(searchPageTotal(groups, false)).toBeGreaterThanOrEqual(groups.reduce((n, g) => n + g.shown, 0));
+  });
+  it('is the count when no group has more, and unknown (null) past the search depth', () => {
+    expect(searchPageTotal([{ total: 0, shown: 3, more: 0 }, { total: 2, shown: 2, more: 0 }], false)).toBe(5);
+    expect(searchPageTotal([{ total: 40, shown: 5, more: 35 }], true)).toBeNull();
   });
 });
