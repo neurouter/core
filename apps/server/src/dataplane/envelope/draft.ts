@@ -33,6 +33,8 @@ export interface ErrorSpec {
   /** upstream status + body (moved into the marked `upstream` field, never into the message) */
   upstream?: { status: number; body: unknown };
   issues?: ArgIssue[];
+  /** `response_too_large`: the environment's response size limit (bytes) */
+  maxBytes?: number;
   line?: number;
   /** producer-provided next calls / closest names (override the derived ones) */
   next?: Call[];
