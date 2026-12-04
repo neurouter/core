@@ -1,7 +1,8 @@
 import { opsMcpName, READ_RESULT, type ToolDef } from '@neurouter/shared';
 import type { CursorPayload } from '../paging/cursor.js';
+import { listSlot, schemaListKey } from '@neurouter/compiler';
 import { clippedFields } from '../paging/fields.js';
-import type { NextSignals } from '../paging/plan.js';
+import { itemsOf, type NextSignals } from '../paging/plan.js';
 import { effectiveArgs, isPagingArg, requiredOf } from './relations.js';
 import { BUDGET, type Page, type PageFilter, type Truncated } from './types.js';
 
@@ -14,55 +15,30 @@ export interface ShapeCut {
   fields?: string[];
 }
 
-type Schema = Record<string, unknown>;
-
-/** Keys a list wrapper may carry next to its array (totals, cursors, links): `{total_count, items}`, `{data, has_more}`. */
-const WRAPPER_KEY = /^(total|count|next|prev|previous|cursor|page|more|has_?more|offset|limit|links?|meta|incomplete_results|object|url|start|end|size)|(total|count|cursor|token|page|url|more)$/i;
-
 /**
- * An item count next to the array (`total_count`, `count`): with it, an object with exactly one array property is a list
- * even when it carries other keys (GitHub `{total_count, repository_selection, repositories}`, B4). Not `total`: an
- * order's `total` is money, and an order with line `items` is an entity.
- */
-const COUNT_KEY = /(^|_)count$/i;
-
-/** A wrapper's keys: one array, the others totals/cursors/links, or any keys next to an item count. */
-function wrapperKeys(keys: string[], isArray: (k: string) => boolean): boolean {
-  const arrays = keys.filter(isArray);
-  if (arrays.length !== 1) return false;
-  return keys.every((k) => isArray(k) || WRAPPER_KEY.test(k)) || keys.some((k) => !isArray(k) && COUNT_KEY.test(k));
-}
-
-/** The list inside a value: the root array, or the only array property of a list wrapper. */
-export function listIn(v: unknown): unknown[] | null {
-  if (Array.isArray(v)) return v;
-  if (v && typeof v === 'object') {
-    const o = v as Record<string, unknown>;
-    const keys = Object.keys(o);
-    if (wrapperKeys(keys, (k) => Array.isArray(o[k]))) return keys.map((k) => o[k]).find(Array.isArray) as unknown[];
-  }
-  return null;
-}
-
-function schemaIsList(s: Schema | undefined): boolean | null {
-  if (!s || typeof s !== 'object') return null;
-  if (s.type === 'array') return true;
-  const props = s.properties && typeof s.properties === 'object' ? Object.entries(s.properties as Record<string, Schema>) : null;
-  if (!props) return s.type === 'object' ? false : null;
-  const byKey = new Map(props);
-  return wrapperKeys([...byKey.keys()], (k) => byKey.get(k)?.type === 'array');
-}
-
-/**
- * A list tool (contract-v2 §2.1): the shaped success schema is an array or a list wrapper (exactly one array
- * property, the others totals/cursors/links), or the binding has a detected pagination scheme. Without a
- * schema, the value decides. (An entity with one array field, e.g. an order with line `items`, is not a list.)
+ * A list tool (contract-v2 §2.1), by the list rule (`@neurouter/compiler` `list-shape.ts`): the binding has a detected
+ * pagination scheme, or the value is an array, or the shaped success schema is an array or a list wrapper (one array
+ * property, no identity key, the array is the content). Without a schema that decides, the value does (conservative:
+ * the array must be at least half of the object). An entity with one array field (an order with line `items`, a
+ * repository with `topics`) is not a list.
  */
 export function isListTool(t: ToolDef, value: unknown): boolean {
   if (t.binding.type === 'http' && t.binding.pagination) return true;
-  const bySchema = schemaIsList(t.outputSchema);
-  if (bySchema !== null) return bySchema;
-  return listIn(value) !== null;
+  if (Array.isArray(value)) return true;
+  const bySchema = schemaListKey(t.outputSchema);
+  if (bySchema !== null) return bySchema !== false;
+  return listSlot(value) !== null;
+}
+
+const keyCache = new WeakMap<ToolDef, string | null>();
+
+/** The list wrapper's array property that a tool's output schema names (null: a root array, or no schema says). */
+export function listKeyOf(t: ToolDef): string | null {
+  if (keyCache.has(t)) return keyCache.get(t)!;
+  const s = schemaListKey(t.outputSchema);
+  const key = s ? s.key : null;
+  keyCache.set(t, key);
+  return key;
 }
 
 export interface ListView {
@@ -95,7 +71,7 @@ export interface ListPaging {
  * `total` is the upstream total, or the item count when this is the whole list. An empty page is final.
  */
 export function listView(t: ToolDef, args: Record<string, unknown>, value: unknown, cut: ShapeCut | undefined, paging: ListPaging): ListView {
-  const items = listIn(value) ?? [];
+  const items = itemsOf(value, listKeyOf(t)) ?? [];
   const count = items.length;
   const neurouterCut = cut?.totalItems !== undefined && cut.returnedItems !== undefined && cut.totalItems > cut.returnedItems;
   const returned = neurouterCut ? cut!.returnedItems! : count;

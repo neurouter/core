@@ -1,7 +1,7 @@
 import type { HttpParam, ToolDef } from '@neurouter/shared';
 import { parsePath } from '@neurouter/compiler';
 import type { ArgIssue } from '../envelope/draft.js';
-import { isListTool } from '../envelope/page.js';
+import { isListTool, listKeyOf } from '../envelope/page.js';
 import type { CursorPayload } from './cursor.js';
 import { parseWhere, whereSchema, type Where } from './where.js';
 
@@ -22,6 +22,8 @@ export interface PagingParam {
 export interface PagingPlan {
   /** a list tool (page on every success) */
   list: boolean;
+  /** the list wrapper's array property its output schema names (null: a root array, or found in the value) */
+  listKey: string | null;
   size?: PagingParam;
   /** upstream cursor / page token parameter (also `starting_after`) */
   cursor?: PagingParam;
@@ -61,7 +63,7 @@ export function pagingPlan(t: ToolDef): PagingPlan {
     const arg = inv ?? p.arg;
     return arg in props ? arg : null;
   };
-  const plan: PagingPlan = { list: false, names: { cursor: null, limit: null, fields: 'fields', where: null, dryRun: null, confirm: null }, replaced: [] };
+  const plan: PagingPlan = { list: false, listKey: listKeyOf(t), names: { cursor: null, limit: null, fields: 'fields', where: null, dryRun: null, confirm: null }, replaced: [] };
   if (t.binding.type === 'http') {
     for (const p of t.binding.params) {
       if (p.in !== 'query') continue;
@@ -210,11 +212,16 @@ function validPath(p: string): boolean {
   }
 }
 
-/** The list inside a raw upstream value: the root array or the only array property (any other keys). */
-export function itemsOf(v: unknown): unknown[] | null {
+/**
+ * The items of a list tool's raw value: the root array, the property its output schema names (`key`), else the only
+ * array property (any other keys). Whether a tool is a list at all is the list rule's call (`isListTool`).
+ */
+export function itemsOf(v: unknown, key?: string | null): unknown[] | null {
   if (Array.isArray(v)) return v;
   if (v && typeof v === 'object') {
-    const arrays = Object.values(v as Record<string, unknown>).filter(Array.isArray);
+    const o = v as Record<string, unknown>;
+    if (key && Array.isArray(o[key])) return o[key] as unknown[];
+    const arrays = Object.values(o).filter(Array.isArray);
     if (arrays.length === 1) return arrays[0] as unknown[];
   }
   return null;
@@ -265,7 +272,7 @@ export interface NextSignals {
   first: boolean;
 }
 
-const TOTAL_KEYS = ['total_count', 'totalCount', 'total', 'total_results', 'totalResults', 'count_total', 'totalItems', 'total_items'];
+const TOTAL_KEYS = ['total_count', 'totalCount', 'total', 'total_results', 'totalResults', 'count_total', 'totalItems', 'total_items', 'resultCount', 'result_count'];
 const TOKEN_KEY = /^(next_?cursor|next_?page_?token|next_?token|end_?cursor|cursor|next|next_?page|next_?url|next_?link|continuation_?token)$/i;
 const MORE_KEY = /^(has_?more|has_?next(_?page)?|more|more_?results)$/i;
 const NESTED = /^(meta|pagination|paging|page_?info|response_?metadata|links|_links|cursor|pages)$/i;

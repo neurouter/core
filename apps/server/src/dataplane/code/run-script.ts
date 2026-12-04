@@ -596,7 +596,7 @@ export class ScriptRunner {
     const sized = Boolean((plan.size && args[plan.size.arg] !== undefined) || (plan.names.limit && args[plan.names.limit] !== undefined));
     lists?.seen(name, kwargs.page === true, cursor ?? null, page, sized);
     if (kwargs.page !== true) return { ok: true, value: { ok: true, data } };
-    return { ok: true, value: { ok: true, data, items: itemsOf(data), page } };
+    return { ok: true, value: { ok: true, data, items: itemsOf(data, plan.listKey), page } };
   }
 
   /** Stubs regenerated from the filtered tool list, cached by (build, allowedSetHash, contract). */
