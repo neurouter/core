@@ -3,7 +3,7 @@ import { handleMockRequest } from './mock/handler.js';
 import type { OpenApiMockModel } from './mock/model.js';
 import { exampleFits, generateValue, seededFaker, stringFits } from './mock/generate.js';
 import { MemoryMockStateStore, MOCK_MAX_ITEMS, MockStore, sampleEntities, type MockNs } from './mock/store.js';
-import { compileFile, compileText, COUNTRIES, GITHUB_SUBSET, NOTES_SPEC, PETSTORE } from './test/fixtures.js';
+import { compileFile, compileText, COUNTRIES, GITHUB_SUBSET, NOTES_SPEC, PETSTORE, spec31 } from './test/fixtures.js';
 
 async function model(text = NOTES_SPEC) {
   return (await compileText(text)).mockModel as OpenApiMockModel;
@@ -39,6 +39,33 @@ describe('mock model', () => {
     const m = (await compileFile(GITHUB_SUBSET)).mockModel as OpenApiMockModel;
     expect(m.resources['/repos/{owner}/{repo}/issues']).toMatchObject({ idField: 'number', scopeParams: ['owner', 'repo'] });
     expect(m.resources['/repos/{owner}/{repo}/pulls']).toMatchObject({ idField: 'number' });
+  });
+
+  it('does not treat a starting point as a filter (GitHub list commits `sha`: a branch or SHA to list from)', async () => {
+    const m = (await compileFile(GITHUB_SUBSET)).mockModel as OpenApiMockModel;
+    const op = m.operations.find((o) => o.kind === 'list' && o.pathTemplate === '/repos/{owner}/{repo}/commits')!;
+    expect(op.filters).not.toHaveProperty('sha');
+    const all = (await handleMockRequest(m, new MockStore(), 'ns', { method: 'GET', path: '/repos/octocat/Hello-World/commits' })).body as unknown[];
+    const fromBranch = await handleMockRequest(m, new MockStore(), 'ns', { method: 'GET', path: '/repos/octocat/Hello-World/commits?sha=main' });
+    expect(fromBranch.status).toBe(200);
+    expect(all.length).toBeGreaterThan(0);
+    expect(fromBranch.body).toEqual(all);
+  });
+
+  it('answers a singleton GET beside an item path with one object, not a list (GitHub `/readme` and `/readme/{dir}`)', async () => {
+    const file = { type: 'object', properties: { name: { type: 'string' }, path: { type: 'string' }, content: { type: 'string' } }, required: ['name', 'path', 'content'] };
+    const ok = { '200': { description: 'ok', content: { 'application/json': { schema: { $ref: '#/components/schemas/File' } } } } };
+    const params = [{ name: 'owner', in: 'path', required: true, schema: { type: 'string' } }, { name: 'repo', in: 'path', required: true, schema: { type: 'string' } }];
+    const m = (await compileText(spec31({
+      '/repos/{owner}/{repo}/readme': { parameters: params, get: { operationId: 'getReadme', responses: ok } },
+      '/repos/{owner}/{repo}/readme/{dir}': { parameters: [...params, { name: 'dir', in: 'path', required: true, schema: { type: 'string' } }], get: { operationId: 'getReadmeInDirectory', responses: ok } },
+    }, { schemas: { File: file } }))).mockModel as OpenApiMockModel;
+    expect(m.operations.find((o) => o.pathTemplate === '/repos/{owner}/{repo}/readme')!.kind).toBe('action');
+    const res = await handleMockRequest(m, new MockStore(), 'ns', { method: 'GET', path: '/repos/octocat/Hello-World/readme' });
+    expect(res.status).toBe(200);
+    expect(Array.isArray(res.body)).toBe(false);
+    expect(res.body).toMatchObject({ name: expect.any(String), path: expect.any(String), content: expect.any(String) });
+    expect(m.operations.find((o) => o.pathTemplate === '/repos/{owner}/{repo}/readme/{dir}')!.kind).toBe('read');
   });
 });
 

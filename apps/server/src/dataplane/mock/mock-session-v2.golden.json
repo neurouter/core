@@ -440,18 +440,6 @@
   },
   {
    "ns": "env",
-   "req": "GET /repos/octocat/hello-world/commits?sha=all",
-   "status": 200,
-   "sha": "cfef7394032fc1cd"
-  },
-  {
-   "ns": "env",
-   "req": "GET /repos/octocat/hello-world/commits {\"sha\":\"open,closed,available,sold\"}",
-   "status": 200,
-   "sha": "6cef989e76f55dc3"
-  },
-  {
-   "ns": "env",
    "req": "GET /repos/other-scope/other-scope/commits",
    "status": 200,
    "sha": "cfef7394032fc1cd"

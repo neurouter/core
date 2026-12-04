@@ -197,7 +197,11 @@ is stored with the suite (`calibration` in the suite file and the console's suit
 
 The mock is deterministic per namespace seed and **data version**:
 
-- filters: equality (comma lists, enums, booleans), range objects (`amount[gte]=50`, `created[lt]=…`);
+- filters: equality (comma lists, enums, booleans), range objects (`amount[gte]=50`, `created[lt]=…`); a param whose
+  description makes it a starting point (GitHub list commits `sha`: "SHA or branch to start listing commits from") is not
+  a filter, so `sha=<branch>` lists commits instead of none;
+- a GET on a collection path whose response is one object with no array (GitHub `/repos/{owner}/{repo}/readme`, beside
+  `/readme/{dir}`) answers that object, not a list of them;
 - sorting: `sort` / `direction` / `order` (dates descending by default); without sort params a list is in the
   order the API documents (0.3.2): newest first when the `sort` default is a date with `direction` default
   `desc`, when the description says so ("most recent … first"), and for every Stripe-style list
@@ -236,7 +240,10 @@ fresh namespace where each named collection holds exactly those items:
 - **Order**: the list shows the items in the seed's order. When the list sorts by a field by default (Stripe:
   `created`, newest first) and no seed item sets it, the generated values of that field are reassigned to match.
 - **Nested collections** are seeded in the scope their items name (`"charge": "demo"`), else the default scope; their
-  objects are also written to the top-level collection that holds their state.
+  objects are also written to the top-level collection that holds their state. A scope param that is not a field of the
+  item (`owner`, `repo` on a GitHub pull) only picks the scope and is not written into the item. Scope values are
+  matched as written: name the scope the prompt names (`"owner": "octocat", "repo": "Hello-World"`), since the
+  default scope (`octocat/hello-world`) is another collection than `octocat/Hello-World`.
 - A seed that cannot be applied (a key that names no collection or several, items that are not objects, repeated ids,
   mixed scopes, a GraphQL mock) rejects the task at calibration with the reason.
 

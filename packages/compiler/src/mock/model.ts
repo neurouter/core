@@ -142,6 +142,18 @@ export function pageSizeFromText(text: unknown): { defaultLimit?: number; maxLim
   return out;
 }
 
+/** A response schema that is one object without any array property: it cannot hold a list. */
+function singletonObject(out: JsonSchema | null): boolean {
+  if (!isObj(out) || out.type === 'array' || !isObj(out.properties)) return false;
+  const defs = defsOf(out);
+  return !Object.values(out.properties as Obj).some((v) => isObj(v) && derefSchema(v, defs).type === 'array');
+}
+
+/** A query param whose description says it is where a list starts ("SHA or branch to start listing commits from"). */
+function startPointParam(text: unknown): boolean {
+  return typeof text === 'string' && /\bstart(?:s|ing)?\s+listing\b|\bstarting\s+point\b/i.test(text);
+}
+
 function singular(word: string): string {
   if (/ies$/.test(word)) return word.slice(0, -3) + 'y';
   if (/sses$|xes$|ches$|shes$/.test(word)) return word.slice(0, -2);
@@ -351,7 +363,9 @@ export function buildMockModel(tools: ToolDef[]): OpenApiMockModel {
       base.kind = b.method === 'GET' ? 'read' : b.method === 'PUT' ? 'replace' : b.method === 'PATCH' ? 'update' : b.method === 'DELETE' ? 'delete' : 'action';
     } else if (resources[keyPath] ?? resources[keyPath.replace(/\/+$/, '')]) {
       resKey = resources[keyPath] ? keyPath : keyPath.replace(/\/+$/, '');
-      if (b.method === 'GET') base.kind = 'list';
+      // a GET whose response is one object with no array at all is a singleton, not a list (GitHub
+      // `GET /repos/{owner}/{repo}/readme` beside `/readme/{dir}`): answered as an object, never as a bare array
+      if (b.method === 'GET' && !singletonObject(out)) base.kind = 'list';
       else if (b.method === 'POST') base.kind = 'create';
       else if (b.method === 'PUT' || b.method === 'PATCH') {
         base.kind = b.method === 'PUT' ? 'replace' : 'update';
@@ -405,6 +419,9 @@ export function buildMockModel(tools: ToolDef[]): OpenApiMockModel {
           (base.sort ??= {}).directionParam = p.name;
           if (ps.default === 'asc' || ps.default === 'desc') base.sort.defaultDirection = ps.default;
         } else {
+          // a starting point, not a filter (GitHub list commits `sha`: "SHA or branch to start listing commits
+          // from"): the value names a branch or commit to list from, not a field value every item must have
+          if (startPointParam(ps.description)) continue;
           const field = fields.has(p.name) ? p.name : [...fields].find((f) => f.toLowerCase() === n);
           if (!field) {
             // a filter on an array field (GitHub `labels`): a scalar or a list of scalars names the values

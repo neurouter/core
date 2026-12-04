@@ -125,6 +125,8 @@ describe('task seed state: nested collections and explicit order', () => {
       ['refund_2', 76],
     ]);
     expect((await get('/v1/charges/demo/refunds/refund_2')).body).toMatchObject({ id: 'refund_2', amount: 76 });
+    // `charge` only names the scope here (this refund schema has no such field): it is not written into the items
+    expect((await get('/v1/charges/demo/refunds')).body.data.some((x) => 'charge' in x)).toBe(false);
     const { store: s2, ns: ns2, get: get2 } = await setup();
     // the seed sets created: its values decide the order, not the seed's position
     await applySeedState(m, s2, ns2, { topups: [{ id: 'topup_1', created: 5 }, { id: 'topup_2', created: 9 }] });
