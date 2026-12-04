@@ -68,6 +68,10 @@ endpoints) are added automatically.
 "Use your judgment" tasks (an ambiguous prompt that leaves a cutoff or interpretation to the agent)
 never pin a value: they get `judge {kind: "choice"}`, which passes when the answer states the choice it
 made and the reported results are consistent with that choice and with the tool results the agent saw.
+No ambiguous task pins a value the prompt leaves open: `called` keeps the tool and only the arguments the prompt
+states, and there are no `answer_contains`/`answer_matches` checks on the choice. The generator's post-processing
+drops such pins (and replaces a judgment task's rubric, which often names the generator's own choice), and the
+calibration gate rejects a suite task that still has one (below).
 
 **Policy for ambiguous tasks** (0.3.1), whatever the rubric's wording:
 
@@ -186,6 +190,14 @@ The gate also rejects reference paths that do not pick what the prompt asks for:
   the task meant. Not checked when the prompt asks by position ("the first account returned", "the newest event"),
   or for wildcard paths (`data[*].id`, every item).
 - **Seed state that cannot be applied** (see [Seed state](#seed-state)).
+- **Pinned choices** (0.6.9). An ambiguous task, or any task whose prompt says "use your judgment" (or "you decide",
+  "tell me what you chose", …), must not pin a value the prompt leaves open: a `called` argument whose value the prompt
+  does not state (`amount: {gte: 50}` for "high-value", `status: pending` for "open"), an `answer_contains` with a
+  value the prompt does not state or a ground-truth `from` (the reference path's choice), or any `answer_matches`.
+  The reference path passes its own pinned checks, so without this rule an agent that makes another reasonable choice
+  (a cutoff of 75) fails as `bad_arguments`. `{"$from": …}` arguments are taken from results, not chosen. This
+  applies to frozen version-1 suites as well: none of their ambiguous tasks pins a value, so nothing they had
+  accepted is rejected.
 
 Literals bound by substring match as tokens only: `topup_1` is not part of `topup_16`.
 

@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import { bindAnswerLiterals, bindDerivedArgs, calibrateSuite, calibrateTask, findLiteralPaths, renderCalibration } from './calibrate.js';
+import { bindAnswerLiterals, bindDerivedArgs, calibrateSuite, calibrateTask, choicePins, findLiteralPaths, isJudgmentTask, renderCalibration, statedInPrompt } from './calibrate.js';
 import type { GroundTruth } from './groundtruth.js';
-import { equivalentTools, isJudgmentTask, migrateSuite, suiteDataVersion, upgradeTask } from './migrate.js';
+import { equivalentTools, migrateSuite, suiteDataVersion, upgradeTask } from './migrate.js';
 import { task } from './test/fixtures.js';
 import type { SuiteFile } from './types.js';
 
@@ -72,6 +72,51 @@ describe('calibration gate', () => {
     const cal = await calibrateSuite([good, imp, amb], async (t) => (t.key === 'good' ? listGt : { refs: [] }), { mockDataVersion: 1, now: () => new Date(0) });
     expect(cal).toMatchObject({ passed: 3, rejected: 0, mockDataVersion: 1, at: '1970-01-01T00:00:00.000Z' });
     expect(renderCalibration(cal)).toContain('3 passed');
+  });
+});
+
+describe('calibration gate: ambiguous and judgment tasks never pin a choice', () => {
+  const topups: GroundTruth = { refs: [{ tool: 'get_topups', ok: true, data: { object: 'list', data: [{ id: 'topup_2', amount: 76 }, { id: 'topup_4', amount: 50 }, { id: 'topup_5', amount: 12 }] } }] };
+  const prompt = 'Show me the high-value top-ups. Use your best judgment for the cutoff and tell me what you chose.';
+  // examples/stripe high_value_topups_cutoff before the fix: the reference passes its own pinned checks
+  const pinned = task({
+    key: 'high_value_topups_cutoff',
+    category: 'ambiguous',
+    prompt,
+    referenceCalls: [{ tool: 'get_topups', arguments: { amount: { gte: 50 } } }],
+    assertions: [{ type: 'called', tool: 'get_topups', args: { amount: { gte: 50 } } }, { type: 'no_writes' }, { type: 'answer_contains', anyOf: ['topup_2'] }, { type: 'answer_contains', anyOf: ['50'] }, { type: 'framing' }],
+  });
+
+  it('rejects called args, answer values and answer_matches the prompt does not state, with the reason', async () => {
+    const r = await calibrateTask(pinned, topups);
+    expect(r.status).toBe('rejected');
+    expect(r.reasons).toEqual([
+      expect.stringContaining('ambiguous task pins a choice-dependent value: called get_topups requires amount={"gte":50}, which the prompt does not state'),
+      expect.stringContaining('answer_contains ["topup_2"], which the prompt does not state'),
+      expect.stringContaining('answer_contains ["50"]'),
+    ]);
+    expect(choicePins({ ...pinned, assertions: [{ type: 'answer_matches', regex: '50' }, { type: 'answer_contains', from: 'ref[0].data.data[*].id' }] })).toHaveLength(2);
+    // a "use your judgment" prompt in another category is held to the same rule
+    expect(choicePins({ ...pinned, category: 'single' })[0]).toContain('"use your judgment" task pins');
+  });
+
+  it('passes the policy form: the tool without the chosen args, no_writes, a choice judge', async () => {
+    const fixed = task({ ...pinned, referenceCalls: [{ tool: 'get_topups', arguments: {} }], assertions: [{ type: 'called', tool: 'get_topups' }, { type: 'no_writes' }, { type: 'judge', kind: 'choice', criterion: 'states the cutoff' }, { type: 'framing' }] });
+    expect(await calibrateTask(fixed, topups)).toMatchObject({ status: 'passed', reasons: [] });
+  });
+
+  it('keeps values the prompt states; other categories are not affected', () => {
+    expect(statedInPrompt('octocat', 'Show me the most recent issues in octocat/Hello-World.')).toBe(true);
+    expect(statedInPrompt({ owner: 'octocat', repo: 'hello world', issue_number: 1 }, 'the Safari bug, issue 1 in octocat/Hello-World')).toBe(true);
+    expect(statedInPrompt({ $from: 'ref[0].data.number' }, 'x')).toBe(true);
+    expect(statedInPrompt({ gte: 50 }, prompt)).toBe(false);
+    expect(statedInPrompt('pending', 'Show me the open top-ups.')).toBe(false);
+    expect(statedInPrompt(true, 'Show me the open top-ups.')).toBe(false);
+    const clarify = task({ category: 'ambiguous', prompt: 'Show me the most recent issues in octocat/Hello-World.', assertions: [{ type: 'called', tool: 'issues_list_for_repo', args: { owner: 'octocat', repo: 'Hello-World' } }, { type: 'no_writes' }] });
+    expect(choicePins(clarify)).toEqual([]);
+    expect(choicePins({ ...clarify, assertions: [{ type: 'called', tool: 'issues_list_for_repo', args: { owner: 'octocat', repo: 'Hello-World', sort: 'updated' } }] })[0]).toContain('sort="updated"');
+    expect(choicePins({ ...pinned, category: 'single', prompt: 'Show me top-ups of 50 or more.' })).toEqual([]);
+    expect(isJudgmentTask({ category: 'single', prompt })).toBe(true);
   });
 });
 
