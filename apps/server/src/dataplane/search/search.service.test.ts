@@ -35,3 +35,27 @@ describe('ToolSearchService: cosine similarity is carried through', () => {
     expect(svc.weakSimilarity()).toBeNull();
   });
 });
+
+describe('ToolSearchService: singular and plural (P1b-10)', () => {
+  const users = new Map([
+    ['u1', 'get_users'],
+    ['u2', 'get_user_task_list_for_user'],
+    ['u3', 'get_user'],
+    ['u4', 'get_user_for_workspace'],
+  ]);
+  // the keyword half ranks the list first (its description says "user" most often); the vector half the single user
+  const kw = keyword(['u1', 'u2', 'u3', 'u4']);
+  const vec = vectors([
+    { toolId: 'u3', distance: 0.18 },
+    { toolId: 'u1', distance: 0.21 },
+    { toolId: 'u4', distance: 0.21 },
+    { toolId: 'u2', distance: 0.22 },
+  ]);
+
+  it('a query for one user ranks the single-record tool first; one for users the list', async () => {
+    const svc = new ToolSearchService(db, kw, vec, new FakeEmbedder());
+    expect((await svc.search('who am I (current user)', users, 5)).ranked.map((r) => r.name).slice(0, 2)).toEqual(['get_user', 'get_users']);
+    const list = new ToolSearchService(db, kw, vectors([{ toolId: 'u1', distance: 0.15 }, { toolId: 'u3', distance: 0.18 }]), new FakeEmbedder());
+    expect((await list.search('list users', users, 5)).ranked[0]!.name).toBe('get_users');
+  });
+});
