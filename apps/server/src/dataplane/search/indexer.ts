@@ -47,6 +47,11 @@ export class SearchIndexer {
       log: Log;
       batchSize?: number;
       debounceMs?: number;
+      /**
+       * Awaited before each embedding batch: resolves when indexing may use the CPU (R-04: never while a large
+       * spec compiles, so the request thread, the compile and the embedder do not share a small CPU quota).
+       */
+      yieldTo?: () => Promise<void>;
     },
   ) {}
 
@@ -90,6 +95,7 @@ export class SearchIndexer {
     let failed = 0;
     for (let i = 0; i < todo.length && !this.closed; i += size) {
       const batch = todo.slice(i, i + size);
+      await this.d.yieldTo?.();
       try {
         const vecs = await embedder.embedDocuments(batch.map((b) => b.doc));
         await vectors.upsert(

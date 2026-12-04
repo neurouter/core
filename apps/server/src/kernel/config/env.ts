@@ -178,6 +178,13 @@ export const EnvFields = z
     EMBEDDINGS_DTYPE: z.enum(['fp32', 'fp16', 'q8', 'q4']).default('q8'),
     EMBEDDINGS_DIMS: z.coerce.number().int().positive().default(384),
     /**
+     * Threads the embedding model may use (ONNX Runtime intra-op threads; inter-op is 1). Default 1: ONNX Runtime
+     * otherwise starts one thread per core the host reports, which in a CPU-limited container (Cloud Run, Docker
+     * `--cpus`) can be several times the CPUs the container may use, and the container's whole CPU quota, the
+     * request thread's included, goes to indexing (R-04).
+     */
+    EMBEDDINGS_THREADS: z.coerce.number().int().min(1).max(64).default(1),
+    /**
      * `search_tools` (contract 2): the best top-3 cosine similarity below which a hybrid search has no strong match.
      * Default: the floor calibrated for EMBEDDINGS_MODEL + EMBEDDINGS_DTYPE (granite-embedding-small-english-r2 q8:
      * 0.86), none for other models (the keyword-coverage rule applies). 0 turns the similarity rule off.

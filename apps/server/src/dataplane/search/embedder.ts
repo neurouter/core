@@ -5,7 +5,7 @@ export type EmbedKind = 'query' | 'index';
 export type EmbedderStatus = 'disabled' | 'idle' | 'loading' | 'ready' | 'error';
 
 export type WorkerInbound =
-  | { type: 'init'; model: string; dtype: string; modelsDir: string; allowRemote: boolean; pooling: 'cls' | 'mean' }
+  | { type: 'init'; model: string; dtype: string; modelsDir: string; allowRemote: boolean; pooling: 'cls' | 'mean'; threads: number }
   | { type: 'embed'; id: number; texts: string[] };
 
 export type WorkerOutbound =
@@ -63,6 +63,8 @@ export interface WorkerEmbedderOptions {
   dims: number;
   modelsDir: string;
   allowRemote: boolean;
+  /** ONNX Runtime intra-op threads (EMBEDDINGS_THREADS). Default 1. */
+  threads?: number;
   /** Spawns the worker; default runs `embed-worker` in a worker thread. */
   createWorker?: () => WorkerLike;
   log?: { info: (o: object, m: string) => void; warn: (o: object, m: string) => void; error: (o: object, m: string) => void };
@@ -138,7 +140,7 @@ export class WorkerEmbedder implements Embedder {
     w.on('message', (msg) => this.onMessage(w, msg));
     w.on('error', (err) => this.onCrash(w, err.message));
     w.on('exit', (code) => this.onCrash(w, `worker exited with code ${code}`));
-    w.postMessage({ type: 'init', model: this.o.model, dtype: this.o.dtype, modelsDir: this.o.modelsDir, allowRemote: this.o.allowRemote, pooling: this.profile.pooling });
+    w.postMessage({ type: 'init', model: this.o.model, dtype: this.o.dtype, modelsDir: this.o.modelsDir, allowRemote: this.o.allowRemote, pooling: this.profile.pooling, threads: this.o.threads ?? 1 });
     this.o.log?.info({ model: this.o.model, dtype: this.o.dtype }, 'embedding worker starting');
   }
 

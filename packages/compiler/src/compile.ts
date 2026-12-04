@@ -345,3 +345,24 @@ export function finalize(t: ToolDef, namespace: string): ToolDef {
   t.defHash = jcsHash(agentDefinition(t));
   return t;
 }
+
+/**
+ * A compile result under another Python namespace: exactly what compiling the same input with `namespace` gives.
+ * The namespace (the server slug, `-` → `_`) reaches the output in three places only, all set after the tools
+ * are built: each tool's `pyName` (`<ns>.<fn>`), a composite tool's `binding.namespace`, and the stubs (keyed by
+ * namespace, whose first line names it). Nothing hashed depends on it (`defHash` hashes `pySignature`, which has
+ * no namespace; the build hash is spec + overlay + compiler). So the import wizard compiles a spec once and
+ * renames the result for whatever slug the server gets.
+ */
+export function withNamespace(r: CompileResult, namespace: string): CompileResult {
+  const from = Object.keys(r.pythonStubs);
+  if (from.length === 1 && from[0] === namespace) return r;
+  const rename = (t: ToolDef): ToolDef => ({ ...t, pyName: `${namespace}.${pyIdent(t.name)}`, ...(t.binding.type === 'composite' ? { binding: { ...t.binding, namespace } } : {}) });
+  const header = (pyi: string, old: string) => (pyi.startsWith(`# ${old}.pyi `) ? `# ${namespace}.pyi ${pyi.slice(`# ${old}.pyi `.length)}` : pyi);
+  return {
+    ...r,
+    tools: r.tools.map(rename),
+    baseTools: r.baseTools.map(rename),
+    pythonStubs: Object.fromEntries(Object.entries(r.pythonStubs).map(([ns, pyi]) => [namespace, header(pyi, ns)])),
+  };
+}

@@ -1,8 +1,13 @@
 import { createHash } from 'node:crypto';
-import type { CompileResult } from '@neurouter/compiler';
+import { withNamespace, type CompileResult } from '@neurouter/compiler';
+import type { Diagnostic } from '@neurouter/shared';
 import { unpackResult, type Compiled } from './compile-runner.js';
 
-/** What a compile depends on, apart from the compiler version (one process runs one version). */
+/**
+ * What a compile depends on, apart from the compiler version (one process runs one version). The namespace is
+ * not part of the key: it only names things in the result (`withNamespace`), so a result compiled under one
+ * namespace is renamed for the one asked for.
+ */
 export interface CompileKeyInput {
   bytes: Uint8Array;
   /** The format hint the compile got (`undefined` = detected). */
@@ -16,20 +21,34 @@ export interface CompileKeyInput {
 
 const sha256 = (b: Uint8Array | string) => createHash('sha256').update(b).digest('hex');
 
-/** The cache key of a compile; `discovery`/`pinned` default as in `lint` (auto, none). */
+/** The cache key of a compile; `discovery`/`pinned` default as in `lint` (auto, none). No namespace (see above). */
 export function compileKey(i: CompileKeyInput, specHash = sha256(i.bytes)): string {
-  return sha256(JSON.stringify([specHash, i.format ?? '', i.graphql ?? null, i.overlay ?? '', i.namespace, i.discovery ?? 'auto', i.pinned ?? []]));
+  return sha256(JSON.stringify([specHash, i.format ?? '', i.graphql ?? null, i.overlay ?? '', i.discovery ?? 'auto', i.pinned ?? []]));
+}
+
+/** What validating an overlay shows (the Overlay page): read without unpacking the whole result. */
+export interface CompileSummary {
+  ok: boolean;
+  diagnostics: Diagnostic[];
+  toolCount: number;
+  visibleCount: number;
+  lintScore: number;
+}
+
+export function summarize(r: CompileResult): CompileSummary {
+  return { ok: r.ok, diagnostics: r.diagnostics, toolCount: r.tools.length, visibleCount: r.tools.filter((t) => !t.hidden).length, lintScore: r.lint?.score ?? 0 };
 }
 
 /**
- * The last successful wizard compiles (P1-22): the import wizard's preview compiles the spec once, and creating
+ * The last successful compiles (P1-22, N-2): the import wizard's preview compiles the spec once, and creating
  * the server from that preview reuses the result instead of compiling it again (a large spec such as Stripe's
- * takes 20 s or more per compile). Entries are packed results (R-02: Stripe about 7 MB, where the result
- * object holds ~280 MB of heap), at most `max` of them and `maxBytes` in all, for `ttlMs`. A miss (another
- * replica, a restart, a changed slug) only costs the compile it saves.
+ * takes 20 s or more per compile), whatever slug the server gets; an overlay draft is compiled once to
+ * validate it, and its publish reuses that compile. Entries are packed results (R-02: Stripe about 7 MB, where
+ * the result object holds ~280 MB of heap), at most `max` of them and `maxBytes` in all, for `ttlMs`. A miss
+ * (another replica, a restart) only costs the compile it saves.
  */
 export class CompileCache {
-  private readonly entries = new Map<string, { packed: Buffer; at: number }>();
+  private readonly entries = new Map<string, { packed: Buffer; at: number; summary: CompileSummary }>();
   private readonly inflight = new Map<string, Promise<Compiled>>();
 
   constructor(
@@ -45,9 +64,10 @@ export class CompileCache {
     const specHash = sha256(input.bytes);
     const keys = new Set([compileKey(input, specHash)]);
     if (c.result.format && c.result.format !== input.format) keys.add(compileKey({ ...input, format: c.result.format }, specHash));
+    const summary = summarize(c.result);
     for (const k of keys) {
       this.entries.delete(k);
-      this.entries.set(k, { packed: c.packed, at: this.now() });
+      this.entries.set(k, { packed: c.packed, at: this.now(), summary });
     }
     // two keys can share one entry: count distinct buffers against `max` and `maxBytes`
     const distinct = () => [...new Set([...this.entries.values()].map((e) => e.packed))];
@@ -60,11 +80,17 @@ export class CompileCache {
     return this.entries.has(compileKey(input));
   }
 
-  /** The cached result (unpacked; the entry stays). */
+  /** The cached result (unpacked, under `input.namespace`; the entry stays). */
   peek(input: CompileKeyInput): CompileResult | null {
     this.expire();
     const e = this.entries.get(compileKey(input));
-    return e ? unpackResult(e.packed) : null;
+    return e ? withNamespace(unpackResult(e.packed), input.namespace) : null;
+  }
+
+  /** The cached result's validation summary, without unpacking the result. */
+  summary(input: CompileKeyInput): CompileSummary | null {
+    this.expire();
+    return this.entries.get(compileKey(input))?.summary ?? null;
   }
 
   /** The cached result, removed with every key that points at it (a build consumes it once). */
@@ -73,12 +99,12 @@ export class CompileCache {
     const e = this.entries.get(compileKey(input));
     if (!e) return null;
     for (const [k, x] of [...this.entries]) if (x.packed === e.packed) this.entries.delete(k);
-    return unpackResult(e.packed);
+    return withNamespace(unpackResult(e.packed), input.namespace);
   }
 
   /**
-   * The result for `input`: the cached one, the compile already running for the same input (the wizard starts
-   * one when the slug changes; Finish waits for it instead of compiling again), or `run()`, kept when ok.
+   * The result for `input` (under `input.namespace`): the cached one, the compile already running for the same
+   * input (Finish waits for it instead of compiling again), or `run()`, kept when ok.
    */
   async getOrCompile(input: CompileKeyInput, run: () => Promise<Compiled>): Promise<CompileResult> {
     const hit = this.peek(input);
@@ -94,13 +120,19 @@ export class CompileCache {
       this.inflight.set(k, mine);
       void mine.catch(() => undefined).finally(() => this.inflight.get(k) === mine && this.inflight.delete(k));
     }
-    return (await p).result;
+    // a compile another caller started may have run under another namespace
+    return withNamespace((await p).result, input.namespace);
   }
 
   /** Drops the entry of `input` (and every key that shares it). */
   delete(input: CompileKeyInput): void {
     const e = this.entries.get(compileKey(input));
     if (e) for (const [k, x] of [...this.entries]) if (x.packed === e.packed) this.entries.delete(k);
+  }
+
+  /** Drops every entry (tests: a new process). */
+  clear(): void {
+    this.entries.clear();
   }
 
   get size(): number {
@@ -118,5 +150,8 @@ export class CompileCache {
   }
 }
 
-/** The process-wide cache shared by the spec-preview routes and `BuildsService`. */
+/** The process-wide cache of the spec-preview routes (the import wizard). */
 export const wizardCompiles = new CompileCache();
+
+/** The process-wide cache of `BuildsService.compileWith`: overlay drafts, publishes, rebuilds. */
+export const serverCompiles = new CompileCache();
