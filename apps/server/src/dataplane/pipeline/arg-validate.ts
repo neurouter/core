@@ -66,6 +66,15 @@ function setAt(root: unknown, path: string[], value: unknown): void {
 }
 
 /**
+ * Valid, or invalid only on `format` (P1b-08): a format is an annotation (JSON Schema 2020-12's default), not a
+ * gate. Specs declare `date-time` where the API takes `YYYY-MM-DD` (Twilio `DateSent`) or `now` (Asana
+ * `completed_since`); the API is the judge of its own values, and its error comes back as `upstream_rejected`.
+ */
+function passes(v: ValidateFunction, args: unknown): boolean {
+  return v(args) || (v.errors ?? []).every((e) => e.keyword === 'format');
+}
+
+/**
  * Validates `call_tool` arguments against the PINNED input schema (backend §5.6 step 3):
  * JSON Schema 2020-12 via Ajv, compiled once per pinned hash, with depth/size limits and no
  * remote `$ref` resolution (an unresolvable schema fails closed).
@@ -102,8 +111,8 @@ export class ArgValidator {
   check(hash: string, schema: Record<string, unknown>, args: unknown): ArgCheck {
     const v = this.compile(hash, schema);
     if (v instanceof Error) return { ok: false, errors: [v.message], issues: [] };
-    if (v(args)) return { ok: true };
-    const errs = (v.errors ?? []).slice(0, 20);
+    if (passes(v, args)) return { ok: true };
+    const errs = (v.errors ?? []).filter((e) => e.keyword !== 'format').slice(0, 20);
     const coerced = this.coerce(v, args);
     if (coerced) return { ok: true, ...coerced };
     return {
@@ -139,7 +148,7 @@ export class ArgValidator {
       }
       if (!done.size) return null;
       cur = next;
-      if (v(cur)) return { value: cur, coerced: [...changed] };
+      if (passes(v, cur)) return { value: cur, coerced: [...changed] };
     }
     return null;
   }

@@ -1,1 +1,1 @@
-export const COMPILER_VERSION = '0.3.4';
+export const COMPILER_VERSION = '0.3.5';
