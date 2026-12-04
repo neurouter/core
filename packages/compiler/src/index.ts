@@ -4,7 +4,7 @@ export { compileOpenApi, cleanDescription, type OpenApiCompileOutput } from './o
 export { matchErrorBody, parseErrorWhen, parseBodyPath, statusOfErrorCode, errorRuleProblem, detectErrorBody, type BodyError, type ErrorWhen } from './error-body.js';
 export { SchemaResolver, schemaDepth, countFields, defsOf, derefSchema, defRefName, withDefs, pruneDefs, INPUT_SCHEMA_LIMITS, OUTPUT_SCHEMA_LIMITS, OMITTED_KEY, type SchemaLimits, type ConvertResult } from './openapi/schema.js';
 export { GRAPHQL_ACCEPT, GRAPHQL_INTROSPECTION_QUERY, readIntrospectionResponse, type IntrospectionOutcome } from './graphql/introspection.js';
-export { compileGraphql, loadGraphqlSchema, selectionFor, buildDocument, documentWithSelection, type GraphqlCompileOutput } from './graphql/compile-graphql.js';
+export { compileGraphql, loadGraphqlSchema, selectionFor, buildDocument, documentWithSelection, documentForFields, isListWrapper, connectionList, type GraphqlCompileOutput } from './graphql/compile-graphql.js';
 export { snakeCase, toToolName, nameFromMethodPath, uniquify, pyNamespace, pyIdent, isVerb, PY_KEYWORDS, destructiveVerb, DESTRUCTIVE_VERBS } from './naming.js';
 export { parseOverlay, selectorLine, type ParsedOverlay } from './overlay/parse.js';
 export { applyOverlay, matchesSelector, selectorClass, compositeTool, type ApplyResult } from './overlay/apply.js';
@@ -45,7 +45,7 @@ export {
   type MockStateStore,
 } from './mock/store.js';
 export { handleMockRequest, applyListQuery, MOCK_PAGING_HEADER, type MockRequest, type MockResponse } from './mock/handler.js';
-export { handleGraphqlMock } from './mock/graphql.js';
+export { handleGraphqlMock, graphqlSchemaOf, executableSchema, withoutIncremental } from './mock/graphql.js';
 export { applySeedState, planSeedState, seedStateCollections, SeedStateError, SEED_STATE_SETTINGS, type SeedPlanEntry } from './mock/seed-state.js';
 export { generateValue, seededFaker, hashSeed, stringFits, exampleFits, mockDataVersionOf, withMockDataVersion, MOCK_DATA_VERSION, mockScaleOf, withMockScale, mockScaleSegment, normalizeMockScale, scaledCount, MOCK_SCALE_MAX, MOCK_SCALE_PAGE_MAX, type MockDataVersion, type MockScale } from './mock/generate.js';
 export { sha256Hex, jcsHash } from './util.js';

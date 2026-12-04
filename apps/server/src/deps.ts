@@ -33,7 +33,7 @@ import { DEFAULT_MODEL_KEYS, DEFAULT_QUOTAS, DEFAULT_SECRET_REFS, DEFAULT_USAGE,
 import { JobsService } from './kernel/jobs/jobs.service.js';
 import { McpAuthenticator } from './dataplane/auth/authenticate.js';
 import { ExternalJwtVerifier } from './dataplane/auth/external-jwt.js';
-import { ClientCredentialsCache, CredentialResolver } from './dataplane/http/credentials.js';
+import { ClientCredentialsCache, clientCredentialsFetcher, CredentialResolver } from './dataplane/http/credentials.js';
 import { HttpInvoker } from './dataplane/http/invoker.js';
 import { DbMockStateStore } from './dataplane/mock/db-store.js';
 import { InProcessMock } from './dataplane/mock/mock-upstream.js';
@@ -332,12 +332,7 @@ export function createServices(input: ServiceInputs) {
   const customers = new CustomersService(db, clock, audit);
   const upstreamOAuth = new UpstreamOAuthService({ db, clock, envelope, coord, audit, secrets: namedSecrets.resolver(envRefs), fetch: (allowHttp) => upstreamFetchFor(allowHttp), publicUrl: config.publicUrl, pepper: config.hashPepper, isMember, customers, log: logger });
   const credentials = new CredentialResolver(namedSecrets.resolver(envRefs), {
-    clientCredentials: new ClientCredentialsCache(async (d, secret) => {
-      const body = new URLSearchParams({ grant_type: 'client_credentials', client_id: d.clientId ?? '', client_secret: secret, ...(d.scopes?.length ? { scope: d.scopes.join(' ') } : {}) });
-      const res = await upstreamFetchFor(false)(d.tokenUrl ?? '', { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json' }, body: body.toString() });
-      if (!res.ok) throw new Error(`token endpoint answered ${res.status}`);
-      return (await res.json()) as { access_token: string; expires_in?: number };
-    }),
+    clientCredentials: new ClientCredentialsCache(clientCredentialsFetcher(() => upstreamFetchFor(false))),
     upstreamTokens: (tenantId, environmentId, userId) => upstreamOAuth.token(tenantId, environmentId, userId),
     now,
   });

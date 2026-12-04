@@ -1,5 +1,6 @@
 import type { UpstreamAuthDescriptor } from '../../kernel/runtime-config.js';
 import { upstreamConnectUrl } from '../../kernel/connect-url.js';
+import type { FetchLike } from '../../kernel/lib/net/safe-fetch.js';
 
 /** Resolves a secret reference (`env:NAME` | `secret:NAME`) at call time; null when missing. */
 export type SecretResolver = (ref: string, scope: { tenantId: string; environmentId: string }) => Promise<string | null>;
@@ -19,6 +20,33 @@ export interface CredentialContext {
   /** Inbound external-AS bearer and its audiences (forwardInboundToken, §13.4). */
   inbound?: { bearer: string; audiences: string[] } | null;
   publicUrl: string;
+}
+
+/** The token endpoint answered an HTTP error (the network itself worked). */
+export class TokenEndpointError extends Error {
+  constructor(
+    readonly status: number,
+    readonly oauthError: string | null,
+  ) {
+    super(`token endpoint answered ${status}${oauthError ? ` (${oauthError})` : ''}`);
+    this.name = 'TokenEndpointError';
+  }
+}
+
+/**
+ * Fetches a client-credentials token (RFC 6749 §4.4). An HTTP error is a TokenEndpointError; a network failure
+ * rejects as the fetch does (`fetch failed` with its cause, AbortError, TimeoutError).
+ */
+export function clientCredentialsFetcher(fetch: () => FetchLike): (d: UpstreamAuthDescriptor, clientSecret: string) => Promise<{ access_token: string; expires_in?: number }> {
+  return async (d, secret) => {
+    const body = new URLSearchParams({ grant_type: 'client_credentials', client_id: d.clientId ?? '', client_secret: secret, ...(d.scopes?.length ? { scope: d.scopes.join(' ') } : {}) });
+    const res = await fetch()(d.tokenUrl ?? '', { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json' }, body: body.toString() });
+    if (!res.ok) {
+      const json = (await res.json().catch(() => null)) as { error?: unknown } | null;
+      throw new TokenEndpointError(res.status, typeof json?.error === 'string' ? json.error : null);
+    }
+    return (await res.json()) as { access_token: string; expires_in?: number };
+  };
 }
 
 /** Client-credentials tokens cached per environment, in memory only, until expires_in − 60 s. */

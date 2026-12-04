@@ -1,5 +1,6 @@
 import { GRAPHQL_ACCEPT, MOCK_PAGING_HEADER, matchErrorBody, shapeResponse, wrapStructured } from '@neurouter/compiler';
-import { graphqlCallUrl, graphqlVariables } from './graphql-url.js';
+import { classifyCallFailure } from './call-failure.js';
+import { graphqlCallUrl, graphqlDocument, graphqlVariables } from './graphql-url.js';
 import {
   META_CALL_ID,
   META_DRY_RUN,
@@ -27,7 +28,7 @@ import { hashCanonical } from '../../kernel/lib/jcs.js';
 import { newId } from '../../kernel/lib/ids.js';
 import type { Metrics } from '../../kernel/observability/metrics.js';
 import type { CredentialResolver } from '../http/credentials.js';
-import { InvokeError, type HttpInvoker, type MockUpstream, type UpstreamResponse } from '../http/invoker.js';
+import type { HttpInvoker, MockUpstream, UpstreamResponse } from '../http/invoker.js';
 import { buildHttpRequest, RequestBuildError, toSpecArgs, applyArgTransforms, hostAllowed } from '../http/request-builder.js';
 import type { RateLimiter } from '../rate-limit/limiter.js';
 import { sleepFor, takePaced, type PaceBudget } from '../rate-limit/pacer.js';
@@ -582,10 +583,12 @@ export class Pipeline {
     // 0.3.3: a read retries a 429/503 that says when (bounded; within a script's wall time); writes never retry.
     // `limits.upstreamConcurrency` caps in-flight upstream calls of the environment.
     const upstreamOpts = { retry: tool.risk.write ? null : { ...UPSTREAM_RETRY, ...(opts.pace ? { deadline: opts.pace.deadline } : {}) }, maxConcurrent: lim.upstreamConcurrency ?? null };
+    // GraphQL: contract 2 `fields` narrows the selection set the API computes and sends
+    const gqlDocument = tool.binding.type === 'graphql' ? graphqlDocument(tool, own?.fields, () => ctx.bundle.build.mockModel()) : '';
     try {
       if (env.isMock) {
         step('routing', 'pass', 'mock');
-        upstream = await this.callMock(ctx, tool, specArgs, extraQuery);
+        upstream = await this.callMock(ctx, tool, specArgs, extraQuery, gqlDocument);
       } else {
         const cred = await this.d.credentials.resolve(env.auth, {
           tenantId: ctx.tenantId,
@@ -605,7 +608,7 @@ export class Pipeline {
           if (!hostAllowed(url, env.allowedHosts)) throw new RequestBuildError(`host ${url.host} is not in allowedHosts`, 'host_not_allowed');
           urlTemplate = url.pathname;
           const variables = graphqlVariables(tool, specArgs);
-          const body = JSON.stringify({ query: tool.binding.document, variables });
+          const body = JSON.stringify({ query: gqlDocument, variables });
           upstream = await this.traced(ctx, tool.name, (trace) => this.d.http.invoke(env.id, { method: 'POST', url, urlTemplate, headers: { accept: GRAPHQL_ACCEPT, 'content-type': 'application/json', 'user-agent': `neurouter/${this.d.version}`, ...lower(env.headers), ...cred.headers, ...trace }, body }, { timeoutMs: lim.timeoutMs, maxBytes: lim.maxResponseBytes, allowHttp: env.allowHttp, ...upstreamOpts, ...(opts.signal ? { signal: opts.signal } : {}) }));
         } else {
           const req = buildHttpRequest(tool, specArgs, { baseUrl: env.baseUrl, headers: env.headers, allowedHosts: env.allowedHosts, credentials: cred, extraQuery }, this.d.version);
@@ -620,7 +623,21 @@ export class Pipeline {
         if (err.code === 'host_not_allowed') return fail('denied_policy', 'blocked', 'policy_denied', err.message, { policy: 'allowed-hosts', message: err.message });
         return fail(decision, 'invalid_args', 'invalid_args', err.message, { errors: err.message });
       }
-      const ie = err instanceof InvokeError ? err : new InvokeError((err as Error).message, 'transport');
+      // network-shaped failures (also from outside the invoker, e.g. a token endpoint) stay transport errors to retry;
+      // a token endpoint refusing the client credentials is an auth error; anything else (every exception on the
+      // mock path, a bug) is Neurouter's own and never reported as the API being unreachable
+      const failure = classifyCallFailure(err, { mock: env.isMock });
+      if (failure.kind === 'internal') {
+        step('upstream', 'fail', 'internal');
+        this.d.log.warn({ err, tool: tool.name, mock: env.isMock }, 'tool call failed inside Neurouter');
+        return fail(decision, 'tool_error', 'internal_error', `Neurouter failed while calling ${env.isMock ? 'the mock of ' : ''}${tool.name} (an internal error, not the API): ${failure.detail}`, { detail: failure.detail, mock: env.isMock });
+      }
+      if (failure.kind === 'credential_rejected') {
+        step('routing', 'fail', 'token_rejected');
+        const message = `The token endpoint of ${envLabel(ctx)} refused its client credentials (${failure.message}); ${tool.name} was not called. An operator must fix the environment's credential.`;
+        return fail(decision, 'tool_error', 'upstream_auth', message, { status: failure.status }, { spec: { text: message } });
+      }
+      const ie = failure.error;
       step('upstream', 'fail', ie.kind);
       if (ie.kind === 'cancelled') {
         record(decision, 'cancelled', { errorCode: 'cancelled' });
@@ -986,7 +1003,7 @@ export class Pipeline {
     return `Allow ${ctx.client.name ?? 'this agent'} to ${tool.title || tool.name} in ${envLabel(ctx)}?\n${p.method} ${p.path}\n${summary}`;
   }
 
-  private async callMock(ctx: RunContext, tool: ToolDef, specArgs: Record<string, unknown>, extraQuery: Record<string, string | string[]> = {}): Promise<UpstreamResponse> {
+  private async callMock(ctx: RunContext, tool: ToolDef, specArgs: Record<string, unknown>, extraQuery: Record<string, string | string[]> = {}, gqlDocument = ''): Promise<UpstreamResponse> {
     // bound to the authenticated request: its tenant, its environment, `env` unless an eval namespace was accepted (G13)
     const ns = { tenantId: ctx.tenantId, environmentId: ctx.environment.id, name: ctx.mockNamespace ?? 'env' };
     const started = this.d.now();
@@ -1011,7 +1028,7 @@ export class Pipeline {
       if (ctx.contract === 2) headers[MOCK_PAGING_HEADER] = 'tokens';
     } else if (tool.binding.type === 'graphql') {
       path = tool.binding.endpointPath ?? '/graphql';
-      body = { query: tool.binding.document, variables: graphqlVariables(tool, specArgs) };
+      body = { query: gqlDocument || tool.binding.document, variables: graphqlVariables(tool, specArgs) };
     }
     const res = await this.d.mock.handle({ ns, method, path, query, headers, body, mockModel: ctx.bundle.build.mockModel() });
     const json = res.body === undefined ? '' : JSON.stringify(res.body);
