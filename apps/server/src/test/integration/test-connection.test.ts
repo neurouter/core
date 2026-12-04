@@ -50,6 +50,7 @@ describe('REST Test connection (real upstream)', () => {
   let base: string;
   let closedPort: number;
   const hits: string[] = [];
+  const auths: Array<string | null> = [];
 
   beforeAll(async () => {
     api = createServer((req, res) => {
@@ -64,9 +65,11 @@ describe('REST Test connection (real upstream)', () => {
       if (req.method === 'GET' && path === '/prh/companies') return res.end('{"totalResults":0,"companies":[]}');
       if (req.method === 'GET' && path === '/slack/users.list') return res.end('{"ok":false,"error":"not_authed"}');
       if (req.method === 'GET' && path === '/slack-bad/users.list') return res.end('{"ok":false,"error":"invalid_cursor","needed":"x"}');
-      if (req.method === 'GET' && path === '/v1/customers') {
-        res.statusCode = req.headers.authorization ? 200 : 401;
-        return res.end(req.headers.authorization ? '{"data":[]}' : '{"error":{"message":"You did not provide an API key."}}');
+      if (req.method === 'GET' && (path === '/v1/customers' || path === '/draft/v1/customers')) {
+        auths.push(req.headers.authorization ?? null);
+        const good = req.headers.authorization === 'Bearer sk_test_probe';
+        res.statusCode = good ? 200 : 401;
+        return res.end(good ? '{"data":[]}' : `{"error":{"message":"${req.headers.authorization ? 'Invalid API Key provided.' : 'You did not provide an API key.'}"}}`);
       }
       res.statusCode = 404;
       res.end('{"error":"not found"}');
@@ -78,10 +81,12 @@ describe('REST Test connection (real upstream)', () => {
     closedPort = (closed.address() as { port: number }).port;
     await new Promise<void>((r) => closed.close(() => r()));
     process.env.PROBE_STRIPE_KEY = 'sk_test_probe';
+    process.env.PROBE_STRIPE_BAD_KEY = 'sk_test_wrong';
     t = await createTestContext({ UPSTREAM_ALLOW_PRIVATE_NETWORKS: 'true' });
   }, 60_000);
   afterAll(async () => {
     delete process.env.PROBE_STRIPE_KEY;
+    delete process.env.PROBE_STRIPE_BAD_KEY;
     await t?.close();
     await new Promise<void>((r) => api.close(() => r()));
   });
@@ -115,13 +120,22 @@ describe('REST Test connection (real upstream)', () => {
     expect((await t.json(t.admin, { url: `/api/environments/${e.id}` }, 200)).health.status).toBe('up');
   });
 
-  it('stripe-like: GET /v1/customers answers 401 without a key: reachable, and the configured credential is not marked rejected', async () => {
+  it('stripe-like: the saved base URL is probed with the configured credential; a key the API accepts is ok', async () => {
     const e = await env(await server('stripe-probe', STRIPE), `${base}/v1`, { type: 'bearer', secretRef: 'env:PROBE_STRIPE_KEY' });
     hits.length = 0;
+    auths.length = 0;
     const r = await test(e.id);
     expect(hits).toEqual(['GET /v1/customers']);
-    expect(r).toMatchObject({ ok: true, outcome: 'ok', status: 401, credential: 'ok' });
-    expect(r.detail).toMatch(new RegExp(`^GET ${base}/v1/customers \\(GetCustomers\\) answered 401: the API is reachable and asks for a credential`));
+    expect(auths).toEqual(['Bearer sk_test_probe']);
+    expect(r).toMatchObject({ ok: true, outcome: 'ok', status: 200, credential: 'ok' });
+    expect(r.detail).toBe(`GET ${base}/v1/customers (GetCustomers) answered 200 with the configured credential: the API is reachable and accepts the credential.`);
+
+    // an unsaved base URL never gets the stored credential: a 401 there only shows the API is there
+    auths.length = 0;
+    const draft = await test(e.id, { baseUrl: `${base}/draft/v1` });
+    expect(auths).toEqual([null]);
+    expect(draft).toMatchObject({ ok: true, outcome: 'ok', status: 401, credential: 'ok' });
+    expect(draft.detail).toMatch(new RegExp(`^GET ${base}/draft/v1/customers \\(GetCustomers\\) answered 401: the API is reachable and asks for a credential`));
 
     // 5xx from the operation fails (an unsaved base URL)
     hits.length = 0;
@@ -134,6 +148,16 @@ describe('REST Test connection (real upstream)', () => {
     const refused = await test(e.id, { baseUrl: `http://127.0.0.1:${closedPort}/v1` });
     expect(refused).toMatchObject({ ok: false, outcome: 'fail', latencyMs: null });
     expect(refused.detail).toBeTruthy();
+  });
+
+  it('a key the API rejects (401) is reported as rejected, and the test fails (P1b-15)', async () => {
+    const e = await env(await server('stripe-probe-bad', STRIPE), `${base}/v1`, { type: 'bearer', secretRef: 'env:PROBE_STRIPE_BAD_KEY' });
+    auths.length = 0;
+    const r = await test(e.id);
+    expect(auths).toEqual(['Bearer sk_test_wrong']);
+    expect(r).toMatchObject({ ok: false, outcome: 'fail', status: 401, credential: 'rejected' });
+    expect(r.detail).toBe(`GET ${base}/v1/customers (GetCustomers) answered 401 with the configured credential: the API rejected the configured credential. Check the secret (and the username for Basic auth).`);
+    expect((await t.json(t.admin, { url: `/api/environments/${e.id}` }, 200)).health.status).toBe('down');
   });
 
   it('skips a bulk download (zip response, an export by name) and probes a JSON read', async () => {

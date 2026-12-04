@@ -45,5 +45,7 @@ describe('upstream 403 reason', () => {
     expect(call.error).toMatchObject({ code: 'upstream_auth', message: expect.stringContaining(REASON) });
     const cd = await t.json(t.admin, { url: `/api/calls/${call.auditId}` }, 200);
     expect(cd.error.message).toContain(REASON);
+    // P1b-12: a 403 is no verdict on the credential (it was accepted; this request is not allowed)
+    expect(cd.error.title).toBe('Upstream denied access');
   });
 });

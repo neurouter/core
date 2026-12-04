@@ -50,7 +50,8 @@ export const ERROR_CATALOG: Record<ErrorCode, ErrorCatalogEntry> = {
   confirmation_declined: { title: 'Confirmation declined', explanation: 'The user declined the production change "{tool}".', howToFix: 'Do not retry. Ask the user what they want instead.' },
   confirmation_unsupported: { title: 'Confirmation not possible', explanation: 'This client cannot ask the user to confirm writes in this environment, so nothing was changed.', howToFix: 'Show the user the planned change if one was returned; they can run it from a client with MCP elicitation support (protocol 2026-07-28), or in a non-production environment.' },
   credential_missing: { title: 'Upstream credential missing', explanation: 'The {environment} environment has no credential configured ({ref}).', howToFix: 'Tell the user the operator must configure the credential; retrying will not help.' },
-  upstream_auth: { title: 'Upstream rejected the credential', explanation: 'The API answered {status} for "{tool}".', howToFix: 'Call neurouter_whoami; the operator may need to update the credential or grant access.' },
+  // a 403 is no verdict on the credential (Twilio's test credentials, a missing scope): see `errorTitle` for a 401
+  upstream_auth: { title: 'Upstream denied access', explanation: 'The API answered {status} for "{tool}".', howToFix: 'Call neurouter_whoami; the operator may need to update the credential or grant access.' },
   upstream_auth_required: { title: 'Connect your account', explanation: 'This environment calls the API with your own account, which is not connected yet.', howToFix: 'Ask the user to open {connectUrl} and connect their account, then retry.' },
   upstream_not_found: { title: 'Not found', explanation: 'The API answered 404 for "{tool}".', howToFix: 'Check identifiers (list the parent resource first to find valid ids).' },
   upstream_conflict: { title: 'Conflict', explanation: 'The API reported a conflict: {detail}', howToFix: 'Re-read the current state and retry with updated values.' },
@@ -70,6 +71,15 @@ export const ERROR_CATALOG: Record<ErrorCode, ErrorCatalogEntry> = {
   quota_exceeded: { title: 'Usage limit reached', explanation: '{message}', howToFix: 'Tell the user a usage limit of this deployment was reached.{retryHint}{upgradeHint}' },
   internal_error: { title: 'Neurouter internal error', explanation: 'Neurouter failed while handling "{tool}" (not the API): {detail}', howToFix: 'Do not retry the same call; call neurouter_report_issue with the error_id so the operator can fix it.' },
 };
+
+/**
+ * The title of an error, by its detail where that says more than the code (P1b-12): `upstream_auth` covers a 401 (the
+ * API rejected the credential) and a 403 (the credential was accepted, but may not do this).
+ */
+export function errorTitle(code: string, detail: Record<string, unknown> = {}): string {
+  if (code === 'upstream_auth' && Number(detail.status) === 401) return 'Upstream rejected the credential';
+  return (ERROR_CATALOG as Record<string, ErrorCatalogEntry | undefined>)[code]?.title ?? code;
+}
 
 /** Fills `{name}` placeholders; unknown placeholders become empty strings. */
 export function fillTemplate(template: string, vars: Record<string, unknown>): string {
