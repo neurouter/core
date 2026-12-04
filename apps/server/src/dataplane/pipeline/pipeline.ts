@@ -651,7 +651,8 @@ export class Pipeline {
         return { ok: false, unknown: false, decision, status: 'cancelled', result: errorResult('Cancelled', null, 'upstream_error'), auditId, tool, draft: errorDraft({ code: 'unavailable', message: 'The call was cancelled.', retry: 'yes', tool, name, args: rawArgs }) };
       }
       if (ie.kind === 'timeout') return fail(decision, 'timeout', 'timeout', `The API did not answer within ${lim.timeoutMs} ms.`, { timeoutMs: lim.timeoutMs });
-      if (ie.kind === 'response_too_large') return fail(decision, 'upstream_error', 'response_too_large', `The API response exceeded ${lim.maxResponseBytes} bytes.`, { maxBytes: lim.maxResponseBytes }, { spec: { maxBytes: lim.maxResponseBytes } });
+      // R-07: the API answered; the gateway's size limit refused the response (audited as a limit, not an upstream failure)
+      if (ie.kind === 'response_too_large') return fail(decision, 'limit_exceeded', 'response_too_large', `The API response exceeded ${lim.maxResponseBytes} bytes.`, { maxBytes: lim.maxResponseBytes }, { spec: { maxBytes: lim.maxResponseBytes } });
       if (ie.kind === 'blocked') return fail('denied_policy', 'blocked', 'policy_denied', 'The upstream address is not allowed by the outbound network policy.', { policy: 'ssrf-guard', message: 'blocked address' });
       return fail(decision, 'upstream_error', 'upstream_error', `The API is unreachable (${ie.kind}).`, { detail: ie.message.slice(0, 300) });
     }
@@ -736,7 +737,7 @@ export class Pipeline {
     let listFit: ListFitNotes | null = null;
     let fieldsNote: (FieldsCheck & { fellBack: boolean }) | null = null;
     // contract 2: where the upstream's next page starts (read from the raw body, before shaping drops keys)
-    const signals = plan?.list ? nextSignals(plan, specArgs, body, upstream.headers, env.isMock ? MOCK_BASE : env.baseUrl, sizeDefault(tool, plan), position?.k === 'p' ? position.b : undefined) : null;
+    const signals = plan?.list ? nextSignals(plan, specArgs, body, upstream.headers, env.isMock ? MOCK_BASE : env.baseUrl, sizeDefault(tool, plan), position?.k === 'p' ? position.b : undefined, position?.k === 'l') : null;
     try {
       // scripts get whole (shaped) values: no maxItems/maxBytes on inner calls; the script reduces the data
       // and run_script's result-size limit bounds what it returns. Tool-mode results keep both limits.

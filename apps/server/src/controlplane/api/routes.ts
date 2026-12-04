@@ -39,12 +39,19 @@ export function registerEndpoint<D extends EndpointDef>(
   if (def.response && def.kind === 'json') schema.response = { [def.status]: def.response };
   const ids = idParamsOf(def.path);
   const preHandler = ids.length ? [idGuard(ids), ...(opts.preHandler ? (Array.isArray(opts.preHandler) ? opts.preHandler : [opts.preHandler]) : [])] : opts.preHandler;
+  // R-08: no body where every body field is optional is the empty body (`POST /environments/:id/test` with nothing)
+  const emptyBodyOk = def.body !== undefined && def.body.safeParse({}).success;
+  const emptyBody = async (req: FastifyRequest) => {
+    if (req.body === undefined || req.body === null) req.body = {};
+  };
+  const preValidation = emptyBodyOk ? [emptyBody, ...(opts.preValidation ? (Array.isArray(opts.preValidation) ? opts.preValidation : [opts.preValidation]) : [])] : opts.preValidation;
   app.withTypeProvider<ZodTypeProvider>().route({
     method: def.method,
     url: def.path,
     schema,
     ...opts,
     ...(preHandler ? { preHandler } : {}),
+    ...(preValidation ? { preValidation } : {}),
     // the contract's access levels drive the coarse auth gate (installWebAuth) before validation
     config: { ...((opts.config as object | undefined) ?? {}), access: def.access, tenant: def.tenant !== false },
     handler: async (req, reply) => {

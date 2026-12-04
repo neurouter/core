@@ -79,6 +79,21 @@ describe('fitList: no silent cuts', () => {
     expect(one.shown).toBe(1);
   });
 
+  it('R-09: when items are cut by size anyway, the items shown keep their nested values (GeoJSON properties)', () => {
+    const feature = (i: number) => ({ type: 'Feature', id: i, updated: '2026-12-01T00:00:00Z', source: 'road-weather', geometry: { type: 'Point', coordinates: [24.9, 60.1] }, properties: { id: i, name: `station_${i}`, collectionStatus: 'GATHERING', state: null, dataUpdatedTime: '2026-12-01T00:00:00Z', municipality: 'Helsinki', province: 'Uusimaa', sensors: [1, 2, 3, 4, 5, 6] } });
+    const full = { type: 'FeatureCollection', features: Array.from({ length: 800 }, (_, i) => feature(i + 1)) };
+    const f = fitList(full, { projected: false })!;
+    expect(f.cutBy).toBe('bytes');
+    expect(f.dropped).toEqual([]);
+    expect(f.shown).toBeGreaterThanOrEqual(10);
+    expect((f.value as { features: unknown[] }).features[0]).toEqual(feature(1));
+    expect(jsonBytes(f.value)).toBeLessThanOrEqual(64 * 1024);
+    // items whose nested values are so large that fewer than 10 would fit keep the compact form
+    const huge = fitList(list(400, 9000), { projected: false })!;
+    expect(huge.dropped).toEqual(['meta']);
+    expect(huge.shown).toBeGreaterThan(10);
+  });
+
   it('values without a list are left to the caller', () => {
     expect(fitList({ id: 1, name: 'x' }, { projected: false })).toBeNull();
   });

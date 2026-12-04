@@ -101,6 +101,17 @@ describe('paging plan and the contract-2 input schema (D6)', () => {
 
 describe('next-page signals per upstream style', () => {
   const ids = (n: number, from = 1) => Array.from({ length: n }, (_, i) => ({ id: `w_${from + i}` }));
+  it('R-10: a page reached by a next link that has none is the last, even when a total and short pages disagree', () => {
+    // a page-number API without a page-size argument, a total of 50, pages of 20 sent with Link headers
+    const noSize = listTool('get_companies', [{ name: 'name' }, { name: 'page', type: 'integer' }], wrapper('companies', { totalResults: { type: 'integer' } }));
+    const body = (n: number, from: number) => ({ totalResults: 50, companies: ids(n, from) });
+    expect(nextSignals(pagingPlan(noSize), { page: 3 }, body(10, 41), {}, 'https://api.test', undefined, undefined, true)).toMatchObject({ more: false, next: null });
+    // without the link (a page cursor that knows the 40 items before it) the total decides the same way
+    expect(nextSignals(pagingPlan(noSize), { page: 3 }, body(10, 41), {}, 'https://api.test', undefined, 40)).toMatchObject({ more: false });
+    // a link-followed page that has its own next link goes on
+    expect(nextSignals(pagingPlan(noSize), { page: 2 }, body(20, 21), { link: '<https://api.test/companies?page=3&per_page=20>; rel="next"' }, 'https://api.test', undefined, undefined, true)).toMatchObject({ more: true, next: { k: 'l' } });
+  });
+
   it('cursor token, page/per_page (+Link), offset/limit (+total), starting_after (+has_more), page tokens', () => {
     expect(nextSignals(pagingPlan(cursorTool), {}, { data: ids(5), next_cursor: '5' }, {}, 'https://api.test', 5)).toEqual({ more: true, next: { k: 'u', v: '5' }, total: null, first: true });
     expect(nextSignals(pagingPlan(cursorTool), { cursor: '15' }, { data: ids(5), next_cursor: null }, {}, 'https://api.test', 5)).toMatchObject({ more: false, next: null, first: false });
