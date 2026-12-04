@@ -88,3 +88,31 @@ describe('probeRequest', () => {
     expect(s.url.href).toBe('https://x.test/v1/search?q=a+b');
   });
 });
+
+describe('probeOperation skips downloads (P1-12)', () => {
+  it('PRH: the bulk zip of every company (no parameters) is never probed; a JSON read is, even with optional params', () => {
+    const tools = [
+      op('GetAllCompanies', 'GET', '/all_companies', [], { binding: { responseContentType: 'application/zip' } }),
+      op('GetDescription', 'GET', '/description', [q('code', true), q('lang', true)], { binding: { responseContentType: 'text/plain' } }),
+      op('GetCompanies', 'GET', '/companies', [q('name'), q('location')]),
+    ];
+    expect(pick(tools)).toBe('GetCompanies');
+  });
+
+  it('skips binary types and bulk names (download, export, dump, archive, backup); prefers JSON over unknown and text', () => {
+    const json = op('listThings', 'GET', '/things', [q('limit')]);
+    expect(pick([op('getReport', 'GET', '/report', [], { binding: { responseContentType: 'application/pdf' } }), json])).toBe('listThings');
+    expect(pick([op('downloadLogs', 'GET', '/logs'), op('exportUsers', 'GET', '/users/export'), op('dumpAll', 'GET', '/dump'), op('list-backups', 'GET', '/backups'), json])).toBe('listThings');
+    expect(pick([op('getStatus', 'GET', '/status', [], { binding: { responseContentType: 'text/plain' } }), op('getHealth', 'GET', '/health', [], { binding: { responseContentType: null } }), op('getInfo', 'GET', '/info')])).toBe('getInfo');
+    expect(pick([op('getStatus', 'GET', '/status', [], { binding: { responseContentType: 'text/plain' } }), op('getHealth', 'GET', '/health', [], { binding: { responseContentType: null } })])).toBe('getHealth');
+    expect(pick([op('getAvatar', 'GET', '/avatar', [], { binding: { responseContentType: 'image/png' } })])).toBeNull();
+  });
+});
+
+describe('probeRequest and operation servers (P1-15)', () => {
+  it('probes an operation with its own server there, while the base URL is the API\'s server', () => {
+    const t = op('listAir', 'GET', '/v1/air', [], { binding: { server: { url: 'https://air.example.com', base: 'https://api.example.com' } } });
+    expect(probeRequest(t, 'https://api.example.com/', 'test').url.href).toBe('https://air.example.com/v1/air');
+    expect(probeRequest(t, 'https://proxy.example.com', 'test').url.href).toBe('https://proxy.example.com/v1/air');
+  });
+});

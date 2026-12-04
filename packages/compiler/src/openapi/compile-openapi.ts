@@ -5,6 +5,7 @@ import type { Diagnostic, HttpBinding, HttpParam, JsonSchema, ToolDef, ToolExamp
 import { destructiveVerb, nameFromMethodPath, snakeCase, toToolName, uniquify } from '../naming.js';
 import { escapePointer, isObj, type Obj } from '../util.js';
 import { OUTPUT_SCHEMA_LIMITS, SchemaResolver } from './schema.js';
+import { detectErrorBody } from '../error-body.js';
 
 const METHODS = ['get', 'put', 'post', 'delete', 'patch', 'head'] as const;
 const SKIPPED = ['options', 'trace'];
@@ -145,6 +146,18 @@ const CREDENTIAL_WHY: Record<CredentialReason, string> = {
   description: 'a credential by its name and description',
 };
 
+/**
+ * The first absolute, untemplated `http(s)` URL of a `servers` list (OpenAPI 3: document, path item or operation
+ * level), without a trailing slash. Relative and templated URLs give null (the environment's base URL decides).
+ */
+export function absoluteServerUrl(servers: unknown): string | null {
+  if (!Array.isArray(servers)) return null;
+  const first = servers[0];
+  const url = isObj(first) && typeof first.url === 'string' ? first.url.trim() : '';
+  if (!/^https?:\/\/[^/{}]+/i.test(url) || url.includes('{')) return null;
+  return url.replace(/\/+$/, '');
+}
+
 function exampleOf(p: Obj, schema: Obj): unknown {
   if (p.example !== undefined) return p.example;
   if (isObj(p.examples)) {
@@ -175,7 +188,9 @@ export function compileOpenApi(doc: Obj, opts: { maxTools: number }): OpenApiCom
   const title = typeof info.title === 'string' ? info.title : 'API';
   const apiVersion = typeof info.version === 'string' ? info.version : null;
   const servers = Array.isArray(doc.servers) ? doc.servers : [];
-  const serverUrl = isObj(servers[0]) && typeof servers[0].url === 'string' ? servers[0].url : null;
+  let serverUrl = isObj(servers[0]) && typeof servers[0].url === 'string' ? servers[0].url : null;
+  // path-level and operation-level `servers` (OpenAPI 3): draft index → that operation's server URL
+  const opServers = new Map<number, string>();
   const credentials = new CredentialParams(doc);
   // stripped credentials, one diagnostic per parameter: `in:name` → reason and operations
   const stripped = new Map<string, { where: string; name: string; reason: CredentialReason; ops: string[] }>();
@@ -193,6 +208,10 @@ export function compileOpenApi(doc: Obj, opts: { maxTools: number }): OpenApiCom
   const trimmedInputs: string[] = [];
   const trimmedOutputs: string[] = [];
   const droppedOutputs: string[] = [];
+  // GET/HEAD/DELETE operations whose request body has no fields (Stripe declares an empty form body on its GETs)
+  const droppedBodies: string[] = [];
+  // operations whose errors come as 2xx bodies (`{"ok": false, "error": …}`)
+  const errorBodies: string[] = [];
   const paths = isObj(doc.paths) ? doc.paths : {};
 
   for (const [path, rawItem] of Object.entries(paths)) {
@@ -207,6 +226,8 @@ export function compileOpenApi(doc: Obj, opts: { maxTools: number }): OpenApiCom
       const METHOD = method.toUpperCase() as HttpBinding['method'];
       const operationId = typeof op.operationId === 'string' && op.operationId.trim() ? op.operationId.trim() : undefined;
       const baseName = operationId ? toToolName(operationId) : nameFromMethodPath(method, path);
+      const ownServer = absoluteServerUrl(op.servers) ?? absoluteServerUrl(item.servers);
+      if (ownServer) opServers.set(drafts.length, ownServer);
 
       // ---- parameters (path-level merged with op-level; op-level wins by name+in)
       const merged = new Map<string, Obj>();
@@ -288,34 +309,40 @@ export function compileOpenApi(doc: Obj, opts: { maxTools: number }): OpenApiCom
             }
           }
           const bodyProps = isObj(schema.properties) ? (schema.properties as Record<string, JsonSchema>) : null;
-          const bodyExample = picked.media.example ?? (isObj(picked.media.examples) ? (Object.values(picked.media.examples)[0] as Obj | undefined)?.value : undefined) ?? (Array.isArray(schema.examples) ? schema.examples[0] : undefined);
-          const clash = bodyProps ? Object.keys(bodyProps).some((k) => k in properties) : true;
-          const spread = !!bodyProps && (schema.type === 'object' || schema.type === undefined) && Object.keys(bodyProps).length <= MAX_SPREAD && (Object.keys(bodyProps).length > 0 || strippedFields > 0) && !clash;
-          const encoding = contentType === 'application/x-www-form-urlencoded' ? formEncoding(picked.media.encoding) : undefined;
-          if (spread) {
-            const req = new Set((schema.required as string[] | undefined) ?? []);
-            for (const [k, v] of Object.entries(bodyProps)) {
-              properties[k] = v;
-              if (req.has(k) && bodyRequired) required.push(k);
-              if (req.has(k)) {
-                if (isObj(bodyExample) && bodyExample[k] !== undefined) exampleArgs[k] = bodyExample[k];
-                else if (Array.isArray(v.examples) && v.examples.length) exampleArgs[k] = v.examples[0];
+          // a GET/HEAD/DELETE body with no fields (and no typed map of them) is no argument at all
+          const noFields = (!bodyProps || Object.keys(bodyProps).length === 0) && !isObj(schema.additionalProperties) && !Array.isArray(schema.allOf) && !Array.isArray(schema.anyOf) && !Array.isArray(schema.oneOf);
+          if (noFields && (schema.type === 'object' || schema.type === undefined) && (METHOD === 'GET' || METHOD === 'HEAD' || METHOD === 'DELETE')) {
+            droppedBodies.push(`${METHOD} ${path}`);
+          } else {
+            const bodyExample = picked.media.example ?? (isObj(picked.media.examples) ? (Object.values(picked.media.examples)[0] as Obj | undefined)?.value : undefined) ?? (Array.isArray(schema.examples) ? schema.examples[0] : undefined);
+            const clash = bodyProps ? Object.keys(bodyProps).some((k) => k in properties) : true;
+            const spread = !!bodyProps && (schema.type === 'object' || schema.type === undefined) && Object.keys(bodyProps).length <= MAX_SPREAD && (Object.keys(bodyProps).length > 0 || strippedFields > 0) && !clash;
+            const encoding = contentType === 'application/x-www-form-urlencoded' ? formEncoding(picked.media.encoding) : undefined;
+            if (spread) {
+              const req = new Set((schema.required as string[] | undefined) ?? []);
+              for (const [k, v] of Object.entries(bodyProps)) {
+                properties[k] = v;
+                if (req.has(k) && bodyRequired) required.push(k);
+                if (req.has(k)) {
+                  if (isObj(bodyExample) && bodyExample[k] !== undefined) exampleArgs[k] = bodyExample[k];
+                  else if (Array.isArray(v.examples) && v.examples.length) exampleArgs[k] = v.examples[0];
+                  else missingExample = true;
+                }
+              }
+              body = { arg: null, contentType, spread: true, properties: Object.keys(bodyProps), ...(encoding ? { encoding } : {}) };
+            } else {
+              const argName = 'body' in properties ? 'request_body' : 'body';
+              const s: Obj = { ...schema };
+              if (typeof rb.description === 'string' && !s.description) s.description = rb.description;
+              Object.assign(rootDefs, defs);
+              properties[argName] = s;
+              if (bodyRequired) {
+                required.push(argName);
+                if (bodyExample !== undefined) exampleArgs[argName] = bodyExample;
                 else missingExample = true;
               }
+              body = { arg: argName, contentType, spread: false, ...(encoding ? { encoding } : {}) };
             }
-            body = { arg: null, contentType, spread: true, properties: Object.keys(bodyProps), ...(encoding ? { encoding } : {}) };
-          } else {
-            const argName = 'body' in properties ? 'request_body' : 'body';
-            const s: Obj = { ...schema };
-            if (typeof rb.description === 'string' && !s.description) s.description = rb.description;
-            Object.assign(rootDefs, defs);
-            properties[argName] = s;
-            if (bodyRequired) {
-              required.push(argName);
-              if (bodyExample !== undefined) exampleArgs[argName] = bodyExample;
-              else missingExample = true;
-            }
-            body = { arg: argName, contentType, spread: false, ...(encoding ? { encoding } : {}) };
           }
         }
       }
@@ -350,6 +377,18 @@ export function compileOpenApi(doc: Obj, opts: { maxTools: number }): OpenApiCom
         }
       }
       if (successStatuses.length === 0) successStatuses.push(200);
+      // Slack's pattern: a boolean `ok` next to a string `error` (in the success schema or an error response's)
+      let errorBody: HttpBinding['errorBody'];
+      if (outputSchema && isObj(outputSchema.properties) && 'ok' in outputSchema.properties) {
+        const errorSchemas: JsonSchema[] = [];
+        for (const [code, rawRes] of Object.entries(responses)) {
+          if (/^2/.test(code)) continue;
+          const media = pickMedia(resolver.deref<Obj>(rawRes)?.content, RESPONSE_MEDIA);
+          if (media) errorSchemas.push(resolver.convert(media.media.schema, { drop: 'writeOnly', limits: OUTPUT_SCHEMA_LIMITS }).schema);
+        }
+        errorBody = detectErrorBody(outputSchema, errorSchemas) ?? undefined;
+        if (errorBody) errorBodies.push(`${METHOD} ${path}`);
+      }
 
       // ---- risk
       const readOnly = METHOD === 'GET' || METHOD === 'HEAD';
@@ -385,6 +424,7 @@ export function compileOpenApi(doc: Obj, opts: { maxTools: number }): OpenApiCom
           responseContentType,
           ...(pagination ? { pagination } : {}),
           security,
+          ...(errorBody ? { errorBody } : {}),
         },
         risk,
         tags: Array.isArray(op.tags) ? (op.tags as unknown[]).filter((t): t is string => typeof t === 'string') : [],
@@ -407,6 +447,30 @@ export function compileOpenApi(doc: Obj, opts: { maxTools: number }): OpenApiCom
       code: 'auth_param_stripped',
       message: `${what} is ${CREDENTIAL_WHY[e.reason]}; the gateway sets credentials from the environment's auth, so it is not a tool argument (${e.ops.length} operation(s): ${listed(e.ops)})`,
     });
+  }
+  if (errorBodies.length)
+    diagnostics.push({ severity: 'info', code: 'error_body_detected', message: `${errorBodies.length} operation(s) answer errors as {"ok": false, "error": …} with a 2xx status; those responses are returned as errors (overlay response.error: false turns this off): ${listed(errorBodies)}` });
+  if (droppedBodies.length)
+    diagnostics.push({ severity: 'info', code: 'empty_body_dropped', message: `${droppedBodies.length} GET/HEAD/DELETE operation(s) declare a request body with no fields; the tools take no body argument and send none: ${listed(droppedBodies)}` });
+  // servers: without a document-level one, the server most operations declare is the API's (environment hint);
+  // an operation whose own server differs from it keeps it in its binding (used while the environment's base URL is
+  // the API's server; an environment pointing elsewhere wins)
+  if (opServers.size) {
+    if (serverUrl === null) {
+      const counts = new Map<string, number>();
+      for (const u of opServers.values()) counts.set(u, (counts.get(u) ?? 0) + 1);
+      serverUrl = [...counts.entries()].sort((a, b) => b[1] - a[1])[0]![0];
+    }
+    const own: string[] = [];
+    const base = absoluteServerUrl([{ url: serverUrl }]);
+    for (const [i, url] of opServers) {
+      const d = drafts[i];
+      if (!d || url === base || d.binding.type !== 'http') continue;
+      d.binding.server = { url, base };
+      own.push(`${d.binding.method} ${d.binding.pathTemplate} → ${url}`);
+    }
+    if (own.length)
+      diagnostics.push({ severity: 'info', code: 'operation_server', message: `${own.length} operation(s) declare their own server; calls go there while the environment's base URL is the API's server (${serverUrl}): ${listed(own)}` });
   }
   const kb = (n: number) => `${Math.round(n / 1024)} KB`;
   if (trimmedOutputs.length)

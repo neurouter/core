@@ -173,6 +173,36 @@ is `envelope` (default: the shared envelope schema with an open `data`), `none`,
 schema as `data`, validated before sending; a tool whose response does not match is re-listed without it and
 reported in the inbox).
 
+## Errors in 2xx responses
+
+Some APIs answer HTTP 200 for failures and say so in the body: Slack's `{"ok": false, "error": "missing_scope",
+"needed": "channels:read"}`. Neurouter turns such a body into an error envelope (code, message, `retry`, the upstream
+body under `upstream`) and audits the call as failed. The compiler detects Slack's pattern by itself: a success
+schema with a top-level boolean `ok` next to a string `error` (in the success schema or an error response), or an
+error response whose `ok` can only be `false` (info diagnostic `error_body_detected`). For any other API, describe
+the error in the overlay:
+
+```yaml
+overlay: 1
+tools:
+  "*":
+    response:
+      error:
+        when: "status == failed"   # <path> == <value>, <path> != <value>, or <path> (present and truthy)
+        code: "error.code"         # dot paths into the body ($. optional)
+        message: "error.message"   # default: the code
+        status: { quota_exceeded: 429 }  # optional: the API's code → the HTTP status it means
+  "operationId:users_list":
+    response: { error: false }     # turn off a detected rule
+```
+
+The code's wording decides how the error is reported, unless `status` names it: rate limits are `rate_limited`
+(429, retry after the wait), sign-in and scope problems `upstream_auth` (401/403), missing things `not_found`,
+conflicts `upstream_conflict`, server failures `upstream_error`, and everything else `upstream_rejected`. The
+message names the API's code and up to three other short fields of the body (`needed: channels:read`). Rules do
+not apply to the built-in mock, whose bodies are generated. Test connection reads at most 64 KB of the probed
+operation's body to report such an error: an auth error there is expected, since the probe sends no credential.
+
 ## Rate limits
 
 - **Gateway limits.** Neurouter limits calls per credential (`limits.rateLimit`) and per credential and tool

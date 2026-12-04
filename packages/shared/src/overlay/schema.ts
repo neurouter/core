@@ -30,6 +30,22 @@ export const OverlayArgs = z
   .strict();
 export type OverlayArgs = z.infer<typeof OverlayArgs>;
 
+/**
+ * `response.error`: an error the API reports in a 2xx response body. `when` is `<path> == <literal>`, `<path> !=
+ * <literal>` or `<path>` (present and truthy); `code`/`message` are paths into the body; `status` maps the API's codes
+ * to the HTTP status they mean (default: from the code's wording, e.g. `missing_scope` → 403, `ratelimited` → 429).
+ * `false` turns off a rule the compiler detected.
+ */
+export const OverlayErrorRule = z
+  .object({
+    when: z.string().min(1).max(200),
+    code: z.string().min(1).max(200).optional(),
+    message: z.string().min(1).max(200).optional(),
+    status: z.record(z.string(), z.number().int().min(400).max(599)).optional(),
+  })
+  .strict();
+export type OverlayErrorRule = z.infer<typeof OverlayErrorRule>;
+
 export const OverlayResponse = z
   .object({
     include: z.array(z.string()),
@@ -38,6 +54,7 @@ export const OverlayResponse = z
     maxItems: z.number().int().min(1).max(10_000),
     maxBytes: z.number().int().min(256).max(16 * 1024 * 1024),
     redact: z.array(z.string()),
+    error: z.union([z.literal(false), OverlayErrorRule]),
   })
   .partial()
   .strict();

@@ -1,4 +1,4 @@
-import { GRAPHQL_ACCEPT } from '@neurouter/compiler';
+import { GRAPHQL_ACCEPT, matchErrorBody } from '@neurouter/compiler';
 import type { FastifyInstance } from 'fastify';
 import type { ToolDef } from '@neurouter/shared';
 import type { Services } from './deps.js';
@@ -13,12 +13,44 @@ import { socialProvidersFromEnv, type SocialProvider, type SocialProviderId } fr
 import { enabledAuthProviders } from './kernel/config/env.js';
 import { SessionService } from './controlplane/auth/sessions.js';
 import { embedderView, type ApiContext } from './controlplane/api/context.js';
-import { graphqlProbeVerdict, operationProbeVerdict, probeVerdict } from './controlplane/environments/probe.js';
+import { graphqlProbeVerdict, operationProbeVerdict, probeBodyErrorVerdict, probeVerdict } from './controlplane/environments/probe.js';
 import { apiPlugin } from './controlplane/api/plugin.js';
 import type { ConnectionProbe, ConsolePorts } from './controlplane/api/ports.js';
 import { Views } from './controlplane/api/views.js';
 import { graphqlCallUrl } from './dataplane/pipeline/graphql-url.js';
 import { probeOperation, probeRequest } from './dataplane/http/probe-request.js';
+
+/** How much of a probe's response body is read (enough for a JSON error body). */
+const PROBE_BODY_BYTES = 64 * 1024;
+
+/** The first `max` bytes of a response body as text; the rest is cancelled, never downloaded. */
+async function readHead(res: Response, max: number): Promise<string | null> {
+  if (!res.body) return null;
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let n = 0;
+  try {
+    while (n < max) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      chunks.push(value);
+      n += value.byteLength;
+    }
+  } catch {
+    return null;
+  } finally {
+    await reader.cancel().catch(() => undefined);
+  }
+  return n > max ? null : Buffer.concat(chunks).toString('utf8');
+}
+
+function parseJson(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return null;
+  }
+}
 
 /**
  * Console wiring (composition root, like `deps.ts`): builds the control plane's ApiContext and the
@@ -111,10 +143,23 @@ export function buildApiContext(s: Services, opts: { oidcProvider?: OidcProvider
       const op = probeOperation(tools);
       if (op) {
         const req = probeRequest(op, baseUrl, s.version);
-        const res = await s.upstreamFetchFor(allowHttp)(req.url.href, { method: 'GET', headers: req.headers, signal: AbortSignal.timeout(5000) });
-        await res.body?.cancel().catch(() => undefined);
         const name = 'operationId' in op.sourceRef && op.sourceRef.operationId ? op.sourceRef.operationId : op.name;
-        return { ...operationProbeVerdict(req.url.href, res.status, name, { baseUrl, pathTemplate: op.binding.pathTemplate }), latencyMs: s.clock.now() - t0, status: res.status };
+        let res: Response;
+        try {
+          res = await s.upstreamFetchFor(allowHttp)(req.url.href, { method: 'GET', headers: req.headers, signal: AbortSignal.timeout(5000) });
+        } catch (err) {
+          // the API answered, with more than a call may read (a download the probe should not have picked)
+          if ((err as { code?: string }).code === 'too_large') return { ok: true, outcome: 'warning', latencyMs: s.clock.now() - t0, detail: `GET ${req.url.href} (${name}) answered with a response too large to read: the API is reachable.` };
+          throw err;
+        }
+        // at most 64 KB of the body (an error in a 2xx body, Slack's {"ok": false, "error": …}); the rest is not read
+        let head: string | null = null;
+        if (res.ok && op.binding.errorBody) head = await readHead(res, PROBE_BODY_BYTES);
+        else await res.body?.cancel().catch(() => undefined);
+        const verdict = operationProbeVerdict(req.url.href, res.status, name, { baseUrl, pathTemplate: op.binding.pathTemplate });
+        const bodyError = head !== null && op.binding.errorBody ? matchErrorBody(op.binding.errorBody, parseJson(head)) : null;
+        if (bodyError) return { ...probeBodyErrorVerdict(req.url.href, res.status, name, bodyError), latencyMs: s.clock.now() - t0, status: res.status };
+        return { ...verdict, latencyMs: s.clock.now() - t0, status: res.status };
       }
       const res = await s.upstreamFetchFor(allowHttp)(baseUrl, { method: 'HEAD', signal: AbortSignal.timeout(5000) });
       await res.body?.cancel().catch(() => undefined);

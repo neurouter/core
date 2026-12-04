@@ -34,6 +34,11 @@ export interface MockOperation {
    * page number, offset, an opaque cursor, and id cursors (Stripe `starting_after` / `ending_before`)
    */
   paging: { limit?: string; page?: string; offset?: string; cursor?: string; startingAfter?: string; endingBefore?: string; defaultLimit?: number; maxLimit?: number };
+  /**
+   * list ops: query params that filter by an array field (GitHub `labels=bug,ui` on issues' `labels`): param → field.
+   * An item matches when its array holds every value given (a scalar, or an object's `name`/`id`/`key`/`slug`).
+   */
+  arrayFilters?: Record<string, string>;
   /** list ops: query params that filter by a range object (`amount[gte]=50`, `created[lt]=…`): param → field */
   rangeFilters?: Record<string, string>;
   /** list ops: sort params (`sort=updated`, `direction=asc`, `order=desc`) */
@@ -218,6 +223,12 @@ function scalarProps(schema: JsonSchema | null): Set<string> {
   return out;
 }
 
+function arrayProps(schema: JsonSchema | null): Set<string> {
+  const out = new Set<string>();
+  for (const [k, v] of Object.entries(objectProps(schema))) if (v.type === 'array' || (Array.isArray(v.type) && (v.type as unknown[]).includes('array'))) out.add(k);
+  return out;
+}
+
 function bodySchema(t: ToolDef): JsonSchema | null {
   const b = t.binding as HttpBinding;
   if (!b.body) return null;
@@ -358,6 +369,7 @@ export function buildMockModel(tools: ToolDef[]): OpenApiMockModel {
     if (base.kind === 'list' && base.resource) {
       const r = resources[base.resource]!;
       const fields = scalarProps(r.itemSchema);
+      const arrays = arrayProps(r.itemSchema);
       const inProps = isObj(t.inputSchema.properties) ? (t.inputSchema.properties as Obj) : {};
       const inDefs = defsOf(t.inputSchema);
       for (const p of b.params) {
@@ -387,7 +399,13 @@ export function buildMockModel(tools: ToolDef[]): OpenApiMockModel {
           if (ps.default === 'asc' || ps.default === 'desc') base.sort.defaultDirection = ps.default;
         } else {
           const field = fields.has(p.name) ? p.name : [...fields].find((f) => f.toLowerCase() === n);
-          if (!field) continue;
+          if (!field) {
+            // a filter on an array field (GitHub `labels`): a scalar or a list of scalars names the values
+            const arr = arrays.has(p.name) ? p.name : [...arrays].find((f) => f.toLowerCase() === n);
+            const items = isObj(ps.items) ? derefSchema(ps.items, inDefs) : null;
+            if (arr && (scalarTypeOf(ps) || (ps.type === 'array' && items && scalarTypeOf(items)))) (base.arrayFilters ??= {})[p.name] = arr;
+            continue;
+          }
           if (isRangeParam(ps, inDefs)) (base.rangeFilters ??= {})[p.name] = field;
           // a deepObject param that is only a range (`created[gte]`) is not an equality filter on its own
           if (p.style !== 'deepObject' || !isRangeParam(ps, inDefs) || scalarTypeOf(ps)) base.filters[p.name] = field;
