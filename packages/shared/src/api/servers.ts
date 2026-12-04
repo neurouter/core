@@ -1,7 +1,7 @@
 import * as z from 'zod';
 import { ContractVersion, DiscoveryMode, EnvironmentKind, ExposureMode, HealthStatus, ManagedBy, OutputSchemaMode, ServerKind, SpecFormat } from '../domain/enums.js';
 import { OPS_TOOLS } from '../mcp/tool-names.js';
-import { ConfigLocation, CursorQuery, Id, IdParams, IsoDateTime, Items, Page, Slug, queryArray, queryOptional } from './common.js';
+import { ConfigLocation, CursorQuery, Id, IdParams, IsoDateTime, Items, JobAccepted, Page, Slug, queryArray, queryOptional } from './common.js';
 import { endpoint } from './endpoint.js';
 import { EnvironmentCreate } from './environments.js';
 import { OverlayRevisionRow } from './overlays.js';
@@ -137,6 +137,10 @@ export const ConnectConfig = z.object({
 export type ConnectConfig = z.infer<typeof ConnectConfig>;
 export const ConnectQuery = z.object({ environmentId: queryOptional(Id) });
 
+/** Job result of `servers.rebuild`. `created: false`: this compiler already built this input (the build is reused). */
+export const ServerRebuildResult = z.object({ buildId: Id, status: z.enum(['ok', 'error']), compilerVersion: z.string(), created: z.boolean() });
+export type ServerRebuildResult = z.infer<typeof ServerRebuildResult>;
+
 export const serverEndpoints = {
   list: endpoint({
     method: 'GET', path: '/api/servers', kind: 'json', access: ['servers:read'],
@@ -146,6 +150,11 @@ export const serverEndpoints = {
     method: 'POST', path: '/api/servers', kind: 'json', status: 202, access: ['servers:write'],
     summary: 'Import a spec as a new server (202 + job; 201 ServerDetail when created from a preview). 409 slug; 422 spec_invalid; 502 spec_fetch_failed',
     body: ServerCreate, response: ServerCreateResult,
+  }),
+  rebuild: endpoint({
+    method: 'POST', path: '/api/servers/:id/rebuild', kind: 'json', status: 202, access: ['servers:write'],
+    summary: 'Compile the current spec and published overlay again with this compiler version (job result: ServerRebuildResult); pinned like any new build',
+    params: IdParams, response: JobAccepted,
   }),
   get: endpoint({
     method: 'GET', path: '/api/servers/:id', kind: 'json', access: ['servers:read'],

@@ -167,6 +167,12 @@ export const EnvFields = z
 
     COORDINATION_BACKEND: z.enum(['auto', 'memory', 'postgres']).default('auto'),
 
+    /**
+     * Heap cap of a spec compile worker (MB). A compile that needs more fails with `spec_too_large` instead of the
+     * container running out of memory. Default: a quarter of the container's memory, between 512 and 2048.
+     */
+    COMPILE_MAX_HEAP_MB: z.coerce.number().int().min(128).max(16384).optional(),
+
     EMBEDDINGS_ENABLED: zBool.default(true),
     EMBEDDINGS_MODEL: z.string().default('onnx-community/granite-embedding-small-english-r2-ONNX'),
     EMBEDDINGS_DTYPE: z.enum(['fp32', 'fp16', 'q8', 'q4']).default('q8'),

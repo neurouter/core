@@ -1,7 +1,7 @@
 import { mcpUrl, resourceMetadataUrl } from '../../../kernel/lib/mcp-url.js';
 import { gunzipSync } from 'node:zlib';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
-import { compile, diffSpecs, parseOverlay, applyOverlayPatch, type CompileResult, type CompileStage } from '@neurouter/compiler';
+import { COMPILER_VERSION, diffSpecs, parseOverlay, applyOverlayPatch, type CompileResult, type CompileStage } from '@neurouter/compiler';
 import { api, OPS_TOOLS, parseSecretRef, SAMPLE_SPEC_URL, OPS_VISIBILITY, readinessBand, type ConnectConfig, type EnvironmentCreate, type OpsTool, type PreviewEnvironmentHint, type SpecPreview, type SpecSourceIn, type ToolDef } from '@neurouter/shared';
 import { toIso } from '../../../kernel/lib/clock.js';
 import { AppError } from '../../../kernel/lib/errors.js';
@@ -21,7 +21,8 @@ import { tenantCodeMode, type ApiContext } from '../context.js';
 import { route } from '../routes.js';
 import { SPEC_ROUTE_BODY_LIMIT } from '../../servers/fetch-spec.js';
 import { wizardCompiles, type CompileKeyInput } from '../../servers/compile-cache.js';
-import { compileOffThread, OFF_THREAD_MIN_BYTES } from '../../servers/compile-runner.js';
+import { compileRunner, OFF_THREAD_MIN_BYTES } from '../../servers/compile-runner.js';
+import { assertCompiles } from '../../servers/builds.service.js';
 import { previewTitle, slugify } from '../../servers/preview-naming.js';
 
 const PREVIEW_TTL_MS = 24 * 3_600_000;
@@ -100,18 +101,6 @@ export async function introspectEndpoint(c: Pick<ApiContext, 'introspectGraphql'
 /** The stored `servers.spec_source` for an introspected endpoint (re-import introspects again). */
 function endpointSpecSource(src: GraphqlEndpointSource, graphql?: PreviewState['graphql']): Record<string, unknown> {
   return { graphqlEndpoint: src.url, ...(src.headerRef ? { headerRef: src.headerRef } : {}), format: 'graphql-introspection', ...(graphql ? { graphql } : {}) };
-}
-
-/** 422 spec_invalid / spec_unsupported when the compile has errors (before anything is stored). */
-function assertCompiles(r: CompileResult): void {
-  const errors = r.diagnostics.filter((d) => d.severity === 'error');
-  if (!errors.length) return;
-  const unsupported = errors.find((d) => d.code === 'spec_unsupported');
-  throw new AppError(unsupported ? 'spec_unsupported' : 'spec_invalid', unsupported?.message ?? `The spec has ${errors.length} error(s)`, { extensions: { diagnostics: errors.slice(0, 50) } });
-}
-
-async function compileBytes(bytes: Uint8Array, slug: string, format?: string, graphql?: { selectionDepth?: number; endpointPath?: string }, overlay?: string): Promise<CompileResult> {
-  return compile(compileInput(bytes, slug, format, graphql, overlay));
 }
 
 function compileInput(bytes: Uint8Array, slug: string, format?: string, graphql?: { selectionDepth?: number; endpointPath?: string }, overlay?: string) {
@@ -296,14 +285,11 @@ export async function serverRoutes(app: FastifyInstance, c: ApiContext): Promise
       if (!p.content) throw AppError.notFound('Spec preview');
       const st = parseJsonColumn<PreviewState>(p.state)!;
       if (st.result.status === 'compiling') throw previewCompiling();
-      // P1-22: the preview's compile when nothing changed since (same slug and overlay); else compile once here and
-      // leave the result for the build below (which takes it from the cache instead of compiling again)
+      // P1-22: the preview's compile when nothing changed since (same slug and overlay), or the one a slug change
+      // started (draftUpdate); else compile once here. The build below takes this result instead of compiling again.
       const key = wizardKey(p.content, body.slug, st.format, st.graphql, st.overlayYaml || undefined);
-      let r = wizardCompiles.peek(key);
-      if (!r) {
-        r = await compileOffThread({ input: compileInput(p.content, body.slug, st.format, st.graphql, st.overlayYaml || undefined) }, { log: c.logger });
-        wizardCompiles.put(key, r);
-      }
+      const r = await wizardCompiles.getOrCompile(key, () => compileRunner.compile({ input: compileInput(p.content!, body.slug, st.format, st.graphql, st.overlayYaml || undefined) }));
+      wizardCompiles.delete(key);
       assertCompiles(r);
       const { server } = await c.servers.create({
         tenantId: tenantOf(req),
@@ -314,6 +300,7 @@ export async function serverRoutes(app: FastifyInstance, c: ApiContext): Promise
         specSource: st.graphqlEndpoint ? endpointSpecSource(st.graphqlEndpoint, st.graphql) : { ...(p.source_url ? { url: p.source_url } : { upload: true }), ...(st.format ? { format: st.format } : {}), ...(st.graphql ? { graphql: st.graphql } : {}) },
         overlay: st.overlayYaml.trim() ? { yaml: st.overlayYaml, source: 'console', message: 'Initial overlay from the import wizard' } : null,
         createdBy: u.id,
+        compiled: r,
       });
       await createEnvironments(req, server.id, body.environments);
       await db.deleteFrom('spec_previews').where('id', '=', p.id).where('tenant_id', '=', tenantOf(req)).execute();
@@ -322,8 +309,6 @@ export async function serverRoutes(app: FastifyInstance, c: ApiContext): Promise
     }
     if (await c.servers.bySlug(tenantOf(req), body.slug)) throw AppError.conflict(`A server named "${body.slug}" already exists`);
     const src = await specBytes(c, body.source);
-    const r = await compileBytes(src.bytes, body.slug, body.format, body.graphql);
-    assertCompiles(r);
     const { server, build } = await c.servers.create({
       tenantId: tenantOf(req),
       slug: body.slug,
@@ -332,6 +317,7 @@ export async function serverRoutes(app: FastifyInstance, c: ApiContext): Promise
       spec: { bytes: src.bytes, sourceUrl: src.sourceUrl, contentType: src.contentType, ...(body.format ? { formatHint: body.format } : {}) },
       specSource: { ...(src.sourceUrl ? { url: src.sourceUrl } : { upload: true }), ...(body.format ? { format: body.format } : {}), ...(body.graphql ? { graphql: body.graphql } : {}) },
       createdBy: u.id,
+      check: (r) => assertCompiles(r),
     });
     await createEnvironments(req, server.id, body.environments);
     const jobId = await c.jobs.start(tenantOf(req), 'server_import', { serverId: server.id }, u.id, async () => ({ serverId: server.id, buildId: build.build.id, status: build.build.status }));
@@ -339,6 +325,21 @@ export async function serverRoutes(app: FastifyInstance, c: ApiContext): Promise
   }, SPEC_ROUTE_BODY_LIMIT);
 
   route(app, 'servers.get', api.servers.get, async (req) => v.serverDetail(await serverOr404(c, req, req.params.id)));
+
+  // R-05: compile the server again with this compiler (after an upgrade, or to retry); queued like every compile
+  route(app, 'servers.rebuild', api.servers.rebuild, async (req, reply) => {
+    const u = requireUser(req);
+    const s = await serverOr404(c, req, req.params.id);
+    if (!s.current_spec_revision_id) throw AppError.conflict('The server has no spec to build');
+    const tenantId = tenantOf(req);
+    const jobId = await c.jobs.start(tenantId, 'server_rebuild', { serverId: s.id }, u.id, async () => {
+      const out = await c.builds.rebuild(s.id);
+      c.audit.admin({ tenantId, actorUserId: u.id, action: 'server.rebuild', targetType: 'server', targetId: s.id, serverId: s.id, after: { build: out.build.id, compilerVersion: COMPILER_VERSION, reason: 'requested' } });
+      return { buildId: out.build.id, status: out.build.status, compilerVersion: out.build.compiler_version, created: out.created };
+    });
+    reply.status(202);
+    return { jobId, status: 'running' as const };
+  });
 
   route(app, 'servers.update', api.servers.update, async (req) => {
     const s = await serverOr404(c, req, req.params.id);
@@ -433,9 +434,8 @@ export async function serverRoutes(app: FastifyInstance, c: ApiContext): Promise
     else if (src.url) input = await specBytes(c, { url: src.url });
     else if (src.graphqlEndpoint) input = await introspectEndpoint(c, requireTenant(req).tenant, { url: src.graphqlEndpoint, ...(src.headerRef ? { headerRef: src.headerRef } : {}) });
     else throw AppError.validation('No stored URL to refetch; upload the spec instead', [{ path: ['source'], message: 'required', code: 'required' }]);
-    const r = await compileBytes(input.bytes, s.slug);
-    assertCompiles(r);
-    const out = await c.servers.reimport(tenantOf(req), s.id, input, u.id);
+    // compiled once (with the published overlay; only spec errors refuse the re-import), off the main thread
+    const out = await c.servers.reimport(tenantOf(req), s.id, input, u.id, { check: (r) => assertCompiles(r, { specOnly: true }) });
     const jobId = await c.jobs.start(tenantOf(req), 'spec_reimport', { serverId: s.id }, u.id, async () => {
       const rev = await db.selectFrom('spec_revisions').where('tenant_id', '=', tenantOf(req)).selectAll().where('id', '=', out.revisionId).executeTakeFirstOrThrow();
       const fresh = await serverOr404(c, req, s.id);
@@ -524,16 +524,19 @@ export async function serverRoutes(app: FastifyInstance, c: ApiContext): Promise
       let st: PreviewState;
       try {
         // off the request thread (a large spec keeps a CPU busy for 20 s+), named for the slug the wizard suggests
-        const r = await compileOffThread({ input: compileInput(bytes, 'preview', format, graphql), namespaceFromTitle: { graphqlEndpointHost: endpointHost } }, { onStage, log: c.logger });
+        const compiled = await compileRunner.compile({ input: compileInput(bytes, 'preview', format, graphql), namespaceFromTitle: { graphqlEndpointHost: endpointHost } }, { onStage });
+        const r = compiled.result;
         const title = previewTitle(r.title, endpointHost);
         const slug = slugify(title || '');
         const diff: SpecPreview['diff'] = prevTools ? (diffSpecs(prevTools, r.tools, []) as never) : null;
         st = { ...base, name: title || null, slug, environmentHint: environmentHintOf(endpoint, headers, graphql?.endpointPath, r.serverUrl), probeTools: c.ports.probeTools(r.tools), result: previewFrom(r, slug, c.clock.now() - t0, diff, stages) };
         // Finish (servers.create from this preview) reuses this compile when the slug and the overlay stay the same
-        wizardCompiles.put(wizardKey(bytes, slug ?? 'preview', format, graphql, undefined), r);
+        wizardCompiles.put(wizardKey(bytes, slug ?? 'preview', format, graphql, undefined), compiled);
       } catch (err) {
         c.logger.warn({ err, previewId: id }, 'spec preview failed');
-        st = { ...base, result: { ...compilingResult(finishedStages(stages, false), null), status: 'failed', diagnostics: [{ severity: 'error', code: 'compile_failed', message: `The import failed: ${(err as Error).message.slice(0, 300)}` }] } };
+        // R-02: a compile over the memory cap says so (spec_too_large), in words the wizard shows as they are
+        const tooLarge = err instanceof AppError && err.code === 'spec_too_large';
+        st = { ...base, result: { ...compilingResult(finishedStages(stages, false), null), status: 'failed', diagnostics: [{ severity: 'error', code: tooLarge ? 'spec_too_large' : 'compile_failed', message: tooLarge ? err.message : `The import failed: ${(err as Error).message.slice(0, 300)}` }] } };
       } finally {
         clearInterval(beat);
       }
@@ -630,12 +633,17 @@ export async function serverRoutes(app: FastifyInstance, c: ApiContext): Promise
         throw new AppError('overlay_invalid', (err as Error).message, { extensions: { diagnostics: [] } });
       }
     }
+    const key = wizardKey(p.content!, st.slug ?? 'preview', st.format, st.graphql, st.overlayYaml || undefined);
+    const compileDraft = () => wizardCompiles.getOrCompile(key, () => compileRunner.compile({ input: compileInput(p.content!, st.slug ?? 'preview', st.format, st.graphql, st.overlayYaml || undefined) }));
     if (b.overlayOps?.length || b.graphql) {
       const t0 = c.clock.now();
-      const r = await compileOffThread({ input: compileInput(p.content!, st.slug ?? 'preview', st.format, st.graphql, st.overlayYaml || undefined) }, { log: c.logger });
+      const r = await compileDraft();
       st.result = previewFrom(r, st.result.suggestedSlug, c.clock.now() - t0, st.result.diff);
       st.probeTools = c.ports.probeTools(r.tools);
-      wizardCompiles.put(wizardKey(p.content!, st.slug ?? 'preview', st.format, st.graphql, st.overlayYaml || undefined), r);
+    } else if (b.slug && st.result.status === 'ready') {
+      // P1-22: a new slug is a new namespace, so Finish compiles again: start that compile now, in the background
+      // (queued; Finish waits for it instead of starting another)
+      void compileDraft().catch((err: unknown) => c.logger.warn({ err, previewId: p.id }, 'background compile for the new slug failed'));
     }
     await db.updateTable('spec_previews').where('tenant_id', '=', tenantOf(req)).set({ state: toJsonColumn(st), status: st.result.status }).where('id', '=', p.id).execute();
     return previewOut(p.id, p.expires_at, st);

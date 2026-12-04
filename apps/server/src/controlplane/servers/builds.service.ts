@@ -1,6 +1,6 @@
 import { gunzipSync, gzipSync } from 'node:zlib';
 import type { Kysely, Selectable } from 'kysely';
-import { compile, COMPILER_VERSION, diffSpecs, type CompileResult } from '@neurouter/compiler';
+import { COMPILER_VERSION, diffSpecs, type CompileResult } from '@neurouter/compiler';
 import type { Diagnostic, SpecFormat, ToolDef } from '@neurouter/shared';
 import type { CoordinationStore } from '../../kernel/coordination/types.js';
 import type { BuildsTable, MainDB } from '../../kernel/db/schema.js';
@@ -11,7 +11,8 @@ import { sha256Hex } from '../../kernel/lib/crypto.js';
 import { newId } from '../../kernel/lib/ids.js';
 import { parseJsonColumn, toJsonColumn } from '../../kernel/lib/json.js';
 import { CONFIG_CHANGED } from '../../kernel/runtime-config.js';
-import { wizardCompiles } from './compile-cache.js';
+import { AppError } from '../../kernel/lib/errors.js';
+import { compileRunner, type CompileJob } from './compile-runner.js';
 
 export type BuildRow = Selectable<BuildsTable>;
 
@@ -39,6 +40,31 @@ export function gunz<T>(b: Buffer | null | undefined): T | null {
   return b ? (JSON.parse(gunzipSync(b).toString('utf8')) as T) : null;
 }
 
+/** The compile of a server row's spec + overlay: what every build of it compiles (namespace from the slug). */
+export function compileJobOf(s: { slug: string; spec_source: unknown; exposure: unknown }, spec: { bytes: Uint8Array; format: SpecFormat }, overlayYaml: string | null): CompileJob {
+  const src = parseJsonColumn<{ graphql?: { selectionDepth?: number; endpointPath?: string } }>(s.spec_source) ?? {};
+  const exposure = parseJsonColumn<{ discovery?: 'auto' | 'full' | 'search'; pinned?: string[] }>(s.exposure) ?? {};
+  return {
+    input: {
+      spec: { bytes: spec.bytes, format: spec.format, ...(src.graphql ? { graphql: src.graphql } : {}) },
+      ...(overlayYaml ? { overlay: overlayYaml } : {}),
+      namespace: s.slug.replace(/-/g, '_'),
+      options: { ...(exposure.discovery ? { discovery: exposure.discovery } : {}), ...(exposure.pinned ? { pinned: exposure.pinned } : {}) },
+    },
+  };
+}
+
+/**
+ * 422 spec_invalid / spec_unsupported when the compile has errors (before anything is stored). `specOnly`: ignore
+ * errors the overlay causes (a re-import keeps the published overlay; its problems show on the build).
+ */
+export function assertCompiles(r: CompileResult, opts: { specOnly?: boolean } = {}): void {
+  const errors = r.diagnostics.filter((d) => d.severity === 'error' && !(opts.specOnly && (d.overlayPath || d.code.startsWith('overlay'))));
+  if (!errors.length) return;
+  const unsupported = errors.find((d) => d.code === 'spec_unsupported');
+  throw new AppError(unsupported ? 'spec_unsupported' : 'spec_invalid', unsupported?.message ?? `The spec has ${errors.length} error(s)`, { extensions: { diagnostics: errors.slice(0, 50) } });
+}
+
 /**
  * Builds (§7.2, §8): compile(spec revision + overlay revision) once per hash, store tools (+ FTS),
  * stubs and the mock model; pin to dev/qa (and mock) environments, prod only with autoPromote (A3).
@@ -59,28 +85,22 @@ export class BuildsService {
   }
 
   /**
-   * Pure compile (no writes): previews, overlay validation, suggestion validation. `reuse`: take the import
-   * wizard's compile of the same input when it is cached (P1-22: creating a server from a preview).
+   * Pure compile (no writes): overlay validation and publish, suggestion validation, rebuilds. Runs through the
+   * process's compile runner (R-04): a large spec compiles off the main thread, one at a time, with a capped heap.
+   * `spec`: other bytes than the revision's (a re-import checks the new spec with the server's overlay).
    */
-  async compileWith(serverId: string, overlayYaml: string | null, specRevisionId?: string, opts: { reuse?: boolean } = {}): Promise<CompileResult> {
+  async compileWith(serverId: string, overlayYaml: string | null, specRevisionId?: string, spec?: { bytes: Uint8Array; format: SpecFormat }): Promise<CompileResult> {
+    return (await compileRunner.compile(await this.compileJob(serverId, overlayYaml, specRevisionId, spec))).result;
+  }
+
+  /** The compile a build of the server runs: its spec, the overlay, its namespace and exposure options. */
+  async compileJob(serverId: string, overlayYaml: string | null, specRevisionId?: string, spec?: { bytes: Uint8Array; format: SpecFormat }): Promise<CompileJob> {
     // tenant-scope: child-of-scoped (ids from a tenant-scoped server and its revisions)
     const s = await this.db.selectFrom('servers').select(['slug', 'spec_source', 'current_spec_revision_id', 'exposure']).where('id', '=', serverId).executeTakeFirstOrThrow();
+    if (spec) return compileJobOf(s, spec, overlayYaml);
     const revId = specRevisionId ?? s.current_spec_revision_id;
     if (!revId) throw new Error('server has no spec');
-    const spec = await this.specBytes(revId);
-    const src = parseJsonColumn<{ graphql?: { selectionDepth?: number; endpointPath?: string } }>(s.spec_source) ?? {};
-    const exposure = parseJsonColumn<{ discovery?: 'auto' | 'full' | 'search'; pinned?: string[] }>(s.exposure) ?? {};
-    const namespace = s.slug.replace(/-/g, '_');
-    if (opts.reuse) {
-      const hit = wizardCompiles.take({ bytes: spec.bytes, format: spec.format, graphql: src.graphql, overlay: overlayYaml, namespace, discovery: exposure.discovery, pinned: exposure.pinned });
-      if (hit) return hit;
-    }
-    return compile({
-      spec: { bytes: spec.bytes, format: spec.format, ...(src.graphql ? { graphql: src.graphql } : {}) },
-      ...(overlayYaml ? { overlay: overlayYaml } : {}),
-      namespace,
-      options: { ...(exposure.discovery ? { discovery: exposure.discovery } : {}), ...(exposure.pinned ? { pinned: exposure.pinned } : {}) },
-    });
+    return compileJobOf(s, await this.specBytes(revId), overlayYaml);
   }
 
   async overlayYaml(overlayRevisionId: string | null): Promise<string | null> {
@@ -90,10 +110,14 @@ export class BuildsService {
     return r?.yaml ?? null;
   }
 
-  /** Creates (or reuses by hash) the build for spec rev × overlay rev. Temporary builds are never pinned. */
-  async build(serverId: string, specRevisionId: string, overlayRevisionId: string | null, opts: { temporary?: boolean; overlayYaml?: string | null; pin?: boolean } = {}): Promise<BuildOutcome> {
+  /**
+   * Creates (or reuses by hash) the build for spec rev × overlay rev. Temporary builds are never pinned.
+   * `result`: the compile of exactly this input when the caller already has it (the wizard's preview, the check
+   * before a publish or re-import), so the spec is compiled once.
+   */
+  async build(serverId: string, specRevisionId: string, overlayRevisionId: string | null, opts: { temporary?: boolean; overlayYaml?: string | null; pin?: boolean; result?: CompileResult } = {}): Promise<BuildOutcome> {
     const yaml = opts.overlayYaml !== undefined ? opts.overlayYaml : await this.overlayYaml(overlayRevisionId);
-    const result = await this.compileWith(serverId, yaml, specRevisionId, { reuse: true });
+    const result = opts.result ?? (await this.compileWith(serverId, yaml, specRevisionId));
     // tenant-scope: tenant-from-row (the server id comes from a tenant-scoped caller; its tenant scopes the build rows)
     const s = await this.db.selectFrom('servers').select(['tenant_id']).where('id', '=', serverId).executeTakeFirstOrThrow();
     const existing = await this.db.selectFrom('builds').selectAll().where('tenant_id', '=', s.tenant_id).where('server_id', '=', serverId).where('hash', '=', result.hash).executeTakeFirst();
@@ -159,6 +183,17 @@ export class BuildsService {
     if (status === 'ok' && !opts.temporary && opts.pin !== false) await this.afterBuild(serverId, id, 'pin');
     if (status === 'ok') this.opts.onBuild?.(id);
     return { build, result, created: true };
+  }
+
+  /**
+   * Compiles the server's current spec and published overlay again (R-05: after a compiler upgrade, or on
+   * request). A new compiler version gives a new build hash, so this makes a new build and pins it like any build.
+   */
+  async rebuild(serverId: string): Promise<BuildOutcome> {
+    // tenant-scope: child-of-scoped (server id from a tenant-scoped caller or the system sweep)
+    const s = await this.db.selectFrom('servers').select(['current_spec_revision_id', 'published_overlay_revision_id']).where('id', '=', serverId).executeTakeFirstOrThrow();
+    if (!s.current_spec_revision_id) throw AppError.conflict('The server has no spec to build');
+    return this.build(serverId, s.current_spec_revision_id, s.published_overlay_revision_id);
   }
 
   /** latest_build_id + pins: dev/qa/mock environments follow the latest build; prod only with autoPromote. */
