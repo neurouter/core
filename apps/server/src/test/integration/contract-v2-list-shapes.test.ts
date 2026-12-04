@@ -136,6 +136,9 @@ servers:
     expect(env.truncated).not.toBeNull();
     expect(env.truncated.items_omitted).toBe(800 - shown);
     expect(env.page).toMatchObject({ count: shown, total: 800, has_more: true });
+    // R-09: the features shown are whole (items are cut anyway, so none loses its properties)
+    expect(env.data.features[0]).toEqual(feature(1));
+    expect(env.truncated.fields).toBeUndefined();
     // the rest: the cursor into the stored result, which serves the next features
     expect(env.truncated.next).toMatchObject({ tool: 'stations', args: { cursor: env.page.next_cursor } });
     const next = await call('stations', env.truncated.next.args);
@@ -229,6 +232,10 @@ servers:
     expect(env.error.message).toMatch(/204800-byte limit/);
     expect(env.error.message).toMatch(/inactive_hours/);
     expect(env.error.next).toEqual([{ tool: 'traffic_messages', args: { situation_type: ['ROAD_WORK'] } }]);
+    // R-07: the size limit is the gateway's decision, not an upstream failure
+    await s.services.auditStore.flush();
+    const row = await s.services.dbs.audit.db.selectFrom('audit_log').select(['status', 'error_code']).where('tool_name', '=', 'traffic_messages').orderBy('ts', 'desc').executeTakeFirstOrThrow();
+    expect(row).toEqual({ status: 'limit_exceeded', error_code: 'response_too_large' });
   });
 
   it('P1-21: an array where the schema says object: the fields hint names the item fields (never "Fields: .")', async () => {
