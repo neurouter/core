@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { createFileRoute, useNavigate } from '@tanstack/react-router';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import * as z from 'zod';
-import { DownloadIcon, RefreshCwIcon } from 'lucide-react';
+import { DownloadIcon, HammerIcon, RefreshCwIcon } from 'lucide-react';
 import { api, SPEC_MAX_BYTES, type SpecChangeSummary as Summary } from '@/contract';
 import { GatedButton } from '@/components/app/gated';
 import { keyName } from '@/components/app/labels';
@@ -15,7 +15,7 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Skeleton } from '@/components/ui/skeleton';
 import { environmentsQuery, usePinBuild } from '@/features/environments/queries';
-import { buildQuery, buildsQuery, serverQuery, specQuery, specsQuery } from '@/features/servers/queries';
+import { buildQuery, buildsQuery, serverQuery, specQuery, specsQuery, useRebuildServer } from '@/features/servers/queries';
 import { LintReportPanel } from '@/features/servers/lint-report';
 import { apiFetch } from '@/lib/api-client';
 import { specDownloadUrl } from '@/lib/download';
@@ -77,6 +77,12 @@ function SpecPage() {
   const detail = useQuery({ ...specQuery(selected ?? ''), enabled: !!selected });
   const [lintOf, setLintOf] = useState<string | null>(null);
   const lint = useQuery({ ...buildQuery(lintOf ?? ''), enabled: !!lintOf });
+  const rebuild = useRebuildServer(serverId);
+  const onRebuild = () =>
+    rebuild.mutate(undefined, {
+      onSuccess: (r) => notifySuccess(r.created ? `Rebuilt with compiler ${r.compilerVersion}${r.status === 'error' ? ' (the build has errors)' : ''}` : `Already built with compiler ${r.compilerVersion}`),
+      onError: (e) => notifyError(e, 'Could not rebuild'),
+    });
   if (specs.isError) return <ErrorState error={specs.error} onRetry={() => void specs.refetch()} />;
   return (
     <div className="flex flex-col gap-5">
@@ -89,6 +95,9 @@ function SpecPage() {
             <DownloadIcon /> Download spec
           </Button>
         ) : null}
+        <GatedButton cap="servers:write" variant="outline" disabled={rebuild.isPending} onClick={onRebuild} title="Compile the current spec and overlay again with this server's compiler version">
+          <HammerIcon /> {rebuild.isPending ? 'Rebuilding…' : 'Rebuild'}
+        </GatedButton>
         <GatedButton cap="servers:write" onClick={() => void navigate({ search: (p) => ({ ...p, reimport: 1 }) })}>
           <RefreshCwIcon /> Re-import
         </GatedButton>
@@ -147,7 +156,7 @@ function SpecPage() {
                 spec v{b.specRev} · overlay v{b.overlayRev ?? '–'}
               </span>
               <span className="text-muted-foreground">
-                {b.visibleCount} visible · {b.writeCount} write ·{' '}
+                {b.visibleCount} visible · {b.writeCount} write · compiler {b.compilerVersion} ·{' '}
               </span>
               <button type="button" className="text-primary hover:underline" aria-expanded={lintOf === b.id} onClick={() => setLintOf(lintOf === b.id ? null : b.id)}>
                 lint {b.lintScore}

@@ -1,5 +1,5 @@
 import { keepPreviousData, queryOptions, useMutation, useQueryClient } from '@tanstack/react-query';
-import { api, type ServerPatch } from '@/contract';
+import { api, ServerRebuildResult, type ServerPatch } from '@/contract';
 import { apiFetch } from '@/lib/api-client';
 
 export const serverKeys = {
@@ -74,5 +74,26 @@ export function useReimport(id: string) {
   return useMutation({
     mutationFn: (body: { previewId?: string; source?: { url: string } | { content: string; filename?: string } }) => apiFetch(api.specs.reimport, { params: { id }, body }),
     onSuccess: () => qc.invalidateQueries({ queryKey: serverKeys.detail(id) }),
+  });
+}
+
+/**
+ * Rebuild (R-05): compiles the current spec and published overlay again with the server's compiler version (after
+ * an upgrade). Starts a job (202) and polls `jobs.get` for the `ServerRebuildResult`; a large spec takes a minute.
+ */
+export function useRebuildServer(id: string, opts: { pollMs?: number } = {}) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: async () => {
+      const job = await apiFetch(api.servers.rebuild, { params: { id } });
+      for (let i = 0; i < 300; i++) {
+        const j = await apiFetch(api.jobs.get, { params: { id: job.jobId } });
+        if (j.status === 'succeeded') return ServerRebuildResult.parse(j.result);
+        if (j.status === 'failed') throw new Error(typeof j.problem?.detail === 'string' ? j.problem.detail : (j.error ?? 'The rebuild failed'));
+        await new Promise((r) => setTimeout(r, opts.pollMs ?? 1000));
+      }
+      throw new Error('The rebuild is still running; check the Builds list in a minute');
+    },
+    onSettled: () => qc.invalidateQueries({ queryKey: serverKeys.detail(id) }),
   });
 }

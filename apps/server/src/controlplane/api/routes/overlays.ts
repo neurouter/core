@@ -1,5 +1,5 @@
 import type { FastifyInstance, FastifyRequest } from 'fastify';
-import { applyOverlayPatch, diffOverlays, parseOverlay, shapeResponse, type CompileResult } from '@neurouter/compiler';
+import { applyOverlayPatch, COMPILER_VERSION, diffOverlays, parseOverlay, shapeResponse, type CompileResult } from '@neurouter/compiler';
 import { api, type Diagnostic, type OverlayDraft, type ToolDef } from '@neurouter/shared';
 import { toIso } from '../../../kernel/lib/clock.js';
 import { sha256Hex } from '../../../kernel/lib/crypto.js';
@@ -45,10 +45,27 @@ export class OverlayDrafts {
     return { ok: r.ok, diagnostics: r.ok ? diags : [...diags, ...r.diagnostics.filter((d) => d.severity === 'error' && !diags.includes(d))], result: r };
   }
 
+  /**
+   * The validation of the published overlay, read from the server's latest build when that build compiled exactly
+   * it (current spec, published overlay, this compiler): opening the Overlay page of a large server compiled the
+   * whole spec on every load (R-04).
+   */
+  async fromLatestBuild(s: ServerRowDb, yaml: string, pubYaml: string): Promise<{ ok: boolean; diagnostics: Diagnostic[]; preview: { toolCount: number; visibleCount: number; lintScore: number } } | null> {
+    if (yaml !== pubYaml || !s.latest_build_id) return null;
+    const b = await this.c.dbs.main.db.selectFrom('builds').where('tenant_id', '=', s.tenant_id).selectAll().where('id', '=', s.latest_build_id).executeTakeFirst();
+    if (!b || b.compiler_version !== COMPILER_VERSION || b.spec_revision_id !== s.current_spec_revision_id || b.overlay_revision_id !== s.published_overlay_revision_id) return null;
+    const p = parseOverlay(yaml);
+    const all = this.c.builds.diagnostics(b);
+    const diags = [...p.diagnostics, ...all.filter((d) => d.overlayPath || d.code.startsWith('overlay'))];
+    const ok = b.status === 'ok';
+    return { ok, diagnostics: ok ? diags : [...diags, ...all.filter((d) => d.severity === 'error' && !diags.includes(d))], preview: { toolCount: b.tool_count, visibleCount: b.visible_count, lintScore: b.lint_score } };
+  }
+
   async view(s: ServerRowDb): Promise<OverlayDraft> {
     const cur = await this.current(s);
     const changes = diffOverlays(cur.pub.yaml, cur.yaml);
-    const val = await this.validate(s.id, cur.yaml);
+    const stored = await this.fromLatestBuild(s, cur.yaml, cur.pub.yaml);
+    const val = stored ? { ok: stored.ok, diagnostics: stored.diagnostics, result: null } : await this.validate(s.id, cur.yaml);
     const r = val.result;
     return {
       yaml: cur.yaml,
@@ -57,7 +74,7 @@ export class OverlayDrafts {
       changes,
       etag: this.etag(cur.yaml, cur.basedOnRev),
       validation: { ok: val.ok, diagnostics: val.diagnostics },
-      preview: { toolCount: r?.tools.length ?? 0, visibleCount: r?.tools.filter((t) => !t.hidden).length ?? 0, lintScore: r?.lint.score ?? 0 },
+      preview: stored ? stored.preview : { toolCount: r?.tools.length ?? 0, visibleCount: r?.tools.filter((t) => !t.hidden).length ?? 0, lintScore: r?.lint.score ?? 0 },
       fileManaged: Boolean(s.overlay_path) && s.managed_by === 'file' && this.c.config.configMode !== 'console',
       updatedAt: cur.updatedAt ? toIso(cur.updatedAt) : null,
       updatedBy: await this.c.views.userRef(cur.updatedBy),

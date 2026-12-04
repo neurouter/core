@@ -120,6 +120,7 @@ export const PROBLEM_CODES = {
   config_managed: { status: 409, title: 'Managed by neurouter.yaml' },
   spec_invalid: { status: 422, title: 'Invalid spec' },
   spec_unsupported: { status: 422, title: 'Unsupported spec' },
+  spec_too_large: { status: 422, title: 'Spec too large to compile' },
   spec_fetch_failed: { status: 502, title: 'Could not fetch the spec' },
   overlay_invalid: { status: 422, title: 'Invalid overlay' },
   build_failed: { status: 422, title: 'Build failed' },

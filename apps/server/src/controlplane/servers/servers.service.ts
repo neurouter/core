@@ -1,6 +1,6 @@
 import { gzipSync } from 'node:zlib';
 import type { Kysely, Selectable } from 'kysely';
-import { detectSpec, specFormatOf, type CompileResult } from '@neurouter/compiler';
+import { COMPILER_VERSION, detectSpec, specFormatOf, type CompileResult } from '@neurouter/compiler';
 import { DEFAULT_OPS_TOGGLES, type OpsToolToggles, type OverlaySource, type SpecFormat } from '@neurouter/shared';
 import type { AuditRecorder } from '../../kernel/audit/recorder.js';
 import type { CoordinationStore } from '../../kernel/coordination/types.js';
@@ -11,7 +11,8 @@ import { AppError } from '../../kernel/lib/errors.js';
 import { newId } from '../../kernel/lib/ids.js';
 import { parseJsonColumn, toJsonColumn } from '../../kernel/lib/json.js';
 import { CONFIG_CHANGED, type ExposureConfig } from '../../kernel/runtime-config.js';
-import { contentHash, type BuildOutcome, type BuildsService } from './builds.service.js';
+import { compileJobOf, contentHash, type BuildOutcome, type BuildsService } from './builds.service.js';
+import { compileRunner } from './compile-runner.js';
 
 export type ServerRowDb = Selectable<ServersTable>;
 export type EnvironmentRowDb = Selectable<EnvironmentsTable>;
@@ -38,6 +39,10 @@ export interface ServerCreateInput {
   overlay?: { yaml: string; source: OverlaySource; message: string } | null;
   overlayPath?: string | null;
   createdBy: string | null;
+  /** The compile of exactly this server's first build (the wizard's preview), so the spec is not compiled again. */
+  compiled?: CompileResult;
+  /** Called with the compile before anything is stored (the API's 422 on spec errors). */
+  check?: (r: CompileResult) => void;
 }
 
 export const SLUG_RE = /^[a-z][a-z0-9-]{1,38}[a-z0-9]$/;
@@ -76,6 +81,10 @@ export class ServersService {
     if (!SLUG_RE.test(input.slug)) throw AppError.validation('Invalid slug', [{ path: ['slug'], message: 'Use 3–40 lower-case letters, digits and dashes, starting with a letter', code: 'invalid_slug' }]);
     if (await this.bySlug(input.tenantId, input.slug)) throw AppError.conflict(`A server named "${input.slug}" already exists`);
     const format = detectFormat(input.spec.bytes, input.spec.formatHint);
+    const exposure = { mode: 'auto', discovery: 'auto', pinned: [], contract: this.newServerContract, ...(input.exposure ?? {}) };
+    // compile once, before anything is stored (off the main thread for a large spec; R-04)
+    const compiled = input.compiled ?? (await compileRunner.compile(compileJobOf({ slug: input.slug, spec_source: toJsonColumn(input.specSource), exposure: toJsonColumn(exposure) }, { bytes: input.spec.bytes, format }, input.overlay?.yaml ?? null))).result;
+    input.check?.(compiled);
     const now = this.clock.now();
     const id = newId();
     await this.db
@@ -88,7 +97,7 @@ export class ServersService {
         description: input.description ?? '',
         kind: format.startsWith('graphql') ? 'graphql' : 'openapi',
         spec_source: toJsonColumn(input.specSource),
-        exposure: toJsonColumn({ mode: 'auto', discovery: 'auto', pinned: [], contract: this.newServerContract, ...(input.exposure ?? {}) }),
+        exposure: toJsonColumn(exposure),
         ops_tools: toJsonColumn({ ...DEFAULT_OPS_TOGGLES, ...(input.opsTools ?? {}) }),
         public_report: input.publicReport ? 1 : 0,
         overlay_path: input.overlayPath ?? null,
@@ -105,7 +114,7 @@ export class ServersService {
     const rev = await this.insertSpecRevision(input.tenantId, id, input.spec, format, input.createdBy, null);
     let overlayRevId: string | null = null;
     if (input.overlay) overlayRevId = await this.insertOverlayRevision(input.tenantId, id, input.overlay.yaml, input.overlay.source, input.overlay.message, input.createdBy, null);
-    const build = await this.builds.build(id, rev.id, overlayRevId);
+    const build = await this.builds.build(id, rev.id, overlayRevId, { overlayYaml: input.overlay?.yaml ?? null, result: compiled });
     await this.db.updateTable('servers').where('tenant_id', '=', input.tenantId).set({ current_spec_revision_id: rev.id, published_overlay_revision_id: overlayRevId }).where('id', '=', id).execute();
     await this.db.updateTable('spec_revisions').where('tenant_id', '=', input.tenantId).set({ title: build.result.title, api_version: build.result.apiVersion, operation_count: build.result.operationCount }).where('id', '=', rev.id).execute();
     this.audit.admin({ tenantId: input.tenantId, actorUserId: input.createdBy, action: 'server.create', targetType: 'server', targetId: id, serverId: id, after: { slug: input.slug, name: input.name, managedBy: input.managedBy ?? 'console' } });
@@ -141,18 +150,30 @@ export class ServersService {
     return id;
   }
 
-  /** New spec bytes (re-import / refresh): same hash → unchanged; else new revision + build + summary. */
-  async reimport(tenantId: string, serverId: string, spec: SpecInput, createdBy: string | null): Promise<{ revisionId: string; build: BuildOutcome | null; unchanged: boolean; summary: unknown }> {
+  /**
+   * New spec bytes (re-import / refresh): same hash → unchanged (rebuilt when its build is from another compiler
+   * version, R-05); else new revision + build + summary. The new spec is compiled once, with the published
+   * overlay, before anything is stored; `check` sees that compile first (the API's 422 on spec errors).
+   */
+  async reimport(tenantId: string, serverId: string, spec: SpecInput, createdBy: string | null, opts: { check?: (r: CompileResult) => void } = {}): Promise<{ revisionId: string; build: BuildOutcome | null; unchanged: boolean; summary: unknown }> {
     const s = await this.get(tenantId, serverId);
     const hash = contentHash(spec.bytes);
     if (s.current_spec_revision_id) {
       const cur = await this.db.selectFrom('spec_revisions').where('tenant_id', '=', tenantId).select(['content_hash']).where('id', '=', s.current_spec_revision_id).executeTakeFirst();
-      if (cur?.content_hash === hash) return { revisionId: s.current_spec_revision_id, build: null, unchanged: true, summary: { added: [], removed: [], changed: [], orphanedOverlayKeys: [] } };
+      if (cur?.content_hash === hash) {
+        const latest = s.latest_build_id ? await this.db.selectFrom('builds').where('tenant_id', '=', tenantId).select('compiler_version').where('id', '=', s.latest_build_id).executeTakeFirst() : null;
+        const build = !latest || latest.compiler_version !== COMPILER_VERSION ? await this.builds.rebuild(serverId) : null;
+        if (build) this.audit.admin({ tenantId, actorUserId: createdBy, action: 'server.rebuild', targetType: 'server', targetId: serverId, serverId, after: { build: build.build.id, compilerVersion: COMPILER_VERSION, reason: 'reimport_unchanged' } });
+        return { revisionId: s.current_spec_revision_id, build, unchanged: true, summary: { added: [], removed: [], changed: [], orphanedOverlayKeys: [] } };
+      }
     }
     const format = detectFormat(spec.bytes, spec.formatHint);
+    const yaml = await this.builds.overlayYaml(s.published_overlay_revision_id);
+    const result = await this.builds.compileWith(serverId, yaml, undefined, { bytes: spec.bytes, format });
+    opts.check?.(result);
     const rev = await this.insertSpecRevision(tenantId, serverId, spec, format, createdBy, null);
     const prevBuild = s.latest_build_id;
-    const build = await this.builds.build(serverId, rev.id, s.published_overlay_revision_id);
+    const build = await this.builds.build(serverId, rev.id, s.published_overlay_revision_id, { overlayYaml: yaml, result });
     const overlayKeys = await this.overlayKeys(s.published_overlay_revision_id);
     const summary = await this.builds.summaryVs(prevBuild, build.result, overlayKeys);
     await this.db.updateTable('spec_revisions').where('tenant_id', '=', tenantId).set({ summary: toJsonColumn(summary), title: build.result.title, api_version: build.result.apiVersion, operation_count: build.result.operationCount }).where('id', '=', rev.id).execute();
@@ -177,7 +198,7 @@ export class ServersService {
     const result = await this.builds.compileWith(serverId, yaml);
     if (!result.ok) throw new AppError('build_failed', 'The overlay does not compile', { extensions: { diagnostics: result.diagnostics.filter((d) => d.severity === 'error') } });
     const revisionId = await this.insertOverlayRevision(tenantId, serverId, yaml, opts.source, opts.message, opts.createdBy, opts.basedOnRev);
-    const build = await this.builds.build(serverId, s.current_spec_revision_id, revisionId, { overlayYaml: yaml });
+    const build = await this.builds.build(serverId, s.current_spec_revision_id, revisionId, { overlayYaml: yaml, result });
     await this.db.updateTable('servers').where('tenant_id', '=', tenantId).set({ published_overlay_revision_id: revisionId, updated_at: this.clock.now() }).where('id', '=', serverId).execute();
     if (opts.pinTo?.length) for (const envId of opts.pinTo) await this.builds.pin(envId, build.build.id);
     await this.coord.publish(CONFIG_CHANGED, { serverId });

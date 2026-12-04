@@ -721,6 +721,11 @@ export function contractFixtures(db: MockDb, opts: { demo?: boolean; me?: Me } =
       s.specs.unshift({ ...s.specs[0]!, id: `spec_${s.seed.slug}_${rev}`, rev, operationCount: s.specs[0]!.operationCount + 2, contentHash: `c${rev}`, createdAt: iso(Date.now()) });
       return { jobId: `job_reimport_${s.seed.slug}_${rev}`, status: 'succeeded' };
     },
+    'servers.rebuild': (ctx) => {
+      const s = srv(ctx);
+      if (!s) return notFound('Server');
+      return { jobId: `job_rebuild_${s.seed.slug}`, status: 'succeeded' };
+    },
     'specs.download': () => new HttpResponse('openapi: 3.1.0\ninfo: { title: Acme Orders API, version: 2.3.0 }\npaths: {}\n', { headers: { 'content-type': 'application/yaml' } }),
     'specs.diff': () => ({ added: [], removed: [], changed: [], orphanedOverlayKeys: [] }),
     'specs.preview': async (ctx) => {
@@ -1516,6 +1521,10 @@ export function contractFixtures(db: MockDb, opts: { demo?: boolean; me?: Me } =
     'jobs.get': (ctx) => {
       const id = p(ctx, 'id');
       if (id === 'job_audit_verify') return { id, kind: 'audit_verify', status: 'succeeded', progress: 1, result: { ok: true, checked: 18_442, fromSeq: 1, toSeq: 18_442, checkpointsVerified: 18, firstBrokenSeq: null, reason: null }, error: null, problem: null, createdAt: iso(Date.now() - 2000), finishedAt: iso(Date.now()) };
+      if (id.startsWith('job_rebuild_')) {
+        const s = db.servers.find((x) => x.seed.slug === id.slice('job_rebuild_'.length));
+        return { id, kind: 'server_rebuild', status: 'succeeded', progress: 1, result: { buildId: s ? buildRow(s).id : 'bld_unknown', status: 'ok', compilerVersion: '0.1.0', created: false }, error: null, problem: null, createdAt: iso(Date.now() - 2000), finishedAt: iso(Date.now()) };
+      }
       const pv = id.startsWith('job_pv_') ? previewState(db, id.slice(4)) : null;
       return { id, kind: pv ? 'spec_preview' : 'spec_reimport', status: pv && pv.status !== 'ready' ? 'running' : 'succeeded', progress: 1, result: pv ? { previewId: pv.id } : null, error: null, problem: null, createdAt: iso(Date.now() - MIN), finishedAt: iso(Date.now()) };
     },

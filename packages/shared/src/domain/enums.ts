@@ -220,7 +220,7 @@ export function readinessBand(score: number): ReadinessBand {
 
 /* ------------------------------------------------------------------ jobs */
 
-export const JobKind = z.enum(['server_import', 'spec_reimport', 'spec_preview', 'audit_verify', 'key_rotation', 'reindex', 'eval_generate', 'eval_run', 'eval_suggest', 'eval_verify']);
+export const JobKind = z.enum(['server_import', 'server_rebuild', 'spec_reimport', 'spec_preview', 'audit_verify', 'key_rotation', 'reindex', 'eval_generate', 'eval_run', 'eval_suggest', 'eval_verify']);
 export type JobKind = z.infer<typeof JobKind>;
 export const JobStatus = z.enum(['queued', 'running', 'succeeded', 'failed']);
 export type JobStatus = z.infer<typeof JobStatus>;

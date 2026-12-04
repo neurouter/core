@@ -52,6 +52,8 @@ import { CoordinationEventBus } from './dataplane/mcp/event-bus.js';
 import { disabledEmbedder, WorkerEmbedder, type Embedder } from './dataplane/search/embedder.js';
 import { weakSimilarityFloor } from './dataplane/search/model-profiles.js';
 import { SearchIndexer } from './dataplane/search/indexer.js';
+import { compileRunner } from './controlplane/servers/compile-runner.js';
+import { CompilerUpgrade } from './controlplane/servers/compiler-upgrade.js';
 import { KeywordIndex } from './dataplane/search/keyword-index.js';
 import { ToolSearchService } from './dataplane/search/search.service.js';
 import { createVectorIndex } from './dataplane/search/vector-index.js';
@@ -413,8 +415,12 @@ export function createServices(input: ServiceInputs) {
   });
 
   /* ---------------------------------------------------------------- control plane */
-  const builds = new BuildsService(db, dbs.main.dialect, clock, coord, { onBuild: () => indexer?.kick() });
+  // every compile of this process: off the main thread, one at a time, heap-capped (R-02, R-04)
+  compileRunner.configure({ ...(config.env.COMPILE_MAX_HEAP_MB ? { maxHeapMb: config.env.COMPILE_MAX_HEAP_MB } : {}), log: logger });
+  // embedding a new build's tools waits for the compile queue to drain: the two never hold their peak memory together
+  const builds = new BuildsService(db, dbs.main.dialect, clock, coord, { onBuild: () => void compileRunner.idle().then(() => indexer?.kick()) });
   const servers = new ServersService(db, clock, coord, builds, audit, config.env.NEUROUTER_NEW_SERVER_CONTRACT);
+  const compilerUpgrade = new CompilerUpgrade({ db, builds, audit, log: logger });
   const fetchSpec = createSpecFetcher(outboundFetch);
   const introspectGraphql = createGraphqlIntrospector(outboundFetch);
   const configSync = new ConfigSync({ db, clock, coord, servers, settings, audit, fetchSpec, tenant: async () => (await tenancy.defaultTenant())?.id ?? null });
@@ -507,7 +513,7 @@ export function createServices(input: ServiceInputs) {
     outboundFetch, upstreamFetchFor, embedder, vectorIndex, indexer: indexer!, search,
     runtime, bus, limiter, authenticator, tracker, errors, pages, mock, mockStore, mockNamespaces, credentials, http, pipeline, ops, scripts, dispatcher,
     executor: () => executor, executorHealth, startExecutor,
-    builds, servers, fetchSpec, introspectGraphql, configSync, apiKeys, users, invites,
+    builds, servers, compilerUpgrade, fetchSpec, introspectGraphql, configSync, apiKeys, users, invites,
     oauthClients, oauthTokens, authorization, consoleSessions, upstreamOAuth, customers,
     evals, localUrl,
     shutdown,
