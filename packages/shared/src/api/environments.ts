@@ -161,9 +161,14 @@ export const EnvironmentCreate = z.object({
 });
 export type EnvironmentCreate = z.infer<typeof EnvironmentCreate>;
 
-export const EnvironmentPatch = EnvironmentCreate.omit({ slug: true })
+/**
+ * A PATCH changes only the fields it names. `auth` is re-declared without the create default: zod 4 applies a
+ * `.default()` even inside `.partial()`, so `EnvironmentCreate`'s `auth: {type: 'none'}` used to reach every patch that
+ * left `auth` out (a rate-limit change, the console's Save) and wiped the environment's credential.
+ */
+export const EnvironmentPatch = EnvironmentCreate.omit({ slug: true, auth: true })
   .partial()
-  .extend({ policies: z.array(Policy).optional(), status: z.enum(['active', 'disabled']).optional(), discovery: DiscoveryMode.nullable().optional() });
+  .extend({ auth: UpstreamAuthIn.optional(), policies: z.array(Policy).optional(), status: z.enum(['active', 'disabled']).optional(), discovery: DiscoveryMode.nullable().optional() });
 export type EnvironmentPatch = z.infer<typeof EnvironmentPatch>;
 
 export const SetToolWriteBody = z.object({
