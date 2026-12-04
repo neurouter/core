@@ -3,7 +3,7 @@ import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { describeTool } from './describe.js';
 import { pyArgMap } from './stubs.js';
-import { firstSentence, generateOpsStubV2, pyCallText, scriptApi, scriptErrorClass, scriptErrorType, scriptPrelude } from './script-api.js';
+import { firstSentence, generateOpsStubV2, looseArgType, pyCallText, scriptApi, scriptErrorClass, scriptErrorType, scriptPrelude } from './script-api.js';
 import { compileFile, GITHUB_SUBSET, REPO } from './test/fixtures.js';
 
 const ACME = path.join(REPO, 'examples/acme-orders/openapi.yaml');
@@ -25,7 +25,7 @@ describe('contract-2 script API', () => {
     expect(api.typeStubs).toContain('class _nr_f_acme_list_orders:');
     expect(api.typeStubs).toMatch(/def pages\(self, args: dict\[str, Any\] \| None = None, max_items: int = 500, \*, .*\) -> list\[_nr_t_acme\.Order\]/);
     // the type check takes a number for a string argument (the gateway sends it as text); the stubs keep `str`
-    expect(api.typeStubs).toContain('def __call__(self, *, order_id: str | float) ->');
+    expect(api.typeStubs).toContain('def __call__(self, *, order_id: str | float | Sequence[str | float]) ->');
     expect(api.stubs).toContain('def get_order(*, order_id: str) ->');
   });
 
@@ -45,6 +45,19 @@ describe('contract-2 script API', () => {
     const text = visible.map((t) => `## ${t.name}\n${describeTool(t, visible, { example: example(t), paging: null, fields: { name: 'fields' }, dryRun: t.risk.write ? 'dry_run' : null, confirm: t.risk.destructive ? 'confirm' : null })}`).join('\n\n');
     await expect(`${text}\n`).toMatchFileSnapshot('./__snapshots__/github.descriptions.txt');
     for (const t of visible) expect(describeTool(t, visible, { example: example(t) }).length, t.name).toBeLessThanOrEqual(800);
+  });
+
+  it('the type check takes every spelling the gateway coerces (P1-14); objects also take a dict variable', () => {
+    expect(looseArgType('str')).toBe('str | float | Sequence[str | float]');
+    expect(looseArgType('str | None')).toBe('str | float | Sequence[str | float] | None');
+    expect(looseArgType('int | None')).toBe('int | str | None');
+    expect(looseArgType('bool')).toBe('bool | str');
+    expect(looseArgType('list[int] | None')).toBe('Sequence[int | str] | int | str | None');
+    expect(looseArgType('list[Literal["a | b", "c"]]')).toBe('Sequence[Literal["a | b", "c"]] | Literal["a | b", "c"]');
+    expect(looseArgType('_nr_t_acme.Filter | None')).toBe('_nr_t_acme.Filter | dict[str, Any] | None');
+    expect(looseArgType('Literal["asc", "desc"] | None')).toBe('Literal["asc", "desc"] | None');
+    expect(looseArgType('dict[str, Any]')).toBe('dict[str, Any]');
+    expect(looseArgType('Any')).toBe('Any');
   });
 
   it('snake_case keyword names map back to the schema names (D8); collisions keep their own form', () => {

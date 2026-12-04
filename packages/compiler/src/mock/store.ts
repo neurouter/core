@@ -322,13 +322,17 @@ export function newItem(resource: MockResource, seed: number, index: number, sco
   const v = generateValue(resource.itemSchema as JsonSchema, resource.name, { faker, defs, depth: 0, index, dv, resource: resource.name });
   const item: Obj = isObj(v) ? v : {};
   item[resource.idField] = mockIdOf(resource, index);
+  // version 2: a reference names an item the referenced resource seeds (charge `customer` → a seeded customer)
+  if (dv >= 2)
+    for (const [field, ref] of Object.entries(resource.refs ?? {}))
+      if (typeof item[field] === 'string') item[field] = mockIdOf(ref, 1 + (hashSeed(seed, 'ref', field) % SEED_ITEMS));
   const props = isObj(resource.itemSchema.properties) ? resource.itemSchema.properties : {};
   for (const sp of resource.scopeParams) if (sp in props && scope[sp] !== undefined) item[sp] = scope[sp];
   return item;
 }
 
 /** The id of item `index` of a resource: the index for integer ids, else a string that meets the id's constraints (`mockIdString`). */
-export function mockIdOf(resource: MockResource, index: number): string | number {
+export function mockIdOf(resource: Pick<MockResource, 'idType' | 'name' | 'idConstraints'>, index: number): string | number {
   return resource.idType === 'integer' ? index : mockIdString(resource.name, index, resource.idConstraints);
 }
 

@@ -18,7 +18,7 @@ import { apiPlugin } from './controlplane/api/plugin.js';
 import type { ConnectionProbe, ConsolePorts } from './controlplane/api/ports.js';
 import { Views } from './controlplane/api/views.js';
 import { graphqlCallUrl } from './dataplane/pipeline/graphql-url.js';
-import { probeOperation, probeRequest } from './dataplane/http/probe-request.js';
+import { probeOperation, probeRequest, type ProbeAuth } from './dataplane/http/probe-request.js';
 
 /** How much of a probe's response body is read (enough for a JSON error body). */
 const PROBE_BODY_BYTES = 64 * 1024;
@@ -128,21 +128,30 @@ export function buildApiContext(s: Services, opts: { oidcProvider?: OidcProvider
     const op = gql ? null : probeOperation(tools);
     return gql ? [gql] : op ? [op] : [];
   };
-  const probeConnection = async (baseUrl: string, all: readonly ToolDef[], allowHttp: boolean): Promise<ConnectionProbe> => {
+  const probeConnection = async (baseUrl: string, all: readonly ToolDef[], allowHttp: boolean, auth: ProbeAuth | null = null): Promise<ConnectionProbe> => {
     const t0 = s.clock.now();
     const tools = probeTools(all);
+    const sent = auth !== null;
+    // the credential and static headers of a call (GraphQL and HEAD probes; the REST probe builds its request as a call does)
+    const authHeaders = auth ? { ...lowerKeys(auth.staticHeaders), ...auth.headers } : {};
+    const withQuery = (u: URL) => {
+      for (const [k, v] of Object.entries(auth?.query ?? {})) u.searchParams.set(k, v);
+      return u;
+    };
     try {
       const gql = tools.find((t) => t.binding.type === 'graphql');
       if (gql && gql.binding.type === 'graphql') {
         // probe the URL tool calls post to, with a request every GraphQL server answers: a 404 there means calls will 404 too
         const url = graphqlCallUrl(baseUrl, gql.binding.endpointPath);
-        const res = await s.upstreamFetchFor(allowHttp)(url.href, { method: 'POST', headers: { accept: GRAPHQL_ACCEPT, 'content-type': 'application/json' }, body: '{"query":"{ __typename }"}', signal: AbortSignal.timeout(5000) });
+        const res = await s.upstreamFetchFor(allowHttp)(withQuery(new URL(url.href)).href, { method: 'POST', headers: { ...authHeaders, accept: GRAPHQL_ACCEPT, 'content-type': 'application/json' }, body: '{"query":"{ __typename }"}', signal: AbortSignal.timeout(5000) });
         await res.body?.cancel().catch(() => undefined);
-        return { ...graphqlProbeVerdict(url.href, res.status), latencyMs: s.clock.now() - t0, status: res.status };
+        return { ...graphqlProbeVerdict(url.href, res.status, sent), latencyMs: s.clock.now() - t0, status: res.status };
       }
       const op = probeOperation(tools);
       if (op) {
-        const req = probeRequest(op, baseUrl, s.version);
+        // the credential goes only to the base URL's host (an operation with its own server gets none)
+        const sameHost = new URL(probeRequest(op, baseUrl, s.version).url.href).host === new URL(baseUrl).host;
+        const req = probeRequest(op, baseUrl, s.version, sameHost ? auth : null);
         const name = 'operationId' in op.sourceRef && op.sourceRef.operationId ? op.sourceRef.operationId : op.name;
         let res: Response;
         try {
@@ -156,17 +165,31 @@ export function buildApiContext(s: Services, opts: { oidcProvider?: OidcProvider
         let head: string | null = null;
         if (res.ok && op.binding.errorBody) head = await readHead(res, PROBE_BODY_BYTES);
         else await res.body?.cancel().catch(() => undefined);
-        const verdict = operationProbeVerdict(req.url.href, res.status, name, { baseUrl, pathTemplate: op.binding.pathTemplate });
+        // the URL shown never carries a query credential
+        const shown = withoutQuery(req.url, Object.keys(auth?.query ?? {}));
+        const verdict = operationProbeVerdict(shown, res.status, name, { baseUrl, pathTemplate: op.binding.pathTemplate }, sent && sameHost);
         const bodyError = head !== null && op.binding.errorBody ? matchErrorBody(op.binding.errorBody, parseJson(head)) : null;
-        if (bodyError) return { ...probeBodyErrorVerdict(req.url.href, res.status, name, bodyError), latencyMs: s.clock.now() - t0, status: res.status };
+        if (bodyError) return { ...probeBodyErrorVerdict(shown, res.status, name, bodyError, sent && sameHost), latencyMs: s.clock.now() - t0, status: res.status };
         return { ...verdict, latencyMs: s.clock.now() - t0, status: res.status };
       }
-      const res = await s.upstreamFetchFor(allowHttp)(baseUrl, { method: 'HEAD', signal: AbortSignal.timeout(5000) });
+      const res = await s.upstreamFetchFor(allowHttp)(withQuery(new URL(baseUrl)).href, { method: 'HEAD', headers: authHeaders, signal: AbortSignal.timeout(5000) });
       await res.body?.cancel().catch(() => undefined);
-      return { ...probeVerdict(baseUrl, res.status), latencyMs: s.clock.now() - t0, status: res.status };
+      return { ...probeVerdict(baseUrl, res.status, sent), latencyMs: s.clock.now() - t0, status: res.status };
     } catch (err) {
       return { ok: false, outcome: 'fail', latencyMs: null, detail: (err as Error).message.slice(0, 300) };
     }
+  };
+
+  /**
+   * The credential a call to the environment sends, for its Test connection: the static kinds only (bearer, header,
+   * query, basic). An OAuth or per-user credential is not fetched for a probe; null then, or when a secret is missing.
+   */
+  const probeAuth = async (env: RuntimeBundle['environment'], tenantId: string, userId: string): Promise<ProbeAuth | null> => {
+    if (!['bearer', 'header', 'query', 'basic'].includes(env.auth.type)) return null;
+    const cred = await s.credentials.resolve(env.auth, { tenantId, environmentId: env.id, userId, publicUrl: config.publicUrl });
+    if (!cred.ok) return null;
+    const statics = await s.credentials.staticHeaders(env.headers, { tenantId, environmentId: env.id });
+    return { headers: cred.headers, query: cred.query, staticHeaders: statics.ok ? statics.headers : {} };
   };
 
   const ports: ConsolePorts = {
@@ -187,8 +210,11 @@ export function buildApiContext(s: Services, opts: { oidcProvider?: OidcProvider
       const credential = await s.credentials.presence(env.auth, env.id, tenantId);
       if (!toolName) {
         if (env.isMock) return { ok: true, outcome: 'ok', latencyMs: 0, credential: 'not_required' };
-        // the probe sends no credential: a 401/403 proves the API is there, never that the configured key is wrong
-        return { ...(await probeConnection(env.baseUrl, bundle.build.tools, env.allowHttp)), credential };
+        // P1b-15: the saved base URL gets the environment's credential, as a call would, so a 401 rejects it; an
+        // unsaved base URL (the editor's draft) never receives a stored secret, and there a 401/403 only shows the API is there
+        const auth = env.baseUrl === bundle.environment.baseUrl && credential === 'ok' ? await probeAuth(bundle.environment, tenantId, userId) : null;
+        const out = await probeConnection(env.baseUrl, bundle.build.tools, env.allowHttp, auth);
+        return { ...out, credential: out.credentialRejected ? 'rejected' : credential };
       }
       const tool = bundle.build.tools.find((t) => t.name === toolName && !t.hidden);
       if (!tool) return { ok: false, outcome: 'fail', latencyMs: null, credential, detail: `Unknown tool ${toolName}` };
@@ -272,4 +298,14 @@ export function consolePlugin(s: Services, ctx?: ApiContext): (app: FastifyInsta
 /** One-time console sign-in URL (CLI `console-link`, first-start banner). */
 export async function mintConsoleLink(s: Services): Promise<string> {
   return (await new LocalLinkService(s.dbs.main.db, s.clock, s.users, s.audit, s.config.publicUrl).create()).url;
+}
+
+const lowerKeys = (h: Record<string, string>) => Object.fromEntries(Object.entries(h).map(([k, v]) => [k.toLowerCase(), v]));
+
+/** A URL for display without the query parameters that carry a credential. */
+function withoutQuery(url: URL, names: readonly string[]): string {
+  if (!names.length) return url.href;
+  const u = new URL(url.href);
+  for (const n of names) u.searchParams.delete(n);
+  return u.href;
 }

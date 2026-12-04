@@ -52,6 +52,8 @@ export interface MockOperation {
    */
   defaultOrder?: { field: string; direction: 'asc' | 'desc'; source: 'sort_default' | 'description' | 'convention' | 'overlay' };
   example?: unknown;
+  /** GET ops: the query param that selects the fields an item returns (Finna `field[]`, `fields`) */
+  fieldsParam?: string;
 }
 
 export interface MockResource {
@@ -74,6 +76,20 @@ export interface MockResource {
    * item path parameter's (Twilio `{Sid}`: `^AC[0-9a-fA-F]{32}$`). Absent when there are none; seeded and created
    * items then keep `${name}_${n}` ids.
    */
+  idConstraints?: JsonSchema[];
+  /**
+   * Fields holding the string id of a top-level resource's item (Stripe charge `customer` → `/v1/customers`,
+   * `customer_id`): field → that resource. Seeded items (data version 2) point at an id the resource seeds, so a
+   * follow-up fetch and `expand[]` find the object.
+   */
+  refs?: Record<string, MockRef>;
+}
+
+/** The resource a reference field points at: what `mockIdOf` needs to name one of its seeded items. */
+export interface MockRef {
+  resource: string;
+  name: string;
+  idType: 'integer' | 'string';
   idConstraints?: JsonSchema[];
 }
 
@@ -219,6 +235,15 @@ function isRangeParam(schema: unknown, defs: Obj): boolean {
   const props = isObj(s.properties) ? Object.keys(s.properties as Obj) : [];
   if (props.length && props.every((p) => ['gt', 'gte', 'lt', 'lte'].includes(p))) return true;
   for (const k of ['anyOf', 'oneOf'] as const) if (Array.isArray(s[k]) && (s[k] as unknown[]).some((b) => isRangeParam(b, defs))) return true;
+  return false;
+}
+
+/** Whether a field schema takes a plain string (alone, or as one branch of an `anyOf`/`oneOf`: Stripe's expandable ids). */
+function acceptsString(schema: unknown, defs: Obj, depth = 0): boolean {
+  if (!isObj(schema) || depth > 4) return false;
+  const s = derefSchema(schema, defs);
+  if (scalarTypeOf(s) === 'string' && !Array.isArray(s.enum) && s.const === undefined) return true;
+  for (const k of ['anyOf', 'oneOf'] as const) if (Array.isArray(s[k]) && (s[k] as unknown[]).some((b) => acceptsString(b, defs, depth + 1))) return true;
   return false;
 }
 
@@ -394,6 +419,19 @@ export function buildMockModel(tools: ToolDef[]): OpenApiMockModel {
       r.idConstraints = both;
     }
   }
+  // reference fields: a field named after a top-level resource (`customer`, `invoice_id`) that can hold its string id
+  const topLevel = Object.values(resources).filter((r) => r.scopeParams.length === 0 && r.idType === 'string');
+  for (const r of Object.values(resources)) {
+    const defs = defsOf(r.itemSchema);
+    for (const [field, fs] of Object.entries(objectProps(r.itemSchema))) {
+      // a scope param on the item (`charge` of `/v1/charges/{charge}/refunds`) keeps the scope's value
+      if (field === r.idField || r.scopeParams.includes(field)) continue;
+      const key = field.replace(/([a-z0-9])([A-Z])/g, '$1_$2').toLowerCase().replace(/_id$/, '');
+      const target = topLevel.find((t) => t !== r && (t.name === key || t.name === key.replace(/ies$/, 'y').replace(/s$/, '')));
+      if (!target || !acceptsString(fs, defs)) continue;
+      (r.refs ??= {})[field] = { resource: target.key, name: target.name, idType: target.idType, ...(target.idConstraints ? { idConstraints: target.idConstraints } : {}) };
+    }
+  }
 
   const operations: MockOperation[] = [];
   for (const t of http) {
@@ -418,6 +456,10 @@ export function buildMockModel(tools: ToolDef[]): OpenApiMockModel {
       paging: {},
       ...(b.responseContentType && /^text\//i.test(b.responseContentType) ? { textResponse: b.responseContentType } : {}),
     };
+    if (b.method === 'GET') {
+      const fp = b.params.find((p) => p.in === 'query' && /^fields?(\[\])?$/i.test(p.name));
+      if (fp) base.fieldsParam = fp.name;
+    }
     const parent = '/' + segs.slice(0, -1).join('/');
     let resKey: string | null = null;
     if (isParamSeg(last) && resources[parent]) {

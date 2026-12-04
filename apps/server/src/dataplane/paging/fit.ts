@@ -6,7 +6,8 @@
  *   applies between LIST_BUDGET_FLOOR and LIST_BUDGET_MAX: a lower one is raised to the floor. A `fields` projection
  *   gets LIST_BUDGET_MAX.
  * - When the items do not fit, large nested values (objects/arrays, then long strings) are left out of every item
- *   before any item is dropped.
+ *   before any item is dropped. When items have to be dropped all the same, the items shown keep their nested values
+ *   (R-09: GeoJSON features keep `properties`), unless fewer than MIN_WHOLE_ITEMS of them would fit.
  * - The caller marks every cut (`truncated` with counts and one call for the rest, and a hint).
  *
  * `fields`: paths written with the list wrapper (`repositories[].name`, `data.id`) are read per item, and paths no
@@ -26,6 +27,8 @@ export const LIST_BUDGET_FLOOR = 24 * 1024;
 export const LIST_BUDGET_MAX = 64 * 1024;
 /** Nested values over these sizes (bytes) are left out of items, largest threshold first, until the list fits. */
 const NESTED_STEPS = [400, 200, 100, 60];
+/** A page cut by size keeps its items' nested values when at least this many items fit with them. */
+const MIN_WHOLE_ITEMS = 10;
 
 type Obj = Record<string, unknown>;
 const isObj = (v: unknown): v is Obj => typeof v === 'object' && v !== null && !Array.isArray(v);
@@ -72,7 +75,7 @@ export function fitList(full: unknown, o: { maxItems?: number; maxBytes?: number
   const cap = o.agentLimit !== undefined ? Math.min(Math.max(1, o.agentLimit), LIST_ITEMS_CEILING) : (o.maxItems ?? null);
   const budget = o.projected || o.maxBytes === undefined ? LIST_BUDGET_MAX : Math.min(LIST_BUDGET_MAX, Math.max(o.maxBytes, LIST_BUDGET_FLOOR));
   const totalBytes = jsonBytes(full);
-  let items = cap !== null && total > cap ? s.items.slice(0, cap) : s.items;
+  const items = cap !== null && total > cap ? s.items.slice(0, cap) : s.items;
   let cutBy: ListFit['cutBy'] = items.length < total ? 'cap' : null;
   const done = (value: unknown, dropped: string[]): ListFit => ({ value, total, shown: (slot(value)?.items.length ?? 0), cap, cutBy, dropped, totalBytes, returnedBytes: jsonBytes(value), budget, overCeiling });
   let value = s.set(items);
@@ -84,27 +87,37 @@ export function fitList(full: unknown, o: { maxItems?: number; maxBytes?: number
     value = s.set(compact.items);
     if (jsonBytes(value) <= budget) return done(value, compact.dropped);
   }
-  // still too large: the longest prefix of the compacted items that fits (at least one item)
-  let lo = 1;
-  let hi = compact.items.length;
-  while (lo < hi) {
-    const mid = Math.ceil((lo + hi) / 2);
-    if (jsonBytes(s.set(compact.items.slice(0, mid))) <= budget) lo = mid;
-    else hi = mid - 1;
-  }
-  items = compact.items.slice(0, lo);
+  // still too large, so items are cut anyway: the longest prefix that fits (at least one item). Leaving nested values
+  // out was to show every item; it no longer does, so the items shown keep them (only long strings are clipped) when
+  // enough items fit that way, and the rest are a cursor away
   cutBy = 'bytes';
-  return done(s.set(items), compact.dropped);
+  const prefix = (xs: unknown[]) => {
+    let lo = 1;
+    let hi = xs.length;
+    while (lo < hi) {
+      const mid = Math.ceil((lo + hi) / 2);
+      if (jsonBytes(s.set(xs.slice(0, mid))) <= budget) lo = mid;
+      else hi = mid - 1;
+    }
+    return lo;
+  };
+  const kept = compactItems(items, NESTED_STEPS.at(-1)!, true);
+  const keptCount = prefix(kept.items);
+  if (keptCount >= MIN_WHOLE_ITEMS) return done(s.set(kept.items.slice(0, keptCount)), kept.dropped);
+  return done(s.set(compact.items.slice(0, prefix(compact.items))), compact.dropped);
 }
 
-/** Items with nested objects/arrays over `max` bytes left out and strings over `max` characters clipped. */
-function compactItems(items: unknown[], max: number): { items: unknown[]; dropped: string[] } {
+/**
+ * Items with nested objects/arrays over `max` bytes left out (unless `keepNested`) and strings over `max` characters
+ * clipped.
+ */
+function compactItems(items: unknown[], max: number, keepNested = false): { items: unknown[]; dropped: string[] } {
   const dropped = new Set<string>();
   const out = items.map((it) => {
     if (!isObj(it)) return it;
     const o: Obj = {};
     for (const [k, v] of Object.entries(it)) {
-      if ((isObj(v) || Array.isArray(v)) && jsonBytes(v) > max) dropped.add(k);
+      if (!keepNested && (isObj(v) || Array.isArray(v)) && jsonBytes(v) > max) dropped.add(k);
       else if (typeof v === 'string' && v.length > max) {
         o[k] = `${v.slice(0, max)}…`;
         dropped.add(k);
