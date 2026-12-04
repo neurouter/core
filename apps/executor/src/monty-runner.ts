@@ -280,18 +280,26 @@ export class MontyRunner {
       let snap: Snapshot = await race(s.feedStart(prelude, { os: denyOs }));
       while (!(snap instanceof M().MontyComplete)) snap = await race(snap.resumeAuto());
       // feed 2: the wrapped user code
-      snap = await race(
+      const feedUser = (skipTypeCheck: boolean) =>
         s.feedStart(req.code, {
           inputs,
           os: denyOs,
+          ...(skipTypeCheck ? { skipTypeCheck: true } : {}),
           printCallback: (_stream, text) => {
             if (stdoutBytes >= MAX_STDOUT_BYTES) return;
             const chunk = truncateUtf8(text, MAX_STDOUT_BYTES - stdoutBytes);
             stdout += chunk;
             stdoutBytes += Buffer.byteLength(chunk, 'utf8');
           },
-        }),
-      );
+        });
+      try {
+        snap = await race(feedUser(false));
+      } catch (err) {
+        // a type check that failed only on `**mapping` arguments did not run the snippet: run it unchecked, and
+        // the gateway checks those arguments when the call is made (P1b-11)
+        if (!onlyUnpackedMappingErrors(err, req.code)) throw err;
+        snap = await race(feedUser(true));
+      }
       while (!(snap instanceof M().MontyComplete)) {
         stats.suspensions++;
         if (snap instanceof M().FunctionSnapshot) {
@@ -383,6 +391,39 @@ interface TypingDiagnostic {
   message?: string;
   severity?: string;
   location?: { row?: number; column?: number };
+}
+
+function typingDiagnostics(err: unknown): TypingDiagnostic[] | null {
+  const { MontyTypingError } = montyModule ?? ({} as Partial<typeof MontyModule>);
+  if (!MontyTypingError || !(err instanceof MontyTypingError)) return null;
+  try {
+    return JSON.parse(err.display()) as TypingDiagnostic[];
+  } catch {
+    return null;
+  }
+}
+
+const isError = (d: TypingDiagnostic) => d.severity !== 'warning' && d.severity !== 'info';
+
+/**
+ * A diagnostic about a `**mapping` argument (`fn(**args)` with `args = {"filter": f, "first": 2}`). The checker
+ * reads such a mapping as `dict[str, A | B]` and checks that union against every keyword parameter, so a mapping
+ * that mixes value types fails on parameters it does not even name. Which key goes where is only known when the
+ * script runs, and the gateway validates the call's arguments then.
+ */
+function isUnpackedMapping(d: TypingDiagnostic, lines: readonly string[]): boolean {
+  const row = d.location?.row;
+  const col = d.location?.column;
+  if (d.code !== 'invalid-argument-type' || !row || !col) return false;
+  return (lines[row - 1] ?? '').slice(col - 1).startsWith('**');
+}
+
+/** True when a type check failed and every error it reported is about a `**mapping` argument. */
+function onlyUnpackedMappingErrors(err: unknown, code: string): boolean {
+  const errors = typingDiagnostics(err)?.filter(isError);
+  if (!errors?.length) return false;
+  const lines = code.split('\n');
+  return errors.every((d) => isUnpackedMapping(d, lines));
 }
 
 const mapCol = (col: number | undefined, offset: number): number | undefined => (col === undefined ? undefined : Math.max(1, col - offset));
