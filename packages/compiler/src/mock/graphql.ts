@@ -1,6 +1,7 @@
 /** Stateless GraphQL mock (backend spec §16, A19): `execute` with seeded field resolvers. */
 import {
   execute,
+  getNamedType,
   GraphQLSchema,
   isEnumType,
   isInterfaceType,
@@ -10,6 +11,7 @@ import {
   isScalarType,
   isUnionType,
   type GraphQLFieldResolver,
+  type GraphQLObjectType,
   parse,
   validate,
   visit,
@@ -18,7 +20,7 @@ import {
   type GraphQLTypeResolver,
 } from 'graphql';
 import type { Faker } from '@faker-js/faker';
-import { loadGraphqlSchema } from '../graphql/compile-graphql.js';
+import { connectionList, loadGraphqlSchema } from '../graphql/compile-graphql.js';
 import { isObj, type Obj } from '../util.js';
 import { hashSeed, MOCK_REF_DATE, seededFaker } from './generate.js';
 import type { GraphqlMockModel } from './model.js';
@@ -104,12 +106,29 @@ const num = (v: unknown): number | null => (typeof v === 'number' && Number.isIn
  * A root list field's page: with a page size argument, the mock holds GRAPHQL_MOCK_LIST_TOTAL items and answers the
  * slice asked for (so paging ends, as on a real API); without one, the five items as before.
  */
-function rootPage(args: Record<string, unknown>): { count: number } | null {
-  const size = num(args.take) ?? num(args.first) ?? num(args.limit) ?? num(args.pageSize) ?? num(args.page_size);
+function rootPage(args: Record<string, unknown>, connection: boolean): { count: number; offset: number } | null {
+  // a connection pages by default (first 10, as Relay servers commonly do), so its page info is consistent
+  const size = num(args.take) ?? num(args.first) ?? num(args.limit) ?? num(args.pageSize) ?? num(args.page_size) ?? (connection ? 10 : null);
   if (size === null) return null;
   const page = num(args.page);
-  const offset = num(args.skip) ?? num(args.offset) ?? (page !== null && page > 0 ? (page - 1) * size : 0);
-  return { count: Math.max(0, Math.min(size, GRAPHQL_MOCK_LIST_TOTAL - offset)) };
+  // a Relay `after` cursor of this mock is the index of the last item served
+  const after = typeof args.after === 'string' && /^\d+$/.test(args.after) ? Number(args.after) + 1 : null;
+  const offset = num(args.skip) ?? num(args.offset) ?? after ?? (page !== null && page > 0 ? (page - 1) * size : 0);
+  return { count: Math.max(0, Math.min(size, GRAPHQL_MOCK_LIST_TOTAL - offset)), offset };
+}
+
+/** A mocked root connection page: `nodes`, `edges` and `pageInfo` agree, and the last page says so. */
+function connectionPage(type: GraphQLObjectType, page: { count: number; offset: number }, f: Faker): Obj {
+  const fields = type.getFields();
+  const nodeType = (getNamedType(fields.edges!.type) as GraphQLObjectType).getFields().node!.type;
+  const nodes = Array.from({ length: page.count }, () => mockFor(nodeType, 'node', f, 2));
+  const end = page.offset + page.count;
+  return {
+    nodes,
+    edges: nodes.map((node, i) => ({ cursor: String(page.offset + i), node })),
+    pageInfo: { hasNextPage: end < GRAPHQL_MOCK_LIST_TOTAL, hasPreviousPage: page.offset > 0, endCursor: page.count ? String(end - 1) : null, startCursor: page.count ? String(page.offset) : null },
+    totalCount: GRAPHQL_MOCK_LIST_TOTAL,
+  };
 }
 
 export async function handleGraphqlMock(model: GraphqlMockModel, body: { query?: string; variables?: Obj; operationName?: string }): Promise<unknown> {
@@ -126,8 +145,10 @@ export async function handleGraphqlMock(model: GraphqlMockModel, body: { query?:
   const faker = seededFaker(hashSeed(body.query, JSON.stringify(body.variables ?? {})));
   const fieldResolver: GraphQLFieldResolver<unknown, unknown> = (source, args, _ctx, info) => {
     if (isObj(source) && info.fieldName in source) return source[info.fieldName];
-    const page = info.path.prev === undefined ? rootPage(args) : null;
     const inner = isNonNullType(info.returnType) ? info.returnType.ofType : info.returnType;
+    const connection = isObjectType(inner) && connectionList(inner) !== null;
+    const page = info.path.prev === undefined ? rootPage(args, connection) : null;
+    if (page && connection) return connectionPage(inner as GraphQLObjectType, page, faker);
     if (page && isListType(inner)) return Array.from({ length: page.count }, () => mockFor(inner.ofType as GraphQLOutputType, info.fieldName, faker, 2));
     return mockFor(info.returnType, info.fieldName, faker, info.path.key && typeof info.path.key === 'number' ? 2 : 1);
   };

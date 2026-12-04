@@ -346,6 +346,19 @@ function isConnection(t: GraphQLNamedType): boolean {
   return isObjectType(edge) && !!edge.getFields().node;
 }
 
+/**
+ * The list a connection's rows are read from: `nodes` when the connection has it (a list of the edges' node type, as
+ * Linear, GitHub and Hot Chocolate offer), else `edges` (each `{ cursor, node }`). Only one is selected: both carry
+ * the same rows, so selecting both sends every row twice and leaves the response with two arrays (not a list).
+ */
+export function connectionList(t: GraphQLNamedType): 'nodes' | 'edges' | null {
+  if (!isConnection(t)) return null;
+  const f = (t as GraphQLObjectType).getFields();
+  const node = getNamedType((getNamedType(f.edges!.type) as GraphQLObjectType).getFields().node!.type);
+  const nodes = f.nodes;
+  return nodes && isObjectList(nodes.type) && getNamedType(nodes.type).name === node.name ? 'nodes' : 'edges';
+}
+
 interface Selected {
   text: string;
   schema: JsonSchema;
@@ -403,11 +416,14 @@ export function selectionFor(type: GraphQLOutputType, depth: number, indent = ' 
   const lines: string[] = [];
   const props: Record<string, JsonSchema> = {};
   const connection = isConnection(named);
-  // the one list of a root list wrapper (`edges` of a connection) is the result itself
+  // a connection's rows: `nodes` when it has them, else `edges` (never both)
+  const rows = connectionList(named);
+  // the one list of a root list wrapper (a connection's rows) is the result itself
   const ownList = !nested && isListWrapper(named);
   for (const f of Object.values(fields)) {
     if (f.args.some((a) => isNonNullType(a.type))) continue;
-    if (!isLeafType(getNamedType(f.type)) && (isObjectList(f.type) || isConnection(getNamedType(f.type))) && !(ownList && isObjectList(f.type)) && !(connection && f.name === 'edges')) continue;
+    if (connection && (f.name === 'edges' || f.name === 'nodes') && f.name !== rows) continue;
+    if (!isLeafType(getNamedType(f.type)) && (isObjectList(f.type) || isConnection(getNamedType(f.type))) && !(ownList && isObjectList(f.type)) && !(connection && f.name === rows)) continue;
     if (budget.left <= 0) {
       budget.trimmed = true;
       break;
@@ -419,7 +435,7 @@ export function selectionFor(type: GraphQLOutputType, depth: number, indent = ' 
       props[f.name] = selectionFor(f.type, 0).schema;
       continue;
     }
-    const childDepth = connection && (f.name === 'edges' || f.name === 'pageInfo') ? depth : depth - 1;
+    const childDepth = connection && (f.name === rows || f.name === 'pageInfo') ? depth : depth - 1;
     if (childDepth <= 0 && !(connection && f.name === 'pageInfo')) continue;
     if (connection && f.name === 'pageInfo') {
       const pi = fNamed as GraphQLNamedType;
@@ -595,6 +611,10 @@ function printTree(tree: FieldTree, indent: string): string {
   return `{\n${lines.join('\n')}\n${indent}}`;
 }
 
+function mergeTree(into: FieldTree, from: FieldTree): void {
+  for (const [k, v] of Object.entries(from)) mergeTree((into[k] ??= {}), v);
+}
+
 /** Adds a dot path below `t` to `tree`; false when a segment is not a field of the type (or needs arguments). */
 function addPath(tree: FieldTree, t: GraphQLNamedType, segments: string[]): boolean {
   if (!(isObjectType(t) || isInterfaceType(t))) return false;
@@ -608,13 +628,23 @@ function addPath(tree: FieldTree, t: GraphQLNamedType, segments: string[]): bool
     return true;
   }
   const sub: FieldTree = tree[f.name] ?? {};
-  if (rest.length) {
-    if (!addPath(sub, named, rest)) return false;
-  } else if (isConnection(named)) {
-    // a connection named whole: its items' scalars and the page info
+  const rows = connectionList(named);
+  if (rest.length && rows && !(isObjectType(named) && rest[0]! in named.getFields())) {
+    // a path through a connection to its rows' fields (`labels.name`): through `nodes`, else `edges.node`
     const edge = getNamedType((named as GraphQLObjectType).getFields().edges!.type) as GraphQLObjectType;
     const node = getNamedType(edge.getFields().node!.type);
-    sub.edges = { node: Object.fromEntries(leafFields(node).map((n) => [n, {}])) };
+    const into: FieldTree = {};
+    if (!addPath(into, node, rest)) return false;
+    mergeTree(sub, rows === 'nodes' ? { nodes: into } : { edges: { node: into } });
+  } else if (rest.length) {
+    if (!addPath(sub, named, rest)) return false;
+  } else if (isConnection(named)) {
+    // a connection named whole: its rows' scalars (`nodes`, else `edges.node`)
+    const edge = getNamedType((named as GraphQLObjectType).getFields().edges!.type) as GraphQLObjectType;
+    const node = getNamedType(edge.getFields().node!.type);
+    const scalars = Object.fromEntries(leafFields(node).map((n) => [n, {}]));
+    if (connectionList(named) === 'nodes') sub.nodes = scalars;
+    else sub.edges = { node: scalars };
   } else for (const n of leafFields(named)) sub[n] ??= {};
   tree[f.name] = sub;
   return true;
@@ -624,8 +654,9 @@ function addPath(tree: FieldTree, t: GraphQLNamedType, segments: string[]): bool
  * The document of a tool narrowed to the fields an agent asked for (contract 2 `fields`, dot paths per item on
  * lists), so the upstream computes and sends only those. Paths are read against the schema, so a field the
  * default selection leaves out (a nested list) can be asked for. A path that ends on an object selects its scalars.
- * On a list wrapper (a connection, `{ totalCount, items }`) the paths are per item of its list (`node.name` or
- * `name` on a connection) and its counts and page info stay selected. Null when no path names a field (the caller
+ * On a list wrapper (a connection, `{ totalCount, items }`) the paths are per item of its list (per node on a
+ * connection with `nodes`; per edge, `node.name` or `name`, on one without) and its counts and page info stay
+ * selected. Null when no path names a field (the caller
  * keeps the default document); `unknown` lists the paths that name none.
  */
 export function documentForFields(schema: GraphQLSchema, binding: GraphqlBinding, opName: string, fields: readonly string[]): { document: string; unknown: string[] } | null {
@@ -648,8 +679,13 @@ export function documentForFields(schema: GraphQLSchema, binding: GraphqlBinding
       const pick = isObjectType(pi) ? ['hasNextPage', 'endCursor'].filter((n) => n in pi.getFields()) : [];
       if (pick.length) top.pageInfo = Object.fromEntries(pick.map((n) => [n, {}]));
       const edge = getNamedType(wrapper.getFields().edges!.type) as GraphQLObjectType;
-      items = top.edges = {};
-      itemType = edge;
+      if (connectionList(wrapper) === 'nodes') {
+        items = top.nodes = {};
+        itemType = getNamedType(edge.getFields().node!.type);
+      } else {
+        items = top.edges = {};
+        itemType = edge;
+      }
     } else {
       const list = Object.values(wrapper.getFields()).find((f) => isObjectList(f.type))!;
       items = top[list.name] = {};
@@ -661,8 +697,9 @@ export function documentForFields(schema: GraphQLSchema, binding: GraphqlBinding
   for (const path of fields) {
     const segments = path.split('.').filter(Boolean);
     let ok = addPath(items, itemType, segments);
-    // on a connection, `name` stands for `node.name`
+    // on a connection read through `edges`, `name` stands for `node.name`; through `nodes`, `node.name` for `name`
     if (!ok && isObjectType(itemType) && itemType.getFields().node && segments[0] !== 'node') ok = addPath(items, itemType, ['node', ...segments]);
+    if (!ok && 'nodes' in top && items === top.nodes && segments[0] === 'node' && segments.length > 1) ok = addPath(items, itemType, segments.slice(1));
     if (ok) added++;
     else unknown.push(path);
   }

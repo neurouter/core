@@ -4,7 +4,7 @@ export { compileOpenApi, cleanDescription, type OpenApiCompileOutput } from './o
 export { matchErrorBody, parseErrorWhen, parseBodyPath, statusOfErrorCode, errorRuleProblem, detectErrorBody, type BodyError, type ErrorWhen } from './error-body.js';
 export { SchemaResolver, schemaDepth, countFields, defsOf, derefSchema, defRefName, withDefs, pruneDefs, INPUT_SCHEMA_LIMITS, OUTPUT_SCHEMA_LIMITS, OMITTED_KEY, type SchemaLimits, type ConvertResult } from './openapi/schema.js';
 export { GRAPHQL_ACCEPT, GRAPHQL_INTROSPECTION_QUERY, readIntrospectionResponse, type IntrospectionOutcome } from './graphql/introspection.js';
-export { compileGraphql, loadGraphqlSchema, selectionFor, buildDocument, documentWithSelection, documentForFields, isListWrapper, type GraphqlCompileOutput } from './graphql/compile-graphql.js';
+export { compileGraphql, loadGraphqlSchema, selectionFor, buildDocument, documentWithSelection, documentForFields, isListWrapper, connectionList, type GraphqlCompileOutput } from './graphql/compile-graphql.js';
 export { snakeCase, toToolName, nameFromMethodPath, uniquify, pyNamespace, pyIdent, isVerb, PY_KEYWORDS, destructiveVerb, DESTRUCTIVE_VERBS } from './naming.js';
 export { parseOverlay, selectorLine, type ParsedOverlay } from './overlay/parse.js';
 export { applyOverlay, matchesSelector, selectorClass, compositeTool, type ApplyResult } from './overlay/apply.js';

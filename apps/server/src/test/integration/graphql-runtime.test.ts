@@ -21,7 +21,12 @@ const TYPES = `type Query {
   stations(skip: Int, take: Int): [Station!]!
   "List users."
   users(first: Int, after: String): UserConnection!
+  "List issues."
+  issues(first: Int, after: String): IssueConnection!
 }
+type IssueConnection { edges: [IssueEdge!]! nodes: [Issue!]! pageInfo: PageInfo! }
+type IssueEdge { cursor: String! node: Issue! }
+type Issue { id: ID! identifier: String! title: String! }
 type Station { code: String! name: String! location: Location rows: [Row!]! }
 type Location { lat: Float lon: Float }
 type Row { time: String! train: Int! }
@@ -33,6 +38,7 @@ type PageInfo { hasNextPage: Boolean! endCursor: String }
 
 const STATIONS = Array.from({ length: 12 }, (_, i) => ({ code: `S${String(i).padStart(2, '0')}`, name: `Station ${i}`, location: { lat: 60 + i / 10, lon: 24 }, rows: [{ time: '10:00', train: i }] }));
 const USERS = Array.from({ length: 7 }, (_, i) => ({ id: String(i), name: `User ${i}` }));
+const ISSUES = Array.from({ length: 5 }, (_, i) => ({ id: `i${i}`, identifier: `PRS-${i + 1}`, title: `Issue ${i + 1}` }));
 
 /**
  * GraphQL at runtime (P1-01, P1-08, P1-09): the mock of a schema that declares @defer answers; a failure inside
@@ -56,6 +62,11 @@ describe('GraphQL runtime: @defer schemas, paging, fields', () => {
         const from = after ? Number(after.slice(1)) + 1 : 0;
         const page = USERS.slice(from, from + first);
         return { edges: page.map((u, i) => ({ cursor: `c${from + i}`, node: u })), pageInfo: { hasNextPage: from + first < USERS.length, endCursor: page.length ? `c${from + page.length - 1}` : null }, totalCount: USERS.length };
+      },
+      issues: ({ first = 50, after }: { first?: number; after?: string }) => {
+        const from = after ? Number(after.slice(1)) + 1 : 0;
+        const page = ISSUES.slice(from, from + first);
+        return { nodes: page, edges: page.map((n, i) => ({ cursor: `c${from + i}`, node: n })), pageInfo: { hasNextPage: from + first < ISSUES.length, endCursor: page.length ? `c${from + page.length - 1}` : null } };
       },
     };
     api = createServer((req, res) => {
@@ -172,6 +183,24 @@ describe('GraphQL runtime: @defer schemas, paging, fields', () => {
     const users = await walk(live, 'users', { limit: 3 });
     expect(users.map((p) => items(p.data).map((e: any) => e.node.id)).flat()).toEqual(USERS.map((u) => u.id));
     expect(users.at(-1)!.page).toMatchObject({ has_more: false });
+  });
+
+  it('Relay connections with edges and nodes (Linear-like): a list of nodes that pages, takes fields, and is sent once', async () => {
+    queries.length = 0;
+    const pages = await walk(live, 'issues', { limit: 2 });
+    expect(pages.map((p) => p.page.count)).toEqual([2, 2, 1]);
+    expect(pages.flatMap((p) => items(p.data).map((x: any) => x.identifier))).toEqual(ISSUES.map((x) => x.identifier));
+    expect(Object.keys(pages[0]!.data)).not.toContain('edges');
+    expect(queries[0]).toContain('nodes {');
+    expect(queries[0]).not.toContain('edges');
+    queries.length = 0;
+    const narrowed = await call(live, 'issues', { limit: 2, fields: ['identifier'] });
+    expect(narrowed.ok, JSON.stringify(narrowed.error)).toBe(true);
+    expect(items(narrowed.data)).toEqual([{ identifier: 'PRS-1' }, { identifier: 'PRS-2' }]);
+    expect(queries[0]).toMatch(/nodes \{\s+identifier\s+\}/);
+    // the mock pages the connection to its end too
+    const mockPages = await walk(mock, 'issues', { limit: 5 });
+    expect(mockPages.map((p) => p.page.count)).toEqual([5, 5, 2]);
   });
 
   it('live: the default query leaves nested lists out; fields narrows the query sent upstream (and can reach a nested list)', async () => {

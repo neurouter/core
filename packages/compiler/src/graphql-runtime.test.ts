@@ -7,6 +7,7 @@ import { GRAPHQL_MOCK_LIST_TOTAL } from './mock/graphql.js';
 import { handleMockRequest } from './mock/handler.js';
 import { MockStore } from './mock/store.js';
 import { OMITTED_KEY } from './openapi/schema.js';
+import { schemaListKey } from './list-shape.js';
 import { compileText } from './test/fixtures.js';
 
 /**
@@ -178,5 +179,73 @@ describe('input schemas: nested filter types past depth 2 are open (P1-20)', () 
     expect(check({ where: { rows: { contains: { time: { equals: 10 } } } } })).toBe(false);
     expect(check({ where: { rows: { contains: { nope: 1 } } } })).toBe(false);
     expect(r.diagnostics.find((d) => d.code === 'input_schema_trimmed')?.message).toContain('Query.stations');
+  });
+});
+
+/** Linear-like: every connection has `edges { node }`, `nodes` and `pageInfo`; filters are nested `*Filter` inputs. */
+const LINEAR_SDL = `
+type Query {
+  "All issues."
+  issues(first: Int, after: String, last: Int, before: String, filter: IssueFilter): IssueConnection!
+  "One team."
+  team(id: String!): Team!
+}
+input IssueFilter { title: StringComparator, team: TeamFilter, and: [IssueFilter!] }
+input StringComparator { eq: String, contains: String }
+input TeamFilter { key: StringComparator }
+type IssueConnection { edges: [IssueEdge!]! nodes: [Issue!]! pageInfo: PageInfo! }
+type IssueEdge { cursor: String! node: Issue! }
+type Issue { id: ID! identifier: String! title: String! state: WorkflowState! labels(first: Int): LabelConnection! }
+type WorkflowState { id: ID! name: String! }
+type LabelConnection { edges: [LabelEdge!]! nodes: [Label!]! pageInfo: PageInfo! }
+type LabelEdge { cursor: String! node: Label! }
+type Label { id: ID! name: String! }
+type Team { id: ID! key: String! issues(first: Int): IssueConnection! }
+type PageInfo { hasNextPage: Boolean! hasPreviousPage: Boolean! startCursor: String endCursor: String }
+`;
+
+describe('Relay connections with both edges and nodes (Linear-like, P1b-02)', () => {
+  it('selects nodes (not edges too) with page info; the output schema is a list with key nodes', async () => {
+    const r = await compileText(LINEAR_SDL);
+    const issues = byName(r.tools, 'issues');
+    const d = doc(issues);
+    expect(d).toMatch(/nodes \{\s+id\s+identifier\s+title\s+state \{\s+id\s+name\s+\}\s+\}/);
+    expect(d).not.toContain('edges');
+    expect(d).toContain('pageInfo { hasNextPage endCursor }');
+    expect(d).not.toContain('labels'); // a nested connection is a list relation
+    expect(validate(loadGraphqlSchema(LINEAR_SDL, 'graphql-sdl'), parse(d))).toEqual([]);
+    expect(schemaListKey(issues.outputSchema)).toEqual({ key: 'nodes' });
+    // an entity holding a connection is not a list, and leaves the connection out
+    expect(doc(byName(r.tools, 'team'))).not.toContain('issues');
+    expect(schemaListKey(byName(r.tools, 'team').outputSchema)).toBe(false);
+  });
+
+  it('fields are per node (node.x is accepted too) and keep page info', () => {
+    const schema = loadGraphqlSchema(LINEAR_SDL, 'graphql-sdl');
+    const out = compileGraphql(schema, { selectionDepth: 2, endpointPath: '/graphql', maxTools: 10 });
+    const b = byName(out.tools, 'issues').binding as GraphqlBinding;
+    const r = documentForFields(schema, b, 'issues', ['identifier', 'node.title', 'labels.name'])!;
+    expect(r.unknown).toEqual([]);
+    expect(validate(schema, parse(r.document))).toEqual([]);
+    expect(r.document).toMatch(/nodes \{\s+identifier\s+title\s+labels \{\s+nodes \{\s+name\s+\}\s+\}\s+\}/);
+    expect(r.document).toMatch(/pageInfo \{\s+hasNextPage\s+endCursor\s+\}/);
+    expect(r.document).not.toContain('edges');
+  });
+
+  it('the mock pages a connection: first/after, consistent nodes and pageInfo, and the last page ends', async () => {
+    const r = await compileText(LINEAR_SDL);
+    const issues = byName(r.tools, 'issues');
+    const page = async (variables: Record<string, unknown>) => {
+      const res = await handleMockRequest(r.mockModel!, new MockStore(), 'ns', { method: 'POST', path: '/graphql', body: { query: doc(issues), variables } });
+      return (res.body as { data: { issues: { nodes: unknown[]; pageInfo: { hasNextPage: boolean; endCursor: string | null } } } }).data.issues;
+    };
+    const seen: number[] = [];
+    let p = await page({ first: 5 });
+    for (let i = 0; i < 5; i++) {
+      seen.push(p.nodes.length);
+      if (!p.pageInfo.hasNextPage) break;
+      p = await page({ first: 5, after: p.pageInfo.endCursor });
+    }
+    expect(seen).toEqual([5, 5, GRAPHQL_MOCK_LIST_TOTAL - 10]);
   });
 });
