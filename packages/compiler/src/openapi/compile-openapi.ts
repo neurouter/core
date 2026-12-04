@@ -168,6 +168,21 @@ function exampleOf(p: Obj, schema: Obj): unknown {
   return undefined;
 }
 
+/**
+ * The argument name of a parameter: snake case, with a trailing comparison operator spelled out, so range filters
+ * declared as separate parameters stay separate arguments (Twilio `DateSent`, `DateSent<`, `DateSent>` →
+ * `date_sent`, `date_sent_before`, `date_sent_after`; on non-date parameters `_max`/`_min`). The binding keeps the
+ * exact upstream name.
+ */
+export function paramArgName(name: string, schema: unknown): string {
+  const m = /^(.*?[A-Za-z0-9\]])\s*(<=?|>=?)$/.exec(name);
+  if (!m) return snakeCase(name) || 'param';
+  const s = isObj(schema) ? schema : {};
+  const dated = s.format === 'date' || s.format === 'date-time' || /date|time|_at$|At$/.test(m[1]!);
+  const word = m[2]!.startsWith('<') ? (dated ? 'before' : 'max') : dated ? 'after' : 'min';
+  return `${snakeCase(m[1]!) || 'param'}_${word}`;
+}
+
 function detectPagination(paramNames: string[], responses: Obj, resolver: SchemaResolver): HttpBinding['pagination'] | undefined {
   for (const r of Object.values(responses)) {
     const res = resolver.deref<Obj>(r);
@@ -255,16 +270,29 @@ export function compileOpenApi(doc: Obj, opts: { maxTools: number }): OpenApiCom
         return ['path', 'query', 'header', 'cookie'].includes(where);
       });
       const snakeCounts = new Map<string, number>();
-      for (const p of plist) snakeCounts.set(snakeCase(p.name as string) || 'param', (snakeCounts.get(snakeCase(p.name as string) || 'param') ?? 0) + 1);
+      const baseArg = (p: Obj) => paramArgName(p.name as string, resolver.deref(p.schema));
+      for (const p of plist) snakeCounts.set(baseArg(p), (snakeCounts.get(baseArg(p)) ?? 0) + 1);
+      const usedArgs = new Set<string>();
       for (const p of plist) {
         const name = p.name as string;
         const where = p.in as HttpParam['in'];
-        let arg = snakeCase(name) || 'param';
+        let arg = baseArg(p);
         if ((snakeCounts.get(arg) ?? 0) > 1) arg = `${where}_${arg}`;
+        // still taken (two names in one location that snake-case alike): number it, never bind two parameters to one argument
+        if (usedArgs.has(arg)) {
+          let i = 2;
+          while (usedArgs.has(`${arg}_${i}`)) i++;
+          diagnostics.push({ severity: 'warning', code: 'param_name_collision', message: `${METHOD} ${path}: parameter ${where} "${name}" is named like another parameter; its argument is "${arg}_${i}"`, pointer });
+          arg = `${arg}_${i}`;
+        }
+        usedArgs.add(arg);
         const { schema, defs, omitted } = resolver.convert(p.schema ?? (isObj(p.content) ? (Object.values(p.content)[0] as Obj | undefined)?.schema : undefined), { drop: 'readOnly' });
         if (omitted.length) trimmedInputs.push(`${METHOD} ${path}`);
         const prop: Obj = { ...schema };
         if (typeof p.description === 'string' && p.description.trim()) prop.description = cleanDescription(undefined, p.description, '').text;
+        // a range bound declared as its own parameter (`DateSent<`): say which bound, the shared description does not
+        const bound = /(<|>)=?$/.exec(name.trim())?.[1];
+        if (bound) prop.description = `${bound === '<' ? 'Upper' : 'Lower'} bound (sent as \`${name}=value\`).${prop.description ? ` ${String(prop.description)}` : ''}`;
         if (p.deprecated === true) prop.deprecated = true;
         const ex = exampleOf(p, schema);
         if (ex !== undefined && prop.examples === undefined) prop.examples = [ex];

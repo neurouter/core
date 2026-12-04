@@ -33,7 +33,7 @@ export interface MockOperation {
    * pagination params understood by the list: page size (`limit`, default and maximum from its schema),
    * page number, offset, an opaque cursor, and id cursors (Stripe `starting_after` / `ending_before`)
    */
-  paging: { limit?: string; page?: string; offset?: string; cursor?: string; startingAfter?: string; endingBefore?: string; defaultLimit?: number; maxLimit?: number };
+  paging: { limit?: string; page?: string; offset?: string; cursor?: string; startingAfter?: string; endingBefore?: string; defaultLimit?: number; maxLimit?: number; opaque?: boolean };
   /**
    * list ops: query params that filter by an array field (GitHub `labels=bug,ui` on issues' `labels`): param → field.
    * An item matches when its array holds every value given (a scalar, or an object's `name`/`id`/`key`/`slug`).
@@ -85,7 +85,12 @@ export interface GraphqlMockModel {
 
 export type MockModel = OpenApiMockModel | GraphqlMockModel;
 
-const isParamSeg = (s: string) => /^\{.+\}$/.test(s);
+const isParamSeg = (s: string) => /^\{[^{}]+\}$/.test(s);
+/**
+ * The path a resource is keyed by: without a format suffix (Twilio `/Messages.json` lists the items of
+ * `/Messages/{Sid}.json`), so collection and item paths pair up as they do without one. Matching uses the real path.
+ */
+const modelPath = (p: string) => p.replace(/\.(json|xml)$/i, '');
 const paramName = (s: string) => s.slice(1, -1);
 
 /**
@@ -247,7 +252,7 @@ export function buildMockModel(tools: ToolDef[]): OpenApiMockModel {
   const http = tools.filter((t) => t.binding.type === 'http');
   const byPath = new Map<string, ToolDef[]>();
   for (const t of http) {
-    const p = (t.binding as HttpBinding).pathTemplate;
+    const p = modelPath((t.binding as HttpBinding).pathTemplate);
     byPath.set(p, [...(byPath.get(p) ?? []), t]);
   }
   const resources: Record<string, MockResource> = {};
@@ -319,7 +324,8 @@ export function buildMockModel(tools: ToolDef[]): OpenApiMockModel {
   const operations: MockOperation[] = [];
   for (const t of http) {
     const b = t.binding as HttpBinding;
-    const segs = b.pathTemplate.split('/').filter(Boolean);
+    const keyPath = modelPath(b.pathTemplate);
+    const segs = keyPath.split('/').filter(Boolean);
     const last = segs[segs.length - 1] ?? '';
     const out = unwrapOutput(t.outputSchema);
     const success = b.successStatuses[0] ?? 200;
@@ -343,8 +349,8 @@ export function buildMockModel(tools: ToolDef[]): OpenApiMockModel {
       resKey = parent;
       base.idParam = paramName(last);
       base.kind = b.method === 'GET' ? 'read' : b.method === 'PUT' ? 'replace' : b.method === 'PATCH' ? 'update' : b.method === 'DELETE' ? 'delete' : 'action';
-    } else if (resources[b.pathTemplate] ?? resources[b.pathTemplate.replace(/\/+$/, '')]) {
-      resKey = resources[b.pathTemplate] ? b.pathTemplate : b.pathTemplate.replace(/\/+$/, '');
+    } else if (resources[keyPath] ?? resources[keyPath.replace(/\/+$/, '')]) {
+      resKey = resources[keyPath] ? keyPath : keyPath.replace(/\/+$/, '');
       if (b.method === 'GET') base.kind = 'list';
       else if (b.method === 'POST') base.kind = 'create';
       else if (b.method === 'PUT' || b.method === 'PATCH') {
@@ -386,6 +392,7 @@ export function buildMockModel(tools: ToolDef[]): OpenApiMockModel {
           if (typeof ps.maximum === 'number') base.paging.maxLimit = ps.maximum;
           else if (said.maxLimit !== undefined) base.paging.maxLimit = said.maxLimit;
         } else if (n === 'page') base.paging.page = p.name;
+        else if (n === 'offset' && isStringParam(ps)) Object.assign(base.paging, { cursor: p.name, opaque: true });
         else if (n === 'offset') base.paging.offset = p.name;
         else if (['cursor', 'page_token', 'pagetoken', 'after'].includes(n)) base.paging.cursor = p.name;
         else if (n === 'starting_after') base.paging.startingAfter = p.name;
@@ -432,6 +439,7 @@ export function buildMockModel(tools: ToolDef[]): OpenApiMockModel {
             if (typeof ps.default === 'number') base.paging.defaultLimit = ps.default;
             if (typeof ps.maximum === 'number') base.paging.maxLimit = ps.maximum;
           } else if (n === 'page') base.paging.page = p.name;
+          else if (n === 'offset' && isStringParam(derefSchema((isObj(t.inputSchema.properties) ? (t.inputSchema.properties as Obj)[p.arg] : undefined) ?? {}, defsOf(t.inputSchema)))) Object.assign(base.paging, { cursor: p.name, opaque: true });
           else if (n === 'offset') base.paging.offset = p.name;
           else if (['cursor', 'page_token', 'pagetoken', 'after'].includes(n)) base.paging.cursor = p.name;
         }
@@ -495,4 +503,13 @@ export function applyMockOrder(model: OpenApiMockModel, tools: Array<Pick<ToolDe
 function specificity(p: string): number {
   const segs = p.split('/').filter(Boolean);
   return segs.length * 10 + segs.filter((s) => !isParamSeg(s)).length;
+}
+
+/**
+ * A string-typed `offset` is a page token the API issued (Asana), not an item count: the mock issues opaque tokens
+ * for it and rejects anything else, the way the real API does (P1b-01).
+ */
+function isStringParam(ps: Obj): boolean {
+  const types = Array.isArray(ps.type) ? ps.type : ps.type === undefined ? [] : [ps.type];
+  return types.includes('string') && !types.includes('integer') && !types.includes('number');
 }

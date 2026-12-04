@@ -15,7 +15,7 @@
 import { parsePath, type PathSeg } from '@neurouter/compiler';
 import type { ToolDef } from '@neurouter/shared';
 import type { Call, Page, Truncated } from '../envelope/types.js';
-import { projectFields } from './fields.js';
+import { projectFields, wrappedPaths } from './fields.js';
 import { itemsOf, type NextSignals, type PagingPlan } from './plan.js';
 
 /** Items per call when the agent asks for more (an upstream page is rarely larger). */
@@ -180,7 +180,7 @@ export function checkFields(fields: string[], value: unknown, list: boolean): Fi
     const key = Object.keys(value).find((k) => value[k] === s.items)!;
     const esc = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     out = fields.map((f) => f.replace(new RegExp(`^${esc}(\\[\\]|\\.\\d+)?\\.`), ''));
-  }
+  } else if (!list) out = wrappedPaths(value, fields);
   out = [...new Set(out.filter(Boolean))];
   // an array where the schema says object (no list view) is still read per item, for `missing` and `available`
   const targets = s ? s.items : Array.isArray(value) ? value : [value];

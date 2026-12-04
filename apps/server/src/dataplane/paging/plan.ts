@@ -47,6 +47,22 @@ const PAGE = new Set(['page', 'page_number', 'pagenumber']);
 const OFFSET = new Set(['offset', 'skip']);
 /** GraphQL page sizes: Relay `first`, Hot Chocolate / Prisma `take`, and the HTTP names (`limit`, `pageSize`). */
 const GRAPHQL_SIZE = new Set([...SIZE, 'first', 'take']);
+/** Objects in a list response that hold the next page's position (Asana `next_page: {offset, path, uri}`). */
+const NEXT_OBJECT = /^(next_?page|next|pagination|paging|links|_links|meta|page_?info|cursor|pages)$/i;
+
+/**
+ * An `offset`/`skip` parameter that is a page token, not an item count (P1b-01): its schema is a string (not a
+ * number), or the response returns the next value of the same name in a next-page object (Asana
+ * `next_page.offset`). Its value must come from the previous response; arithmetic on it is rejected upstream.
+ */
+function tokenOffset(t: ToolDef, schema: Schema | undefined, name: string): boolean {
+  const ty = schema?.type;
+  const types = Array.isArray(ty) ? ty : ty === undefined ? [] : [ty];
+  if (types.includes('string') && !types.includes('integer') && !types.includes('number')) return true;
+  const out = t.outputSchema;
+  const props = out && typeof out === 'object' && out.properties && typeof out.properties === 'object' ? (out.properties as Record<string, Schema>) : {};
+  return Object.entries(props).some(([k, v]) => NEXT_OBJECT.test(k) && v && typeof v === 'object' && v.properties && typeof v.properties === 'object' && name in (v.properties as Schema));
+}
 
 const cache = new WeakMap<ToolDef, PagingPlan>();
 
@@ -79,7 +95,9 @@ export function pagingPlan(t: ToolDef): PagingPlan {
         plan.startingAfter = true;
       } else if (CURSOR.has(n) && !plan.cursor) plan.cursor = param;
       else if (PAGE.has(n) && !plan.page) plan.page = param;
-      else if (OFFSET.has(n) && !plan.offset) plan.offset = param;
+      else if (OFFSET.has(n) && tokenOffset(t, props[arg], p.name)) {
+        if (!plan.cursor) plan.cursor = param;
+      } else if (OFFSET.has(n) && !plan.offset) plan.offset = param;
     }
     if (t.binding.pagination?.nextPath) plan.nextPath = t.binding.pagination.nextPath;
     if (t.binding.pagination?.style === 'link') plan.link = true;
@@ -319,23 +337,47 @@ function valueAtPath(v: unknown, path: string): unknown {
 }
 
 /** Next-page token / URL / flag in a body: the binding's next path, else known keys at the top or one level down. */
-function bodySignals(v: unknown, nextPath: string | undefined): { token?: string; url?: string; page?: number; more?: boolean } {
-  const out: { token?: string; url?: string; page?: number; more?: boolean } = {};
+function bodySignals(v: unknown, nextPath: string | undefined, cursorName?: string): { token?: string; url?: string; page?: number; more?: boolean; ended?: boolean } {
+  const out: { token?: string; url?: string; page?: number; more?: boolean; ended?: boolean } = {};
   if (!v || typeof v !== 'object' || Array.isArray(v)) return out;
   const take = (k: string, x: unknown) => {
     if (MORE_KEY.test(k) && typeof x === 'boolean') out.more ??= x;
     else if (TOKEN_KEY.test(k)) {
-      const val = x && typeof x === 'object' && !Array.isArray(x) && typeof (x as Record<string, unknown>).href === 'string' ? (x as Record<string, unknown>).href : x;
+      // `next_page: null` (Asana), `next: null`: the upstream says this is the last page
+      if (x === null) {
+        out.ended = true;
+        return;
+      }
+      let val: unknown = x;
+      if (x && typeof x === 'object' && !Array.isArray(x)) {
+        // a next-page object: the token under the cursor parameter's own name (Asana `next_page.offset`), else its URL
+        const o = x as Record<string, unknown>;
+        const own = cursorName ? o[cursorName] : undefined;
+        if (typeof own === 'string' && own.trim()) {
+          out.token ??= own;
+          return;
+        }
+        val = [o.href, o.uri, o.url, o.path].find((u) => typeof u === 'string' && u.trim());
+      }
       if (typeof val === 'string' && val.trim()) {
         if (/^(https?:\/\/|\/|\?)/i.test(val)) out.url ??= val;
         else out.token ??= val;
       } else if (typeof val === 'number' && Number.isInteger(val) && val > 0 && /page/i.test(k)) out.page ??= val;
     }
   };
-  if (nextPath) take(nextPath.split('.').pop() ?? nextPath, valueAtPath(v, nextPath));
+  if (nextPath) {
+    const x = valueAtPath(v, nextPath);
+    // the binding names where the token is: a string there is a token or URL whatever the key is called
+    if (typeof x === 'string' && x.trim()) {
+      if (/^(https?:\/\/|\/|\?)/i.test(x)) out.url ??= x;
+      else out.token ??= x;
+    } else take(nextPath.split('.').pop() ?? nextPath, x);
+  }
   for (const [k, x] of Object.entries(v as Record<string, unknown>)) {
-    if (NESTED.test(k) && x && typeof x === 'object' && !Array.isArray(x)) for (const [k2, y] of Object.entries(x as Record<string, unknown>)) take(k2, y);
-    else take(k, x);
+    if (NESTED.test(k) && x && typeof x === 'object' && !Array.isArray(x)) {
+      if (TOKEN_KEY.test(k)) take(k, x);
+      for (const [k2, y] of Object.entries(x as Record<string, unknown>)) take(k2, y);
+    } else take(k, x);
   }
   return out;
 }
@@ -384,7 +426,7 @@ export function nextSignals(plan: PagingPlan, specArgs: Record<string, unknown>,
   const items = itemsOf(body, plan.listKey) ?? [];
   const count = items.length;
   const total = upstreamTotal(body);
-  const sig = bodySignals(body, plan.nextPath);
+  const sig = bodySignals(body, plan.nextPath, plan.cursor?.name);
   const pageNo = plan.page ? Math.max(1, Number(specArgs[plan.page.spec] ?? 1) || 1) : null;
   const offset = plan.offset ? Math.max(0, Number(specArgs[plan.offset.spec] ?? 0) || 0) : null;
   const size = plan.size ? Number(specArgs[plan.size.spec] ?? sizeDefault) || undefined : undefined;
@@ -398,6 +440,7 @@ export function nextSignals(plan: PagingPlan, specArgs: Record<string, unknown>,
   else if (sig.more !== undefined) more = sig.more;
   else if (link) more = true;
   else if (sig.token) more = true;
+  else if (sig.ended) more = false;
   else if (total !== null && before !== null) more = before + count < total;
   else if (plan.link) more = false;
   else if (size !== undefined && (plan.page || plan.offset)) more = count >= size;

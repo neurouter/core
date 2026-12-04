@@ -83,7 +83,8 @@ describe('error builder (contract-v2 §2.3)', () => {
     expect(correctedArgs(getOrder, b, issuesFor(getOrder, b))).toEqual({ order_id: 'order_2' });
     // a required value with no example or default cannot be invented
     expect(correctedArgs(getOrder, {}, issuesFor(getOrder, {}))).toBeNull();
-    expect(correctedArgs({ ...getOrder, examples: [{ arguments: { order_id: 'order_1' } }] }, {}, issuesFor(getOrder, {}))).toEqual({ order_id: 'order_1' });
+    // nor taken from the example when it names a record (P1b-06: the example's id is another record)
+    expect(correctedArgs({ ...getOrder, examples: [{ arguments: { order_id: 'order_1' } }] }, {}, issuesFor(getOrder, {}))).toBeNull();
   });
 
   it('not_found: Neurouter-authored message, upstream body moved to a marked field, parent list as next', () => {
@@ -266,6 +267,7 @@ describe('B6 (0.5.1): a corrected call is never bound to fail again', () => {
     const b = { petId: 'x' };
     expect(correctedArgs(getPet, b, issuesFor(getPet, b))).toBeNull();
     const withEx = { ...getPet, examples: [{ arguments: { pet_id: 10 } }] };
-    expect(correctedArgs(withEx, b, issuesFor(withEx, b))).toEqual({ pet_id: 10 });
+    // an id is never replaced by the example's (P1b-06)
+    expect(correctedArgs(withEx, b, issuesFor(withEx, b))).toBeNull();
   });
 });

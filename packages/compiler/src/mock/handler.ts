@@ -47,14 +47,20 @@ function compiled(model: OpenApiMockModel): Compiled[] {
       const names: string[] = [];
       const pattern = op.pathTemplate
         .split('/')
-        .map((seg) => {
-          const m = /^\{(.+)\}$/.exec(seg);
-          if (m) {
-            names.push(m[1]!);
-            return '([^/]+)';
-          }
-          return seg.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-        })
+        .map((seg) =>
+          // a segment may mix parameters and literals (Twilio `{Sid}.json`, `{owner}:{repo}`, `v{version}`)
+          seg
+            .split(/(\{[^{}]+\})/)
+            .map((part) => {
+              const m = /^\{(.+)\}$/.exec(part);
+              if (m) {
+                names.push(m[1]!);
+                return '([^/]+?)';
+              }
+              return part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            })
+            .join(''),
+        )
         .join('/');
       return { op, re: new RegExp(`^${pattern}/?$`), names };
     });
@@ -104,8 +110,21 @@ function listEnvelope(op: MockOperation, nsSeed: number, page: Obj[], total: num
   // next-page tokens point at the next page (the list answers them), and are null/absent on the last page;
   // without MOCK_PAGING_HEADER the generated placeholder stays (the 0.1/0.2 mock answers, recorded in goldens)
   for (const k of nextCursor === undefined ? [] : Object.keys(props)) {
-    if (!NEXT_TOKEN.test(k)) continue;
     const p = isObj(props[k]) ? (props[k] as Obj) : {};
+    // a next-page object holding the token under the cursor parameter's name (Asana `next_page: {offset, path, uri}`)
+    const cursorName = op.paging.cursor;
+    if (NEXT_OBJECT.test(k) && cursorName && isObj(p.properties) && cursorName in (p.properties as Obj)) {
+      const nullable = p.nullable === true || (Array.isArray(p.type) && p.type.includes('null'));
+      if (more && nextCursor) {
+        const q = `?${cursorName}=${encodeURIComponent(nextCursor)}${op.paging.limit ? `&${op.paging.limit}=${page.length}` : ''}`;
+        const o: Obj = { [cursorName]: nextCursor };
+        for (const u of ['path', 'uri', 'url', 'href']) if (u in (p.properties as Obj)) o[u] = q;
+        out[k] = o;
+      } else if (nullable) out[k] = null;
+      else delete out[k];
+      continue;
+    }
+    if (!NEXT_TOKEN.test(k)) continue;
     const nullable = p.nullable === true || (Array.isArray(p.type) && p.type.includes('null'));
     if (more && nextCursor !== null) out[k] = nextCursor;
     else if (nullable) out[k] = null;
@@ -128,10 +147,33 @@ function listEnvelope(op: MockOperation, nsSeed: number, page: Obj[], total: num
 }
 
 const NEXT_TOKEN = /^(next_?cursor|next_?page_?token|next_?token)$/i;
+/** A next-page object (`next_page: {offset, path, uri}`) */
+const NEXT_OBJECT = /^(next_?page|pagination|paging)$/i;
 /** A wrapper's next-page URL (`{count, next, previous, results}`): a relative `?offset=…` link the gateway follows. */
 const NEXT_URL = /^(next|next_?url|next_?link|next_?page_?url)$/i;
 /** A wrapper's integer item total (`count`, `resultCount`, `totalResults`): set to the list's total. */
 const TOTAL_PROP = /^(count|total|total_?count|total_?results|total_?items|result_?count)$/i;
+
+/**
+ * Next-page tokens: the next offset as digits, or, for a list whose position parameter is a string-typed `offset`
+ * (Asana), an opaque token like the real API's. The list answers only tokens it issued: anything else (an item
+ * count the caller computed) is a 400, like the real API's "pagination token is invalid" (P1b-01).
+ */
+const OPAQUE_PREFIX = 'nrmock:';
+function issueToken(p: MockOperation['paging'], offset: number): string {
+  return p.opaque ? Buffer.from(`${OPAQUE_PREFIX}${offset}`).toString('base64url') : String(offset);
+}
+function readToken(p: MockOperation['paging'], token: string): number | null {
+  if (!p.opaque) return /^\d+$/.test(token) ? Number(token) : null;
+  const raw = Buffer.from(token, 'base64url').toString('utf8');
+  return raw.startsWith(OPAQUE_PREFIX) && /^\d+$/.test(raw.slice(OPAQUE_PREFIX.length)) ? Number(raw.slice(OPAQUE_PREFIX.length)) : null;
+}
+function invalidToken(p: MockOperation['paging']): MockResponse {
+  const name = p.cursor!;
+  return p.opaque
+    ? problem(400, 'Bad Request', `${name}: Your pagination token is invalid.`, { code: 'invalid_cursor', param: name, errors: [{ message: `${name}: Your pagination token is invalid.` }] })
+    : problem(400, 'Bad Request', `Invalid ${name}: pass the next-page token of the previous page.`, { code: 'invalid_cursor', param: name });
+}
 
 const pagedOp = (op: MockOperation): boolean => Boolean(op.paging.limit || op.paging.page || op.paging.offset || op.paging.cursor);
 
@@ -156,16 +198,16 @@ function statelessList(op: MockOperation, nsSeed: number, params: Record<string,
   let offset = 0;
   if (p.offset) offset = Number(firstQuery(query, p.offset) ?? 0) || 0;
   else if (p.cursor && firstQuery(query, p.cursor)) {
-    const c = firstQuery(query, p.cursor)!;
-    if (realTokens && !/^\d+$/.test(c)) return problem(400, 'Bad Request', `Invalid ${p.cursor}: pass the next-page token of the previous page.`, { code: 'invalid_cursor', param: p.cursor });
-    offset = Number(c) || 0;
+    const c = readToken(p, firstQuery(query, p.cursor)!);
+    if (c === null && (realTokens || p.opaque)) return invalidToken(p);
+    offset = c ?? 0;
   } else if (p.page) offset = (Math.max(1, Number(firstQuery(query, p.page) ?? 1) || 1) - 1) * limit;
   const page = items.slice(offset, offset + limit);
   const more = offset + page.length < items.length;
   const headers: Record<string, string> = { ...JSON_HEADERS };
   if (more && p.page) headers.link = `<?${p.page}=${Math.floor(offset / limit) + 2}&${p.limit ?? 'per_page'}=${limit}>; rel="next"`;
   if (!op.listWrapper) return { status: op.successStatus, headers, body: page };
-  return { status: op.successStatus, headers, body: listEnvelope(op, nsSeed, page, items.length, more, !realTokens ? undefined : more && p.cursor ? String(offset + page.length) : null, dv, !realTokens ? undefined : more ? nextQuery(p, offset + page.length, limit) : null) };
+  return { status: op.successStatus, headers, body: listEnvelope(op, nsSeed, page, items.length, more, !realTokens ? undefined : more && p.cursor ? issueToken(p, offset + page.length) : null, dv, !realTokens ? undefined : more ? nextQuery(p, offset + page.length, limit) : null) };
 }
 
 /** The query of the next page's URL (`?offset=40&limit=20`, `?page=3&per_page=20`), or null when the list does not page that way. */
@@ -173,7 +215,7 @@ function nextQuery(p: MockOperation['paging'], nextOffset: number, limit: number
   const size = p.limit ? `&${p.limit}=${limit}` : '';
   if (p.offset) return `?${p.offset}=${nextOffset}${size}`;
   if (p.page) return `?${p.page}=${Math.floor(nextOffset / limit) + 1}${size}`;
-  if (p.cursor) return `?${p.cursor}=${nextOffset}${size}`;
+  if (p.cursor) return `?${p.cursor}=${issueToken(p, nextOffset)}${size}`;
   return null;
 }
 
@@ -377,17 +419,17 @@ async function dispatch(model: OpenApiMockModel, store: MockStateStore, ns: Mock
         offset = Math.max(0, i - limit);
       } else if (p.offset) offset = Number(firstQuery(query, p.offset) ?? 0) || 0;
       else if (p.cursor && firstQuery(query, p.cursor)) {
-        const c = firstQuery(query, p.cursor)!;
+        const c = readToken(p, firstQuery(query, p.cursor)!);
         // a token this list never issued: an error like a real API's (it used to restart at the first page)
-        if (realTokens && !/^\d+$/.test(c)) return problem(400, 'Bad Request', `Invalid ${p.cursor}: pass the next-page token of the previous page.`, { code: 'invalid_cursor', param: p.cursor });
-        offset = Number(c) || 0;
+        if (c === null && (realTokens || p.opaque)) return invalidToken(p);
+        offset = c ?? 0;
       }
       else if (p.page) offset = (Math.max(1, Number(firstQuery(query, p.page) ?? 1) || 1) - 1) * limit;
       const page = items.slice(offset, end ?? offset + limit);
       const more = end !== null ? offset > 0 : offset + page.length < total;
       const headers: Record<string, string> = { ...JSON_HEADERS };
       if (more && p.page && end === null) headers.link = `<?${p.page}=${Math.floor(offset / limit) + 2}&${p.limit ?? 'per_page'}=${limit}>; rel="next"`;
-      if (op.listWrapper) return { status: 200, headers, body: listEnvelope(op, nsSeed, page, total, more, !realTokens ? undefined : more && p.cursor && end === null ? String(offset + page.length) : null, dv, !realTokens ? undefined : more && end === null ? nextQuery(p, offset + page.length, limit) : null) };
+      if (op.listWrapper) return { status: 200, headers, body: listEnvelope(op, nsSeed, page, total, more, !realTokens ? undefined : more && p.cursor && end === null ? issueToken(p, offset + page.length) : null, dv, !realTokens ? undefined : more && end === null ? nextQuery(p, offset + page.length, limit) : null) };
       return { status: op.successStatus, headers, body: page };
     }
     case 'create': {

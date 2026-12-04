@@ -3,6 +3,17 @@ import { Redactor } from '../../kernel/audit/redact.js';
 import type { ArgIssue, ErrorSpec } from './draft.js';
 import { closestNames, exampleArgs, isPagingArg, nounOf, parentListCall, pathId, propsOf, readCall, requiredOf, sampleValue, similarity } from './relations.js';
 import { BUDGET, ENVELOPE_ERROR_CODES, type Call, type EnvelopeErrorCode, type ErrorInfo, type FieldIssue, type Retry } from './types.js';
+import { pagingPlan } from '../paging/plan.js';
+
+/**
+ * An argument that names a record (a path parameter, `*_id`, `gid`, `AccountSid`): a corrected call never takes its
+ * value from the spec's example or a default, because that reads, or with a write changes, another record (P1b-06).
+ */
+function isIdArg(t: ToolDef, name: string): boolean {
+  const b = t.binding;
+  if (b.type === 'http' && b.params.some((p) => p.in === 'path' && (p.arg === name || t.args?.renamed?.[name] === p.arg))) return true;
+  return /(^|_)(id|ids|gid|sid|uuid|guid)$|[a-z](Id|Ids|Gid|Sid|Uuid)$/.test(name);
+}
 
 /** v1 catalog code → contract-2 code and default retry advice. */
 const CODE_MAP: Record<ErrorCode, { code: EnvelopeErrorCode; retry: Retry }> = {
@@ -176,7 +187,9 @@ export function fieldIssues(issues: ArgIssue[], tool: ToolDef | null | undefined
 export function correctedArgs(tool: ToolDef, args: Record<string, unknown>, issues: ArgIssue[]): Record<string, unknown> | null {
   const props = propsOf(tool);
   const out: Record<string, unknown> = { ...args };
-  const example = exampleArgs(tool) ?? {};
+  // ids are never taken from the example (they name another record): such an argument has no corrected value
+  const example = Object.fromEntries(Object.entries(exampleArgs(tool) ?? {}).filter(([k]) => !isIdArg(tool, k)));
+  const sample = (k: string) => (isIdArg(tool, k) ? undefined : sampleValue(props[k]));
   const missing = issues.filter((i) => i.keyword === 'required' && !i.path).map((i) => String(i.params.missingProperty ?? ''));
   const extras = new Set(Object.keys(args).filter((k) => !(k in props)));
   // renames first: an unknown argument that looks like a missing required one
@@ -190,13 +203,14 @@ export function correctedArgs(tool: ToolDef, args: Record<string, unknown>, issu
   }
   for (const i of issues) {
     const name = dotted(i.path);
-    if (name.includes('.')) continue; // nested values are not corrected
+    // nested values are not corrected: the same call would fail again, so there is no corrected call (P1b-07)
+    if (name.includes('.')) return null;
     const p = props[name] ?? {};
     switch (i.keyword) {
       case 'required': {
         const m = String(i.params.missingProperty ?? '');
         if (i.path || out[m] !== undefined) break;
-        const v = example[m] ?? sampleValue(props[m]);
+        const v = example[m] ?? sample(m);
         if (v === undefined) return null;
         out[m] = v;
         break;
@@ -223,7 +237,7 @@ export function correctedArgs(tool: ToolDef, args: Record<string, unknown>, issu
         else if (t === 'string' && (typeof v === 'number' || typeof v === 'boolean')) out[name] = String(v);
         else if (t === 'boolean' && (v === 'true' || v === 'false')) out[name] = v === 'true';
         else {
-          const s = example[name] ?? sampleValue(p);
+          const s = example[name] ?? sample(name);
           if (s === undefined) delete out[name];
           else out[name] = s;
         }
@@ -235,13 +249,15 @@ export function correctedArgs(tool: ToolDef, args: Record<string, unknown>, issu
         break;
       }
       default: {
-        const s = example[name] ?? sampleValue(p);
+        const s = example[name] ?? sample(name);
         if (s !== undefined) out[name] = s;
         else if (!requiredOf(tool).includes(name)) delete out[name];
       }
     }
   }
-  return checkedCorrection(tool, out, example);
+  const checked = checkedCorrection(tool, out, example);
+  // the same call again is no correction (P1b-07)
+  return checked && JSON.stringify(checked) !== JSON.stringify(args) ? checked : null;
 }
 
 /** The JSON type of a value as JSON Schema names it. */
@@ -260,6 +276,21 @@ function typeFits(p: Record<string, unknown>, v: unknown): boolean {
   return types.includes(t) || (t === 'integer' && types.includes('number'));
 }
 
+/** Whether a string value passes its schema's pattern and length (other values: true). */
+function stringFits(p: Record<string, unknown>, v: unknown): boolean {
+  if (typeof v !== 'string') return true;
+  if (typeof p.minLength === 'number' && v.length < p.minLength) return false;
+  if (typeof p.maxLength === 'number' && v.length > p.maxLength) return false;
+  if (typeof p.pattern === 'string') {
+    try {
+      if (!new RegExp(p.pattern, 'u').test(v)) return false;
+    } catch {
+      return true;
+    }
+  }
+  return true;
+}
+
 /**
  * B6 (0.5.1): a corrected call is offered only when it is not bound to fail again: every required argument is there
  * and every top-level value has its schema's type (a renamed `petId: "x"` for an integer `pet_id` is converted, or
@@ -270,6 +301,12 @@ function checkedCorrection(tool: ToolDef, out: Record<string, unknown>, example:
   const req = requiredOf(tool);
   for (const [k, v] of Object.entries(out)) {
     const p = props[k];
+    if (p && typeFits(p, v) && !stringFits(p, v)) {
+      // a replacement that fails the same pattern or length check (an example the spec got wrong): not offered
+      if (!req.includes(k)) delete out[k];
+      else return null;
+      continue;
+    }
     if (!p || typeFits(p, v)) continue;
     const t = Array.isArray(p.type) ? String((p.type as string[]).find((x) => x !== 'null') ?? '') : String(p.type ?? '');
     if ((t === 'integer' || t === 'number') && typeof v === 'string' && v.trim() !== '' && Number.isFinite(Number(v)) && (t === 'number' || Number.isInteger(Number(v)))) out[k] = Number(v);
@@ -301,6 +338,8 @@ function messageFor(code: EnvelopeErrorCode, spec: ErrorSpec, ec: ErrorContext, 
       return `No tool named '${clip(spec.name ?? name, 64)}' is available here; nothing was called.`;
     case 'upstream_auth':
       if (spec.code === 'upstream_auth_required') return clip(stripErrorId(spec.message), BUDGET.messageChars);
+      // 403: the credential was accepted but may not do this (Twilio test credentials, a missing scope)
+      if (status === 403) return `The API denied access (403) to ${name} for this credential; nothing changed. See upstream.`;
       return `The API refused the credential (${status ?? 'auth'}) for ${name}; nothing changed.`;
     case 'upstream_conflict':
       return `The API reported a conflict (${status ?? 409}) for ${name}; nothing changed. Re-read and retry.`;
@@ -342,8 +381,17 @@ function nextFor(code: EnvelopeErrorCode, spec: ErrorSpec, ec: ErrorContext, cor
   const extra = spec.extraArgs ?? {};
   const same: Call | null = t ? { tool: spec.name ?? t.name, args: { ...args, ...extra } } : null;
   switch (code) {
-    case 'invalid_args':
-      return t && corrected ? [{ tool: spec.name ?? t.name, args: { ...corrected, ...extra } }] : [];
+    case 'invalid_args': {
+      if (!t || !corrected) return [];
+      // the page size under the name the agent uses (`limit`), not the upstream's (`page_size`)
+      const plan = t.kind === 'composite' ? null : pagingPlan(t);
+      const fixed = { ...corrected };
+      if (plan?.size && plan.names.limit && plan.names.limit !== plan.size.arg && fixed[plan.size.arg] !== undefined && fixed[plan.names.limit] === undefined && extra[plan.names.limit] === undefined) {
+        fixed[plan.names.limit] = fixed[plan.size.arg];
+        delete fixed[plan.size.arg];
+      }
+      return [{ tool: spec.name ?? t.name, args: { ...fixed, ...extra } }];
+    }
     case 'not_found': {
       const parent = t ? parentListCall(t, args, ec.tools) : null;
       return parent ? [parent] : t ? [searchCall(t.title || t.name)] : [];
@@ -380,8 +428,15 @@ function nextFor(code: EnvelopeErrorCode, spec: ErrorSpec, ec: ErrorContext, cor
       return [];
     }
     case 'upstream_rejected': {
-      const ex = t ? exampleArgs(t) : null;
-      return t && ex && JSON.stringify(ex) !== JSON.stringify(args) ? [{ tool: t.name, args: ex }] : [];
+      // never the spec's example (another record's ids, P1b-06), never the same call (P1b-07): a rejected page
+      // position restarts the same query on page 1; otherwise the fix is in upstream.detail
+      if (!t) return [];
+      const plan = t.kind === 'composite' ? null : pagingPlan(t);
+      const position = [plan?.names.cursor, plan?.cursor?.arg, plan?.page?.arg, plan?.offset?.arg].filter((k): k is string => Boolean(k) && (args[k as string] !== undefined || extra[k as string] !== undefined));
+      if (!position.length) return [];
+      const all: Record<string, unknown> = { ...args, ...extra };
+      for (const k of position) delete all[k];
+      return [{ tool: spec.name ?? t.name, args: all }];
     }
     default:
       return [];

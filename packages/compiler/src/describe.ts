@@ -290,7 +290,11 @@ async function checkOne(t: ToolDef, model: MockModel | null, openapi: OpenApiMoc
 
 /** The first sentences of a description's first paragraph, up to `max` chars (at least the first sentence). */
 export function leadSentences(text: string, max = 200): string {
-  const paras = text.split(/\n\s*\n/).map((p) => p.replace(/\s+/g, ' ').trim()).filter(Boolean);
+  // a scope/permission line is metadata, not the effect (Asana: "Required scope: tasks:read" after every summary)
+  const paras = text
+    .split(/\n\s*\n/)
+    .map((p) => p.replace(/\s+/g, ' ').trim())
+    .filter((p) => p && !/^(required |oauth |token )?(scopes?|permissions?)( required)?\s*:\s*[`\w:.,/ -]{1,120}$/i.test(p));
   // a compiled description starts with the operation summary ("Get an order"), then the spec's description: the
   // summary is a title, the effect is in the next paragraph
   const titleLike = (p: string) => p.length < 60 && !/[.!?]$/.test(p);
