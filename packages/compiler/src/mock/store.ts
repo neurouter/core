@@ -9,7 +9,7 @@
  */
 import type { JsonSchema } from '@neurouter/shared';
 import { isObj, sha256Hex, type Obj } from '../util.js';
-import { generateValue, hashSeed, MOCK_DATA_VERSION, mockDataVersionOf, mockScaleOf, scaledCount, SEED_ITEMS, seededFaker, type MockDataVersion, type MockScale } from './generate.js';
+import { generateValue, hashSeed, MOCK_DATA_VERSION, mockDataVersionOf, mockIdString, mockScaleOf, scaledCount, SEED_ITEMS, seededFaker, type MockDataVersion, type MockScale } from './generate.js';
 import type { MockResource, OpenApiMockModel } from './model.js';
 
 export { SEED_ITEMS };
@@ -321,10 +321,15 @@ export function newItem(resource: MockResource, seed: number, index: number, sco
   const defs = isObj(resource.itemSchema.$defs) ? (resource.itemSchema.$defs as Obj) : {};
   const v = generateValue(resource.itemSchema as JsonSchema, resource.name, { faker, defs, depth: 0, index, dv, resource: resource.name });
   const item: Obj = isObj(v) ? v : {};
-  item[resource.idField] = resource.idType === 'integer' ? index : `${resource.name}_${index}`;
+  item[resource.idField] = mockIdOf(resource, index);
   const props = isObj(resource.itemSchema.properties) ? resource.itemSchema.properties : {};
   for (const sp of resource.scopeParams) if (sp in props && scope[sp] !== undefined) item[sp] = scope[sp];
   return item;
+}
+
+/** The id of item `index` of a resource: the index for integer ids, else a string that meets the id's constraints (`mockIdString`). */
+export function mockIdOf(resource: MockResource, index: number): string | number {
+  return resource.idType === 'integer' ? index : mockIdString(resource.name, index, resource.idConstraints);
 }
 
 /** Up to `n` sample entities per resource in the default scope (for eval task generation). */

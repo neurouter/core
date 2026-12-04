@@ -28,7 +28,7 @@ import { hashCanonical } from '../../kernel/lib/jcs.js';
 import { newId } from '../../kernel/lib/ids.js';
 import type { Metrics } from '../../kernel/observability/metrics.js';
 import type { CredentialResolver } from '../http/credentials.js';
-import type { HttpInvoker, MockUpstream, UpstreamResponse } from '../http/invoker.js';
+import { parseBody, type HttpInvoker, type MockUpstream, type UpstreamResponse } from '../http/invoker.js';
 import { buildHttpRequest, RequestBuildError, toSpecArgs, applyArgTransforms, hostAllowed } from '../http/request-builder.js';
 import type { RateLimiter } from '../rate-limit/limiter.js';
 import { sleepFor, takePaced, type PaceBudget } from '../rate-limit/pacer.js';
@@ -1042,8 +1042,11 @@ export class Pipeline {
       body = { query: gqlDocument || tool.binding.document, variables: graphqlVariables(tool, specArgs) };
     }
     const res = await this.d.mock.handle({ ns, method, path, query, headers, body, mockModel: ctx.bundle.build.mockModel() });
-    const json = res.body === undefined ? '' : JSON.stringify(res.body);
-    return { status: res.status, body: res.body ?? null, bytes: Buffer.byteLength(json ?? ''), headers: Object.fromEntries(Object.entries(res.headers ?? {}).filter(([k]) => /^(link|retry-after|x-ratelimit-.*)$/i.test(k)).map(([k, v]) => [k.toLowerCase(), v])), latencyMs: this.d.now() - started };
+    // a text answer (`text/plain`) reads as a live one does: `{text}` (invoker `parseBody`)
+    const isText = typeof res.body === 'string' && !/json/i.test(Object.entries(res.headers ?? {}).find(([k]) => k.toLowerCase() === 'content-type')?.[1] ?? '');
+    const resBody = isText ? parseBody(Buffer.from(res.body as string, 'utf8'), 'text/plain') : res.body;
+    const json = resBody === undefined ? '' : JSON.stringify(resBody);
+    return { status: res.status, body: resBody ?? null, bytes: Buffer.byteLength(json ?? ''), headers: Object.fromEntries(Object.entries(res.headers ?? {}).filter(([k]) => /^(link|retry-after|x-ratelimit-.*)$/i.test(k)).map(([k, v]) => [k.toLowerCase(), v])), latencyMs: this.d.now() - started };
   }
 }
 

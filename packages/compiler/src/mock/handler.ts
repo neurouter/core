@@ -8,7 +8,7 @@ import { generateValue, hashSeed, MOCK_SCALE_PAGE_MAX, mockDataVersionOf, mockSc
 import { formBodyToObject, isFormContentType } from './form.js';
 import { handleGraphqlMock } from './graphql.js';
 import type { MockModel, MockOperation, MockResource, OpenApiMockModel } from './model.js';
-import { asStateStore, DEFAULT_SEED, MockLimitError, newItem, toMockNs, type MockNs, type MockStateStore, type MockStore } from './store.js';
+import { asStateStore, DEFAULT_SEED, MockLimitError, mockIdOf, newItem, toMockNs, type MockNs, type MockStateStore, type MockStore } from './store.js';
 import { defsOf, derefSchema, withDefs } from '../openapi/schema.js';
 
 export interface MockRequest {
@@ -104,6 +104,7 @@ function listEnvelope(op: MockOperation, nsSeed: number, page: Obj[], total: num
   const faker = seededFaker(hashSeed(nsSeed, op.method, op.pathTemplate, 'envelope'));
   const base = generateValue({ ...w.schema, properties: rest, required: ((w.schema.required as string[] | undefined) ?? []).filter((r) => r !== w.arrayProp) }, 'result', { faker, defs: defsOf(w.schema), depth: 0, index: 1, dv });
   const out: Obj = isObj(base) ? base : {};
+  const defs = defsOf(w.schema);
   const closed = w.schema.additionalProperties === false;
   if (!closed || 'total_count' in props) out.total_count = total;
   if ('has_more' in props) out.has_more = more;
@@ -122,6 +123,24 @@ function listEnvelope(op: MockOperation, nsSeed: number, page: Obj[], total: num
         out[k] = o;
       } else if (nullable) out[k] = null;
       else delete out[k];
+      continue;
+    }
+    // a metadata object holding the next-page token (Slack `response_metadata: {next_cursor}`, a choice of shapes read
+    // as anyOf: the shape that has the token): the token there, and on the last page "" (Slack's end), null or no key,
+    // as its schema allows (R-06: it held a generated word, which the list then rejected as an invalid cursor)
+    const top = derefSchema(p, defs);
+    const shapes = [top, ...(['anyOf', 'oneOf'] as const).flatMap((x) => (Array.isArray(top[x]) ? (top[x] as unknown[]) : []).map((b) => derefSchema(isObj(b) ? (b as JsonSchema) : {}, defs)))];
+    const meta = META_OBJECT.test(k) ? shapes.find((x) => isObj(x.properties) && Object.keys(x.properties as Obj).some((y) => NEXT_TOKEN.test(y))) : undefined;
+    const metaToken = meta ? Object.keys(meta.properties as Obj).find((x) => NEXT_TOKEN.test(x)) : undefined;
+    if (meta && metaToken) {
+      const ts = derefSchema(((meta.properties as Obj)[metaToken] ?? {}) as JsonSchema, defs);
+      // the generated value keeps its other keys only when it is of the token's shape
+      const o: Obj = isObj(out[k]) && metaToken in (out[k] as Obj) ? { ...(out[k] as Obj) } : {};
+      if (more && nextCursor) o[metaToken] = nextCursor;
+      else if (ts.nullable === true || (Array.isArray(ts.type) && ts.type.includes('null'))) o[metaToken] = null;
+      else if (((meta.required as string[] | undefined) ?? []).includes(metaToken)) o[metaToken] = '';
+      else delete o[metaToken];
+      out[k] = o;
       continue;
     }
     if (!NEXT_TOKEN.test(k)) continue;
@@ -147,6 +166,8 @@ function listEnvelope(op: MockOperation, nsSeed: number, page: Obj[], total: num
 }
 
 const NEXT_TOKEN = /^(next_?cursor|next_?page_?token|next_?token)$/i;
+/** A metadata object that may hold the next-page token (`response_metadata`, `meta`); the data plane reads these too. */
+const META_OBJECT = /^(meta|metadata|response_?metadata|page_?info)$/i;
 /** A next-page object (`next_page: {offset, path, uri}`) */
 const NEXT_OBJECT = /^(next_?page|pagination|paging)$/i;
 /** A wrapper's next-page URL (`{count, next, previous, results}`): a relative `?offset=…` link the gateway follows. */
@@ -275,6 +296,34 @@ export async function handleMockRequest(model: MockModel, store: MockStateStore 
 
 const RANGE_OPS = ['gt', 'gte', 'lt', 'lte'] as const;
 
+/** The body of a text response: a string its schema generates, else a few lines of words (deterministic per call). */
+function mockText(op: MockOperation, faker: ReturnType<typeof seededFaker>, dv: MockDataVersion): string {
+  if (op.responseSchema) {
+    const v = generateValue(op.responseSchema, 'result', { faker, defs: defsOf(op.responseSchema), depth: 0, index: 1, dv });
+    if (typeof v === 'string' && v) return v;
+  }
+  return Array.from({ length: 3 }, () => faker.lorem.sentence()).join('\n');
+}
+
+/** `expand`, `expand[]`, `expand[0]` values as dotted paths; on a list, the paths below its items (`data.customer` → `customer`). */
+function expandPaths(q: MockRequest['query'], listProp: string | null): string[][] {
+  const out: string[][] = [];
+  for (const k of Object.keys(q ?? {})) {
+    if (!/^expand(\[\d*\])?$/.test(k)) continue;
+    for (const v of queryValues(q, k)) {
+      const segs = v.split('.').filter(Boolean);
+      if (listProp && segs[0] === listProp) segs.shift();
+      if (segs.length) out.push(segs);
+    }
+  }
+  return out;
+}
+
+/** `customers` → `customer`, `categories` → `category` (resource names are singular). */
+function singularKey(k: string): string {
+  return k.replace(/ies$/, 'y').replace(/s$/, '');
+}
+
 /** Values of a query param given as a scalar, a list, a comma list or a deepObject (`p[gte]=…`). */
 function queryValues(q: MockRequest['query'], name: string): string[] {
   const raw = q?.[name];
@@ -379,6 +428,11 @@ async function dispatch(model: OpenApiMockModel, store: MockStateStore, ns: Mock
   const nsSeed = (await store.seedOf?.(ns)) ?? DEFAULT_SEED;
   const dv = mockDataVersionOf(ns.name);
   const resource = op.resource ? model.resources[op.resource] : undefined;
+  // a text response (`text/plain`) is text, as the API sends it (it was `{}`): a document, never a stored item
+  if (op.textResponse && op.method === 'GET' && op.successStatus !== 204) {
+    const faker = seededFaker(hashSeed(nsSeed, op.method, op.pathTemplate, seedParams(params), JSON.stringify(Object.entries(query).sort())));
+    return { status: op.successStatus, headers: { 'content-type': op.textResponse }, body: mockText(op, faker, dv) };
+  }
   if (!resource || op.kind === 'action') {
     if (op.requestSchema && op.method !== 'GET') {
       const errs = checkBody(op.requestSchema, body);
@@ -429,15 +483,17 @@ async function dispatch(model: OpenApiMockModel, store: MockStateStore, ns: Mock
       const more = end !== null ? offset > 0 : offset + page.length < total;
       const headers: Record<string, string> = { ...JSON_HEADERS };
       if (more && p.page && end === null) headers.link = `<?${p.page}=${Math.floor(offset / limit) + 2}&${p.limit ?? 'per_page'}=${limit}>; rel="next"`;
-      if (op.listWrapper) return { status: 200, headers, body: listEnvelope(op, nsSeed, page, total, more, !realTokens ? undefined : more && p.cursor && end === null ? issueToken(p, offset + page.length) : null, dv, !realTokens ? undefined : more && end === null ? nextQuery(p, offset + page.length, limit) : null) };
-      return { status: op.successStatus, headers, body: page };
+      const expand = expandPaths(query, op.listWrapper?.arrayProp ?? null);
+      const shown = expand.length ? await Promise.all(page.map((it) => expandItem(it, expand))) : page;
+      if (op.listWrapper) return { status: 200, headers, body: listEnvelope(op, nsSeed, shown, total, more, !realTokens ? undefined : more && p.cursor && end === null ? issueToken(p, offset + page.length) : null, dv, !realTokens ? undefined : more && end === null ? nextQuery(p, offset + page.length, limit) : null) };
+      return { status: op.successStatus, headers, body: shown };
     }
     case 'create': {
       const errs = checkBody(op.requestSchema, body);
       if (errs.length) return problem(422, 'Unprocessable Entity', errs.join('; '), { errors: errs });
       const item = await store.create(ns, resource, scope, (id) => {
         const it = { ...newItem(resource, hashSeed(nsSeed, resource.key, id), id, scope, dv), ...(isObj(body) ? body : {}) };
-        it[resource.idField] = resource.idType === 'integer' ? id : `${resource.name}_${id}`;
+        it[resource.idField] = mockIdOf(resource, id);
         touch(it, store, true);
         return it;
       });
@@ -448,7 +504,8 @@ async function dispatch(model: OpenApiMockModel, store: MockStateStore, ns: Mock
       const found = await store.get(ns, resource, scope, params[op.idParam!] ?? '');
       const item = found && canon ? ((await canon.unify([found]))[0] ?? null) : found;
       if (!item) return problem(404, 'Not Found', `${resource.name} ${params[op.idParam!]} not found`);
-      return { status: 200, headers: JSON_HEADERS, body: item };
+      const expand = expandPaths(query, null);
+      return { status: 200, headers: JSON_HEADERS, body: expand.length ? await expandItem(item, expand) : item };
     }
     case 'update':
     case 'replace': {
@@ -473,6 +530,30 @@ async function dispatch(model: OpenApiMockModel, store: MockStateStore, ns: Mock
     }
   }
   return problem(500, 'Internal Server Error', 'unhandled mock operation');
+
+  /**
+   * Stripe's `expand[]=customer` (`data.customer` on a list): a field holding the id of an item a top-level resource
+   * of that name has (`customer` → `/v1/customers`) is replaced by that item, also along a dotted path
+   * (`invoice.subscription`). Ids the mock does not have, and paths that name no such field, are left as they are.
+   */
+  async function expandItem(item: Obj, paths: string[][]): Promise<Obj> {
+    const out = structuredClone(item);
+    for (const segs of paths) {
+      let cur: Obj = out;
+      for (const [i, seg] of segs.entries()) {
+        let v = cur[seg];
+        if (typeof v === 'string') {
+          const target = Object.values(model.resources).find((r) => r.scopeParams.length === 0 && (r.name === seg || r.name === singularKey(seg)));
+          const found = target ? await store.get(ns, target, {}, v) : null;
+          if (!found) break;
+          v = cur[seg] = structuredClone(found);
+        }
+        if (!isObj(v) || i === segs.length - 1) break;
+        cur = v;
+      }
+    }
+    return out;
+  }
 
   /**
    * One state per entity (0.3.2): a nested collection of a top-level resource's objects (`seedKey`:

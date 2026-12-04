@@ -26,6 +26,8 @@ export interface MockOperation {
   /** list ops: response wrapper (`null` = bare array; else the array property and its sibling schema) */
   listWrapper: { arrayProp: string; schema: JsonSchema } | null;
   responseSchema: JsonSchema | null;
+  /** the success response's media type when it is text (`text/plain`, `text/csv`): the mock answers text */
+  textResponse?: string;
   requestSchema: JsonSchema | null;
   /** PUT/PATCH on a collection path updating the item named by the body id (Petstore `PUT /pet`) */
   bodyId?: boolean;
@@ -67,6 +69,12 @@ export interface MockResource {
    * collections (data version 2).
    */
   seedKey?: string;
+  /**
+   * String constraints an item id must meet (`pattern`, `format`, `minLength`, `maxLength`): the id field's and the
+   * item path parameter's (Twilio `{Sid}`: `^AC[0-9a-fA-F]{32}$`). Absent when there are none; seeded and created
+   * items then keep `${name}_${n}` ids.
+   */
+  idConstraints?: JsonSchema[];
 }
 
 export interface OpenApiMockModel {
@@ -230,6 +238,23 @@ function idFieldFor(itemSchema: JsonSchema, idParam: string | null): { field: st
   return { field: 'id', type: 'integer' };
 }
 
+/** The string constraints of an id schema (`pattern`, `format`, `minLength`, `maxLength`), or null when it has none. */
+function idConstraint(s: JsonSchema): JsonSchema | null {
+  const out: JsonSchema = {};
+  for (const k of ['pattern', 'format', 'minLength', 'maxLength'] as const) if (s[k] !== undefined) out[k] = s[k];
+  return Object.keys(out).length ? out : null;
+}
+
+function dedupe(list: JsonSchema[]): JsonSchema[] {
+  const seen = new Set<string>();
+  return list.filter((c) => {
+    const k = JSON.stringify(c);
+    if (seen.has(k)) return false;
+    seen.add(k);
+    return true;
+  });
+}
+
 function paramArg(binding: HttpBinding, name: string): string {
   return binding.params.find((p) => p.name === name)?.arg ?? name;
 }
@@ -257,6 +282,12 @@ function bodySchema(t: ToolDef): JsonSchema | null {
   }
   const names = b.body.properties ?? [];
   return { type: 'object', properties: Object.fromEntries(names.filter((n) => n in props).map((n) => [n, props[n]!])), required: ((t.inputSchema.required as string[]) ?? []).filter((r) => names.includes(r)) };
+}
+
+/** A GET whose response is an array (no object wrapper): at a path ending in a parameter, a list that parameter scopes. */
+function scopedListAt(get: ToolDef | undefined): boolean {
+  const out = unwrapOutput(get?.outputSchema);
+  return isObj(out) && out.type === 'array';
 }
 
 /** Builds the mock model from compiled (pre-overlay) HTTP tools. */
@@ -294,6 +325,9 @@ export function buildMockModel(tools: ToolDef[]): OpenApiMockModel {
     const collection = '/' + segs.slice(0, -1).join('/');
     if (segs.length < 2 || isParamSeg(segs[segs.length - 2]!)) continue;
     const read = ts.find((t) => (t.binding as HttpBinding).method === 'GET');
+    // a GET at `/x/{p}` that answers an array lists what `{p}` scopes (`/live-trains/station/{station}`: the trains at
+    // a station), it does not read item `{p}`: pass 2 makes the path a scoped collection, so every `{p}` lists
+    if (scopedListAt(read)) continue;
     // `/pokemon/` lists the items of `/pokemon/{id}/`: a trailing slash names the same collection
     const listT = (byPath.get(collection) ?? byPath.get(`${collection}/`))?.find((t) => (t.binding as HttpBinding).method === 'GET');
     const listOut = unwrapOutput(listT?.outputSchema);
@@ -306,8 +340,8 @@ export function buildMockModel(tools: ToolDef[]): OpenApiMockModel {
     if (resources[path]) continue;
     const segs = path.split('/').filter(Boolean);
     const last = segs[segs.length - 1];
-    if (!last || isParamSeg(last)) continue;
     const get = ts.find((t) => (t.binding as HttpBinding).method === 'GET');
+    if (!last || (isParamSeg(last) && !scopedListAt(get))) continue;
     const out = unwrapOutput(get?.outputSchema);
     if (isObj(out) && out.type === 'array') {
       const k = schemaKey(out.items as JsonSchema);
@@ -332,6 +366,34 @@ export function buildMockModel(tools: ToolDef[]): OpenApiMockModel {
     const c = canonical.get(entityKey(r.itemSchema) ?? '');
     if (c && c !== r && c.idField === r.idField && c.name === r.name) r.seedKey = c.key;
   }
+  // what a string id must look like: the id field's constraints and the item path parameter's (P1b-05)
+  for (const r of Object.values(resources)) {
+    if (r.idType !== 'string') continue;
+    const found: JsonSchema[] = [];
+    const field = objectProps(r.itemSchema)[r.idField];
+    if (isObj(field)) found.push(derefSchema(field, defsOf(r.itemSchema)) as JsonSchema);
+    for (const [path, ts] of byPath) {
+      const segs = path.split('/').filter(Boolean);
+      const last = segs[segs.length - 1];
+      if (!last || !isParamSeg(last) || '/' + segs.slice(0, -1).join('/') !== r.key) continue;
+      for (const t of ts) {
+        const props = isObj(t.inputSchema.properties) ? (t.inputSchema.properties as Obj) : {};
+        const ps = props[paramArg(t.binding as HttpBinding, paramName(last))];
+        if (isObj(ps)) found.push(derefSchema(ps, defsOf(t.inputSchema)) as JsonSchema);
+      }
+    }
+    const constraints = dedupe(found.map(idConstraint).filter((c): c is JsonSchema => c !== null));
+    if (constraints.length) r.idConstraints = constraints;
+  }
+  // a collection sharing a top-level resource's objects uses the same ids, so it meets both resources' constraints
+  for (const r of Object.values(resources)) {
+    const c = r.seedKey ? resources[r.seedKey] : undefined;
+    if (c?.idConstraints || (c && r.idConstraints)) {
+      const both = dedupe([...(c.idConstraints ?? []), ...(r.idConstraints ?? [])]);
+      c.idConstraints = both;
+      r.idConstraints = both;
+    }
+  }
 
   const operations: MockOperation[] = [];
   for (const t of http) {
@@ -354,6 +416,7 @@ export function buildMockModel(tools: ToolDef[]): OpenApiMockModel {
       responseSchema: out,
       requestSchema: bodySchema(t),
       paging: {},
+      ...(b.responseContentType && /^text\//i.test(b.responseContentType) ? { textResponse: b.responseContentType } : {}),
     };
     const parent = '/' + segs.slice(0, -1).join('/');
     let resKey: string | null = null;

@@ -25,13 +25,20 @@ const NO = Symbol('no coercion');
 const INTEGER = /^-?\d+$/;
 const NUMBER = /^-?(\d+\.?\d*|\.\d+)([eE][-+]?\d+)?$/;
 
+/** A scalar that reads the same joined into a comma list: a finite number, a boolean, a string without a comma. */
+const listable = (x: unknown): boolean => (typeof x === 'number' && Number.isFinite(x)) || typeof x === 'boolean' || (typeof x === 'string' && !x.includes(','));
+
 /**
  * A scalar the agent sent in the other natural spelling, read as the type the schema wants: a number or boolean
  * where a string is wanted (`latitude: 60.17` for Open-Meteo's string `latitude`), a numeric string where a number
  * or integer is wanted, `"true"`/`"false"` for a boolean, and one scalar where an array is wanted (`[value]`).
- * Objects, arrays and null are never coerced.
+ * An argument (`topLevel`) that is a list of scalars where a string is wanted is the comma list such a string holds
+ * (`latitude: [60.17, 61.5]` → `"60.17,61.5"`, Open-Meteo's "multiple coordinates can be comma separated"): the
+ * spelling OpenAPI gives a list in a query (`style: form`, `explode: false`). Objects, nested lists and null are
+ * never coerced.
  */
-function coerceScalar(v: unknown, want: string[]): unknown {
+function coerceScalar(v: unknown, want: string[], topLevel = false): unknown {
+  if (topLevel && Array.isArray(v) && want.includes('string') && v.length > 0 && v.every(listable)) return v.map(String).join(',');
   if (v === null || v === undefined || typeof v === 'object') return NO;
   for (const t of want) {
     if (t === 'string' && ((typeof v === 'number' && Number.isFinite(v)) || typeof v === 'boolean')) return String(v);
@@ -140,7 +147,7 @@ export class ArgValidator {
         if (done.has(e.instancePath)) continue;
         const path = pointerPath(e.instancePath);
         const want = String((e.params as { type?: unknown }).type ?? '').split(',');
-        const value = coerceScalar(getAt(cur, path), want);
+        const value = coerceScalar(getAt(cur, path), want, path.length === 1);
         if (value === NO) continue;
         setAt(next, path, value);
         done.add(e.instancePath);

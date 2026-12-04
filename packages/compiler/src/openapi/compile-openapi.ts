@@ -5,7 +5,7 @@ import type { Diagnostic, HttpBinding, HttpParam, JsonSchema, ToolDef, ToolExamp
 import { destructiveVerb, nameFromMethodPath, snakeCase, toToolName, uniquify } from '../naming.js';
 import { escapePointer, isObj, type Obj } from '../util.js';
 import { OUTPUT_SCHEMA_LIMITS, SchemaResolver } from './schema.js';
-import { detectErrorBody } from '../error-body.js';
+import { declaresOk, detectErrorBody } from '../error-body.js';
 
 const METHODS = ['get', 'put', 'post', 'delete', 'patch', 'head'] as const;
 const SKIPPED = ['options', 'trace'];
@@ -407,7 +407,7 @@ export function compileOpenApi(doc: Obj, opts: { maxTools: number }): OpenApiCom
       if (successStatuses.length === 0) successStatuses.push(200);
       // Slack's pattern: a boolean `ok` next to a string `error` (in the success schema or an error response's)
       let errorBody: HttpBinding['errorBody'];
-      if (outputSchema && isObj(outputSchema.properties) && 'ok' in outputSchema.properties) {
+      if (outputSchema && declaresOk(outputSchema)) {
         const errorSchemas: JsonSchema[] = [];
         for (const [code, rawRes] of Object.entries(responses)) {
           if (/^2/.test(code)) continue;

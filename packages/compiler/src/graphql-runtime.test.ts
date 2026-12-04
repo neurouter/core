@@ -249,3 +249,55 @@ describe('Relay connections with both edges and nodes (Linear-like, P1b-02)', ()
     expect(seen).toEqual([5, 5, GRAPHQL_MOCK_LIST_TOTAL - 10]);
   });
 });
+
+describe('a wide connection keeps its page info whatever the selection budget spends (R-03, P1b-02)', () => {
+  // Linear's Issue has hundreds of fields, nested objects first: the generated selection reached the field budget
+  // inside `nodes` and never selected `pageInfo`, so `issues {first: 7}` said has_more false and a script got 7 of 60
+  const objects = Array.from({ length: 40 }, (_, i) => `a${String(i).padStart(2, '0')}: Detail`).join(' ');
+  const WIDE_SDL = `
+type Query {
+  "All issues."
+  issues(first: Int, after: String): IssueConnection!
+}
+type IssueConnection { edges: [IssueEdge!]! nodes: [Issue!]! pageInfo: PageInfo! totalCount: Int! }
+type IssueEdge { cursor: String! node: Issue! }
+type Issue { ${objects} id: ID! identifier: String! title: String! }
+type Detail { ${Array.from({ length: 12 }, (_, i) => `d${i}: String`).join(' ')} }
+type PageInfo { hasNextPage: Boolean! endCursor: String }
+`;
+
+  it('selects pageInfo, the counts and the item scalars; the cut is said in the description', async () => {
+    const r = await compileText(WIDE_SDL);
+    const issues = byName(r.tools, 'issues');
+    const d = doc(issues);
+    expect(r.diagnostics.find((x) => x.code === 'selection_trimmed')?.message).toContain('Query.issues');
+    expect(d).toContain('pageInfo { hasNextPage endCursor }');
+    expect(d).toMatch(/\n {4}totalCount\n/);
+    expect(d).toMatch(/\n {6}id\n {6}identifier\n {6}title\n/);
+    expect(validate(loadGraphqlSchema(WIDE_SDL, 'graphql-sdl'), parse(d))).toEqual([]);
+    expect(Object.keys((issues.outputSchema as { properties: Record<string, unknown> }).properties)).toEqual(['nodes', 'pageInfo', 'totalCount']);
+    expect(issues.description).toMatch(/name the ones you need in `fields`\.$/);
+  });
+
+  it('the mock pages it to the end, so a script reads every item', async () => {
+    const r = await compileText(WIDE_SDL);
+    const issues = byName(r.tools, 'issues');
+    const store = new MockStore();
+    let after: string | null = null;
+    let n = 0;
+    for (let i = 0; i < 10; i++) {
+      const res = await handleMockRequest(r.mockModel!, store, 'ns', { method: 'POST', path: '/graphql', body: { query: doc(issues), variables: { first: 7, ...(after ? { after } : {}) } } });
+      const page = (res.body as { data: { issues: { nodes: unknown[]; pageInfo: { hasNextPage: boolean; endCursor: string | null } } } }).data.issues;
+      n += page.nodes.length;
+      if (!page.pageInfo.hasNextPage) break;
+      after = page.pageInfo.endCursor;
+    }
+    expect(n).toBe(GRAPHQL_MOCK_LIST_TOTAL);
+  });
+
+  it('a selection the budget does not reach is unchanged (schema order, nothing added)', async () => {
+    const r = await compileText(LINEAR_SDL);
+    expect(doc(byName(r.tools, 'issues'))).toMatch(/nodes \{\s+id\s+identifier\s+title\s+state \{\s+id\s+name\s+\}\s+\}\s+pageInfo \{ hasNextPage endCursor \}/);
+    expect(byName(r.tools, 'issues').description).toBe('All issues.');
+  });
+});

@@ -1,6 +1,6 @@
 import { opsMcpName, READ_RESULT, type ToolDef } from '@neurouter/shared';
 import type { CursorPayload } from '../paging/cursor.js';
-import { listSlot, schemaListKey } from '@neurouter/compiler';
+import { listSlot, namesOneObject, toolListKey } from '@neurouter/compiler';
 import { clippedFields } from '../paging/fields.js';
 import { itemsOf, type NextSignals } from '../paging/plan.js';
 import { effectiveArgs, isPagingArg, requiredOf } from './relations.js';
@@ -20,14 +20,15 @@ export interface ShapeCut {
  * pagination scheme, or the value is an array, or the shaped success schema is an array or a list wrapper (one array
  * property, no identity key, the array is the content). Without a schema that decides, the value does (conservative:
  * the array must be at least half of the object). An entity with one array field (an order with line `items`, a
- * repository with `topics`) is not a list.
+ * repository with `topics`) is not a list, nor is the object a URL names (`GET …/{id}` without paging parameters).
  */
 export function isListTool(t: ToolDef, value: unknown): boolean {
   if (t.binding.type === 'http' && t.binding.pagination) return true;
   if (Array.isArray(value)) return true;
-  const bySchema = schemaListKey(t.outputSchema);
+  const bySchema = toolListKey(t);
   if (bySchema !== null) return bySchema !== false;
-  return listSlot(value) !== null;
+  // no schema decides: the value, unless the URL names one object (then only a bare array, above, is a list)
+  return !namesOneObject(t) && listSlot(value) !== null;
 }
 
 const keyCache = new WeakMap<ToolDef, string | null>();
@@ -35,7 +36,7 @@ const keyCache = new WeakMap<ToolDef, string | null>();
 /** The list wrapper's array property that a tool's output schema names (null: a root array, or no schema says). */
 export function listKeyOf(t: ToolDef): string | null {
   if (keyCache.has(t)) return keyCache.get(t)!;
-  const s = schemaListKey(t.outputSchema);
+  const s = toolListKey(t);
   const key = s ? s.key : null;
   keyCache.set(t, key);
   return key;

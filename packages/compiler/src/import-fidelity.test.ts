@@ -205,3 +205,193 @@ describe('mock array filters (P1-18)', () => {
     expect(await titles('labels=nothing')).toEqual([]);
   });
 });
+
+describe('errors in 2xx bodies when the success schema is a choice of shapes (P1-04)', () => {
+  // Slack's pins.list, users.identity and reactions.get: the success schema is a draft-4 tuple (`items: [A, B]`,
+  // read as anyOf), with or without `type: object`; the detector read only a top-level `ok` and skipped them
+  const shape = (extra: Record<string, unknown>) => ({ type: 'object', properties: { ok: { $ref: '#/definitions/ok_true' }, ...extra }, required: ['ok'] });
+  const errorSchema = { type: 'object', properties: { ok: { $ref: '#/definitions/ok_false' }, error: { type: 'string' } }, required: ['ok', 'error'] };
+  const TUPLE_SUCCESS = JSON.stringify({
+    swagger: '2.0',
+    info: { title: 'Chat API', version: '1' },
+    host: 'chat.example.com',
+    basePath: '/api',
+    schemes: ['https'],
+    produces: ['application/json'],
+    definitions: { ok_true: { type: 'boolean', enum: [true] }, ok_false: { type: 'boolean', enum: [false] } },
+    paths: {
+      '/users.identity': {
+        get: {
+          operationId: 'users_identity',
+          responses: {
+            '200': { description: 'ok', schema: { description: 'Success', items: [shape({ user: { type: 'object', properties: { id: { type: 'string' } } } }), shape({ user: { type: 'object', properties: { id: { type: 'string' }, email: { type: 'string' } } } })] } },
+            default: { description: 'error', schema: errorSchema },
+          },
+        },
+      },
+      '/reactions.get': {
+        get: {
+          operationId: 'reactions_get',
+          responses: {
+            '200': { description: 'ok', schema: { type: 'object', items: [shape({ type: { type: 'string', enum: ['message'] } }), shape({ type: { type: 'string', enum: ['file'] } })] } },
+            default: { description: 'error', schema: errorSchema },
+          },
+        },
+      },
+      '/mixed.get': {
+        get: {
+          operationId: 'mixed_get',
+          responses: {
+            // one shape has no `ok`: not Slack's pattern, nothing detected
+            '200': { description: 'ok', schema: { type: 'object', items: [shape({ a: { type: 'string' } }), { type: 'object', properties: { b: { type: 'string' } } }] } },
+            default: { description: 'error', schema: errorSchema },
+          },
+        },
+      },
+    },
+  });
+
+  it('detects the rule on every shape having the boolean ok, read through the MCP wrapper', async () => {
+    const r = await compileText(TUPLE_SUCCESS);
+    expect(http(byName(r.tools, 'users_identity')).errorBody).toEqual({ when: 'ok == false', code: 'error', source: 'detected' });
+    expect(http(byName(r.tools, 'reactions_get')).errorBody).toEqual({ when: 'ok == false', code: 'error', source: 'detected' });
+    expect(http(byName(r.tools, 'mixed_get')).errorBody).toBeUndefined();
+    const body = { ok: false, error: 'missing_scope', needed: 'pins:read' };
+    expect(matchErrorBody(http(byName(r.tools, 'users_identity')).errorBody!, body)).toMatchObject({ code: 'missing_scope', status: 403 });
+  });
+
+  it('detectErrorBody reads anyOf branches and $defs references', () => {
+    const okTrue = { type: 'boolean', enum: [true] };
+    const anyOf = { anyOf: [{ $ref: '#/$defs/A' }, { type: 'object', properties: { ok: okTrue, b: {} } }], $defs: { A: { type: 'object', properties: { ok: okTrue, a: {} } } } };
+    expect(detectErrorBody(anyOf, [{ type: 'object', properties: { ok: { type: 'boolean', enum: [false] }, error: { type: 'string' } } }])).toEqual({ when: 'ok == false', code: 'error', source: 'detected' });
+    expect(detectErrorBody({ type: 'object', properties: { data: anyOf }, 'x-neurouter-wrapped': 'data', $defs: anyOf.$defs }, [{ type: 'object', properties: { ok: { type: 'boolean', enum: [false] } } }])).toEqual({ when: 'ok == false', code: 'error', source: 'detected' });
+    expect(detectErrorBody({ anyOf: [{ type: 'object', properties: { ok: okTrue } }, { type: 'string' }] }, [{ type: 'object', properties: { ok: { type: 'boolean', enum: [false] } } }])).toBeNull();
+  });
+});
+
+describe('the Slack mock pages through response_metadata.next_cursor (R-06)', () => {
+  const SLACK_PAGED = JSON.stringify({
+    swagger: '2.0',
+    info: { title: 'Chat API', version: '1' },
+    host: 'chat.example.com',
+    basePath: '/api',
+    schemes: ['https'],
+    produces: ['application/json'],
+    definitions: {
+      ok_true: { type: 'boolean', enum: [true] },
+      // Slack's is a draft-4 tuple: one of three shapes, two of them with the cursor
+      objs_response_metadata: {
+        items: [
+          { type: 'object', additionalProperties: false, properties: { next_cursor: { type: 'string' } }, required: ['next_cursor'] },
+          { type: 'object', additionalProperties: false, properties: { messages: { type: 'array', items: { type: 'string' } }, warnings: { type: 'array', items: { type: 'string' } } }, required: ['messages', 'warnings'] },
+          { type: 'object', additionalProperties: false, properties: { messages: { type: 'array', items: { type: 'string' } }, next_cursor: { type: 'string' }, warnings: { type: 'array', items: { type: 'string' } } }, required: ['messages', 'warnings', 'next_cursor'] },
+        ],
+      },
+    },
+    paths: {
+      '/users.list': {
+        get: {
+          operationId: 'users_list',
+          parameters: [
+            { name: 'limit', in: 'query', type: 'integer' },
+            { name: 'cursor', in: 'query', type: 'string' },
+          ],
+          responses: { '200': { description: 'ok', schema: { type: 'object', properties: { ok: { $ref: '#/definitions/ok_true' }, members: { type: 'array', items: { type: 'object', properties: { id: { type: 'string' }, name: { type: 'string' } } } }, cache_ts: { type: 'integer' }, response_metadata: { $ref: '#/definitions/objs_response_metadata' } }, required: ['ok', 'members'] } } },
+        },
+      },
+    },
+  });
+
+  it('page 2 follows the cursor of page 1 (it was a generated word, rejected as an invalid cursor); the last page ends with ""', async () => {
+    const r = await compileText(SLACK_PAGED);
+    const model = buildMockModel(r.tools);
+    const store = new MockStore();
+    type Page = { ok: boolean; members: Array<{ id: string }>; response_metadata: { next_cursor: string } };
+    const ids: string[] = [];
+    let cursor = '';
+    for (let i = 0; i < 20; i++) {
+      const res = await handleMockRequest(model, store, 'sl', { method: 'GET', path: '/users.list', query: { limit: '20', ...(cursor ? { cursor } : {}) } });
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      const page = res.body as Page;
+      ids.push(...page.members.map((m) => JSON.stringify(m)));
+      cursor = page.response_metadata.next_cursor;
+      if (!cursor) break;
+    }
+    expect(ids.length).toBeGreaterThan(20);
+    expect(new Set(ids).size).toBe(ids.length);
+    expect(cursor).toBe('');
+  });
+});
+
+describe('mock fidelity: list/get consistency, expand, text (P1-18)', () => {
+  const ok = (schema: unknown, type = 'application/json') => ({ '200': { description: 'ok', content: { [type]: { schema } } } });
+
+  it('a GET at /x/{p} that answers an array lists what {p} scopes: a listed station has trains (it was "No station HKI")', async () => {
+    const station = { type: 'object', properties: { stationShortCode: { type: 'string' }, stationName: { type: 'string' } } };
+    const train = { type: 'object', properties: { trainNumber: { type: 'integer' }, departureDate: { type: 'string', format: 'date' } } };
+    const r = await compileText(
+      spec31({
+        '/api/v1/metadata/stations': { get: { operationId: 'getStations', summary: 'Stations', responses: ok({ type: 'array', items: station }) } },
+        '/api/v1/live-trains/station/{station}': {
+          get: { operationId: 'getStationTrains', summary: 'Trains at a station', parameters: [{ name: 'station', in: 'path', required: true, schema: { type: 'string' } }], responses: ok({ type: 'array', items: train }) },
+        },
+      }),
+    );
+    const model = buildMockModel(r.tools);
+    const store = new MockStore();
+    const stations = (await handleMockRequest(model, store, 'rail', { method: 'GET', path: '/api/v1/metadata/stations' })).body as Array<{ stationShortCode: string }>;
+    for (const code of [stations[0]!.stationShortCode, 'HKI']) {
+      const res = await handleMockRequest(model, store, 'rail', { method: 'GET', path: `/api/v1/live-trains/station/${encodeURIComponent(code)}` });
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(Array.isArray(res.body) && (res.body as unknown[]).length).toBeGreaterThan(0);
+      expect((res.body as Array<{ trainNumber: unknown }>)[0]!.trainNumber).toBeTypeOf('number');
+    }
+  });
+
+  it('Stripe expand[]: an id the mock has becomes its object (read and list), an unknown id or path stays as is', async () => {
+    const customer = { type: 'object', title: 'Customer', properties: { id: { type: 'string' }, object: { type: 'string' }, email: { type: 'string' } } };
+    const charge = { type: 'object', title: 'Charge', properties: { id: { type: 'string' }, amount: { type: 'integer' }, customer: { anyOf: [{ type: 'string' }, customer], nullable: true } } };
+    const list = (item: unknown) => ({ type: 'object', properties: { object: { type: 'string' }, data: { type: 'array', items: item }, has_more: { type: 'boolean' }, url: { type: 'string' } } });
+    const expand = { name: 'expand', in: 'query', style: 'deepObject', explode: true, schema: { type: 'array', items: { type: 'string' } } };
+    const r = await compileText(
+      spec31({
+        '/v1/customers': { get: { operationId: 'GetCustomers', parameters: [{ name: 'limit', in: 'query', schema: { type: 'integer' } }], responses: ok(list(customer)) } },
+        '/v1/customers/{customer}': { get: { operationId: 'GetCustomer', parameters: [{ name: 'customer', in: 'path', required: true, schema: { type: 'string' } }, expand], responses: ok(customer) } },
+        '/v1/charges': {
+          get: { operationId: 'GetCharges', parameters: [{ name: 'limit', in: 'query', schema: { type: 'integer' } }, expand], responses: ok(list(charge)) },
+          post: { operationId: 'PostCharges', requestBody: { content: { 'application/json': { schema: { type: 'object', properties: { amount: { type: 'integer' }, customer: { type: 'string' } } } } } }, responses: ok(charge) },
+        },
+        '/v1/charges/{charge}': { get: { operationId: 'GetCharge', parameters: [{ name: 'charge', in: 'path', required: true, schema: { type: 'string' } }, expand], responses: ok(charge) } },
+      }),
+    );
+    const model = buildMockModel(r.tools);
+    const store = new MockStore();
+    const cus = ((await handleMockRequest(model, store, 'st', { method: 'GET', path: '/v1/customers' })).body as { data: Array<{ id: string; email: string }> }).data[2]!;
+    const ch = (await handleMockRequest(model, store, 'st', { method: 'POST', path: '/v1/charges', body: { amount: 500, customer: cus.id } })).body as { id: string };
+    const one = await handleMockRequest(model, store, 'st', { method: 'GET', path: `/v1/charges/${ch.id}`, query: { 'expand[]': ['customer'] } });
+    expect((one.body as { customer: unknown }).customer).toEqual(expect.objectContaining({ id: cus.id, email: cus.email }));
+    // without expand, and for paths that name nothing, nothing changes
+    expect(((await handleMockRequest(model, store, 'st', { method: 'GET', path: `/v1/charges/${ch.id}` })).body as { customer: unknown }).customer).toBe(cus.id);
+    const odd = await handleMockRequest(model, store, 'st', { method: 'GET', path: `/v1/charges/${ch.id}`, query: { 'expand[]': ['nothing.here', 'amount'] } });
+    expect(odd.status).toBe(200);
+    expect((odd.body as { customer: unknown }).customer).toBe(cus.id);
+    // a list expands per item (data.customer)
+    const all = (await handleMockRequest(model, store, 'st', { method: 'GET', path: '/v1/charges?limit=100', query: { 'expand[]': ['data.customer'] } })).body as { data: Array<{ id: string; customer: unknown }> };
+    expect(all.data.find((c) => c.id === ch.id)!.customer).toEqual(expect.objectContaining({ id: cus.id }));
+  });
+
+  it('a text/plain response is text (it was {}); the data plane reads it as {text} like a live answer', async () => {
+    const r = await compileText(
+      spec31({
+        '/description/{code}': { get: { operationId: 'getDescription', parameters: [{ name: 'code', in: 'path', required: true, schema: { type: 'string' } }], responses: { '200': { description: 'ok', content: { 'text/plain': {} } } } } },
+      }),
+    );
+    const model = buildMockModel(r.tools);
+    expect((await handleMockRequest(model, new MockStore(), 'txt', { method: 'GET', path: '/description/AY' })).body).toBeTypeOf('string');
+    const res = await handleMockRequest(model, new MockStore(), 'txt', { method: 'GET', path: '/description/YRMU' });
+    expect(res.status).toBe(200);
+    expect(res.headers['content-type']).toBe('text/plain');
+    expect(typeof res.body === 'string' && res.body.length).toBeGreaterThan(10);
+    expect((await handleMockRequest(model, new MockStore(), 'txt', { method: 'GET', path: '/description/YRMU' })).body).toBe(res.body);
+  });
+});

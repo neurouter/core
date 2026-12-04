@@ -52,6 +52,19 @@ function fakeUpstream(): Promise<{ server: Server; port: number; seen: string[] 
         res.end(JSON.stringify({ resultCount: records.length, records: records.slice((page - 1) * n, page * n), status: 'OK' }));
         return;
       }
+      case '/api/library/search': {
+        const page = Number(q('page') ?? 1);
+        const n = Number(q('limit') ?? 20);
+        res.end(JSON.stringify({ resultCount: records.length, records: records.slice((page - 1) * n, page * n), status: 'OK' }));
+        return;
+      }
+      case '/api/git/trees/abc123':
+        res.end(JSON.stringify({ sha: 'abc123', url: 'https://example.test/trees/abc123', truncated: false, tree: [{ path: 'README.md', type: 'blob' }, { path: 'src', type: 'tree' }] }));
+        return;
+      case '/api/description':
+        res.setHeader('content-type', 'text/plain; charset=utf-8');
+        res.end('AY\t5\tPartnership\nOY\t16\tLimited company');
+        return;
       case '/api/companies': {
         const page = Number(q('page') ?? 1);
         res.end(JSON.stringify({ totalResults: 12, companies: companyPages[page - 1] ?? [] }));
@@ -78,6 +91,7 @@ describe('contract 2: list shapes and cuts (real upstream)', () => {
   let s: RunningServer;
   let api: Awaited<ReturnType<typeof fakeUpstream>>;
   let live: ReturnType<typeof rawMcp>;
+  let mock: ReturnType<typeof rawMcp>;
 
   beforeAll(async () => {
     api = await fakeUpstream();
@@ -98,11 +112,14 @@ servers:
         allowHttp: true
         codeMode: true
         limits: { maxResponseBytes: 204800 }
+      - { slug: mock, kind: dev, baseUrl: "mock:", codeMode: true }
 `,
     );
     s = await bootServer({ NEUROUTER_CONFIG: join(dir, 'neurouter.yaml'), UPSTREAM_ALLOW_PRIVATE_NETWORKS: 'true' });
     live = rawMcp(`${s.url}/mcp/shapes/live`, await keyFor(s, 'shapes', 'live', ['tools:read', 'code:run']), { headers: V2 });
     await live.initialize();
+    mock = rawMcp(`${s.url}/mcp/shapes/mock`, await keyFor(s, 'shapes', 'mock', ['tools:read', 'code:run']), { headers: V2 });
+    await mock.initialize();
   }, 90_000);
   afterAll(async () => {
     await s?.close();
@@ -156,6 +173,33 @@ servers:
     expect(env.data.records[0]).toEqual({ title: 'Record 1' });
     const p2 = await call('search_records', { lookfor: 'x', limit: 20, cursor: env.page.next_cursor });
     expect(p2.data.records[0].id).toBe('rec.21');
+  });
+
+  it('P1-03: a search whose schema also declares facets {resultCount, records, facets, status} is a list of its records', async () => {
+    const env = await call('library_search', { lookfor: 'x', limit: 20, fields: ['title'] });
+    expect(env.ok).toBe(true);
+    expect(env.page).toMatchObject({ count: 20, total: 45, has_more: true });
+    expect(env.data.records[0]).toEqual({ title: 'Record 1' });
+    const p2 = await call('library_search', { lookfor: 'x', limit: 20, cursor: env.page.next_cursor });
+    expect(p2.data.records[0].id).toBe('rec.21');
+    const script = await call('run_script', { code: 'items = shapes.library_search.pages(lookfor="x", limit=20, max_items=45)\nreturn len(items)' });
+    expect(script.data).toBe(45);
+  });
+
+  it('P1-03: an object a URL names (GET …/{tree_sha}, no paging) is no list, though it has one array of objects', async () => {
+    const env = await call('git_get_tree', { tree_sha: 'abc123' });
+    expect(env.ok).toBe(true);
+    expect(env.page).toBeNull();
+    expect(env.data).toMatchObject({ sha: 'abc123', tree: [{ path: 'README.md' }, { path: 'src' }] });
+  });
+
+  it('P1-18: a text/plain answer reads as {text} on the mock as on the live API (the mock gave {})', async () => {
+    const real = await call('get_description', { code: 'AY' });
+    expect(real.data).toEqual({ text: 'AY\t5\tPartnership\nOY\t16\tLimited company' });
+    const fake = assertEnvelope((await mock.call('get_description', { code: 'AY' })).result, 'get_description');
+    expect(fake.ok).toBe(true);
+    expect(Object.keys(fake.data)).toEqual(['text']);
+    expect(fake.data.text).toEqual(expect.stringMatching(/\w+ \w+/));
   });
 
   it('P1-06: a repository with *_count keys and one array (topics) is an object, not a list of topics', async () => {
