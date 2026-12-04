@@ -4,7 +4,8 @@
  * (a reference call errors, an expected value resolves to nothing, a deterministic assertion fails
  * on the reference path) is rejected with the reasons; it is never run or scored. Judge assertions
  * are not run here (they need a model); `--calibrate-with <model>` adds one model pass that flags
- * tasks whose answers disagree with the ground truth for human review.
+ * tasks whose answers disagree with the ground truth for human review. Ambiguous and "use your judgment" tasks are
+ * also rejected when they pin a value the prompt leaves to the agent (`choicePins`).
  */
 import type { Assertion } from '@neurouter/shared';
 import { BEGIN_TASK_TOOL, checkAttempt, END_TASK_TOOL, UNMET_NEED_TOOL, type StateReader } from './check.js';
@@ -191,6 +192,65 @@ export function statesLiteral(value: string | number | boolean, literal: string)
   return containsToken(String(value), literal);
 }
 
+const JUDGMENT_RE = /\b(your (best )?judg(e)?ment|you decide|your call|up to you|reasonable (cutoff|threshold|choice|interpretation)|however you (see fit|interpret)|tell me (what|how) you (chose|interpreted)|what you chose|how you interpreted)\b/i;
+
+/** "Use your judgment" tasks: a prompt that leaves a choice to the agent (any category; generated ones are ambiguous). */
+export function isJudgmentTask(task: Pick<EvalTask, 'category' | 'prompt'>): boolean {
+  return JUDGMENT_RE.test(task.prompt);
+}
+
+/**
+ * Tasks whose correct outcome depends on a choice the agent makes: ambiguous tasks (ask, or state an assumption) and
+ * "use your judgment" prompts. Their checks never pin a value the prompt leaves open (README, policy for ambiguous tasks).
+ */
+export function leavesChoiceToAgent(task: Pick<EvalTask, 'category' | 'prompt'>): boolean {
+  return task.category === 'ambiguous' || isJudgmentTask(task);
+}
+
+const looseText = (s: string) =>
+  s
+    .normalize('NFKD')
+    .replace(/[̀-ͯ]/g, '')
+    .replace(/[_\-‐–—/]+/g, ' ');
+
+/**
+ * Whether an argument or answer value is stated by the prompt itself: every scalar in it occurs in the prompt as a
+ * token (`Hello-World`, `1` in "issue 1", `pending` in "pending top-ups"). `{"$from": …}` values are taken from an
+ * earlier result, not chosen; booleans and range objects whose bounds the prompt does not name are choices.
+ */
+export function statedInPrompt(value: unknown, prompt: string): boolean {
+  if (isObj(value) && typeof value.$from === 'string' && Object.keys(value).length === 1) return true;
+  if (Array.isArray(value)) return value.every((v) => statedInPrompt(v, prompt));
+  if (isObj(value)) return Object.values(value).every((v) => statedInPrompt(v, prompt));
+  if (typeof value !== 'string' && typeof value !== 'number') return false;
+  const s = String(value);
+  return s.trim() !== '' && (containsToken(prompt, s) || containsToken(looseText(prompt), looseText(s)));
+}
+
+/**
+ * Calibration rule: checks of an ambiguous or "use your judgment" task that pin a choice-dependent value. The reference
+ * path passes its own pinned checks, so without this rule an agent that made another reasonable choice (a cutoff of 75
+ * where the generator chose 50) fails as `bad_arguments`. Flags `called` arguments the prompt does not state, answer
+ * values the prompt does not state (and every ground-truth `from`: it is the reference path's choice), and
+ * `answer_matches`.
+ */
+export function choicePins(task: Pick<EvalTask, 'category' | 'prompt' | 'assertions'>): string[] {
+  if (!leavesChoiceToAgent(task)) return [];
+  const what = task.category === 'ambiguous' ? 'ambiguous task' : '"use your judgment" task';
+  const fix = 'grade the choice with judge {kind: "choice"} (or a clarification judge) instead';
+  const out: string[] = [];
+  for (const a of task.assertions) {
+    if (a.type === 'called' && a.args) {
+      const pinned = Object.entries(a.args).filter(([, v]) => !statedInPrompt(v, task.prompt));
+      if (pinned.length) out.push(`${what} pins a choice-dependent value: called ${a.tool} requires ${pinned.map(([k, v]) => `${k}=${JSON.stringify(v)}`).join(', ')}, which the prompt does not state; keep only the arguments the prompt states and ${fix}`);
+    } else if (a.type === 'answer_contains') {
+      if (a.from) out.push(`${what} pins a choice-dependent value: answer_contains from ${JSON.stringify(a.from)} expects the reference path's outcome; ${fix}`);
+      else if (a.anyOf?.length && !a.anyOf.every((l) => statedInPrompt(l, task.prompt))) out.push(`${what} pins a choice-dependent value: answer_contains ${JSON.stringify(a.anyOf)}, which the prompt does not state; ${fix}`);
+    } else if (a.type === 'answer_matches') out.push(`${what} pins a choice-dependent value: answer_matches ${JSON.stringify(a.regex)}; ${fix}`);
+  }
+  return out;
+}
+
 /** Prompts that ask for an item by position: there, picking `data[0]` is what the prompt asks. */
 const POSITIONAL_RE = /\b(first|1st|newest|latest|most recent(ly)?|oldest|earliest|last|top \d+)\b/i;
 
@@ -289,7 +349,7 @@ export function unsatisfiedFilters(task: Pick<EvalTask, 'referenceCalls'>, gt: G
 
 /** Runs the task's reference solution through its deterministic assertions. */
 export async function calibrateTask(task: EvalTask, gt: GroundTruth, opts: { stateReader?: StateReader } = {}): Promise<TaskCalibration> {
-  const reasons: string[] = [];
+  const reasons: string[] = [...choicePins(task)];
   gt.refs.forEach((r, i) => {
     if (!r.ok) reasons.push(`reference call ${i + 1} (${r.tool}) failed: ${(r.error ?? 'error').slice(0, 200)}`);
   });

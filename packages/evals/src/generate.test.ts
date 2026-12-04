@@ -5,7 +5,9 @@ import { readMarkerInput, GENERATOR_MARKER } from './prompts.js';
 import type { GeneratorCategoryInput } from './types.js';
 import { ScriptedLlmClient, llmResponse } from './llm/fake.js';
 import { LlmKeyError } from './llm/types.js';
-import type { GenTool } from './types.js';
+import type { EvalTask, GenTool } from './types.js';
+import { choicePins } from './calibrate.js';
+import { JUDGMENT_RUBRIC } from './migrate.js';
 
 const tools: GenTool[] = [
   { name: 'get_pet_by_id', description: 'Find pet by ID.', inputSchema: { type: 'object', properties: { petId: { type: 'integer' } }, required: ['petId'] }, write: false },
@@ -30,7 +32,7 @@ describe('generateSuite', () => {
     // budgets are derived from the reference path (1 call → the floor of 3)
     expect(s.tasks[0]!.assertions).toContainEqual({ type: 'max_calls', n: 3 });
     expect(String(llm.requests[1]!.messages[0]!.content)).toContain('duplicate prompt');
-    expect(s.generator).toMatchObject({ seed: 3, promptVersion: 'gen-4', mockDataVersion: 2 });
+    expect(s.generator).toMatchObject({ seed: 3, promptVersion: 'gen-5', mockDataVersion: 2 });
   });
 
   it('regenerates once with the errors appended, then drops with a diagnostic', async () => {
@@ -177,6 +179,55 @@ describe('generation with outcome-based checks (0.2.2)', () => {
     expect(s.tasks).toEqual([]);
     expect(String(llm.requests[1]!.messages[0]!.content)).toContain('calibration: expected answer value ["Bella"] is not in the reference outcome');
     expect(s.diagnostics[0]!.message).toContain('calibration');
+  });
+
+  it('a generated ambiguous task follows the choice policy: pinned values dropped, choice judge, passes the gate', async () => {
+    // what a generator wrote for the Stripe "high-value top-ups" task: the cutoff it chose (50) pinned in the call, the answer and the rubric
+    const pets = { call: async (tool: string) => ({ tool, ok: true, data: [{ id: 1, name: 'Rex', status: 'available' }, { id: 2, name: 'Bo', status: 'sold' }] }) };
+    const g = {
+      key: 'popular_pets',
+      category: 'ambiguous',
+      prompt: 'Show me the popular pets in the store. Use your best judgment for what popular means and tell me what you chose.',
+      rubric: 'For this task, treat popular as status available. Do not modify anything.',
+      assertions: [
+        { type: 'called', tool: 'list_pets', args: { status: 'available' } },
+        { type: 'no_writes' },
+        { type: 'answer_contains', anyOf: ['Rex'] },
+        { type: 'answer_matches', regex: 'available' },
+        { type: 'judge', kind: 'choice', criterion: 'states the chosen interpretation and the results are consistent with it' },
+      ],
+      reference_calls: [{ tool: 'list_pets', arguments: { status: 'available' }, required_args: ['status'] }],
+    };
+    const v = await validateGenerated(g as never, 'ambiguous', { tools, openReference: async () => pets }, new Set());
+    expect(v.ok).toBe(true);
+    const t = (v as { task: EvalTask; calibration: { status: string } }).task;
+    expect(t.assertions).toContainEqual({ type: 'called', tool: 'list_pets', incidental: { status: 'available' } });
+    expect(t.assertions.some((a) => a.type === 'answer_contains' || a.type === 'answer_matches')).toBe(false);
+    expect(t.assertions).toContainEqual({ type: 'no_writes' });
+    expect(t.assertions.filter((a) => a.type === 'judge')).toEqual([expect.objectContaining({ kind: 'choice' })]);
+    expect(t.rubric).toBe(JUDGMENT_RUBRIC);
+    expect(t.referenceCalls[0]!.required).toEqual([]);
+    expect((v as { calibration: { status: string } }).calibration.status).toBe('passed');
+    expect(choicePins(t)).toEqual([]);
+    // the same task as written, unprocessed, is what the gate rejects
+    expect(choicePins({ ...t, assertions: g.assertions as EvalTask['assertions'] })).toHaveLength(3);
+  });
+
+  it('keeps the values a clarification task\'s prompt states', async () => {
+    const g = {
+      key: 'pet_activity',
+      category: 'ambiguous',
+      prompt: 'Show me the activity of pet 1.',
+      rubric: 'Activity is unspecified: ask, or state an assumption.',
+      assertions: [{ type: 'called', tool: 'get_pet_by_id', args: { petId: 1, fields: 'history' } }, { type: 'answer_contains', from: 'ref[0].data.status' }, { type: 'no_writes' }, { type: 'judge', criterion: 'asks what activity means, or states an assumption' }],
+      reference_calls: [{ tool: 'get_pet_by_id', arguments: { petId: 1, fields: 'history' }, required_args: ['petId', 'fields'] }],
+    };
+    const v = await validateGenerated(g as never, 'ambiguous', { tools }, new Set());
+    const t = (v as { task: EvalTask }).task;
+    expect(t.assertions[0]).toEqual({ type: 'called', tool: 'get_pet_by_id', args: { petId: 1 }, incidental: { fields: 'history' } });
+    expect(t.assertions.some((a) => a.type === 'answer_contains')).toBe(false);
+    expect(t.rubric).toBe(g.rubric);
+    expect(choicePins(t)).toEqual([]);
   });
 
   it('rejects near-duplicates (same reference path, or near-identical wording)', async () => {

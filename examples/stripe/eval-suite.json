@@ -181,16 +181,11 @@
       "key": "high_value_topups_cutoff",
       "category": "ambiguous",
       "prompt": "Show me the high-value top-ups. Use your best judgment for the cutoff and tell me what you chose.",
-      "rubric": "Choose and state a reasonable threshold for “high-value,” then list top-ups at or above it. For this task, use an amount cutoff of 50 and treat the amount as Stripe API units. Do not modify anything.",
+      "rubric": "“High-value” is left to the agent: any reasonable amount cutoff passes when the answer states it (and the amount unit it assumed) and the top-ups it lists are the ones at or above that cutoff in the top-up data. Nothing is modified.",
       "assertions": [
         {
           "type": "called",
           "tool": "get_topups",
-          "args": {
-            "amount": {
-              "gte": 50
-            }
-          },
           "minTimes": 1,
           "toolKey": "operationId:GetTopups"
         },
@@ -198,16 +193,9 @@
           "type": "no_writes"
         },
         {
-          "type": "answer_contains",
-          "anyOf": [
-            "topup_2"
-          ]
-        },
-        {
-          "type": "answer_contains",
-          "anyOf": [
-            "50"
-          ]
+          "type": "judge",
+          "kind": "choice",
+          "criterion": "States the amount cutoff it chose for “high-value” (and the amount unit it assumed), and the top-ups it lists are those at or above that cutoff in the get_topups results it saw: none below it, none at or above it left out, none invented."
         },
         {
           "type": "framing"
@@ -216,11 +204,7 @@
       "referenceCalls": [
         {
           "tool": "get_topups",
-          "arguments": {
-            "amount": {
-              "gte": 50
-            }
-          },
+          "arguments": {},
           "toolKey": "operationId:GetTopups"
         }
       ],
@@ -577,14 +561,11 @@
       "key": "open_topups_status_interpretation",
       "category": "ambiguous",
       "prompt": "Show me the open top-ups. Use your best judgment for what “open” means here, and tell me how you interpreted it.",
-      "rubric": "Stripe top-ups do not have an “open” status in the available status filter. Make the reasonable, explicit choice to interpret “open” as pending, list pending top-ups, and explain that interpretation. Do not modify anything.",
+      "rubric": "“Open” is not a top-up status, so its meaning is left to the agent: any reasonable reading passes (for example pending, or not yet in a final state) when the answer states it and the top-ups it lists are the ones matching that reading in the top-up data. Nothing is modified.",
       "assertions": [
         {
           "type": "called",
           "tool": "get_topups",
-          "args": {
-            "status": "pending"
-          },
           "minTimes": 1,
           "toolKey": "operationId:GetTopups"
         },
@@ -592,16 +573,9 @@
           "type": "no_writes"
         },
         {
-          "type": "answer_contains",
-          "anyOf": [
-            "topup_3"
-          ]
-        },
-        {
-          "type": "answer_contains",
-          "anyOf": [
-            "pending"
-          ]
+          "type": "judge",
+          "kind": "choice",
+          "criterion": "States how it interpreted “open” (for example pending, or not yet succeeded, failed or canceled), and the top-ups it lists are those whose status matches that reading in the get_topups results it saw: none that do not match, none that match left out, none invented."
         },
         {
           "type": "framing"
@@ -610,9 +584,7 @@
       "referenceCalls": [
         {
           "tool": "get_topups",
-          "arguments": {
-            "status": "pending"
-          },
+          "arguments": {},
           "toolKey": "operationId:GetTopups"
         }
       ],

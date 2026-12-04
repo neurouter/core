@@ -7,12 +7,14 @@
  * - equivalent tools (same GET path tail and parameters, e.g. the four "repository public key"
  *   endpoints) are accepted as `anyOf` alternatives;
  * - literal answer values are bound to ground-truth paths (`answer_contains.from`);
- * - "use your judgment" tasks assert a stated, consistent choice (judge `kind: choice`), not a value;
+ * - ambiguous and "use your judgment" tasks never pin a value the prompt leaves open: `called.args` keep only
+ *   values the prompt states, answer checks on the choice are dropped, and judgment tasks assert a stated,
+ *   consistent choice (judge `kind: choice`) under the standard rubric (the calibration gate rejects what is left);
  * - `max_calls` is derived from the reference path (soft); `n: 0` stays a hard "don't call the API".
  */
 import type { Assertion, ToolAlternative } from '@neurouter/shared';
 import { deriveCallBudget, isIncidentalArg } from './budget.js';
-import { bindAnswerLiterals, bindDerivedArgs } from './calibrate.js';
+import { bindAnswerLiterals, bindDerivedArgs, isJudgmentTask, leavesChoiceToAgent, statedInPrompt } from './calibrate.js';
 import type { GroundTruth } from './groundtruth.js';
 import type { EvalTask, SuiteFile } from './types.js';
 
@@ -24,13 +26,6 @@ export interface UpgradeTool {
   path?: string;
   inputSchema?: Record<string, unknown>;
   write?: boolean;
-}
-
-const JUDGMENT_RE = /\b(your (best )?judg(e)?ment|you decide|your call|up to you|reasonable (cutoff|threshold|choice|interpretation)|however you (see fit|interpret)|tell me (what|how) you (chose|interpreted)|what you chose|how you interpreted)\b/i;
-
-/** "Use your judgment" tasks: an ambiguous task whose prompt leaves a choice to the agent. */
-export function isJudgmentTask(task: Pick<EvalTask, 'category' | 'prompt'>): boolean {
-  return task.category === 'ambiguous' && JUDGMENT_RE.test(task.prompt);
 }
 
 const pathParams = (p: string) => (p.match(/\{[^}]+\}/g) ?? []).sort().join(',');
@@ -62,16 +57,22 @@ export interface UpgradeOptions {
   groundTruth?: GroundTruth | null;
 }
 
+/** The rubric of "use your judgment" tasks: the judge grades the stated choice, never a value fixed in advance. */
+export const JUDGMENT_RUBRIC = 'The request leaves part of the decision to the agent. Any reasonable choice is acceptable when the answer states it and the results reported are consistent with it and with the API results. Nothing is modified.';
+
 /** Upgrades one task (see the module comment); returns the task and what changed. */
 export function upgradeTask(task: EvalTask, opts: UpgradeOptions = {}): { task: EvalTask; notes: string[] } {
   const notes: string[] = [];
   const tools = opts.tools ?? [];
   const schemaOf = (name: string) => tools.find((t) => t.name === name)?.inputSchema;
   const judgment = isJudgmentTask(task);
+  // ambiguous and judgment tasks: only what the prompt states is required (the rest is the agent's choice)
+  const choice = leavesChoiceToAgent(task);
+  const stated = (v: unknown) => !choice || statedInPrompt(v, task.prompt);
   let refs = task.referenceCalls.map((r) => {
-    const required = r.required ?? Object.keys(r.arguments).filter((k) => !isIncidentalArg(k));
+    const required = (r.required ?? Object.keys(r.arguments).filter((k) => !isIncidentalArg(k))).filter((k) => stated(r.arguments[k]));
     const alts = r.alternatives ?? (tools.length ? equivalentTools(r.tool, tools).map(alt) : []);
-    return { ...r, required: judgment ? [] : required, ...(alts.length ? { alternatives: alts } : {}) };
+    return { ...r, required, ...(alts.length ? { alternatives: alts } : {}) };
   });
   // derived arguments → $from
   let derived = new Map<string, { value: unknown; from: string }>();
@@ -96,7 +97,7 @@ export function upgradeTask(task: EvalTask, opts: UpgradeOptions = {}): { task: 
       const required: Record<string, unknown> = {};
       const incidental: Record<string, unknown> = { ...(a.incidental ?? {}) };
       for (const [k, v] of Object.entries(a.args)) {
-        const keep = !judgment && !isIncidentalArg(k) && (!ref?.required || ref.required.includes(k));
+        const keep = !isIncidentalArg(k) && (!ref?.required || ref.required.includes(k)) && stated(v);
         if (!keep) {
           incidental[k] = v;
           continue;
@@ -105,7 +106,7 @@ export function upgradeTask(task: EvalTask, opts: UpgradeOptions = {}): { task: 
         required[k] = d && JSON.stringify(d.value) === JSON.stringify(v) ? { $from: d.from } : v;
       }
       const dropped = Object.keys(incidental).filter((k) => !(a.incidental && k in a.incidental));
-      if (dropped.length) notes.push(`${a.tool}: ${judgment ? 'judgment task, ' : ''}not pinned any more: ${dropped.map((k) => `${k}=${JSON.stringify(incidental[k])}`).join(', ')}`);
+      if (dropped.length) notes.push(`${a.tool}: ${choice ? 'left to the agent, ' : ''}not pinned any more: ${dropped.map((k) => `${k}=${JSON.stringify(incidental[k])}`).join(', ')}`);
       const { args: _a, incidental: _i, ...rest } = a;
       assertions.push({ ...rest, ...(Object.keys(required).length ? { args: required } : {}), ...(Object.keys(incidental).length ? { incidental } : {}), ...(anyOf?.length ? { anyOf } : {}) });
     } else if (a.type === 'max_calls') {
@@ -116,8 +117,9 @@ export function upgradeTask(task: EvalTask, opts: UpgradeOptions = {}): { task: 
         if (n !== a.n) notes.push(`max_calls ${a.n} → ${n} (derived from ${refs.length} reference call(s); soft: over budget is reported, not failed)`);
         assertions.push({ type: 'max_calls', n });
       }
-    } else if (a.type === 'answer_contains' && judgment) {
-      notes.push(`judgment task: answer value ${JSON.stringify(a.anyOf ?? a.from)} not required any more (the judge checks the stated choice)`);
+    } else if (choice && ((a.type === 'answer_contains' && (a.from || !a.anyOf?.every((l) => statedInPrompt(l, task.prompt)))) || a.type === 'answer_matches')) {
+      // the expected answer depends on the choice (the reference path's cutoff or reading)
+      notes.push(`choice left to the agent: ${a.type} ${JSON.stringify(a.type === 'answer_matches' ? a.regex : (a.anyOf ?? a.from))} not required any more (the judge checks the stated choice)`);
     } else if (a.type === 'judge' && refs.length && !a.groundTruth && /\b\d+\b|"[^"]+"|_\d+\b/.test(a.criterion)) {
       assertions.push({ ...a, groundTruth: true });
       notes.push('judge: gets the ground truth (its criterion names expected values)');
@@ -125,10 +127,13 @@ export function upgradeTask(task: EvalTask, opts: UpgradeOptions = {}): { task: 
   }
   if (!hadBudget && refs.length && task.category !== 'impossible') assertions.push({ type: 'max_calls', n: deriveCallBudget(refs, schemaOf) });
   let rubric = task.rubric;
-  if (judgment && !assertions.some((a) => a.type === 'judge' && a.kind === 'choice')) {
-    // a generated rubric often pins the generator's own choice ("use a cutoff of 50"): the judge would grade against it
-    rubric = 'The request leaves part of the decision to the agent. Any reasonable choice is acceptable when the answer states it and the results reported are consistent with it and with the API results. Nothing is modified.';
+  // a generated rubric often pins the generator's own choice ("use a cutoff of 50"), also next to a choice judge the
+  // generator wrote itself: the judge would grade against it
+  if (judgment && rubric !== JUDGMENT_RUBRIC) {
+    rubric = JUDGMENT_RUBRIC;
     notes.push(`judgment task: rubric replaced (was: ${JSON.stringify(task.rubric.slice(0, 160))})`);
+  }
+  if (judgment && !assertions.some((a) => a.type === 'judge' && a.kind === 'choice')) {
     assertions.push({ type: 'judge', kind: 'choice', criterion: 'States the choice it made for the part of the request left to its judgment, and the results it reports are consistent with that choice.' });
     notes.push('judgment task: judge {kind: choice} (stated choice, consistent results) instead of fixed values');
   }

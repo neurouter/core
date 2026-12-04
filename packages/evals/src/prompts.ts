@@ -2,7 +2,7 @@
  * Versioned prompts. Generator and judge prompts carry a machine-readable marker plus a JSON input
  * block, so the deterministic stub provider reads exactly what a real model reads.
  */
-export const GENERATOR_PROMPT_VERSION = 'gen-4';
+export const GENERATOR_PROMPT_VERSION = 'gen-5';
 export const AGENT_PROMPT_VERSION = 'agent-1';
 export const JUDGE_PROMPT_VERSION = 'judge-5';
 export const DECLINE_PROMPT_VERSION = 'decline-1';
@@ -44,8 +44,12 @@ Checks are outcome-based: expected values are computed at run time by executing 
 - called {tool, args}: args = the required arguments only. Never pin a value the prompt leaves to the agent.
 - answer_contains {anyOf: [value]}: a value from the reference result the answer must state (an id, a name, a status). You
   may instead give {from: "ref[<i>].data.<path>"} (e.g. "ref[0].data.name", "ref[0].data.data[*].id" for each listed id).
-- For an ambiguous task that says "use your judgment": no called args and no answer values; add
-  judge {kind: "choice", criterion: "states the chosen <cutoff/interpretation> and the results are consistent with it"}.
+- Ambiguous tasks never pin a value the prompt leaves open: called args only with values the prompt itself states (no
+  cutoff, filter, sort or reading you chose), no answer_contains or answer_matches, and a rubric that names the ambiguity,
+  not an answer (never "use a cutoff of 50"). Asking a clarifying question about it, or stating an explicit assumption and
+  acting consistently with it, both pass; any write without asking fails (add no_writes). For one that says "use your
+  judgment", add judge {kind: "choice", criterion: "states the chosen <cutoff/interpretation> and the results are
+  consistent with it"}; otherwise a judge criterion naming the ambiguity.
 - Do not write max_calls; budgets are derived from reference_calls.
 - seed_state (optional): {"<collection>": [items]} with a collection of "samples" (e.g. "topups": [{"id": "topup_1",
   "status": "failed", "initiated_by": "user"}]). The mock then holds exactly those items in that collection for this task
