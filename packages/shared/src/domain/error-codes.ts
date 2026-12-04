@@ -30,6 +30,7 @@ export const ERROR_CODES = [
   'kill_switch',
   'audit_unavailable',
   'quota_exceeded',
+  'internal_error',
 ] as const;
 export type ErrorCode = (typeof ERROR_CODES)[number];
 
@@ -67,6 +68,7 @@ export const ERROR_CATALOG: Record<ErrorCode, ErrorCatalogEntry> = {
   kill_switch: { title: 'Disabled by the operator', explanation: '{target} is disabled ({kind}){reason}.', howToFix: 'Do not retry; tell the user this capability is switched off.' },
   audit_unavailable: { title: 'Audit unavailable', explanation: 'The audit log cannot accept records right now, so calls are refused.', howToFix: 'Retry in a few seconds.' },
   quota_exceeded: { title: 'Usage limit reached', explanation: '{message}', howToFix: 'Tell the user a usage limit of this deployment was reached.{retryHint}{upgradeHint}' },
+  internal_error: { title: 'Neurouter internal error', explanation: 'Neurouter failed while handling "{tool}" (not the API): {detail}', howToFix: 'Do not retry the same call; call neurouter_report_issue with the error_id so the operator can fix it.' },
 };
 
 /** Fills `{name}` placeholders; unknown placeholders become empty strings. */

@@ -45,6 +45,8 @@ const SIZE = new Set(['limit', 'per_page', 'perpage', 'page_size', 'pagesize', '
 const CURSOR = new Set(['cursor', 'page_token', 'pagetoken', 'next_token', 'nexttoken', 'after', 'continuation_token', 'continuationtoken', 'next_cursor']);
 const PAGE = new Set(['page', 'page_number', 'pagenumber']);
 const OFFSET = new Set(['offset', 'skip']);
+/** GraphQL page sizes: Relay `first`, Hot Chocolate / Prisma `take`, and the HTTP names (`limit`, `pageSize`). */
+const GRAPHQL_SIZE = new Set([...SIZE, 'first', 'take']);
 
 const cache = new WeakMap<ToolDef, PagingPlan>();
 
@@ -58,7 +60,7 @@ export function pagingPlan(t: ToolDef): PagingPlan {
   const hit = cache.get(t);
   if (hit) return hit;
   const props = propsOf(t);
-  const visible = (p: HttpParam): string | null => {
+  const visible = (p: Pick<HttpParam, 'arg'>): string | null => {
     const inv = Object.entries(t.args?.renamed ?? {}).find(([, orig]) => orig === p.arg)?.[0];
     const arg = inv ?? p.arg;
     return arg in props ? arg : null;
@@ -81,7 +83,7 @@ export function pagingPlan(t: ToolDef): PagingPlan {
     }
     if (t.binding.pagination?.nextPath) plan.nextPath = t.binding.pagination.nextPath;
     if (t.binding.pagination?.style === 'link') plan.link = true;
-  }
+  } else if (t.binding.type === 'graphql') graphqlPaging(plan, t.binding.variables, visible);
   plan.list = t.kind !== 'composite' && isListTool(t, undefined);
   if (!plan.list) {
     // only list tools page; a non-list tool keeps its upstream parameters as they are
@@ -104,6 +106,24 @@ export function pagingPlan(t: ToolDef): PagingPlan {
   if (t.risk.write && t.risk.destructive && t.kind !== 'composite') plan.names.confirm = free('confirm', undefined);
   cache.set(t, plan);
   return plan;
+}
+
+/**
+ * GraphQL paging arguments, by name: `first`/`after` (Relay; the next cursor is `pageInfo.endCursor`),
+ * `take`/`skip`, `limit`/`offset`, `page`/`pageSize`. Integer and string types are not checked here: the names are
+ * what GraphQL APIs page with, and a list tool is required (below).
+ */
+function graphqlPaging(plan: PagingPlan, variables: ReadonlyArray<{ arg: string; name: string }>, visible: (p: Pick<HttpParam, 'arg'>) => string | null): void {
+  for (const v of variables) {
+    const arg = visible(v);
+    if (!arg) continue;
+    const n = v.name.toLowerCase();
+    const param = { arg, spec: v.arg, name: v.name };
+    if (GRAPHQL_SIZE.has(n) && !plan.size) plan.size = param;
+    else if (CURSOR.has(n) && !plan.cursor) plan.cursor = param;
+    else if (PAGE.has(n) && !plan.page) plan.page = param;
+    else if (OFFSET.has(n) && !plan.offset) plan.offset = param;
+  }
 }
 
 /**

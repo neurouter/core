@@ -126,7 +126,7 @@ describe('recursive GraphQL input types', () => {
     expect(stubbed).toBeGreaterThan(0);
     const d = out.diagnostics.find((x) => x.code === 'input_schema_trimmed')!;
     expect(d.severity).toBe('info');
-    expect(d.message).toMatch(/^\d+ tool input schema\(s\) reference more input types than fit in 64 KB or 1500 subschemas; the farthest are left open \(any object\): Query\.e/);
+    expect(d.message).toMatch(/^\d+ tool input schema\(s\) leave nested input types open \(any object, the API checks them\): types more than 2 links below an argument's type, or past 64 KB or 1500 subschemas: Query\.e/);
     // a stub accepts any object and names the type it stands for
     const e0 = out.tools.find((t) => t.name === 'e0s')!;
     const stubs: Array<Record<string, unknown>> = [];
@@ -139,7 +139,8 @@ describe('recursive GraphQL input types', () => {
     find(e0.inputSchema);
     expect(stubs.length).toBeGreaterThan(0);
     const name = stubs[0]![OMITTED_KEY] as string;
-    expect(stubs[0]).toMatchObject({ type: 'object', title: name, description: `A ${name} object (schema omitted: too large to include)` });
+    expect(stubs[0]).toMatchObject({ type: 'object', title: name });
+    expect(stubs[0]!.description).toMatch(new RegExp(`^A ${name} object \\(schema omitted: (too large to include|nested too deep to include; the API checks it)\\)$`));
     const ajv = new Ajv2020({ strict: false });
     expect(ajv.compile(e0.inputSchema)({ where: { and: [{ name: { equals: 'x' } }] } })).toBe(true);
   }, 20_000);

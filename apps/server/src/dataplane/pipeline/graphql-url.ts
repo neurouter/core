@@ -1,3 +1,4 @@
+import { documentForFields, graphqlSchemaOf } from '@neurouter/compiler';
 import type { ToolDef } from '@neurouter/shared';
 
 /**
@@ -29,4 +30,35 @@ export function graphqlVariables(tool: ToolDef, specArgs: Record<string, unknown
     if (withDefaults[spec] === undefined && p && p.default !== undefined) withDefaults[spec] = p.default;
   }
   return Object.fromEntries(tool.binding.variables.map((v) => [v.name, withDefaults[v.arg]]).filter(([, v]) => v !== undefined));
+}
+
+const narrowed = new WeakMap<ToolDef, Map<string, string>>();
+
+/**
+ * The document a GraphQL call sends: the tool's own, or, when the agent asked for `fields`, one that selects only
+ * those (read against the build's schema, so fields outside the default selection can be asked for). Paths that
+ * name no field are left to the response projection, which reports them. Falls back to the tool's document when
+ * the build carries no schema or no path names a field.
+ */
+export function graphqlDocument(tool: ToolDef, fields: readonly string[] | undefined, mockModel: () => unknown): string {
+  if (tool.binding.type !== 'graphql') return '';
+  const doc = tool.binding.document;
+  if (!fields?.length) return doc;
+  const key = [...fields].sort().join('\n');
+  let byFields = narrowed.get(tool);
+  const hit = byFields?.get(key);
+  if (hit !== undefined) return hit;
+  let out = doc;
+  try {
+    const m = mockModel() as { kind?: string; schemaText?: string; format?: 'graphql-sdl' | 'graphql-introspection' } | null | undefined;
+    if (m?.kind === 'graphql' && typeof m.schemaText === 'string' && m.format) {
+      const opName = /^(?:query|mutation)\s+(\w+)/.exec(doc)?.[1] ?? tool.name;
+      out = documentForFields(graphqlSchemaOf({ schemaText: m.schemaText, format: m.format }), tool.binding, opName, fields)?.document ?? doc;
+    }
+  } catch {
+    out = doc;
+  }
+  if (!byFields) narrowed.set(tool, (byFields = new Map()));
+  if (byFields.size < 64) byFields.set(key, out);
+  return out;
 }

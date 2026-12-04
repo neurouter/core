@@ -139,7 +139,10 @@ describe('mock handler', () => {
   it('mocks GraphQL statelessly with seeded data', async () => {
     const r = await compileFile(COUNTRIES);
     const doc = (r.tools.find((t) => t.name === 'country')!.binding as { document: string }).document;
-    const req = { method: 'POST', path: '/graphql', body: { query: doc, variables: { code: 'FI' } } };
+    // the default selection leaves nested lists out; a query that selects one gets five items
+    expect(doc).not.toContain('languages');
+    const query = 'query country($code: ID!) { country(code: $code) { code name languages { code name } } }';
+    const req = { method: 'POST', path: '/graphql', body: { query, variables: { code: 'FI' } } };
     const a = await handleMockRequest(r.mockModel!, new MockStore(), 'ns', req);
     const b = await handleMockRequest(r.mockModel!, new MockStore(), 'ns', req);
     expect(a.status).toBe(200);

@@ -23,6 +23,7 @@ import {
   type GraphQLInputObjectType,
   type GraphQLInputType,
   type GraphQLNamedType,
+  type GraphQLObjectType,
   type GraphQLOutputType,
   type GraphQLSchema,
 } from 'graphql';
@@ -81,8 +82,12 @@ function scalarSchema(name: string): JsonSchema {
 /**
  * Budget for one tool's input schema (the arguments plus `$defs`). Past it, the input types farthest from the
  * arguments become open stubs. `maxNodes` stays below the gateway's argument validator limit (2000 subschemas).
+ * `maxDepth`: input types more than this many links away from an argument's own type are open stubs too. Every
+ * tool repeats its `$defs` (MCP clients take each tool's input schema on its own), so a filter API whose inputs all
+ * link to each other would otherwise list the whole filter graph in every tool: the argument's fields, the operators
+ * on them (`StringWhere`) and the fields of directly linked types stay checked, deeper links accept any object.
  */
-export const GRAPHQL_INPUT_LIMITS = { maxBytes: 64 * 1024, maxNodes: 1500 };
+export const GRAPHQL_INPUT_LIMITS = { maxBytes: 64 * 1024, maxNodes: 1500, maxDepth: 2 };
 /** Fields one tool's generated selection set may hold; past it, nested objects are no longer selected. */
 export const GRAPHQL_SELECTION_LIMIT = 400;
 
@@ -151,8 +156,35 @@ function nodeCount(v: unknown): number {
 const jsonBytes = (v: unknown) => Buffer.byteLength(JSON.stringify(v));
 
 /** An input object left out of a schema: any object is accepted (the API still validates it). */
-function inputStub(name: string): JsonSchema {
-  return { type: 'object', title: name, description: `A ${name} object (schema omitted: too large to include)`, [OMITTED_KEY]: name };
+function inputStub(name: string, why: 'size' | 'depth' = 'size'): JsonSchema {
+  const reason = why === 'depth' ? 'nested too deep to include; the API checks it' : 'too large to include';
+  return { type: 'object', title: name, description: `A ${name} object (schema omitted: ${reason})`, [OMITTED_KEY]: name };
+}
+
+/** Links from the arguments' own input types (0) to every input type below them (shortest path). */
+function inputDistances(args: readonly GraphQLArgument[]): Map<string, number> {
+  const dist = new Map<string, number>();
+  let frontier: GraphQLInputObjectType[] = [];
+  for (const a of args) {
+    const r = getNamedType(a.type);
+    if (isInputObjectType(r) && !dist.has(r.name)) {
+      dist.set(r.name, 0);
+      frontier.push(r);
+    }
+  }
+  for (let d = 1; frontier.length; d++) {
+    const next: GraphQLInputObjectType[] = [];
+    for (const t of frontier) {
+      for (const f of Object.values(t.getFields())) {
+        const u = getNamedType(f.type);
+        if (!isInputObjectType(u) || dist.has(u.name)) continue;
+        dist.set(u.name, d);
+        next.push(u);
+      }
+    }
+    frontier = next;
+  }
+  return dist;
 }
 
 export interface InputSchemaResult {
@@ -169,7 +201,7 @@ export interface InputSchemaResult {
  * GRAPHQL_INPUT_LIMITS, the `$defs` farthest from the arguments become open stubs; if the arguments alone are
  * still too large, every nested type is referenced, and last the arguments' own input objects become stubs.
  */
-export function argumentSchemas(args: readonly GraphQLArgument[], recursive: Set<string>, limits = GRAPHQL_INPUT_LIMITS): InputSchemaResult {
+export function argumentSchemas(args: readonly GraphQLArgument[], recursive: Set<string>, limits: { maxBytes: number; maxNodes: number; maxDepth?: number } = GRAPHQL_INPUT_LIMITS): InputSchemaResult {
   // nested uses of each input type (below the argument roots), each type expanded once
   const uses = new Map<string, number>();
   const expanded = new Set<string>();
@@ -197,6 +229,8 @@ export function argumentSchemas(args: readonly GraphQLArgument[], recursive: Set
     ...(Object.keys(defs).length ? { $defs: defs } : {}),
   });
   const fits = (schema: JsonSchema) => jsonBytes(schema) <= limits.maxBytes && nodeCount(schema) <= limits.maxNodes;
+  const dist = inputDistances(args);
+  const tooDeep = (n: string) => (dist.get(n) ?? 0) > (limits.maxDepth ?? Infinity);
 
   const build = (mode: 'inline' | 'refs' | 'stubs'): InputSchemaResult | null => {
     const queue: GraphQLInputObjectType[] = [];
@@ -213,7 +247,7 @@ export function argumentSchemas(args: readonly GraphQLArgument[], recursive: Set
           if (!stubbedRoots.includes(t.name)) stubbedRoots.push(t.name);
           return inputStub(t.name);
         }
-        if (nested && shared(t.name)) {
+        if (nested && (shared(t.name) || tooDeep(t.name))) {
           if (!queued.has(t.name)) {
             queued.add(t.name);
             queue.push(t);
@@ -247,7 +281,7 @@ export function argumentSchemas(args: readonly GraphQLArgument[], recursive: Set
       let b = 0;
       for (let i = from; i < queue.length; i++) {
         const n = queue[i]!.name;
-        const st = inputStub(n);
+        const st = inputStub(n, tooDeep(n) ? 'depth' : 'size');
         stubs.set(n, st);
         b += entry(n, st);
       }
@@ -262,6 +296,7 @@ export function argumentSchemas(args: readonly GraphQLArgument[], recursive: Set
     const full = new Map<string, JsonSchema>();
     for (let i = 0; i < queue.length; i++) {
       const t = queue[i]!;
+      if (tooDeep(t.name)) continue; // stays a stub
       const before = queue.length;
       const b = body(t);
       const extra = reserve(before);
@@ -322,14 +357,39 @@ export interface SelectionBudget {
   trimmed: boolean;
 }
 
+/** A list of objects (`[Row]`, `[Row!]!`): a relation that can hold any number of rows. */
+function isObjectList(t: GraphQLOutputType): boolean {
+  const inner = isNonNullType(t) ? t.ofType : t;
+  return isListType(inner) && !isLeafType(getNamedType(inner));
+}
+
+/** Names a list wrapper carries next to its list (`{ totalCount, items }`, `{ nodes, pageInfo }`, `has_more`); not `country`. */
+const WRAPPER_FIELD = /^(total|count|page|cursor|next|prev|has|offset|limit|size)(?![a-z])/;
+
+/**
+ * An object that wraps one list: a Relay connection, or exactly one list of objects whose other fields are counts,
+ * cursors or page info. A query returning one is a list query, so its list is selected.
+ */
+export function isListWrapper(t: GraphQLNamedType): boolean {
+  if (isConnection(t)) return true;
+  if (!isObjectType(t)) return false;
+  const fields = Object.values(t.getFields());
+  const lists = fields.filter((f) => isObjectList(f.type));
+  return lists.length === 1 && fields.every((f) => lists.includes(f) || WRAPPER_FIELD.test(f.name));
+}
+
 /**
  * Generates a selection set to `depth` levels (scalars + enums; objects recurse; connections detected), with at
  * most `budget.left` fields: once spent, further fields and nested objects are left out (`budget.trimmed`).
+ * Below the root, lists of objects and connections (relations that can hold any number of rows, e.g. every
+ * timetable row of every station) are not selected: they make a list query slow or time out upstream, and an agent
+ * asks for them with `fields`. The root's own list, and the list of a root that wraps one, are selected.
  */
-export function selectionFor(type: GraphQLOutputType, depth: number, indent = '  ', budget: SelectionBudget = { left: GRAPHQL_SELECTION_LIMIT, trimmed: false }): Selected {
+export function selectionFor(type: GraphQLOutputType, depth: number, indent = '  ', budget: SelectionBudget = { left: GRAPHQL_SELECTION_LIMIT, trimmed: false }, nested = false): Selected {
   const inner = isNonNullType(type) ? type.ofType : type;
   if (isListType(inner)) {
-    const s = selectionFor(inner.ofType as GraphQLOutputType, depth, indent, budget);
+    // the items of a list are not list wrappers themselves
+    const s = selectionFor(inner.ofType as GraphQLOutputType, depth, indent, budget, true);
     return { text: s.text, schema: { type: 'array', items: s.schema } };
   }
   const named = inner as GraphQLNamedType;
@@ -343,8 +403,11 @@ export function selectionFor(type: GraphQLOutputType, depth: number, indent = ' 
   const lines: string[] = [];
   const props: Record<string, JsonSchema> = {};
   const connection = isConnection(named);
+  // the one list of a root list wrapper (`edges` of a connection) is the result itself
+  const ownList = !nested && isListWrapper(named);
   for (const f of Object.values(fields)) {
     if (f.args.some((a) => isNonNullType(a.type))) continue;
+    if (!isLeafType(getNamedType(f.type)) && (isObjectList(f.type) || isConnection(getNamedType(f.type))) && !(ownList && isObjectList(f.type)) && !(connection && f.name === 'edges')) continue;
     if (budget.left <= 0) {
       budget.trimmed = true;
       break;
@@ -370,7 +433,7 @@ export function selectionFor(type: GraphQLOutputType, depth: number, indent = ' 
       continue;
     }
     budget.left--;
-    const sub = selectionFor(f.type, connection && f.name === 'edges' ? Math.max(depth, 2) : childDepth, `${indent}  `, budget);
+    const sub = selectionFor(f.type, connection && f.name === 'edges' ? Math.max(depth, 2) : childDepth, `${indent}  `, budget, true);
     if (!sub.text) continue;
     lines.push(`${indent}  ${f.name} ${sub.text}`);
     props[f.name] = sub.schema;
@@ -481,7 +544,7 @@ export function compileGraphql(schema: GraphQLSchema, opts: { selectionDepth: nu
       }
     }
   }
-  if (trimmedInputs.length) diagnostics.push({ severity: 'info', code: 'input_schema_trimmed', message: `${trimmedInputs.length} tool input schema(s) reference more input types than fit in ${GRAPHQL_INPUT_LIMITS.maxBytes / 1024} KB or ${GRAPHQL_INPUT_LIMITS.maxNodes} subschemas; the farthest are left open (any object): ${listed(trimmedInputs)}` });
+  if (trimmedInputs.length) diagnostics.push({ severity: 'info', code: 'input_schema_trimmed', message: `${trimmedInputs.length} tool input schema(s) leave nested input types open (any object, the API checks them): types more than ${GRAPHQL_INPUT_LIMITS.maxDepth} links below an argument's type, or past ${GRAPHQL_INPUT_LIMITS.maxBytes / 1024} KB or ${GRAPHQL_INPUT_LIMITS.maxNodes} subschemas: ${listed(trimmedInputs)}` });
   if (trimmedSelections.length) diagnostics.push({ severity: 'info', code: 'selection_trimmed', message: `${trimmedSelections.length} generated selection set(s) reached ${GRAPHQL_SELECTION_LIMIT} fields; nested objects past it are not selected (an overlay \`graphql.selection\` can pick them): ${listed(trimmedSelections)}` });
   if (drafts.length > opts.maxTools) {
     diagnostics.push({ severity: 'error', code: 'too_many_tools', message: `The schema has ${drafts.length} root fields; the limit is ${opts.maxTools}.` });
@@ -512,4 +575,97 @@ export function documentWithSelection(schema: GraphQLSchema, binding: GraphqlBin
   if (!field) return null;
   const sel = selection.trim().startsWith('{') ? selection.trim() : `{ ${selection.trim()} }`;
   return buildDocument(binding.operationType, opName, field, sel);
+}
+
+/** Scalar and enum fields of an object type (no required arguments), for a path that ends on an object. */
+function leafFields(t: GraphQLNamedType): string[] {
+  if (!(isObjectType(t) || isInterfaceType(t))) return ['__typename'];
+  const out = Object.values(t.getFields())
+    .filter((f) => isLeafType(getNamedType(f.type)) && !f.args.some((a) => isNonNullType(a.type)))
+    .map((f) => f.name);
+  return out.length ? out : ['__typename'];
+}
+
+interface FieldTree {
+  [name: string]: FieldTree;
+}
+
+function printTree(tree: FieldTree, indent: string): string {
+  const lines = Object.entries(tree).map(([k, sub]) => (Object.keys(sub).length ? `${indent}  ${k} ${printTree(sub, `${indent}  `)}` : `${indent}  ${k}`));
+  return `{\n${lines.join('\n')}\n${indent}}`;
+}
+
+/** Adds a dot path below `t` to `tree`; false when a segment is not a field of the type (or needs arguments). */
+function addPath(tree: FieldTree, t: GraphQLNamedType, segments: string[]): boolean {
+  if (!(isObjectType(t) || isInterfaceType(t))) return false;
+  const [head, ...rest] = segments;
+  const f = head === undefined ? undefined : t.getFields()[head];
+  if (!f || f.args.some((a) => isNonNullType(a.type))) return false;
+  const named = getNamedType(f.type);
+  if (isLeafType(named)) {
+    if (rest.length) return false;
+    tree[f.name] ??= {};
+    return true;
+  }
+  const sub: FieldTree = tree[f.name] ?? {};
+  if (rest.length) {
+    if (!addPath(sub, named, rest)) return false;
+  } else if (isConnection(named)) {
+    // a connection named whole: its items' scalars and the page info
+    const edge = getNamedType((named as GraphQLObjectType).getFields().edges!.type) as GraphQLObjectType;
+    const node = getNamedType(edge.getFields().node!.type);
+    sub.edges = { node: Object.fromEntries(leafFields(node).map((n) => [n, {}])) };
+  } else for (const n of leafFields(named)) sub[n] ??= {};
+  tree[f.name] = sub;
+  return true;
+}
+
+/**
+ * The document of a tool narrowed to the fields an agent asked for (contract 2 `fields`, dot paths per item on
+ * lists), so the upstream computes and sends only those. Paths are read against the schema, so a field the
+ * default selection leaves out (a nested list) can be asked for. A path that ends on an object selects its scalars.
+ * On a list wrapper (a connection, `{ totalCount, items }`) the paths are per item of its list (`node.name` or
+ * `name` on a connection) and its counts and page info stay selected. Null when no path names a field (the caller
+ * keeps the default document); `unknown` lists the paths that name none.
+ */
+export function documentForFields(schema: GraphQLSchema, binding: GraphqlBinding, opName: string, fields: readonly string[]): { document: string; unknown: string[] } | null {
+  const root = binding.operationType === 'query' ? schema.getQueryType() : schema.getMutationType();
+  const field = root?.getFields()[binding.resultPath[0] ?? ''];
+  if (!field) return null;
+  const named = getNamedType(field.type);
+  if (!(isObjectType(named) || isInterfaceType(named))) return null;
+  const top: FieldTree = {};
+  let itemType: GraphQLNamedType = named;
+  let items: FieldTree = top;
+  const resultIsList = isListType(isNonNullType(field.type) ? field.type.ofType : field.type);
+  if (!resultIsList && isListWrapper(named)) {
+    const wrapper = named as GraphQLObjectType;
+    for (const f of Object.values(wrapper.getFields())) {
+      if (isLeafType(getNamedType(f.type)) && !f.args.some((a) => isNonNullType(a.type))) top[f.name] = {};
+    }
+    if (isConnection(wrapper)) {
+      const pi = getNamedType(wrapper.getFields().pageInfo!.type);
+      const pick = isObjectType(pi) ? ['hasNextPage', 'endCursor'].filter((n) => n in pi.getFields()) : [];
+      if (pick.length) top.pageInfo = Object.fromEntries(pick.map((n) => [n, {}]));
+      const edge = getNamedType(wrapper.getFields().edges!.type) as GraphQLObjectType;
+      items = top.edges = {};
+      itemType = edge;
+    } else {
+      const list = Object.values(wrapper.getFields()).find((f) => isObjectList(f.type))!;
+      items = top[list.name] = {};
+      itemType = getNamedType(list.type);
+    }
+  }
+  const unknown: string[] = [];
+  let added = 0;
+  for (const path of fields) {
+    const segments = path.split('.').filter(Boolean);
+    let ok = addPath(items, itemType, segments);
+    // on a connection, `name` stands for `node.name`
+    if (!ok && isObjectType(itemType) && itemType.getFields().node && segments[0] !== 'node') ok = addPath(items, itemType, ['node', ...segments]);
+    if (ok) added++;
+    else unknown.push(path);
+  }
+  if (!added) return null;
+  return { document: buildDocument(binding.operationType, opName, field, printTree(top, '  ')), unknown };
 }
