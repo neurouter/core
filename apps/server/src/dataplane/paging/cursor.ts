@@ -6,14 +6,14 @@ import type { Keyring } from '../../kernel/secrets/keyring.js';
  * Where the next page starts (contract-v2 §2.1). One of:
  * - `u`: an upstream cursor / page token, or the last item id for `starting_after` APIs;
  * - `l`: the query of a `Link: rel=next` URL (validated against the environment's base URL);
- * - `p`: a page number (page/per_page APIs);
+ * - `p`: a page number (page/per_page APIs); `b`: the items on the pages before it, when the API takes no page size;
  * - `o`: an offset (offset/limit APIs);
  * - `r`: an item offset into a stored result (Neurouter cut the list), then optionally the upstream's next page.
  */
 export type CursorPayload =
   | { k: 'u'; v: string }
   | { k: 'l'; q: Record<string, string | string[]> }
-  | { k: 'p'; n: number }
+  | { k: 'p'; n: number; b?: number }
   | { k: 'o'; n: number }
   | { k: 'r'; h: string; n: number; t?: number | null; then?: Exclude<CursorPayload, { k: 'r' }> | null };
 

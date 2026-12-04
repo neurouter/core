@@ -5,6 +5,7 @@
  */
 import type { HttpBinding, JsonSchema, ToolDef } from '@neurouter/shared';
 import { defRefName, defsOf, derefSchema, withDefs } from '../openapi/schema.js';
+import { schemaListKey } from '../list-shape.js';
 import { isObj, type Obj } from '../util.js';
 
 export type MockOpKind = 'list' | 'create' | 'read' | 'replace' | 'update' | 'delete' | 'action';
@@ -265,7 +266,8 @@ export function buildMockModel(tools: ToolDef[]): OpenApiMockModel {
     const collection = '/' + segs.slice(0, -1).join('/');
     if (segs.length < 2 || isParamSeg(segs[segs.length - 2]!)) continue;
     const read = ts.find((t) => (t.binding as HttpBinding).method === 'GET');
-    const listT = byPath.get(collection)?.find((t) => (t.binding as HttpBinding).method === 'GET');
+    // `/pokemon/` lists the items of `/pokemon/{id}/`: a trailing slash names the same collection
+    const listT = (byPath.get(collection) ?? byPath.get(`${collection}/`))?.find((t) => (t.binding as HttpBinding).method === 'GET');
     const listOut = unwrapOutput(listT?.outputSchema);
     const item = unwrapOutput(read?.outputSchema) ?? (isObj(listOut) && listOut.type === 'array' ? itemsOf(listOut) : null);
     ensureResource(collection, item, paramName(last));
@@ -330,8 +332,8 @@ export function buildMockModel(tools: ToolDef[]): OpenApiMockModel {
       resKey = parent;
       base.idParam = paramName(last);
       base.kind = b.method === 'GET' ? 'read' : b.method === 'PUT' ? 'replace' : b.method === 'PATCH' ? 'update' : b.method === 'DELETE' ? 'delete' : 'action';
-    } else if (resources[b.pathTemplate]) {
-      resKey = b.pathTemplate;
+    } else if (resources[b.pathTemplate] ?? resources[b.pathTemplate.replace(/\/+$/, '')]) {
+      resKey = resources[b.pathTemplate] ? b.pathTemplate : b.pathTemplate.replace(/\/+$/, '');
       if (b.method === 'GET') base.kind = 'list';
       else if (b.method === 'POST') base.kind = 'create';
       else if (b.method === 'PUT' || b.method === 'PATCH') {
@@ -398,6 +400,25 @@ export function buildMockModel(tools: ToolDef[]): OpenApiMockModel {
       }
       const order = newestFirst(base, Object.keys(objectProps(r.itemSchema)), t.description ?? '');
       if (order) base.defaultOrder = order;
+    }
+    // a GET list without a resource (a search, no item path): paged over generated items (handler `statelessList`)
+    if (b.method === 'GET' && !base.resource && base.kind === 'action') {
+      const shape = schemaListKey(out);
+      if (shape) {
+        for (const p of b.params) {
+          if (p.in !== 'query') continue;
+          const n = p.name.toLowerCase();
+          if (['limit', 'per_page', 'page_size', 'pagesize'].includes(n)) {
+            base.paging.limit = p.name;
+            const ps = derefSchema((isObj(t.inputSchema.properties) ? (t.inputSchema.properties as Obj)[p.arg] : undefined) ?? {}, defsOf(t.inputSchema));
+            if (typeof ps.default === 'number') base.paging.defaultLimit = ps.default;
+            if (typeof ps.maximum === 'number') base.paging.maxLimit = ps.maximum;
+          } else if (n === 'page') base.paging.page = p.name;
+          else if (n === 'offset') base.paging.offset = p.name;
+          else if (['cursor', 'page_token', 'pagetoken', 'after'].includes(n)) base.paging.cursor = p.name;
+        }
+        if (shape.key && isObj(out)) base.listWrapper = { arrayProp: shape.key, schema: out };
+      }
     }
     // default scope values from examples
     if (base.resource && t.examples[0]) {

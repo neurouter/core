@@ -1,7 +1,7 @@
 import type { HttpParam, ToolDef } from '@neurouter/shared';
 import { parsePath } from '@neurouter/compiler';
 import type { ArgIssue } from '../envelope/draft.js';
-import { isListTool } from '../envelope/page.js';
+import { isListTool, listKeyOf } from '../envelope/page.js';
 import type { CursorPayload } from './cursor.js';
 import { parseWhere, whereSchema, type Where } from './where.js';
 
@@ -22,6 +22,8 @@ export interface PagingParam {
 export interface PagingPlan {
   /** a list tool (page on every success) */
   list: boolean;
+  /** the list wrapper's array property its output schema names (null: a root array, or found in the value) */
+  listKey: string | null;
   size?: PagingParam;
   /** upstream cursor / page token parameter (also `starting_after`) */
   cursor?: PagingParam;
@@ -61,7 +63,7 @@ export function pagingPlan(t: ToolDef): PagingPlan {
     const arg = inv ?? p.arg;
     return arg in props ? arg : null;
   };
-  const plan: PagingPlan = { list: false, names: { cursor: null, limit: null, fields: 'fields', where: null, dryRun: null, confirm: null }, replaced: [] };
+  const plan: PagingPlan = { list: false, listKey: listKeyOf(t), names: { cursor: null, limit: null, fields: 'fields', where: null, dryRun: null, confirm: null }, replaced: [] };
   if (t.binding.type === 'http') {
     for (const p of t.binding.params) {
       if (p.in !== 'query') continue;
@@ -210,11 +212,16 @@ function validPath(p: string): boolean {
   }
 }
 
-/** The list inside a raw upstream value: the root array or the only array property (any other keys). */
-export function itemsOf(v: unknown): unknown[] | null {
+/**
+ * The items of a list tool's raw value: the root array, the property its output schema names (`key`), else the only
+ * array property (any other keys). Whether a tool is a list at all is the list rule's call (`isListTool`).
+ */
+export function itemsOf(v: unknown, key?: string | null): unknown[] | null {
   if (Array.isArray(v)) return v;
   if (v && typeof v === 'object') {
-    const arrays = Object.values(v as Record<string, unknown>).filter(Array.isArray);
+    const o = v as Record<string, unknown>;
+    if (key && Array.isArray(o[key])) return o[key] as unknown[];
+    const arrays = Object.values(o).filter(Array.isArray);
     if (arrays.length === 1) return arrays[0] as unknown[];
   }
   return null;
@@ -265,7 +272,7 @@ export interface NextSignals {
   first: boolean;
 }
 
-const TOTAL_KEYS = ['total_count', 'totalCount', 'total', 'total_results', 'totalResults', 'count_total', 'totalItems', 'total_items'];
+const TOTAL_KEYS = ['total_count', 'totalCount', 'total', 'total_results', 'totalResults', 'count_total', 'totalItems', 'total_items', 'resultCount', 'result_count'];
 const TOKEN_KEY = /^(next_?cursor|next_?page_?token|next_?token|end_?cursor|cursor|next|next_?page|next_?url|next_?link|continuation_?token)$/i;
 const MORE_KEY = /^(has_?more|has_?next(_?page)?|more|more_?results)$/i;
 const NESTED = /^(meta|pagination|paging|page_?info|response_?metadata|links|_links|cursor|pages)$/i;
@@ -348,9 +355,13 @@ export function linkQuery(url: string, baseUrl: string): Record<string, string |
  * (cursor APIs) or the last id (`starting_after`), then page/offset arithmetic. An explicit `has_more`/total decides
  * `more`; an API that declares `Link` headers and sent no `rel=next` is on its last page; other page/offset APIs
  * without a signal are assumed to have more when the page is full. An empty page is final.
+ *
+ * Page-number APIs without a page size: `seen` (carried in the page cursor, `p.b`) is the number of items on the pages
+ * before this one, so a total still decides past page 2 when the pages differ in length. Without it, the earlier
+ * pages are assumed to be as long as this one.
  */
-export function nextSignals(plan: PagingPlan, specArgs: Record<string, unknown>, body: unknown, headers: Record<string, string>, baseUrl: string, sizeDefault: number | undefined): NextSignals {
-  const items = itemsOf(body) ?? [];
+export function nextSignals(plan: PagingPlan, specArgs: Record<string, unknown>, body: unknown, headers: Record<string, string>, baseUrl: string, sizeDefault: number | undefined, seen?: number): NextSignals {
+  const items = itemsOf(body, plan.listKey) ?? [];
   const count = items.length;
   const total = upstreamTotal(body);
   const sig = bodySignals(body, plan.nextPath);
@@ -358,7 +369,7 @@ export function nextSignals(plan: PagingPlan, specArgs: Record<string, unknown>,
   const offset = plan.offset ? Math.max(0, Number(specArgs[plan.offset.spec] ?? 0) || 0) : null;
   const size = plan.size ? Number(specArgs[plan.size.spec] ?? sizeDefault) || undefined : undefined;
   const first = (plan.cursor ? specArgs[plan.cursor.spec] === undefined : true) && (pageNo === null || pageNo === 1) && !offset;
-  const before = offset ?? (pageNo !== null && size ? (pageNo - 1) * size : first ? 0 : null);
+  const before = offset ?? (pageNo !== null && size ? (pageNo - 1) * size : first ? 0 : pageNo !== null ? (seen ?? (pageNo - 1) * count) : null);
   const link = linkNext(headers.link) ?? sig.url ?? null;
   const linkQ = link ? linkQuery(link, baseUrl) : null;
 
@@ -380,7 +391,7 @@ export function nextSignals(plan: PagingPlan, specArgs: Record<string, unknown>,
       const id = last && typeof last === 'object' ? (last as Record<string, unknown>).id : undefined;
       if (typeof id === 'string' || typeof id === 'number') next = { k: 'u', v: String(id) };
     } else if (plan.cursor && sig.token) next = { k: 'u', v: sig.token };
-    else if (plan.page && pageNo !== null) next = { k: 'p', n: sig.page ?? pageNo + 1 };
+    else if (plan.page && pageNo !== null) next = { k: 'p', n: sig.page ?? pageNo + 1, ...(!size && before !== null ? { b: before + count } : {}) };
     else if (plan.offset && offset !== null) next = { k: 'o', n: offset + count };
   }
   return { more, next, total, first };

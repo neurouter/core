@@ -1,7 +1,8 @@
 import { opsMcpName, READ_RESULT, type ToolDef } from '@neurouter/shared';
 import type { CursorPayload } from '../paging/cursor.js';
+import { listSlot, schemaListKey } from '@neurouter/compiler';
 import { clippedFields } from '../paging/fields.js';
-import type { NextSignals } from '../paging/plan.js';
+import { itemsOf, type NextSignals } from '../paging/plan.js';
 import { effectiveArgs, isPagingArg, requiredOf } from './relations.js';
 import { BUDGET, type Page, type PageFilter, type Truncated } from './types.js';
 
@@ -14,55 +15,30 @@ export interface ShapeCut {
   fields?: string[];
 }
 
-type Schema = Record<string, unknown>;
-
-/** Keys a list wrapper may carry next to its array (totals, cursors, links): `{total_count, items}`, `{data, has_more}`. */
-const WRAPPER_KEY = /^(total|count|next|prev|previous|cursor|page|more|has_?more|offset|limit|links?|meta|incomplete_results|object|url|start|end|size)|(total|count|cursor|token|page|url|more)$/i;
-
 /**
- * An item count next to the array (`total_count`, `count`): with it, an object with exactly one array property is a list
- * even when it carries other keys (GitHub `{total_count, repository_selection, repositories}`, B4). Not `total`: an
- * order's `total` is money, and an order with line `items` is an entity.
- */
-const COUNT_KEY = /(^|_)count$/i;
-
-/** A wrapper's keys: one array, the others totals/cursors/links, or any keys next to an item count. */
-function wrapperKeys(keys: string[], isArray: (k: string) => boolean): boolean {
-  const arrays = keys.filter(isArray);
-  if (arrays.length !== 1) return false;
-  return keys.every((k) => isArray(k) || WRAPPER_KEY.test(k)) || keys.some((k) => !isArray(k) && COUNT_KEY.test(k));
-}
-
-/** The list inside a value: the root array, or the only array property of a list wrapper. */
-export function listIn(v: unknown): unknown[] | null {
-  if (Array.isArray(v)) return v;
-  if (v && typeof v === 'object') {
-    const o = v as Record<string, unknown>;
-    const keys = Object.keys(o);
-    if (wrapperKeys(keys, (k) => Array.isArray(o[k]))) return keys.map((k) => o[k]).find(Array.isArray) as unknown[];
-  }
-  return null;
-}
-
-function schemaIsList(s: Schema | undefined): boolean | null {
-  if (!s || typeof s !== 'object') return null;
-  if (s.type === 'array') return true;
-  const props = s.properties && typeof s.properties === 'object' ? Object.entries(s.properties as Record<string, Schema>) : null;
-  if (!props) return s.type === 'object' ? false : null;
-  const byKey = new Map(props);
-  return wrapperKeys([...byKey.keys()], (k) => byKey.get(k)?.type === 'array');
-}
-
-/**
- * A list tool (contract-v2 §2.1): the shaped success schema is an array or a list wrapper (exactly one array
- * property, the others totals/cursors/links), or the binding has a detected pagination scheme. Without a
- * schema, the value decides. (An entity with one array field, e.g. an order with line `items`, is not a list.)
+ * A list tool (contract-v2 §2.1), by the list rule (`@neurouter/compiler` `list-shape.ts`): the binding has a detected
+ * pagination scheme, or the value is an array, or the shaped success schema is an array or a list wrapper (one array
+ * property, no identity key, the array is the content). Without a schema that decides, the value does (conservative:
+ * the array must be at least half of the object). An entity with one array field (an order with line `items`, a
+ * repository with `topics`) is not a list.
  */
 export function isListTool(t: ToolDef, value: unknown): boolean {
   if (t.binding.type === 'http' && t.binding.pagination) return true;
-  const bySchema = schemaIsList(t.outputSchema);
-  if (bySchema !== null) return bySchema;
-  return listIn(value) !== null;
+  if (Array.isArray(value)) return true;
+  const bySchema = schemaListKey(t.outputSchema);
+  if (bySchema !== null) return bySchema !== false;
+  return listSlot(value) !== null;
+}
+
+const keyCache = new WeakMap<ToolDef, string | null>();
+
+/** The list wrapper's array property that a tool's output schema names (null: a root array, or no schema says). */
+export function listKeyOf(t: ToolDef): string | null {
+  if (keyCache.has(t)) return keyCache.get(t)!;
+  const s = schemaListKey(t.outputSchema);
+  const key = s ? s.key : null;
+  keyCache.set(t, key);
+  return key;
 }
 
 export interface ListView {
@@ -95,7 +71,7 @@ export interface ListPaging {
  * `total` is the upstream total, or the item count when this is the whole list. An empty page is final.
  */
 export function listView(t: ToolDef, args: Record<string, unknown>, value: unknown, cut: ShapeCut | undefined, paging: ListPaging): ListView {
-  const items = listIn(value) ?? [];
+  const items = itemsOf(value, listKeyOf(t)) ?? [];
   const count = items.length;
   const neurouterCut = cut?.totalItems !== undefined && cut.returnedItems !== undefined && cut.totalItems > cut.returnedItems;
   const returned = neurouterCut ? cut!.returnedItems! : count;
@@ -130,18 +106,30 @@ export function listView(t: ToolDef, args: Record<string, unknown>, value: unkno
 }
 
 /**
- * `truncated` for an object Neurouter clipped to its byte budget: the clipped paths, and the same call with `fields`
- * naming them (a projection that small is not clipped). Only when that would repeat this very call (one value over
- * the 64 KB tool-mode cap) does `next` fall back to the stored value (`neurouter_read_result`, unlisted).
+ * `truncated` for any cut Neurouter made that the list fit did not already mark: every cut is signalled, never
+ * silent (a GeoJSON FeatureCollection cut to 193 of 807 features used to come back with `truncated: null`).
+ * - Clipped values (`cut.fields`): the clipped paths, and the same call with `fields` naming them (a projection that
+ *   small is not clipped). Only when that would repeat this very call does `next` fall back to the stored value.
+ * - Items cut from a list inside the value: how many, and the rest: the page cursor when the call has one, else the
+ *   stored value from the first item not shown (`neurouter_read_result`, unlisted; arrays are read by item).
+ * Null only when nothing was cut.
  */
-export function clippedView(cut: ShapeCut, t: ToolDef, args: Record<string, unknown>, fieldsArg: string, handle: string | null): Truncated | null {
-  if (!cut.fields?.length) return null;
-  const fields = clippedFields(cut.fields).slice(0, 20);
+export function clippedView(cut: ShapeCut, t: ToolDef, args: Record<string, unknown>, fieldsArg: string, handle: string | null, page?: { next_cursor: string | null; cursorArg: string | null }): Truncated | null {
   const omitted_bytes = Math.max(0, cut.totalBytes - cut.returnedBytes);
-  const current = Array.isArray(args[fieldsArg]) ? (args[fieldsArg] as string[]) : null;
-  const same = current !== null && fields.every((f) => current.includes(f));
-  if (same) return handle ? { fields: cut.fields.slice(0, 20), omitted_bytes, next: { tool: opsMcpName(READ_RESULT), args: { handle } } } : null;
-  return { fields: cut.fields.slice(0, 20), omitted_bytes, next: { tool: t.name, args: { ...args, [fieldsArg]: fields } } };
+  const stored = (offset?: number): Truncated['next'] | null => (handle ? { tool: opsMcpName(READ_RESULT), args: { handle, ...(offset ? { offset } : {}) } } : null);
+  if (cut.fields?.length) {
+    const fields = clippedFields(cut.fields).slice(0, 20);
+    const current = Array.isArray(args[fieldsArg]) ? (args[fieldsArg] as string[]) : null;
+    const same = current !== null && fields.every((f) => current.includes(f));
+    const next = same ? stored() : { tool: t.name, args: { ...args, [fieldsArg]: fields } };
+    return next ? { fields: cut.fields.slice(0, 20), omitted_bytes, next } : null;
+  }
+  const cutItems = cut.totalItems !== undefined && cut.returnedItems !== undefined && cut.totalItems > cut.returnedItems;
+  if (!cutItems && omitted_bytes === 0) return null;
+  const rest = Object.fromEntries(Object.entries(args).filter(([k]) => k !== page?.cursorArg));
+  const next = page?.next_cursor && page.cursorArg ? { tool: t.name, args: { ...rest, [page.cursorArg]: page.next_cursor } } : stored(cutItems ? cut.returnedItems : undefined);
+  if (!next) return null;
+  return { ...(cutItems ? { items_omitted: cut.totalItems! - cut.returnedItems! } : {}), omitted_bytes, next };
 }
 
 /** `0 matches. Widen: list_orders({"status":"refunded"})`: the same call without its most specific filter. */

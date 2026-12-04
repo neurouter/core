@@ -625,7 +625,7 @@ export class Pipeline {
         return { ok: false, unknown: false, decision, status: 'cancelled', result: errorResult('Cancelled', null, 'upstream_error'), auditId, tool, draft: errorDraft({ code: 'unavailable', message: 'The call was cancelled.', retry: 'yes', tool, name, args: rawArgs }) };
       }
       if (ie.kind === 'timeout') return fail(decision, 'timeout', 'timeout', `The API did not answer within ${lim.timeoutMs} ms.`, { timeoutMs: lim.timeoutMs });
-      if (ie.kind === 'response_too_large') return fail(decision, 'upstream_error', 'response_too_large', `The API response exceeded ${lim.maxResponseBytes} bytes.`, { maxBytes: lim.maxResponseBytes });
+      if (ie.kind === 'response_too_large') return fail(decision, 'upstream_error', 'response_too_large', `The API response exceeded ${lim.maxResponseBytes} bytes.`, { maxBytes: lim.maxResponseBytes }, { spec: { maxBytes: lim.maxResponseBytes } });
       if (ie.kind === 'blocked') return fail('denied_policy', 'blocked', 'policy_denied', 'The upstream address is not allowed by the outbound network policy.', { policy: 'ssrf-guard', message: 'blocked address' });
       return fail(decision, 'upstream_error', 'upstream_error', `The API is unreachable (${ie.kind}).`, { detail: ie.message.slice(0, 300) });
     }
@@ -677,7 +677,7 @@ export class Pipeline {
     let listFit: ListFitNotes | null = null;
     let fieldsNote: (FieldsCheck & { fellBack: boolean }) | null = null;
     // contract 2: where the upstream's next page starts (read from the raw body, before shaping drops keys)
-    const signals = plan?.list ? nextSignals(plan, specArgs, body, upstream.headers, env.isMock ? MOCK_BASE : env.baseUrl, sizeDefault(tool, plan)) : null;
+    const signals = plan?.list ? nextSignals(plan, specArgs, body, upstream.headers, env.isMock ? MOCK_BASE : env.baseUrl, sizeDefault(tool, plan), position?.k === 'p' ? position.b : undefined) : null;
     try {
       // scripts get whole (shaped) values: no maxItems/maxBytes on inner calls; the script reduces the data
       // and run_script's result-size limit bounds what it returns. Tool-mode results keep both limits.
@@ -858,7 +858,8 @@ export class Pipeline {
     const v = listView(tool, agentArgs, shaped.value, shaped.truncated, paging);
     const marks = fit ? listMarks({ tool, plan, args: rawArgs, fit, full: remainder, page: v.page, signals: null, ...(agentLimit !== undefined ? { agentLimit } : {}), shaping: { ...(maxItems !== undefined ? { maxItems } : {}), ...(maxBytes !== undefined ? { maxBytes } : {}) }, stored: true }) : null;
     const hint = joinHints([...(marks?.hints ?? []), v.hint], BUDGET.hintChars);
-    const draft = okDraft(shaped.value, { page: v.page, truncated: marks?.truncated ?? v.truncated, ...(hint ? { hint } : {}), meta });
+    const truncated = marks?.truncated ?? (shaped.truncated ? clippedView(shaped.truncated, tool, agentArgs, plan.names.fields, pos.h, { next_cursor: v.page.next_cursor, cursorArg: plan.names.cursor }) : null);
+    const draft = okDraft(shaped.value, { page: v.page, truncated, ...(hint ? { hint } : {}), meta });
     return { ok: true, unknown: false, decision: h.decision, status: 'ok', value: shaped.value, result: v1Result(compactJson(shaped.value), wrapStructured(shaped.value), meta), auditId: String(meta[META_CALL_ID]), tool, draft };
   }
 
@@ -877,12 +878,13 @@ export class Pipeline {
       const f = p.listFit;
       const marks = f && p.plan ? listMarks({ tool, plan: p.plan, args, fit: f.fit, full: f.full, page: v.page, signals: p.signals, ...(f.agentLimit !== undefined ? { agentLimit: f.agentLimit } : {}), shaping: f.shaping, fields: f.fields }) : null;
       if (marks?.truncated) extra.truncated = marks.truncated;
-      const hint = joinHints([...(w ? [whereHint(w, more)] : []), ...(marks?.hints ?? []), v.hint], BUDGET.hintChars);
+      // a cut the list fit did not make (no fit: contract 1, a `fields` projection, a value without its list) is marked too
+      else if (cut) extra.truncated = clippedView(cut, tool, args, p.plan?.names.fields ?? 'fields', p.handle, { next_cursor: v.page.next_cursor, cursorArg: p.plan?.names.cursor ?? null });
+      const hint = joinHints([...(w ? [whereHint(w, more)] : []), ...(marks?.hints ?? []), ...(p.fieldsNote ? [fieldsHint(p.fieldsNote)] : []), v.hint], BUDGET.hintChars);
       if (hint) extra.hint = hint;
     } else {
       if (cut) extra.truncated = clippedView(cut, tool, args, p.plan?.names.fields ?? 'fields', p.handle);
-      const n = p.fieldsNote;
-      if (n) extra.hint = joinHints([n.fellBack ? `fields: none of ${n.missing.slice(0, 4).join(', ')} exists; showing the default fields. Fields: ${n.available.slice(0, 8).join(', ')}.` : `fields: ${n.missing.slice(0, 4).join(', ')} not found. Fields: ${n.available.slice(0, 8).join(', ')}.`], BUDGET.hintChars);
+      if (p.fieldsNote) extra.hint = joinHints([fieldsHint(p.fieldsNote)], BUDGET.hintChars);
     }
     const flagged = untrustedPaths(value, looksLikeInjection);
     if (flagged.length) {
@@ -1020,4 +1022,14 @@ export function envLabel(ctx: Pick<RunContext, 'environment'>): string {
 
 function lower(h: Record<string, string>): Record<string, string> {
   return Object.fromEntries(Object.entries(h).map(([k, v]) => [k.toLowerCase(), v]));
+}
+
+/**
+ * The hint for `fields` that matched nothing: the paths, and the fields there are (when the value has object fields;
+ * an array where the schema says object lists its first item's fields; a value without any names none).
+ */
+function fieldsHint(n: FieldsCheck & { fellBack: boolean }): string {
+  const names = n.missing.slice(0, 4).join(', ');
+  const avail = n.available.length ? ` Fields: ${n.available.slice(0, 8).join(', ')}.` : '';
+  return n.fellBack ? `fields: none of ${names} exists; showing the default fields.${avail}` : `fields: ${names} not found.${avail}`;
 }

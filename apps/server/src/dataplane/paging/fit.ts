@@ -182,7 +182,8 @@ export function checkFields(fields: string[], value: unknown, list: boolean): Fi
     out = fields.map((f) => f.replace(new RegExp(`^${esc}(\\[\\]|\\.\\d+)?\\.`), ''));
   }
   out = [...new Set(out.filter(Boolean))];
-  const targets = s ? s.items : [value];
+  // an array where the schema says object (no list view) is still read per item, for `missing` and `available`
+  const targets = s ? s.items : Array.isArray(value) ? value : [value];
   const missing = targets.length ? out.filter((f) => {
     const segs = parse(f);
     return !segs || !targets.some((t) => valuesAt(t, segs).length > 0);

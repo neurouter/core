@@ -307,6 +307,15 @@ function messageFor(code: EnvelopeErrorCode, spec: ErrorSpec, ec: ErrorContext, 
       return `The API rejected the ${name} request (${status ?? 400}); nothing changed. See upstream.`;
     case 'upstream_error':
       return status ? `The API failed (${status}) for ${name}; it may not have changed anything.` : clip(stripErrorId(spec.message), BUDGET.messageChars);
+    case 'too_large': {
+      if (spec.code !== 'response_too_large' || !t) return clip(stripErrorId(spec.message), BUDGET.messageChars);
+      // what the agent can change: the filters it did not set (by name); else the limit is the administrator's
+      const args = spec.args ?? {};
+      const req = requiredOf(t);
+      const unset = Object.keys(propsOf(t)).filter((k) => args[k] === undefined && !req.includes(k) && !isPagingArg(k) && !CONTRACT_ARGS.test(k)).slice(0, 3);
+      const narrow = unset.length ? `Narrow it (filters: ${unset.map((k) => clip(k, 30)).join(', ')})` : 'Narrow the request';
+      return `The response is over this environment's ${spec.maxBytes ? `${spec.maxBytes}-byte ` : ''}limit; nothing was returned. ${narrow}, or an administrator can raise limits.maxResponseBytes.`;
+    }
     case 'rate_limited':
       if (status === 429) return `The API is rate limiting ${name} (429); retry after the wait.`;
       return clip(stripErrorId(spec.message), BUDGET.messageChars);
@@ -318,6 +327,9 @@ function messageFor(code: EnvelopeErrorCode, spec: ErrorSpec, ec: ErrorContext, 
 function stripErrorId(m: string): string {
   return m.replace(/\s*\(error_id=[^)]*\)\s*$/, '').replace(/\s+/g, ' ').trim();
 }
+
+/** Arguments Neurouter adds (contract 2): never an upstream filter. */
+const CONTRACT_ARGS = /^(nr_.*|cursor|fields|where|dry_run|confirm)$/;
 
 const searchCall = (query: string): Call => ({ tool: SEARCH_TOOLS, args: { query: clip(query, 200) } });
 
@@ -353,10 +365,18 @@ function nextFor(code: EnvelopeErrorCode, spec: ErrorSpec, ec: ErrorContext, cor
       return same && (spec.retry ?? mapCode(spec.code).retry) === 'after_wait' ? [same] : [];
     case 'too_large': {
       if (!t) return [];
+      // a smaller page, else fewer values of a multi-value filter (half of them); the message names the other filters
       const limitKey = Object.keys(propsOf(t)).find((k) => isPagingArg(k) && /limit|per_page|page_size/i.test(k));
-      if (!limitKey) return [];
-      const cur = typeof args[limitKey] === 'number' ? (args[limitKey] as number) : 20;
-      return [{ tool: t.name, args: { ...args, ...extra, [limitKey]: Math.max(1, Math.floor(cur / 2)) } }];
+      if (limitKey) {
+        const cur = typeof args[limitKey] === 'number' ? (args[limitKey] as number) : 20;
+        return [{ tool: t.name, args: { ...args, ...extra, [limitKey]: Math.max(1, Math.floor(cur / 2)) } }];
+      }
+      const multi = Object.keys(args).find((k) => Array.isArray(args[k]) && (args[k] as unknown[]).length > 1 && !CONTRACT_ARGS.test(k));
+      if (multi) {
+        const v = args[multi] as unknown[];
+        return [{ tool: t.name, args: { ...args, ...extra, [multi]: v.slice(0, Math.ceil(v.length / 2)) } }];
+      }
+      return [];
     }
     case 'upstream_rejected': {
       const ex = t ? exampleArgs(t) : null;
