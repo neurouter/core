@@ -1,3 +1,4 @@
+import { staticHeaderProblem } from './static-headers.js';
 import * as z from 'zod';
 import { ContractVersion, DiscoveryMode, EnvironmentKind, ExposureMode, ConfirmMode, EnvAccess, OutputSchemaMode, Role, SpecFormatHint } from '../domain/index.js';
 import { OPS_TOOLS } from '../mcp/tool-names.js';
@@ -23,8 +24,6 @@ const HttpUrl = z.url({ protocol: /^https?$/ });
 const ServerSlug = z.string().regex(SERVER_SLUG_RE, 'server slug: lowercase letters, digits and dashes, 3–40 chars, starting with a letter');
 const EnvSlugYaml = z.string().regex(ENV_SLUG_RE, 'environment slug: lowercase letters, digits and dashes, 1–31 chars, starting with a letter');
 const HeaderName = z.string().regex(/^[A-Za-z0-9!#$%&'*+.^_`|~-]{1,128}$/, 'invalid header name');
-/** Static headers must not carry credentials: those belong in `auth` with a secret reference. */
-const CREDENTIAL_HEADER_RE = /^(authorization|proxy-authorization|cookie|x-api-key|api-key|x-auth-token|x-access-token)$|secret|token|api[-_]?key|password/i;
 
 export const BaseUrl = z.union([z.literal(MOCK_BASE_URL), HttpUrl], { error: 'baseUrl must be "mock:" or an http(s) URL' });
 
@@ -107,7 +106,9 @@ export const YamlEnvironment = z
   .superRefine((e, ctx) => {
     if (e.kind === 'prod' && e.writes.confirm === 'none') ctx.addIssue({ code: 'custom', path: ['writes', 'confirm'], message: 'prod environments cannot use confirm: none (use elicit or deny_without_elicitation)' });
     for (const name of Object.keys(e.headers)) {
-      if (CREDENTIAL_HEADER_RE.test(name)) ctx.addIssue({ code: 'custom', path: ['headers', name], message: `header "${name}" looks like a credential; use auth (type: header) with a secret reference` });
+      // static headers must not carry literal credentials: those belong in `auth`, or in a secret: reference (P1-16)
+      const problem = staticHeaderProblem(name, e.headers[name]!);
+      if (problem) ctx.addIssue({ code: 'custom', path: ['headers', name], message: problem });
     }
     if (e.baseUrl === MOCK_BASE_URL && e.auth.type !== 'none') ctx.addIssue({ code: 'custom', path: ['auth'], message: 'mock environments take no credentials (auth: { type: none })' });
   });

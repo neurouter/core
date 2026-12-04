@@ -129,9 +129,23 @@ function requireFormBodies(doc: Obj): void {
 
 const emptyLint: LintReport = { score: 0, rules: [], findings: [] };
 
-export async function compile(input: CompileInput): Promise<CompileResult> {
+/** The compile stages a caller can show as progress (the import wizard's stages after `fetch`). */
+export type CompileStage = 'parse' | 'validate' | 'normalize' | 'generate';
+
+/** Optional progress and naming hooks (no effect on the result unless `namespaceFor` is given). */
+export interface CompileHooks {
+  /** Called when a stage starts (`running`) and when it ends (`ok`); a failed compile stops calling. */
+  onStage?: (stage: CompileStage, status: 'running' | 'ok') => void;
+  /**
+   * The namespace from the API title, once it is known (before the overlay is applied): lets a caller that names
+   * the server after the title compile once with the namespace the server will use. Overrides `input.namespace`.
+   */
+  namespaceFor?: (title: string) => string;
+}
+
+export async function compile(input: CompileInput, hooks: CompileHooks = {}): Promise<CompileResult> {
   try {
-    return await compileUnsafe(input);
+    return await compileUnsafe(input, hooks);
   } catch (e) {
     // a compiler bug on unusual spec content (deep recursion, a library throwing) becomes a diagnostic, not a crash
     const specHash = sha256Hex(input.spec.bytes);
@@ -166,13 +180,20 @@ export async function compile(input: CompileInput): Promise<CompileResult> {
   }
 }
 
-async function compileUnsafe(input: CompileInput): Promise<CompileResult> {
+async function compileUnsafe(input: CompileInput, hooks: CompileHooks): Promise<CompileResult> {
+  const stage = (name: CompileStage, status: 'running' | 'ok') => {
+    try {
+      hooks.onStage?.(name, status);
+    } catch {
+      // progress reporting never fails a compile
+    }
+  };
   const specHash = sha256Hex(input.spec.bytes);
   const overlayText = input.overlay ?? '';
   const overlayHash = overlayText ? sha256Hex(overlayText) : '';
   const hash = buildHash(specHash, overlayHash);
   const maxTools = input.options?.maxTools ?? 2000;
-  const namespace = input.namespace;
+  let namespace = input.namespace;
   const diagnostics: Diagnostic[] = [];
   const fail = (format: SpecFormat | null, d: Diagnostic): CompileResult => ({
     format,
@@ -194,6 +215,7 @@ async function compileUnsafe(input: CompileInput): Promise<CompileResult> {
     ok: false,
   });
 
+  stage('parse', 'running');
   const det = detectSpec(input.spec.bytes, input.spec.format);
   if (!det.format) return fail(null, { severity: 'error', code: det.unsupported ? 'spec_unsupported' : 'spec_invalid', message: det.error ?? 'unrecognised spec format', ...(det.unsupported ? { pointer: '/swagger' } : {}) });
   const swagger = det.format === 'swagger-2.0';
@@ -208,6 +230,10 @@ async function compileUnsafe(input: CompileInput): Promise<CompileResult> {
     } catch (e) {
       return fail(format, { severity: 'error', code: 'spec_invalid', message: `GraphQL schema error: ${(e as Error).message.split('\n')[0]}` });
     }
+    stage('parse', 'ok');
+    stage('validate', 'running');
+    stage('validate', 'ok');
+    stage('normalize', 'running');
     const endpointPath = input.spec.graphql?.endpointPath ?? '/graphql';
     const out = compileGraphql(gqlSchema, { selectionDepth: input.spec.graphql?.selectionDepth ?? 2, endpointPath, maxTools });
     diagnostics.push(...out.diagnostics);
@@ -215,6 +241,8 @@ async function compileUnsafe(input: CompileInput): Promise<CompileResult> {
     mockModel = { kind: 'graphql', schemaText: det.text, format, endpointPath };
   } else {
     const doc = det.doc!;
+    stage('parse', 'ok');
+    stage('validate', 'running');
     try {
       const v = await validate(structuredClone(doc));
       if (!v.valid) {
@@ -226,6 +254,8 @@ async function compileUnsafe(input: CompileInput): Promise<CompileResult> {
     } catch (e) {
       diagnostics.push({ severity: 'warning', code: 'spec_invalid', message: `validation failed: ${(e as Error).message}` });
     }
+    stage('validate', 'ok');
+    stage('normalize', 'running');
     let upgraded: Obj | null;
     try {
       // OpenAPI 3.0 and Swagger 2.0 go through the same upgrade (Swagger: formData → request bodies, host + basePath → servers, …)
@@ -245,6 +275,9 @@ async function compileUnsafe(input: CompileInput): Promise<CompileResult> {
     mockModel = buildMockModel(out.tools);
   }
 
+  stage('normalize', 'ok');
+  stage('generate', 'running');
+  if (hooks.namespaceFor) namespace = hooks.namespaceFor(base.title);
   // overlay
   let overlayResult = { tools: base.tools.map((t) => structuredClone(t)), orphanedOverlayKeys: [] as string[], profiles: {} as Record<string, string[]> };
   if (overlayText.trim()) {
@@ -274,6 +307,7 @@ async function compileUnsafe(input: CompileInput): Promise<CompileResult> {
     if (ex) t.checkedExample = { arguments: ex.arguments, source: ex.source, runs: ex.runs, conforms: ex.conforms, ...(ex.problem ? { problem: ex.problem } : {}), ...(ex.curatedProblem ? { curatedProblem: ex.curatedProblem } : {}) };
   }
   const report = lint(tools, { ...(input.options?.discovery ? { discovery: input.options.discovery } : {}), ...(input.options?.pinned ? { pinned: input.options.pinned } : {}), examples });
+  stage('generate', 'ok');
   return {
     format,
     title: base.title,

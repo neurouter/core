@@ -42,10 +42,22 @@ export function TraceWaterfall({
           const bar = (
             <>
               <span
-                className="w-[38%] shrink-0 truncate font-mono text-xs"
+                className="flex w-[38%] shrink-0 flex-col"
                 style={{ paddingLeft: `${r.depth * 14}px` }}
               >
-                {r.label}
+                <span className="truncate font-mono text-xs">{r.label}</span>
+                {r.error ? (
+                  <span
+                    className="truncate text-[11.5px] text-destructive"
+                    title={`${r.error.code ? `${r.error.code}: ` : ""}${r.error.message}`}
+                  >
+                    {r.error.code ? (
+                      <span className="font-mono">{r.error.code}</span>
+                    ) : null}
+                    {r.error.code ? " · " : ""}
+                    {r.error.message}
+                  </span>
+                ) : null}
               </span>
               <span
                 aria-hidden="true"
@@ -72,7 +84,7 @@ export function TraceWaterfall({
               </span>
             </>
           );
-          const label = `${r.label}${r.tone === "error" ? ", failed" : ""}, ${compactDuration(r.ms)}`;
+          const label = `${r.label}${r.tone === "error" ? `, failed${r.error ? `: ${r.error.message}` : ""}` : ""}, ${compactDuration(r.ms)}`;
           return (
             <li key={r.id}>
               {r.auditId ? (

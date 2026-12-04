@@ -3,7 +3,7 @@ import { createFileRoute, useNavigate } from '@tanstack/react-router';
 import { useQuery } from '@tanstack/react-query';
 import * as z from 'zod';
 import { LoaderCircleIcon, PlusIcon } from 'lucide-react';
-import { LoginExchangeConfig, type EnvironmentDetail, type LoginExchangeConfigInput, type UpstreamAuthIn, type WriteSwitchMatrix } from '@/contract';
+import { LoginExchangeConfig, type EnvironmentDetail, type LoginExchangeConfigInput, type UpstreamAuthIn, type UpstreamAuthOut, type WriteSwitchMatrix } from '@/contract';
 import { GatedButton, WithReason, useGate } from '@/components/app/gated';
 import { ConfirmDialog } from '@/components/feedback/confirm-dialog';
 import { ErrorState } from '@/components/feedback/states';
@@ -16,6 +16,7 @@ import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from '
 import { Skeleton } from '@/components/ui/skeleton';
 import { Switch } from '@/components/ui/switch';
 import { customersQuery, environmentsQuery, loginDetectQuery, useCustomerAction, needsProdConfirm, useCreateEnvironment, useDeleteEnvironment, useSetSecret, useSetToolWrite, useSetWrites, useTestEnvironment, useUpdateEnvironment, writeSwitchesQuery } from '@/features/environments/queries';
+import { StaticHeadersEditor, headerRowsFrom, planHeaders, type HeaderRow } from '@/features/environments/static-headers';
 import { TestResultStatus } from '@/features/environments/test-result';
 import { envBadgeKind } from '@/features/servers/env-summary';
 import { serverQuery } from '@/features/servers/queries';
@@ -253,11 +254,15 @@ export function ProdWriteConfirmDialog({ tool, env, host, onCancel, onConfirm, p
 
 /* ================================================================== environment sheet */
 
-type AuthKind = 'none' | 'header' | 'bearer' | 'oauth_passthrough' | 'login_exchange';
+/** Every auth type the API stores (P1b-04: a type missing here used to show as "None" and be wiped on Save). */
+type AuthKind = UpstreamAuthOut['type'];
 const AUTH_LABEL: Record<AuthKind, string> = {
   none: 'None',
   header: 'API key header',
   bearer: 'Bearer token',
+  query: 'API key in a query parameter',
+  basic: 'Basic (username and password)',
+  oauth_client_credentials: 'Service account (OAuth client credentials)',
   oauth_passthrough: "OAuth passthrough (the user's own token)",
   login_exchange: "User sign-in (each user signs in with the API's own login)",
 };
@@ -407,28 +412,84 @@ function EnvironmentForm({ serverId, env, onClose }: { serverId: string; env: En
   const locked = gate.disabled || fileManaged || env.isMock;
   const a = env.auth;
   const [baseUrl, setBaseUrl] = useState(env.baseUrl);
-  const [authType, setAuthType] = useState<AuthKind>(a.type === 'header' || a.type === 'bearer' || a.type === 'oauth_passthrough' || a.type === 'login_exchange' ? a.type : 'none');
+  // the stored type, whatever it is (an unknown one from a newer server too): never shown as "None"
+  const [authType, setAuthType] = useState<string>(a.type);
   const [login, setLogin] = useState<LoginExchangeConfigInput | null>(a.type === 'login_exchange' ? a.login : null);
   // new User sign-in environments default to customers (the product's main use: one MCP interface for a SaaS's customers)
   const [access, setAccess] = useState<'members' | 'customers'>(a.type === 'login_exchange' ? a.access : 'customers');
   const serverName = useQuery(serverQuery(serverId)).data?.name ?? 'the API';
   const [headerName, setHeaderName] = useState(a.type === 'header' ? a.headerName : 'X-Api-Key');
+  const [paramName, setParamName] = useState(a.type === 'query' ? a.paramName : 'api_key');
+  const [username, setUsername] = useState(a.type === 'basic' ? a.username : '');
   const [ref, setRef] = useState('secretRef' in a ? a.secretRef : '');
+  const [headerRows, setHeaderRows] = useState<HeaderRow[]>(() => headerRowsFrom(env.headers ?? {}));
+  const [headerProblems, setHeaderProblems] = useState<Map<string, string>>(new Map());
+  // what the auth fields were when the sheet opened: Save sends `auth` only when they changed (P1b-04)
+  const authFields = JSON.stringify([authType, headerName, paramName, username, ref, login, access]);
+  const [initialAuthFields] = useState(authFields);
+  const authEdited = authFields !== initialAuthFields;
+  const headersKey = (rows: HeaderRow[]) => JSON.stringify(rows.map((r) => [r.name, r.value, r.secret, r.storedRef ?? '']));
+  const [initialHeaders] = useState(() => headersKey(headerRows));
   const [secretValue, setSecretValue] = useState('');
   const [rate, setRate] = useState(String(env.limits.rateLimit.perMinute));
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const refOk = authType === 'none' || authType === 'oauth_passthrough' || authType === 'login_exchange' || /^(env:[A-Za-z_][A-Za-z0-9_]{0,127}|secret:[A-Za-z0-9][A-Za-z0-9._-]{0,127})$/.test(ref);
-  const auth = (): UpstreamAuthIn => (authType === 'none' ? { type: 'none' } : authType === 'bearer' ? { type: 'bearer', secretRef: ref } : authType === 'header' ? { type: 'header', headerName, secretRef: ref } : authType === 'login_exchange' && login ? { type: 'login_exchange', login: LoginExchangeConfig.parse(login), access } : { type: 'oauth_passthrough', mode: 'broker', scopes: [] });
-  const save = () => {
-    setError(null);
-    if (!refOk) return setError('The credential must be a reference: env:NAME or secret:NAME.');
-    if (authType === 'login_exchange' && !login) return setError('Choose the sign-in call first (Use the detected one, or describe it under Advanced).');
-    update.mutate(
-      { id: env.id, body: { baseUrl, auth: auth(), limits: { rateLimit: { perMinute: Number(rate) || env.limits.rateLimit.perMinute, burst: env.limits.rateLimit.burst } } } },
-      { onSuccess: () => notifySuccess(`${env.slug} saved`), onError: (e) => setError(e instanceof ApiError ? (e.detail ?? e.title) : 'Could not save') },
-    );
+  const usesRef = authType === 'bearer' || authType === 'header' || authType === 'query' || authType === 'basic';
+  const refOk = !usesRef || /^(env:[A-Za-z_][A-Za-z0-9_]{0,127}|secret:[A-Za-z0-9][A-Za-z0-9._-]{0,127})$/.test(ref);
+  const auth = (): UpstreamAuthIn | null => {
+    switch (authType) {
+      case 'none':
+        return { type: 'none' };
+      case 'bearer':
+        return { type: 'bearer', secretRef: ref };
+      case 'header':
+        return { type: 'header', headerName, secretRef: ref };
+      case 'query':
+        return { type: 'query', paramName, secretRef: ref };
+      case 'basic':
+        return { type: 'basic', username, secretRef: ref };
+      case 'login_exchange':
+        return login ? { type: 'login_exchange', login: LoginExchangeConfig.parse(login), access } : null;
+      case 'oauth_passthrough':
+        return { type: 'oauth_passthrough', mode: 'broker', scopes: [] };
+      default:
+        // a service account or an unknown type cannot be edited here: it is kept as stored
+        return null;
+    }
   };
+  const save = async () => {
+    setError(null);
+    if (authEdited) {
+      if (!refOk) return setError('The credential must be a reference: env:NAME or secret:NAME.');
+      if (authType === 'basic' && !username.trim()) return setError('Enter the Basic auth username.');
+      if (authType === 'login_exchange' && !login) return setError('Choose the sign-in call first (Use the detected one, or describe it under Advanced).');
+    }
+    const nextAuth = authEdited ? auth() : null;
+    const headersEdited = headersKey(headerRows) !== initialHeaders;
+    const plan = planHeaders(headerRows);
+    setHeaderProblems(plan.problems);
+    if (headersEdited && plan.problems.size) return setError('Fix the static headers first.');
+    try {
+      // secret header values first, so the saved headers never point at a secret that is not stored yet
+      for (const s of headersEdited ? plan.secrets : []) await secret.mutateAsync({ id: env.id, name: s.name, value: s.value });
+      await update.mutateAsync({
+        id: env.id,
+        body: {
+          baseUrl,
+          // unchanged auth is left out, so Save never drops a credential this form does not edit (P1b-04)
+          ...(nextAuth ? { auth: nextAuth } : {}),
+          ...(headersEdited ? { headers: plan.headers } : {}),
+          limits: { rateLimit: { perMinute: Number(rate) || env.limits.rateLimit.perMinute, burst: env.limits.rateLimit.burst } },
+        },
+      });
+      if (headersEdited) setHeaderRows(headerRowsFrom(plan.headers));
+      notifySuccess(`${env.slug} saved`);
+    } catch (e) {
+      setError(e instanceof ApiError ? (e.fieldErrors[0]?.message ?? e.detail ?? e.title) : 'Could not save');
+    }
+  };
+  const authOptions: string[] = (Object.keys(AUTH_LABEL) as AuthKind[]).filter((k) => k !== 'oauth_client_credentials' || a.type === k);
+  if (!authOptions.includes(a.type)) authOptions.push(a.type);
   return (
     <>
       <SheetHeader>
@@ -449,13 +510,14 @@ function EnvironmentForm({ serverId, env, onClose }: { serverId: string; env: En
         {!env.isMock ? (
           <fieldset className="flex flex-col gap-2" disabled={locked}>
             <legend className="mb-1 text-sm font-medium">Authentication</legend>
-            {(Object.keys(AUTH_LABEL) as AuthKind[]).map((k) => (
+            {authOptions.map((k) => (
               <label key={k} className="inline-flex items-center gap-2 text-[13.5px]">
                 <input type="radio" name="env-auth" checked={authType === k} onChange={() => setAuthType(k)} className="accent-[var(--primary)]" />
-                {AUTH_LABEL[k]}
+                {(AUTH_LABEL as Record<string, string>)[k] ?? `${k} (kept as is)`}
               </label>
             ))}
-            {a.type === 'oauth_client_credentials' ? <p className="text-[12.5px] text-muted-foreground">Currently a service account ({a.clientId}); edit it in neurouter.yaml.</p> : null}
+            {a.type === 'oauth_client_credentials' && authType === a.type ? <p className="text-[12.5px] text-muted-foreground">A service account ({a.clientId}). Saving keeps it; change it through the API or neurouter.yaml.</p> : null}
+            {!(a.type in AUTH_LABEL) && authType === a.type ? <p className="text-[12.5px] text-muted-foreground">This console does not edit the {a.type} type yet. Saving keeps it as stored.</p> : null}
           </fieldset>
         ) : null}
         {authType === 'login_exchange' && !env.isMock ? <LoginExchangeFields envId={env.id} value={login} onChange={setLogin} locked={locked} /> : null}
@@ -476,9 +538,21 @@ function EnvironmentForm({ serverId, env, onClose }: { serverId: string; env: En
             <Input id="env-hn" value={headerName} disabled={locked} onChange={(e) => setHeaderName(e.target.value)} className="font-mono" />
           </div>
         ) : null}
-        {(authType === 'header' || authType === 'bearer') && !env.isMock ? (
+        {authType === 'query' && !env.isMock ? (
           <div className="flex flex-col gap-1.5">
-            <Label htmlFor="env-ref2">Credential reference</Label>
+            <Label htmlFor="env-qp">Query parameter</Label>
+            <Input id="env-qp" value={paramName} disabled={locked} onChange={(e) => setParamName(e.target.value.trim())} className="font-mono" />
+          </div>
+        ) : null}
+        {authType === 'basic' && !env.isMock ? (
+          <div className="flex flex-col gap-1.5">
+            <Label htmlFor="env-user">Username</Label>
+            <Input id="env-user" value={username} disabled={locked} onChange={(e) => setUsername(e.target.value)} autoComplete="off" className="font-mono" />
+          </div>
+        ) : null}
+        {usesRef && !env.isMock ? (
+          <div className="flex flex-col gap-1.5">
+            <Label htmlFor="env-ref2">{authType === 'basic' ? 'Password reference' : 'Credential reference'}</Label>
             <Input id="env-ref2" value={ref} disabled={locked} onChange={(e) => setRef(e.target.value.trim())} placeholder="env:ACME_DEV_TOKEN" className="font-mono" aria-invalid={!refOk ? true : undefined} />
             <p className="text-[12.5px] text-muted-foreground">
               <code>env:NAME</code> reads the server's environment. Or store a secret below; it becomes <code>secret:NAME</code>. Values are write-only and never shown again.
@@ -490,7 +564,7 @@ function EnvironmentForm({ serverId, env, onClose }: { serverId: string; env: En
                 variant="outline"
                 disabled={!secretValue || locked}
                 onClick={() => {
-                  const name = `${env.serverId.replace(/^srv_/, '').toUpperCase()}_${env.slug.toUpperCase()}_TOKEN`.replace(/[^A-Za-z0-9._-]/g, '_');
+                  const name = `${env.serverId.replace(/^srv_/, '').toUpperCase()}_${env.slug.toUpperCase()}_${authType === 'basic' ? 'PASSWORD' : 'TOKEN'}`.replace(/[^A-Za-z0-9._-]/g, '_');
                   secret.mutate(
                     { id: env.id, name, value: secretValue },
                     {
@@ -509,6 +583,7 @@ function EnvironmentForm({ serverId, env, onClose }: { serverId: string; env: En
             </div>
           </div>
         ) : null}
+        {!env.isMock ? <StaticHeadersEditor rows={headerRows} onChange={setHeaderRows} locked={locked} problems={headerProblems} /> : null}
         <div className="flex flex-col gap-1.5">
           <Label htmlFor="env-rate">Calls per minute (per key)</Label>
           <Input id="env-rate" inputMode="numeric" value={rate} disabled={locked} onChange={(e) => setRate(e.target.value.replace(/\D/g, ''))} className="w-32" />
@@ -523,7 +598,7 @@ function EnvironmentForm({ serverId, env, onClose }: { serverId: string; env: En
         ) : null}
         <div className="flex flex-wrap items-center gap-2">
           {!env.isMock ? (
-            <GatedButton cap="environments:write" disabled={locked || update.isPending} disabledReason={fileManaged ? 'Defined in neurouter.yaml' : null} onClick={save}>
+            <GatedButton cap="environments:write" disabled={locked || update.isPending || secret.isPending} disabledReason={fileManaged ? 'Defined in neurouter.yaml' : null} onClick={() => void save()}>
               Save
             </GatedButton>
           ) : null}
@@ -580,12 +655,34 @@ function EnvironmentForm({ serverId, env, onClose }: { serverId: string; env: En
 
 function AddEnvironmentDialog({ serverId, open, onClose, taken }: { serverId: string; open: boolean; onClose: () => void; taken: string[] }) {
   const create = useCreateEnvironment(serverId);
+  const setSecret = useSetSecret(serverId);
   const preset = (['dev', 'qa', 'prod'] as const).find((k) => !taken.includes(k)) ?? 'dev';
   const [slug, setSlug] = useState<string>(preset);
   const [kind, setKind] = useState<'dev' | 'qa' | 'prod'>(preset);
   const [baseUrl, setBaseUrl] = useState('');
   const [ref, setRef] = useState('');
+  const [authKind, setAuthKind] = useState<'bearer' | 'basic'>('bearer');
+  const [username, setUsername] = useState('');
+  const [headerRows, setHeaderRows] = useState<HeaderRow[]>([]);
+  const [headerProblems, setHeaderProblems] = useState<Map<string, string>>(new Map());
   const [error, setError] = useState<string | null>(null);
+  const submit = async () => {
+    setError(null);
+    const plan = planHeaders(headerRows);
+    setHeaderProblems(plan.problems);
+    if (plan.problems.size) return setError('Fix the static headers first.');
+    if (ref && authKind === 'basic' && !username.trim()) return setError('Enter the Basic auth username.');
+    const auth: UpstreamAuthIn = !ref ? { type: 'none' } : authKind === 'basic' ? { type: 'basic', username: username.trim(), secretRef: ref } : { type: 'bearer', secretRef: ref };
+    try {
+      const env = await create.mutateAsync({ slug, kind, baseUrl, auth, ...(Object.keys(plan.headers).length ? { headers: plan.headers } : {}) });
+      // the headers reference their secrets by name; the values are stored on the new environment
+      for (const s of plan.secrets) await setSecret.mutateAsync({ id: env.id, name: s.name, value: s.value });
+      notifySuccess(`${env.slug} created`);
+      onClose();
+    } catch (err) {
+      setError(err instanceof ApiError ? (err.fieldErrors[0]?.message ?? err.detail ?? err.title) : 'Could not create');
+    }
+  };
   return (
     <Dialog open={open} onOpenChange={(o) => !o && onClose()}>
       <DialogContent>
@@ -598,17 +695,7 @@ function AddEnvironmentDialog({ serverId, open, onClose, taken }: { serverId: st
           className="flex flex-col gap-3"
           onSubmit={(e) => {
             e.preventDefault();
-            setError(null);
-            create.mutate(
-              { slug, kind, baseUrl, auth: ref ? { type: 'bearer', secretRef: ref } : { type: 'none' } },
-              {
-                onSuccess: (env) => {
-                  notifySuccess(`${env.slug} created`);
-                  onClose();
-                },
-                onError: (err) => setError(err instanceof ApiError ? (err.fieldErrors[0]?.message ?? err.detail ?? err.title) : 'Could not create'),
-              },
-            );
+            void submit();
           }}
         >
           <div className="flex gap-2">
@@ -626,10 +713,23 @@ function AddEnvironmentDialog({ serverId, open, onClose, taken }: { serverId: st
             <Label htmlFor="ae-url">Base URL</Label>
             <Input id="ae-url" type="url" required value={baseUrl} onChange={(e) => setBaseUrl(e.target.value)} placeholder="https://qa.api.example.com" />
           </div>
-          <div className="flex flex-col gap-1.5">
-            <Label htmlFor="ae-ref">Bearer token reference (optional)</Label>
-            <Input id="ae-ref" value={ref} onChange={(e) => setRef(e.target.value.trim())} placeholder="env:QA_TOKEN" className="font-mono" />
-          </div>
+          <fieldset className="flex flex-col gap-1.5">
+            <legend className="mb-1 text-sm font-medium">Credential (optional)</legend>
+            <div className="flex gap-4 text-[13.5px]">
+              {(['bearer', 'basic'] as const).map((k) => (
+                <label key={k} className="inline-flex items-center gap-2">
+                  <input type="radio" name="ae-auth" checked={authKind === k} onChange={() => setAuthKind(k)} className="accent-[var(--primary)]" />
+                  {AUTH_LABEL[k]}
+                </label>
+              ))}
+            </div>
+            {authKind === 'basic' ? <Input aria-label="Username" value={username} onChange={(e) => setUsername(e.target.value)} placeholder="Username" autoComplete="off" className="font-mono" /> : null}
+            <Input id="ae-ref" aria-label={authKind === 'basic' ? 'Password reference' : 'Bearer token reference'} value={ref} onChange={(e) => setRef(e.target.value.trim())} placeholder={authKind === 'basic' ? 'env:QA_PASSWORD' : 'env:QA_TOKEN'} className="font-mono" />
+            <p className="text-[12.5px] text-muted-foreground">
+              A reference (<code>env:NAME</code> or <code>secret:NAME</code>). Store a secret value from the environment's settings after creating it.
+            </p>
+          </fieldset>
+          <StaticHeadersEditor rows={headerRows} onChange={setHeaderRows} problems={headerProblems} />
           {error ? (
             <p role="alert" className="text-[13.5px] text-destructive">
               {error}
@@ -640,7 +740,7 @@ function AddEnvironmentDialog({ serverId, open, onClose, taken }: { serverId: st
           <Button variant="outline" onClick={onClose}>
             Cancel
           </Button>
-          <GatedButton cap="environments:write" type="submit" form="add-env" disabled={!baseUrl || create.isPending}>
+          <GatedButton cap="environments:write" type="submit" form="add-env" disabled={!baseUrl || create.isPending || setSecret.isPending}>
             Add environment
           </GatedButton>
         </DialogFooter>

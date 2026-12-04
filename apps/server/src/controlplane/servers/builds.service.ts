@@ -11,6 +11,7 @@ import { sha256Hex } from '../../kernel/lib/crypto.js';
 import { newId } from '../../kernel/lib/ids.js';
 import { parseJsonColumn, toJsonColumn } from '../../kernel/lib/json.js';
 import { CONFIG_CHANGED } from '../../kernel/runtime-config.js';
+import { wizardCompiles } from './compile-cache.js';
 
 export type BuildRow = Selectable<BuildsTable>;
 
@@ -57,8 +58,11 @@ export class BuildsService {
     return { bytes: gunzipSync(r.content), format: r.format, hash: r.content_hash };
   }
 
-  /** Pure compile (no writes): previews, overlay validation, suggestion validation. */
-  async compileWith(serverId: string, overlayYaml: string | null, specRevisionId?: string): Promise<CompileResult> {
+  /**
+   * Pure compile (no writes): previews, overlay validation, suggestion validation. `reuse`: take the import
+   * wizard's compile of the same input when it is cached (P1-22: creating a server from a preview).
+   */
+  async compileWith(serverId: string, overlayYaml: string | null, specRevisionId?: string, opts: { reuse?: boolean } = {}): Promise<CompileResult> {
     // tenant-scope: child-of-scoped (ids from a tenant-scoped server and its revisions)
     const s = await this.db.selectFrom('servers').select(['slug', 'spec_source', 'current_spec_revision_id', 'exposure']).where('id', '=', serverId).executeTakeFirstOrThrow();
     const revId = specRevisionId ?? s.current_spec_revision_id;
@@ -66,10 +70,15 @@ export class BuildsService {
     const spec = await this.specBytes(revId);
     const src = parseJsonColumn<{ graphql?: { selectionDepth?: number; endpointPath?: string } }>(s.spec_source) ?? {};
     const exposure = parseJsonColumn<{ discovery?: 'auto' | 'full' | 'search'; pinned?: string[] }>(s.exposure) ?? {};
+    const namespace = s.slug.replace(/-/g, '_');
+    if (opts.reuse) {
+      const hit = wizardCompiles.take({ bytes: spec.bytes, format: spec.format, graphql: src.graphql, overlay: overlayYaml, namespace, discovery: exposure.discovery, pinned: exposure.pinned });
+      if (hit) return hit;
+    }
     return compile({
       spec: { bytes: spec.bytes, format: spec.format, ...(src.graphql ? { graphql: src.graphql } : {}) },
       ...(overlayYaml ? { overlay: overlayYaml } : {}),
-      namespace: s.slug.replace(/-/g, '_'),
+      namespace,
       options: { ...(exposure.discovery ? { discovery: exposure.discovery } : {}), ...(exposure.pinned ? { pinned: exposure.pinned } : {}) },
     });
   }
@@ -84,7 +93,7 @@ export class BuildsService {
   /** Creates (or reuses by hash) the build for spec rev × overlay rev. Temporary builds are never pinned. */
   async build(serverId: string, specRevisionId: string, overlayRevisionId: string | null, opts: { temporary?: boolean; overlayYaml?: string | null; pin?: boolean } = {}): Promise<BuildOutcome> {
     const yaml = opts.overlayYaml !== undefined ? opts.overlayYaml : await this.overlayYaml(overlayRevisionId);
-    const result = await this.compileWith(serverId, yaml, specRevisionId);
+    const result = await this.compileWith(serverId, yaml, specRevisionId, { reuse: true });
     // tenant-scope: tenant-from-row (the server id comes from a tenant-scoped caller; its tenant scopes the build rows)
     const s = await this.db.selectFrom('servers').select(['tenant_id']).where('id', '=', serverId).executeTakeFirstOrThrow();
     const existing = await this.db.selectFrom('builds').selectAll().where('tenant_id', '=', s.tenant_id).where('server_id', '=', serverId).where('hash', '=', result.hash).executeTakeFirst();

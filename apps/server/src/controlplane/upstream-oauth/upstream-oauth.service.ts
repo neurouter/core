@@ -1,5 +1,5 @@
 import type { Kysely } from 'kysely';
-import { isSafeReturnTo } from '@neurouter/shared';
+import { isSafeReturnTo, STATIC_HEADER_SECRET_RE } from '@neurouter/shared';
 import type { AuditRecorder } from '../../kernel/audit/recorder.js';
 import type { CoordinationStore } from '../../kernel/coordination/types.js';
 import type { MainDB } from '../../kernel/db/schema.js';
@@ -79,7 +79,13 @@ export class UpstreamOAuthService {
     if (!e) throw AppError.notFound('Environment');
     const auth = (parseJsonColumn<UpstreamAuthDescriptor>(e.auth) ?? { type: 'none' }) as UpstreamAuthDescriptor;
     if (!usesPerUserConnection(auth)) throw AppError.conflict('This environment does not use per-user upstream sign-in (oauth_passthrough broker or login_exchange)');
-    return { ...e, auth, upstream: { baseUrl: e.base_url, headers: parseJsonColumn<Record<string, string>>(e.headers) ?? {} } };
+    // static headers may carry stored secrets (secret:NAME, P1-16); an unset one is left out of the login call
+    const headers: Record<string, string> = {};
+    for (const [k, val] of Object.entries(parseJsonColumn<Record<string, string>>(e.headers) ?? {})) {
+      const v = STATIC_HEADER_SECRET_RE.test(val) ? await this.d.secrets(val, { tenantId: e.tenant_id, environmentId: e.id }) : val;
+      if (v) headers[k] = v;
+    }
+    return { ...e, auth, upstream: { baseUrl: e.base_url, headers } };
   }
 
   /** The environment of a connect request, after the viewer's membership check (another tenant's reads as unknown). */

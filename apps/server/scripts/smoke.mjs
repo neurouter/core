@@ -62,7 +62,7 @@ const check = (name, ok, detail = '') => {
 
 if (entry !== 'dist') {
   // code looks for these next to itself: the executor child, the embedding worker, the warm-up entry
-  for (const f of ['main.js', 'server.js', 'embed-worker.js', 'executor/main.js']) check(`bundle has ${f}`, existsSync(join(root, 'apps/server/dist-bundle', f)));
+  for (const f of ['main.js', 'server.js', 'embed-worker.js', 'compile-worker.js', 'executor/main.js']) check(`bundle has ${f}`, existsSync(join(root, 'apps/server/dist-bundle', f)));
 }
 
 const t0 = Date.now();

@@ -7,7 +7,7 @@ import { HttpResponse } from 'msw';
 import { ENV_TEST_DRAFT_BASE_URL } from '@/lib/env-test';
 import {
   INVITE_TTL_MS, LLM_PROVIDER_KINDS, Me, type Capability, type EndpointDef, type InviteRole, type MemberPatch, PROBLEM_CONTENT_TYPE, PROVIDER_ENV_KEYS, PROVIDER_LABELS, PROVIDER_MODELS, capabilitiesFor, providerForModel, problemType, readinessBand, type Badges, type EnvironmentDetail, type EvalRunRow, type OverlayDraft, type OverlayPatchOp, type ReadinessComponent,
-  SPEC_MAX_BYTES, type SpecPreview, SpecPreviewUpdate, type UpstreamAuthIn, type UpstreamAuthOut,
+  SPEC_MAX_BYTES, type SpecPreview, SpecPreviewUpdate, staticHeaderProblem, type UpstreamAuthIn, type UpstreamAuthOut,
 } from '@neurouter/shared';
 import {
   DAY, HOUR, MIN, auditRows, buildRow, createDb, draftChanges, effectiveEntry, entryYaml, generateTask, keyOf, matrixFrom, overlayYaml, parseToolId, readinessFor, serverDetail, serverRow, shapingPreview,
@@ -353,6 +353,14 @@ function settingsView(db: MockDb) {
 
 export function contractFixtures(db: MockDb, opts: { demo?: boolean; me?: Me } = {}): ContractFixtures {
   const srv = (ctx: Ctx, key = 'id') => db.servers.find((s) => s.seed.id === p(ctx, key) || s.seed.slug === p(ctx, key));
+  /** P1-16: the server's static header rules (no Authorization/Cookie, credential-like values as `secret:` refs). */
+  const headersProblem = (h: Record<string, string> | undefined) => {
+    const errors = Object.entries(h ?? {}).flatMap(([name, value]) => {
+      const message = staticHeaderProblem(name, value);
+      return message ? [{ path: ['headers', name], message, code: 'custom' }] : [];
+    });
+    return errors.length ? problem(422, 'validation_failed', 'Invalid request', errors[0]!.message, { errors }) : null;
+  };
   const envById = (id: string): { s: ServerState; e: EnvironmentDetail } | null => {
     for (const s of db.servers) for (const e of s.envs) if (e.id === id) return { s, e };
     return null;
@@ -918,11 +926,13 @@ export function contractFixtures(db: MockDb, opts: { demo?: boolean; me?: Me } =
     'environments.create': async (ctx) => {
       const s = srv(ctx);
       if (!s) return notFound('Server');
-      const b = await body<{ slug: string; kind: 'dev' | 'qa' | 'prod'; baseUrl: string; auth?: UpstreamAuthIn }>(ctx);
+      const b = await body<{ slug: string; kind: 'dev' | 'qa' | 'prod'; baseUrl: string; auth?: UpstreamAuthIn; headers?: Record<string, string> }>(ctx);
+      const bad = headersProblem(b.headers);
+      if (bad) return bad;
       if (s.envs.some((e) => e.slug === b.slug)) return problem(409, 'conflict', 'Name taken', `An environment named ${b.slug} already exists.`, { errors: [{ path: ['slug'], message: 'This name is taken', code: 'taken' }] });
       const tpl = s.envs.find((e) => !e.isMock) ?? db.servers[0]!.envs[1]!;
       const env: EnvironmentDetail = {
-        ...tpl, id: `env_${s.seed.slug}_${b.slug}`, serverId: s.seed.id, slug: b.slug, name: b.slug.toUpperCase(), kind: b.kind, isMock: false, builtin: false, baseUrl: b.baseUrl, auth: toAuthOut(b.auth ?? { type: 'none' }),
+        ...tpl, id: `env_${s.seed.slug}_${b.slug}`, serverId: s.seed.id, slug: b.slug, name: b.slug.toUpperCase(), kind: b.kind, isMock: false, builtin: false, baseUrl: b.baseUrl, auth: toAuthOut(b.auth ?? { type: 'none' }), headers: b.headers ?? {},
         writes: { enabled: false, tools: [], confirm: b.kind === 'prod' ? 'elicit' : 'none', writeToolCount: tpl.writes.writeToolCount, enabledToolNames: [] },
         health: { status: 'unknown', checkedAt: null, latencyMs: null, error: null }, credential: b.auth && b.auth.type !== 'none' ? 'ok' : 'not_required',
         mcpUrl: `https://mcp.acme.test/mcp/${s.seed.slug}/${b.slug}`, managedBy: 'console', config: null, createdAt: iso(Date.now()), updatedAt: iso(Date.now()),
@@ -934,8 +944,11 @@ export function contractFixtures(db: MockDb, opts: { demo?: boolean; me?: Me } =
       const x = envById(p(ctx, 'id'));
       if (!x) return notFound('Environment');
       if (x.e.managedBy === 'file') return problem(409, 'config_managed', 'Managed by neurouter.yaml', 'This environment is defined in neurouter.yaml. Edit the file to change it.', { configPath: 'neurouter.yaml', configLine: 58 });
-      const b = await body<{ baseUrl?: string; auth?: UpstreamAuthIn; limits?: Partial<EnvironmentDetail['limits']>; codeMode?: boolean; name?: string }>(ctx);
+      const b = await body<{ baseUrl?: string; auth?: UpstreamAuthIn; headers?: Record<string, string>; limits?: Partial<EnvironmentDetail['limits']>; codeMode?: boolean; name?: string }>(ctx);
+      const bad = headersProblem(b.headers);
+      if (bad) return bad;
       if (b.baseUrl !== undefined) x.e.baseUrl = b.baseUrl;
+      if (b.headers) x.e.headers = b.headers;
       if (b.auth) {
         x.e.auth = toAuthOut(b.auth);
         x.e.credential = b.auth.type === 'none' ? 'not_required' : 'ok';

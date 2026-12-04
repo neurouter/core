@@ -24,6 +24,7 @@ import { Sheet, SheetContent, SheetHeader, SheetTitle } from '@/components/ui/sh
 import { Skeleton } from '@/components/ui/skeleton';
 import { auditEventQuery, auditQuery, auditStatusQuery, useVerifyAudit } from '@/features/audit/queries';
 import { environmentsQuery } from '@/features/environments/queries';
+import { ErrorLine } from '@/features/tasks/error-view';
 import { PolicyTrail } from '@/features/tasks/components';
 import { useCursorStack } from '@/hooks/use-cursor-stack';
 import { auditExportUrl } from '@/lib/download';
@@ -198,7 +199,20 @@ function EventDrawer({ id, onClose }: { id: string | undefined; onClose: () => v
               <span className="text-[13px]">
                 <span className="text-muted-foreground">Actor:</span> {ev.data.principal?.name ?? 'system'} ({ev.data.principal?.type ?? '—'})
               </span>
-              {ev.data.decisionReason ? <p className="text-[13px]">{ev.data.decisionReason}</p> : null}
+              {ev.data.status !== 'ok' && (ev.data.errorMessage || ev.data.errorId) ? (
+                // P1-17: the error in words and code, and the message the agent got
+                <div role="note" aria-label="Error" className="flex flex-col gap-1.5 rounded-lg border border-destructive/40 bg-destructive-muted p-2.5">
+                  <ErrorLine code={ev.data.decisionReason ?? ev.data.status} message={ev.data.errorMessage} />
+                  {ev.data.errorId ? (
+                    <span className="flex items-center gap-2 text-[12.5px]">
+                      <span className="text-muted-foreground">Error id</span>
+                      <CopyableMono value={ev.data.errorId} ariaLabel="Copy the error id" />
+                    </span>
+                  ) : null}
+                </div>
+              ) : ev.data.decisionReason ? (
+                <p className="text-[13px]">{ev.data.decisionReason}</p>
+              ) : null}
               {ev.data.params != null ? (
                 <>
                   <span className="text-[12.5px] text-muted-foreground">Arguments</span>

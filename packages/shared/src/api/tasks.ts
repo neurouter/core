@@ -31,8 +31,12 @@ export interface TimelineItem {
   auditId?: string;
   scriptRunId?: string;
   errorId?: string;
+  /** A failed call or script: the error code and the message the agent got (P1-17). */
+  error?: TimelineError;
   children?: TimelineItem[];
 }
+export const TimelineError = z.object({ code: z.string().optional(), message: z.string() });
+export type TimelineError = z.infer<typeof TimelineError>;
 export const TimelineItem: z.ZodType<TimelineItem> = z.lazy(() =>
   z.object({
     id: z.string(),
@@ -49,6 +53,7 @@ export const TimelineItem: z.ZodType<TimelineItem> = z.lazy(() =>
     auditId: z.string().optional(),
     scriptRunId: z.string().optional(),
     errorId: z.string().optional(),
+    error: TimelineError.optional(),
     children: z.array(TimelineItem).optional(),
   }),
 );
@@ -124,7 +129,17 @@ export type TaskDetail = z.infer<typeof TaskDetail>;
 
 /* ------------------------------------------------------------------ calls, scripts */
 
-export const CallError = z.object({ code: z.string(), title: z.string(), explanation: z.string() });
+export const CallError = z.object({
+  code: z.string(),
+  title: z.string(),
+  explanation: z.string(),
+  /** The message the agent got (P1-17). */
+  message: z.string().optional(),
+  /** The catalog's next step for this error (what `neurouter_explain_error` tells the agent). */
+  howToFix: z.string().optional(),
+  /** When the error says when to retry (rate limits). */
+  retryAfterSec: z.number().int().nonnegative().optional(),
+});
 
 export const CallDetail = z.object({
   auditId: Id,

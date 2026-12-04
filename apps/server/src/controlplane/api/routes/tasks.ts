@@ -126,7 +126,10 @@ export async function taskRoutes(app: FastifyInstance, c: ApiContext): Promise<v
       plannedChanges: planned.map((p) => ({ tool: String(p.tool ?? ''), method: typeof p.method === 'string' ? p.method : null, path: typeof p.path === 'string' ? p.path : null, arguments: (p.arguments as Record<string, unknown>) ?? {}, wouldConfirm: Boolean(p.wouldConfirm) })),
       stats: stats && Object.keys(stats).length ? { wallMs: Math.round(stats.wallMs ?? 0), toolCalls: stats.toolCalls ?? 0, blockedCalls: stats.blockedCalls ?? 0, suspensions: stats.suspensions ?? 0, ...(stats.cpuMs !== undefined ? { cpuMs: Math.round(stats.cpuMs) } : {}), ...(stats.peakMemoryBytes !== undefined ? { peakMemoryBytes: stats.peakMemoryBytes } : {}) } : null,
       phases: (parseJsonColumn<ScriptRunDetail['phases']>(r.phases) ?? []).map((p) => ({ name: p.name, status: p.status, durationMs: p.durationMs === null ? null : Math.round(p.durationMs) })),
-      calls: inner.map((a) => tr.item(a)),
+      calls: await (async () => {
+        const details = await tr.errorDetails(tenantOf(req), inner.map((a) => a.error_id));
+        return inner.map((a) => tr.item(a, details));
+      })(),
       auditId: r.audit_id,
       traceId: r.trace_id,
       startedAt: toIso(r.started_at),

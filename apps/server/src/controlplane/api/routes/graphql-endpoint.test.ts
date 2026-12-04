@@ -66,7 +66,12 @@ describe('console GraphQL endpoint import (specs.preview { graphqlEndpoint })', 
     await t?.close();
   });
 
-  const preview = (source: Record<string, unknown>) => t.as(t.admin, { method: 'POST', url: '/api/spec-previews', payload: { source } });
+  // a large schema compiles after the 202 (P1-22): wait for it, as the wizard does by polling
+  const preview = async (source: Record<string, unknown>) => {
+    const r = await t.as(t.admin, { method: 'POST', url: '/api/spec-previews', payload: { source } });
+    await t.s.services.jobs.idle();
+    return r;
+  };
 
   it('introspects with one POST, compiles the schema and creates a server with a mock environment', async () => {
     const r = await preview({ graphqlEndpoint: 'https://api.example.test/graphql' });
@@ -85,7 +90,10 @@ describe('console GraphQL endpoint import (specs.preview { graphqlEndpoint })', 
     expect(created.specSource.url).toBe('https://api.example.test/graphql');
   });
 
-  const draftOf = async (r: { body: string }) => t.json(t.admin, { url: `/api/spec-previews/${JSON.parse(r.body).previewId}` }, 200);
+  const draftOf = async (r: { body: string }) => {
+    await t.s.services.jobs.idle();
+    return t.json(t.admin, { url: `/api/spec-previews/${JSON.parse(r.body).previewId}` }, 200);
+  };
   const callTool = async (server: string, env: string, name: string, args: Record<string, unknown>) => {
     const token = await keyFor(t.s, server, env, ['tools:read']);
     const client = new Client({ name: 'test-agent', version: '1.0.0' });

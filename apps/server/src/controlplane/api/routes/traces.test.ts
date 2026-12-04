@@ -128,4 +128,26 @@ describe('tasks, keys, inbox, audit (agent traffic)', () => {
     const exp = await t.as(t.admin, { url: '/api/audit/export?format=csv' });
     expect(exp.body.split('\n')[0]).toContain('seq');
   });
+  it('P1-17: failed calls and scripts carry their error message in the timeline, the script detail and the call drawer', async () => {
+    const begin = await c.callTool({ name: 'neurouter_begin_task', arguments: { goal: 'Look up a pet that does not exist' } });
+    const id = (begin.structuredContent as { task_id: string }).task_id;
+    const direct = await c.callTool({ name: 'get_pet_by_id', arguments: { pet_id: 987654321 } });
+    expect(direct.isError).toBe(true);
+    const script = await c.callTool({ name: 'run_script', arguments: { code: 'pet = petstore.get_pet_by_id(pet_id=987654321)\nreturn pet["id"]' } });
+    expect(script.isError).toBe(true);
+    await c.callTool({ name: 'neurouter_end_task', arguments: { outcome: 'failure' } });
+    await t.s.services.auditStore.flush();
+    const d = await t.json(t.admin, { url: `/api/tasks/${id}` }, 200);
+    const call = d.timeline.find((x: any) => x.kind === 'call' && x.tool === 'get_pet_by_id' && x.status !== 'ok');
+    expect(call.error).toMatchObject({ code: expect.stringMatching(/^upstream_/), message: expect.stringContaining('404') });
+    const s = d.timeline.find((x: any) => x.kind === 'script' && x.status !== 'ok');
+    expect(s.error.message.length).toBeGreaterThan(0);
+    expect(s.children[0].error).toMatchObject({ code: call.error.code });
+    const sd = await t.json(t.admin, { url: `/api/scripts/${s.scriptRunId}` }, 200);
+    expect(sd.error.message.length).toBeGreaterThan(0);
+    expect(sd.calls[0].error).toMatchObject({ code: call.error.code });
+    const cd = await t.json(t.admin, { url: `/api/calls/${call.auditId}` }, 200);
+    expect(cd.error).toMatchObject({ code: call.error.code, message: expect.stringContaining('404'), howToFix: expect.any(String) });
+    expect(cd.errorId).toBeTruthy();
+  });
 });

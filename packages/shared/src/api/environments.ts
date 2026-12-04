@@ -4,6 +4,7 @@ import { Limits, LimitsInput } from '../config/limits.js';
 import { LoginExchangeConfig } from '../config/login-exchange.js';
 import { Policy } from '../config/policy.js';
 import { SecretName, SecretRefString } from '../config/secret-ref.js';
+import { staticHeaderProblem } from '../config/static-headers.js';
 import { ConfigLocation, EnvSlug, Id, IdParams, IsoDateTime, Items } from './common.js';
 import { endpoint } from './endpoint.js';
 import { BuildRow } from './specs.js';
@@ -142,7 +143,16 @@ export const EnvironmentCreate = z.object({
   kind: EnvironmentKind,
   baseUrl: z.union([z.literal('mock:'), HttpUrl]),
   auth: UpstreamAuthIn.default({ type: 'none' }),
-  headers: z.record(HeaderName, z.string().max(4096)).optional(),
+  /** Static headers (P1-16): no credentials (those go in `auth`); a value may be a `secret:NAME` reference. */
+  headers: z
+    .record(HeaderName, z.string().max(4096))
+    .superRefine((h, ctx) => {
+      for (const [name, value] of Object.entries(h)) {
+        const problem = staticHeaderProblem(name, value);
+        if (problem) ctx.addIssue({ code: 'custom', path: [name], message: problem });
+      }
+    })
+    .optional(),
   codeMode: z.boolean().optional(),
   limits: LimitsInput.optional(),
   allowedHosts: z.array(z.string().min(1).max(253)).optional(),
