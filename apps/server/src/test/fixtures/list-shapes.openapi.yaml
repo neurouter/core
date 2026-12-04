@@ -1,0 +1,163 @@
+openapi: 3.1.0
+info:
+  title: List shapes
+  version: 1.0.0
+  description: >-
+    Synthetic responses shaped like real public APIs (a GeoJSON FeatureCollection, a chat API's `{ok, members,
+    response_metadata}`, a search API's `{resultCount, records, status}`, a repository with counts and topics, a
+    page-number search without a page size). Served by a fake HTTP upstream in contract-v2-list-shapes.test.ts.
+servers:
+  - url: https://api.shapes.test
+paths:
+  /stations:
+    get:
+      operationId: stations
+      summary: List the weather camera stations (a GeoJSON FeatureCollection)
+      parameters:
+        - { name: state, in: query, schema: { type: string } }
+      responses:
+        '200':
+          description: The stations
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  type: { type: string }
+                  dataUpdatedTime: { type: string, format: date-time }
+                  features: { type: array, items: { $ref: '#/components/schemas/Feature' } }
+  /traffic-messages:
+    get:
+      operationId: trafficMessages
+      summary: List traffic messages (a FeatureCollection larger than the response limit)
+      parameters:
+        - { name: situation_type, in: query, schema: { type: array, items: { type: string } }, style: form, explode: false }
+        - { name: inactive_hours, in: query, schema: { type: integer } }
+      responses:
+        '200':
+          description: The messages
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  type: { type: string }
+                  features: { type: array, items: { $ref: '#/components/schemas/Feature' } }
+  /users.list:
+    get:
+      operationId: usersList
+      summary: List the members of the workspace
+      parameters:
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200 } }
+        - { name: cursor, in: query, schema: { type: string } }
+      responses:
+        '200':
+          description: A page of members
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean }
+                  members: { type: array, items: { $ref: '#/components/schemas/Member' } }
+                  cache_ts: { type: integer }
+                  response_metadata: { type: object, properties: { next_cursor: { type: string } } }
+  /search:
+    get:
+      operationId: searchRecords
+      summary: Search the records
+      parameters:
+        - { name: lookfor, in: query, schema: { type: string } }
+        - { name: page, in: query, schema: { type: integer, minimum: 1 } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 0, maximum: 100, default: 20 } }
+      responses:
+        '200':
+          description: The matching records
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  resultCount: { type: integer }
+                  records: { type: array, items: { $ref: '#/components/schemas/Record' } }
+                  status: { type: string }
+  /companies:
+    get:
+      operationId: getCompanies
+      summary: Search companies by name (page numbers, no page size)
+      parameters:
+        - { name: name, in: query, schema: { type: string } }
+        - { name: page, in: query, schema: { type: integer, minimum: 1 } }
+      responses:
+        '200':
+          description: A page of companies
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  totalResults: { type: integer }
+                  companies: { type: array, items: { $ref: '#/components/schemas/Company' } }
+  /repos/{owner}/{repo}:
+    get:
+      operationId: reposGet
+      summary: Get a repository
+      parameters:
+        - { name: owner, in: path, required: true, schema: { type: string } }
+        - { name: repo, in: path, required: true, schema: { type: string } }
+      responses:
+        '200':
+          description: The repository
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  id: { type: integer }
+                  name: { type: string }
+                  full_name: { type: string }
+                  forks_count: { type: integer }
+                  stargazers_count: { type: integer }
+                  open_issues_count: { type: integer }
+                  topics: { type: array, items: { type: string } }
+  /vessels/{mmsi}:
+    get:
+      operationId: findVesselDetails
+      summary: Find the details of a vessel (the schema says object; the API answers with an array)
+      parameters:
+        - { name: mmsi, in: path, required: true, schema: { type: integer } }
+      responses:
+        '200':
+          description: The vessel
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  mmsi: { type: integer }
+                  name: { type: string }
+components:
+  schemas:
+    Feature:
+      type: object
+      properties:
+        type: { type: string }
+        id: { type: string }
+        geometry: { type: object, properties: { type: { type: string }, coordinates: { type: array, items: { type: number } } } }
+        properties: { type: object, properties: { id: { type: string }, name: { type: string }, collectionStatus: { type: string } } }
+    Member:
+      type: object
+      properties:
+        id: { type: string }
+        name: { type: string }
+        real_name: { type: string }
+    Record:
+      type: object
+      properties:
+        id: { type: string }
+        title: { type: string }
+    Company:
+      type: object
+      properties:
+        businessId: { type: string }
+        name: { type: string }
