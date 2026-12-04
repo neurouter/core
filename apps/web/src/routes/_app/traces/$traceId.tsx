@@ -18,6 +18,7 @@ import { CallPanel, DecisionDetail, ScriptBlock } from '@/features/tasks/compone
 import { mergeConversation, waterfall, type TraceStep } from '@/features/tasks/conversation';
 import { AgentView, AttemptSummary, ModelEntry, TraceWaterfall, UnmatchedCall } from '@/features/tasks/trace-views';
 import { callQuery, taskQuery } from '@/features/tasks/queries';
+import { ErrorLine } from '@/features/tasks/error-view';
 import { buildRows, compactDuration, decisions, writeCalls } from '@/features/tasks/timeline';
 import { useMinWidth } from '@/hooks/use-min-width';
 import { ApiError } from '@/lib/api-client';
@@ -267,22 +268,25 @@ function TimelineEntry({ item, latencyPct, onCall, limits, followUp, active, eva
       </div>
     );
   const blocked = item.decision?.startsWith('denied_');
+  const failed = blocked || (item.status !== undefined && item.status !== 'ok' && item.status !== 'running');
   return (
     <button
       type="button"
       onClick={(e) => item.auditId && onCall(item.auditId, e.currentTarget)}
       aria-pressed={active}
-      className={cn(box, 'flex flex-col gap-1.5 text-left outline-none hover:border-primary/60 focus-visible:ring-2 focus-visible:ring-ring', active && 'border-brand-border bg-brand-muted', blocked && 'border-destructive/30')}
+      className={cn(box, 'flex flex-col gap-1.5 text-left outline-none hover:border-primary/60 focus-visible:ring-2 focus-visible:ring-ring', active && 'border-brand-border bg-brand-muted', failed && 'border-destructive/30')}
     >
       <span className="flex flex-wrap items-center gap-2">
         <span className="font-mono text-[13px] font-medium">{item.tool}</span>
         {item.decision ? <DecisionBadge decision={item.decision} /> : null}
         {item.write ? <Pill tone="warn">write</Pill> : null}
-        <span className="text-[13px] text-muted-foreground">{item.summary}</span>
+        {/* a failed call says what failed below; the summary ("tool → upstream_error") would only repeat the code */}
+        {failed && item.error ? null : <span className="text-[13px] text-muted-foreground">{item.summary}</span>}
         <span className="ml-auto text-xs text-muted-foreground tabular-nums">{compactDuration(item.durationMs)}</span>
       </span>
+      {failed && item.error ? <ErrorLine code={item.error.code} message={item.error.message} compact /> : null}
       <span aria-hidden="true" className="h-1 overflow-hidden rounded-full bg-muted">
-        <span className={cn('block h-full rounded-full', blocked ? 'bg-destructive' : 'bg-mode-tool')} style={{ width: `${Math.max(2, latencyPct)}%` }} />
+        <span className={cn('block h-full rounded-full', failed ? 'bg-destructive' : 'bg-mode-tool')} style={{ width: `${Math.max(2, latencyPct)}%` }} />
       </span>
     </button>
   );

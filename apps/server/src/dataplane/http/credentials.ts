@@ -1,3 +1,4 @@
+import { STATIC_HEADER_SECRET_RE } from '@neurouter/shared';
 import type { UpstreamAuthDescriptor } from '../../kernel/runtime-config.js';
 import { upstreamConnectUrl } from '../../kernel/connect-url.js';
 import type { FetchLike } from '../../kernel/lib/net/safe-fetch.js';
@@ -126,6 +127,24 @@ export class CredentialResolver {
         return { ok: true, headers: { [(auth.login?.headerName ?? 'authorization').toLowerCase()]: `${auth.login?.prefix ?? 'Bearer '}${token}` }, query: {}, required: true };
       }
     }
+  }
+
+  /**
+   * Static headers with their `secret:NAME` values resolved (P1-16); other values are sent as they are. A missing
+   * secret is reported like a missing credential.
+   */
+  async staticHeaders(headers: Record<string, string>, scope: { tenantId: string; environmentId: string }): Promise<{ ok: true; headers: Record<string, string> } | { ok: false; ref: string }> {
+    const out: Record<string, string> = {};
+    for (const [name, value] of Object.entries(headers)) {
+      if (!STATIC_HEADER_SECRET_RE.test(value)) {
+        out[name] = value;
+        continue;
+      }
+      const v = await this.secrets(value, scope);
+      if (!v) return { ok: false, ref: value };
+      out[name] = v;
+    }
+    return { ok: true, headers: out };
   }
 
   /** Credential presence for environment health / console (`ok | missing | not_required`). */

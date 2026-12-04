@@ -91,6 +91,8 @@ export type WaterfallRow = {
   ms: number;
   tone: "ok" | "error" | "script";
   auditId?: string;
+  /** A failed span: its error code and message (P1-17). */
+  error?: { code?: string; message: string };
 };
 
 /** Spans for the timing waterfall: every audited item with its offset and duration, a script's inner calls nested under it. */
@@ -153,6 +155,7 @@ export function waterfall(
       ...(item.auditId && item.kind !== "script"
         ? { auditId: item.auditId }
         : {}),
+      ...(failed && item.error ? { error: item.error } : {}),
     };
   });
   return { rows, totalMs };

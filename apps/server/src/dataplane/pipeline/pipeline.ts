@@ -36,6 +36,7 @@ import { UPSTREAM_RETRY, upstreamRetryAfterMs } from '../http/upstream-backoff.j
 import type { ResultPages } from '../shaping/result-pages.js';
 import { looksLikeInjection, scanUntrusted, UNTRUSTED_PREFIX } from '../shaping/sanitize.js';
 import { errorDraft, okDraft, type Draft, type ErrorSpec } from '../envelope/draft.js';
+import { upstreamDetail } from '../envelope/errors.js';
 import { clippedView, isListTool, listView, untrustedPaths, type ListPaging } from '../envelope/page.js';
 import { CursorError, isNeurouterCursor, type CursorBinding, type CursorCodec, type CursorPayload } from '../paging/cursor.js';
 import { projectFields } from '../paging/fields.js';
@@ -602,6 +603,12 @@ export class Pipeline {
           if (cred.code === 'credential_missing') return fail(decision, 'tool_error', 'credential_missing', `The ${env.slug} environment has no credential configured.`, { ref: cred.ref });
           return fail(decision, 'tool_error', 'upstream_auth_required', `Connect your account first: ${cred.connectUrl}`, { connectUrl: cred.connectUrl });
         }
+        // static headers may carry stored secrets (secret:NAME, P1-16): resolved per call like the credential
+        const statics = await this.d.credentials.staticHeaders(env.headers, { tenantId: ctx.tenantId, environmentId: env.id });
+        if (!statics.ok) {
+          step('routing', 'fail', 'credential_missing');
+          return fail(decision, 'tool_error', 'credential_missing', `The ${env.slug} environment has no value for the header secret ${statics.ref}.`, { ref: statics.ref });
+        }
         step('routing', 'pass', env.baseUrl);
         if (tool.binding.type === 'graphql') {
           const url = graphqlCallUrl(env.baseUrl, tool.binding.endpointPath);
@@ -609,9 +616,9 @@ export class Pipeline {
           urlTemplate = url.pathname;
           const variables = graphqlVariables(tool, specArgs);
           const body = JSON.stringify({ query: gqlDocument, variables });
-          upstream = await this.traced(ctx, tool.name, (trace) => this.d.http.invoke(env.id, { method: 'POST', url, urlTemplate, headers: { accept: GRAPHQL_ACCEPT, 'content-type': 'application/json', 'user-agent': `neurouter/${this.d.version}`, ...lower(env.headers), ...cred.headers, ...trace }, body }, { timeoutMs: lim.timeoutMs, maxBytes: lim.maxResponseBytes, allowHttp: env.allowHttp, ...upstreamOpts, ...(opts.signal ? { signal: opts.signal } : {}) }));
+          upstream = await this.traced(ctx, tool.name, (trace) => this.d.http.invoke(env.id, { method: 'POST', url, urlTemplate, headers: { accept: GRAPHQL_ACCEPT, 'content-type': 'application/json', 'user-agent': `neurouter/${this.d.version}`, ...lower(statics.headers), ...cred.headers, ...trace }, body }, { timeoutMs: lim.timeoutMs, maxBytes: lim.maxResponseBytes, allowHttp: env.allowHttp, ...upstreamOpts, ...(opts.signal ? { signal: opts.signal } : {}) }));
         } else {
-          const req = buildHttpRequest(tool, specArgs, { baseUrl: env.baseUrl, headers: env.headers, allowedHosts: env.allowedHosts, credentials: cred, extraQuery }, this.d.version);
+          const req = buildHttpRequest(tool, specArgs, { baseUrl: env.baseUrl, headers: statics.headers, allowedHosts: env.allowedHosts, credentials: cred, extraQuery }, this.d.version);
           urlTemplate = req.urlTemplate;
           upstream = await this.traced(ctx, tool.name, (trace) => this.d.http.invoke(env.id, { ...req, headers: { ...req.headers, ...trace } }, { timeoutMs: lim.timeoutMs, maxBytes: lim.maxResponseBytes, allowHttp: env.allowHttp, ...upstreamOpts, ...(opts.signal ? { signal: opts.signal } : {}) }));
         }
@@ -690,7 +697,11 @@ export class Pipeline {
           const reconnect = await this.reconnectHint(ctx, env);
           if (reconnect) return fail(decision, 'tool_error', 'upstream_auth_required', `Your sign-in to this API expired or was revoked. Ask the user to reconnect: ${reconnect}`, { connectUrl: reconnect, status: st }, a);
         }
-        return fail(decision, 'tool_error', 'upstream_auth', `The API answered ${st} for ${tool.name}.`, { status: st }, a);
+        // the API's own reason (for example "Resource not accessible with test credentials"), redacted and clipped:
+        // the agent gets it in `error.upstream.detail`; the audit row and the error event (Traces) keep it too
+        const reason = upstreamDetail(upstream.body);
+        const audit = reason ? { ...a.audit, errorMessage: `The API answered ${st} for ${tool.name}: ${reason}`.slice(0, 1000) } : a.audit;
+        return fail(decision, 'tool_error', 'upstream_auth', `The API answered ${st} for ${tool.name}.`, { status: st, ...(reason ? { detail: reason } : {}) }, { ...a, audit });
       }
       if (st === 404) return fail(decision, 'tool_error', 'upstream_not_found', `The API answered 404 for ${tool.name}: ${excerpt}`, { status: st }, a);
       if (st === 409) return fail(decision, 'tool_error', 'upstream_conflict', `The API reported a conflict: ${excerpt}`, { detail: excerpt }, a);

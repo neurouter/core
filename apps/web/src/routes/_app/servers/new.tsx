@@ -29,6 +29,7 @@ import { ScoreRing } from '@/features/readiness/score-ring';
 import { PlanLimitAlert, usePlanLimit } from '@/features/plan/plan-limit';
 import { isValidSlug, slugify } from '@/features/servers/slug';
 import { useMe } from '@/hooks/use-me';
+import { useNow } from '@/hooks/use-now';
 import { ApiError, apiFetch } from '@/lib/api-client';
 import { formatDuration, formatNumber } from '@/lib/format';
 import { notifyError } from '@/lib/notify';
@@ -70,8 +71,10 @@ type EnvDraft = {
   slug: string;
   kind: 'dev' | 'qa' | 'prod';
   baseUrl: string;
-  authType: 'none' | 'header' | 'bearer' | 'oauth_passthrough';
+  authType: 'none' | 'header' | 'bearer' | 'basic' | 'oauth_passthrough';
   headerName: string;
+  /** Basic auth username (the password is `secretRef`). */
+  username?: string;
   secretRef: string;
   /** The base URL whose Test connection passed in this step. */
   testedOk?: string;
@@ -107,7 +110,7 @@ function loadEnvDraft(preview: SpecPreview): EnvDraft {
 export function toEnvironmentCreate(e: EnvDraft): EnvironmentCreate[] {
   if (!e.add || !e.baseUrl) return [];
   const auth: UpstreamAuthIn =
-    e.authType === 'none' ? { type: 'none' } : e.authType === 'bearer' ? { type: 'bearer', secretRef: e.secretRef } : e.authType === 'header' ? { type: 'header', headerName: e.headerName, secretRef: e.secretRef } : { type: 'oauth_passthrough', mode: 'broker', scopes: [] };
+    e.authType === 'none' ? { type: 'none' } : e.authType === 'bearer' ? { type: 'bearer', secretRef: e.secretRef } : e.authType === 'basic' ? { type: 'basic', username: (e.username ?? '').trim(), secretRef: e.secretRef } : e.authType === 'header' ? { type: 'header', headerName: e.headerName, secretRef: e.secretRef } : { type: 'oauth_passthrough', mode: 'broker', scopes: [] };
   return [{ slug: e.slug, kind: e.kind, baseUrl: e.baseUrl, auth }];
 }
 
@@ -387,7 +390,7 @@ function SourceStep({ onCompiled }: { onCompiled: (previewId: string) => void })
         next={
           <GatedButton cap="servers:write" demoOp="specs.preview" size="lg" type="submit" form="source-form" disabled={!ready || create.isPending || atLimit}>
             {create.isPending ? <LoaderCircleIcon className="animate-spin" /> : <FileUpIcon />}
-            {tab === 'url' || tab === 'graphql' ? 'Fetch and compile' : 'Compile'}
+            {create.isPending ? (tab === 'url' ? 'Fetching the spec…' : tab === 'graphql' ? 'Introspecting…' : 'Uploading…') : tab === 'url' || tab === 'graphql' ? 'Fetch and compile' : 'Compile'}
           </GatedButton>
         }
       />
@@ -406,6 +409,42 @@ function useDraftUpdate(previewId: string) {
 }
 
 const STAGE_LABEL = { fetch: 'Fetch', parse: 'Parse', validate: 'Validate', normalize: 'Normalize', generate: 'Generate tools' } as const;
+/** What the running stage is doing, in words (P1-22: a large spec spends most of its time in the last two). */
+const STAGE_DOING = { fetch: 'Fetching the spec', parse: 'Parsing the spec', validate: 'Validating it against the OpenAPI schema', normalize: 'Turning every operation into a tool', generate: 'Writing tool descriptions, checked examples and the lint report' } as const;
+
+/**
+ * Live progress while a preview compiles (P1-22): the running stage in words and how long it and the compile have
+ * run, from the stage timings the server reports. Before 0.6.8 the source step blocked on a spinner instead.
+ */
+export function CompileProgress({ stages, slow, onCancel }: { stages: SpecPreview['stages']; slow: boolean; onCancel: () => void }) {
+  const now = useNow(1000);
+  const [since] = useState(() => Date.now());
+  const running = stages.find((st) => st.status === 'running') ?? stages.find((st) => st.status === 'pending');
+  const done = stages.filter((st) => st.status === 'ok').length;
+  const elapsed = Math.max(0, now - since);
+  return (
+    <div className="flex flex-col gap-1.5 text-[13.5px]">
+      <div className="flex items-center gap-2">
+        <LoaderCircleIcon aria-hidden="true" className="size-4 animate-spin text-primary" />
+        <span>
+          {running ? `${STAGE_DOING[running.name]}…` : 'Finishing…'} <span className="text-muted-foreground">(step {Math.min(done + 1, stages.length)} of {stages.length})</span>
+        </span>
+        <span className="text-muted-foreground tabular-nums" aria-label={`${Math.round(elapsed / 1000)} seconds so far`}>
+          {formatDuration(elapsed)}
+        </span>
+      </div>
+      <Progress className="max-w-md" value={(done / stages.length) * 100} aria-label={`Compile: ${done} of ${stages.length} stages done`} />
+      {slow ? (
+        <div className="flex items-center gap-3 text-muted-foreground">
+          Large specs (hundreds of operations) can take a minute or more.
+          <Button variant="outline" size="sm" onClick={onCancel}>
+            Cancel
+          </Button>
+        </div>
+      ) : null}
+    </div>
+  );
+}
 
 /**
  * The compile stages as shown. A failed preview without a format never got past parsing (not JSON or YAML, or
@@ -531,14 +570,7 @@ function CompileStep({ preview, onBack, onNext }: { preview: SpecPreview; onBack
             </li>
           ))}
         </ol>
-        {compiling && slow ? (
-          <div className="flex items-center gap-3 text-[13.5px] text-muted-foreground">
-            Large specs take a while.
-            <Button variant="outline" size="sm" onClick={() => cancel.mutate()}>
-              Cancel
-            </Button>
-          </div>
-        ) : null}
+        {compiling ? <CompileProgress stages={preview.stages} slow={slow} onCancel={() => cancel.mutate()} /> : null}
         {ready ? (
           <>
             <dl className="grid max-w-2xl grid-cols-2 gap-3 sm:grid-cols-4">
@@ -804,7 +836,7 @@ function EnvironmentStep({ preview, onBack, onNext }: { preview: SpecPreview; on
     mutationFn: (draft: EnvDraft) => apiFetch(api.environments.testDraft, { params: { id: preview.id }, body: { baseUrl: draft.baseUrl, auth: toEnvironmentCreate({ ...draft, add: true })[0]!.auth } }),
     onSuccess: (r, draft) => setEnv((e) => ({ ...e, testedOk: r.ok && e.baseUrl === draft.baseUrl ? draft.baseUrl : undefined })),
   });
-  const refOk = env.authType === 'none' || env.authType === 'oauth_passthrough' || /^(env:[A-Za-z_][A-Za-z0-9_]{0,127}|secret:[A-Za-z0-9][A-Za-z0-9._-]{0,127})$/.test(env.secretRef);
+  const refOk = env.authType === 'none' || env.authType === 'oauth_passthrough' || ((env.authType !== 'basic' || !!env.username?.trim()) && /^(env:[A-Za-z_][A-Za-z0-9_]{0,127}|secret:[A-Za-z0-9][A-Za-z0-9._-]{0,127})$/.test(env.secretRef));
   const urlOk = /^https?:\/\/.+/.test(env.baseUrl);
   const problems = env.add ? [...(!urlOk ? ['Enter the base URL (http or https).'] : []), ...(!refOk ? ['The credential must be a reference: env:NAME or secret:NAME. Literal secrets are not stored.'] : [])] : [];
   const [showProblems, setShowProblems] = useState(false);
@@ -849,6 +881,7 @@ function EnvironmentStep({ preview, onBack, onNext }: { preview: SpecPreview; on
                     ['none', 'None'],
                     ['header', 'API key header'],
                     ['bearer', 'Bearer token'],
+                    ['basic', 'Basic (username and password)'],
                     ['oauth_passthrough', 'OAuth passthrough'],
                   ] as const
                 ).map(([v, l]) => (
@@ -865,9 +898,15 @@ function EnvironmentStep({ preview, onBack, onNext }: { preview: SpecPreview; on
                 <Input id="env-header" value={env.headerName} onChange={(e) => set({ headerName: e.target.value })} className="font-mono" />
               </div>
             ) : null}
-            {env.authType === 'header' || env.authType === 'bearer' ? (
+            {env.authType === 'basic' ? (
+              <div className="flex flex-col gap-1.5 sm:max-w-xs">
+                <Label htmlFor="env-user">Username</Label>
+                <Input id="env-user" value={env.username ?? ''} onChange={(e) => set({ username: e.target.value })} autoComplete="off" className="font-mono" />
+              </div>
+            ) : null}
+            {env.authType === 'header' || env.authType === 'bearer' || env.authType === 'basic' ? (
               <div className="flex flex-col gap-1.5">
-                <Label htmlFor="env-ref">Credential reference</Label>
+                <Label htmlFor="env-ref">{env.authType === 'basic' ? 'Password reference' : 'Credential reference'}</Label>
                 <Input id="env-ref" placeholder="env:ACME_DEV_TOKEN" value={env.secretRef} onChange={(e) => set({ secretRef: e.target.value.trim() })} className="font-mono" aria-invalid={showProblems && !refOk ? true : undefined} aria-describedby="env-ref-help" />
                 <p id="env-ref-help" className="text-[12.5px] text-muted-foreground">
                   <code>env:NAME</code> reads an environment variable of the Neurouter server. To store a secret instead, add it on the Environments tab after the import.
@@ -1076,7 +1115,8 @@ function ReadinessStep({ preview, serverId, runId, onBack, onState }: { preview:
           ) : null}
           {/* with evals unavailable (no model key, or no permission), Finish is the step's primary action (0.5.0 staging) */}
           <Button variant={!runId && (noModel || evalGate.disabled) ? 'default' : 'outline'} size="lg" disabled={finish.isPending} onClick={() => (serverId ? void navigate({ to: '/servers/$serverId', params: { serverId }, search: { connect: 1 } }) : finish.mutate())}>
-            Finish
+            {finish.isPending ? <LoaderCircleIcon className="animate-spin" /> : null}
+            {finish.isPending ? 'Creating the server…' : 'Finish'}
           </Button>
         </div>
         <p className="text-[12.5px] text-muted-foreground">

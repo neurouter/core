@@ -11,6 +11,7 @@ import { DecisionBadge, EnvBadge, Pill } from '@/components/status/status';
 import { Skeleton } from '@/components/ui/skeleton';
 import { formatDuration, formatTime } from '@/lib/format';
 import { cn } from '@/lib/utils';
+import { ErrorLine } from './error-view';
 import { callQuery, scriptQuery } from './queries';
 import { compactDuration } from './timeline';
 
@@ -65,12 +66,7 @@ export function CallDetailView({ call }: { call: CallDetail }) {
           {formatTime(call.ts)} · {formatDuration(call.latencyMs)} · {call.via === 'script' ? 'inside a script' : 'direct call'}
         </span>
       </div>
-      {call.error ? (
-        <div className="rounded-lg border border-destructive/40 bg-destructive-muted p-2.5 text-[13px]">
-          <strong>{call.error.title}</strong> <span className="font-mono text-xs">{call.errorId}</span>
-          <p className="mt-1">The agent was told: {call.error.explanation}</p>
-        </div>
-      ) : null}
+      {call.error ? <CallErrorBox error={call.error} errorId={call.errorId} upstreamStatus={call.upstreamStatus} /> : null}
       <span className="text-[12.5px] text-muted-foreground">Arguments</span>
       <JsonViewer value={call.arguments} label="Arguments" />
       <span className="text-[12.5px] text-muted-foreground">Result (shaped, as the agent saw it)</span>
@@ -102,6 +98,50 @@ export function CallDetailView({ call }: { call: CallDetail }) {
           </Link>
         </span>
       </div>
+    </div>
+  );
+}
+
+/**
+ * A failed call in the drawer (P1-17): what failed in words and code, the message the agent got, the cause, the
+ * next step it was told, when to retry, and the error id (the agent's `neurouter_explain_error` argument).
+ */
+export function CallErrorBox({ error, errorId, upstreamStatus }: { error: NonNullable<CallDetail['error']>; errorId: string | null; upstreamStatus?: number | null }) {
+  const message = error.message ?? null;
+  const explanation = error.explanation && error.explanation !== message ? error.explanation : null;
+  return (
+    <div role="note" aria-label="Call error" className="flex flex-col gap-1.5 rounded-lg border border-destructive/40 bg-destructive-muted p-2.5 text-[13px]">
+      <ErrorLine code={error.code} message={null} />
+      {message ? (
+        <p>
+          <span className="text-muted-foreground">The agent got: </span>
+          <span className="break-words">{message}</span>
+        </p>
+      ) : null}
+      {explanation ? (
+        <p>
+          <span className="text-muted-foreground">{message ? 'Cause: ' : 'The agent was told: '}</span>
+          <span className="break-words">{explanation}</span>
+        </p>
+      ) : null}
+      {error.howToFix ? (
+        <p>
+          <span className="text-muted-foreground">Next step given: </span>
+          {error.howToFix}
+        </p>
+      ) : null}
+      {error.retryAfterSec !== undefined || upstreamStatus ? (
+        <p className="text-muted-foreground">
+          {upstreamStatus ? `The API answered ${upstreamStatus}.` : ''}
+          {error.retryAfterSec !== undefined ? ` Retry after ${error.retryAfterSec} s.` : ''}
+        </p>
+      ) : null}
+      {errorId ? (
+        <span className="flex items-center gap-2 text-[12.5px]">
+          <span className="text-muted-foreground">Error id</span>
+          <CopyableMono value={errorId} ariaLabel="Copy the error id" />
+        </span>
+      ) : null}
     </div>
   );
 }
@@ -190,11 +230,15 @@ export function ScriptBlock({ item, limits, onCall, followUp }: { item: Timeline
   const confirmed = item.decision === 'confirmed' || s?.calls.some((c) => c.decision === 'confirmed');
   const [expanded, setExpanded] = useState(dry);
   const children = s?.calls ?? item.children ?? [];
+  const failedRun = (s?.status && s.status !== 'ok' && s.status !== 'running') || (item.status !== undefined && item.status !== 'ok' && item.status !== 'running');
+  const failing = children.find((c) => c.decision?.startsWith('denied_') || (c.status !== undefined && c.status !== 'ok'));
+  const runError = s?.error ?? null;
   return (
     <div className="flex-1 overflow-hidden rounded-xl border border-mode-code-border">
       <div className="flex flex-wrap items-center gap-2.5 bg-mode-code-muted px-3.5 py-2.5">
         <span className="font-mono text-[13px] font-semibold text-mode-code">run_script</span>
         <span className={cn('rounded-full px-2 py-px text-xs font-semibold', dry ? 'border border-mode-code-border bg-card text-mode-code' : 'bg-mode-code text-white dark:text-background')}>{dry ? 'dry_run' : 'execute'}</span>
+        {failedRun ? <Pill tone="err">failed</Pill> : null}
         {confirmed ? <span className="text-[12.5px] font-semibold text-env-prod">Confirmed by user ({item.write ? 'prod write' : 'write'})</span> : null}
         <span className="flex-1" />
         <span className="text-[12.5px] text-muted-foreground tabular-nums">
@@ -214,6 +258,28 @@ export function ScriptBlock({ item, limits, onCall, followUp }: { item: Timeline
           </button>
         ) : null}
       </div>
+      {failedRun && (runError || item.error || failing) ? (
+        // P1-17: why the run failed, without opening the script: the exception, the hint and the inner call that failed
+        <div role="note" aria-label="Script error" className="flex flex-col gap-1.5 border-t bg-destructive-muted px-3.5 py-2.5 text-[13px]">
+          {runError ? (
+            <span className="text-destructive">
+              <strong className="font-semibold">{runError.type}</strong>: <span className="break-words text-foreground/90">{runError.message}</span>
+              {runError.line ? <span className="text-muted-foreground"> (line {runError.line})</span> : null}
+            </span>
+          ) : item.error ? (
+            <ErrorLine code={item.error.code} message={item.error.message} />
+          ) : null}
+          {runError?.hint ? <p className="text-[12.5px]"><span className="text-muted-foreground">Hint returned to the agent: </span>{runError.hint}</p> : null}
+          {failing ? (
+            <button type="button" className="flex flex-col items-start gap-0.5 rounded-md border border-destructive/30 bg-card px-2.5 py-1.5 text-left hover:border-destructive/60 disabled:cursor-default" disabled={!failing.auditId} onClick={(e) => failing.auditId && onCall(failing.auditId, e.currentTarget)}>
+              <span className="text-[12.5px] text-muted-foreground">
+                Failing inner call: <span className="font-mono text-foreground">{failing.tool}</span>
+              </span>
+              {failing.error ? <ErrorLine code={failing.error.code} message={failing.error.message} compact /> : <span className="text-destructive">{failing.summary}</span>}
+            </button>
+          ) : null}
+        </div>
+      ) : null}
       {expanded ? (
         <>
           {sr.isError ? <ErrorState error={sr.error} /> : null}
@@ -226,13 +292,6 @@ export function ScriptBlock({ item, limits, onCall, followUp }: { item: Timeline
                   {p.durationMs !== null ? ` · ${compactDuration(p.durationMs)}` : ''}
                 </span>
               ))}
-            </div>
-          ) : null}
-          {s?.error ? (
-            <div role="note" className="border-t bg-destructive-muted px-3.5 py-2 text-[13px]">
-              <strong>{s.error.type}</strong>: {s.error.message}
-              {s.error.line ? ` (line ${s.error.line})` : ''}
-              {s.error.hint ? <p className="mt-1">Hint returned to the agent: {s.error.hint}</p> : null}
             </div>
           ) : null}
         </>

@@ -9,6 +9,7 @@
  *   main.js          the server process (CMD)
  *   server.js        `startServer` without starting it (compile-cache warm-up at image build)
  *   embed-worker.js  the embedding worker thread (`new URL('./embed-worker.js', import.meta.url)`)
+ *   compile-worker.js the spec compile worker thread (`new URL('./compile-worker.js', import.meta.url)`)
  *   executor/main.js the embedded code-mode executor child (`resolveExecutorEntry`)
  * Shared code and lazily imported modules become chunks next to main.js.
  *
@@ -69,6 +70,7 @@ const result = await build({
     main: join(serverDir, 'dist/main.js'),
     server: join(serverDir, 'dist/server.js'),
     'embed-worker': join(serverDir, 'dist/dataplane/search/embed-worker.js'),
+    'compile-worker': join(serverDir, 'dist/controlplane/servers/compile-worker.js'),
     'executor/main': join(executorDist, 'main.js'),
   },
   outdir,

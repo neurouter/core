@@ -560,6 +560,7 @@ function timelineCall(c: CallDetail, summary: string): TimelineItem {
   if (c.latencyMs !== null) item.durationMs = c.latencyMs;
   if (c.scriptRunId) item.scriptRunId = c.scriptRunId;
   if (c.errorId) item.errorId = c.errorId;
+  if (c.error) item.error = { code: c.error.code, message: c.error.message ?? c.error.explanation };
   return item;
 }
 
@@ -708,7 +709,7 @@ export function taskDetail(db: MockDb, id: string): TaskDetail | null {
       ...base, auditId: `aud_${id}_${i}`, ts, tool, write, confirmed: write && env.kind === 'prod',
       decision: blocked ? (write ? 'denied_read_only' : 'denied_rate_limit') : undefined,
       status: err && !blocked ? 'upstream_error' : undefined,
-      error: err && !blocked ? { code: 'upstream_500', title: 'Upstream error', explanation: 'The API returned 500. Retry once; if it fails again, call neurouter_report_issue.' } : null,
+      error: err && !blocked ? { code: 'upstream_error', title: 'Upstream error', explanation: 'The API failed: 500 {"error":"database timeout"}', message: 'The API failed with 500: {"error":"database timeout"}', howToFix: 'Retry later; if it persists, call neurouter_report_issue.' } : null,
       args: tool.includes('order') ? { order_id: `ORD-5${5000 + Math.floor(r() * 400)}` } : { query: 'C-1042' }, output: err ? null : { ok: true, id: `R-${Math.floor(r() * 9000)}` }, latencyMs: 60 + Math.floor(r() * 600),
     });
     db.calls.set(c.auditId, c);

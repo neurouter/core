@@ -74,9 +74,21 @@ export class TracesService {
     };
   }
 
-  item(a: Audit): TimelineItem {
+  /** `error_events.detail` of these error ids (one query): the cause behind a short message such as "unreachable". */
+  async errorDetails(tenantId: string, errorIds: Array<string | null>): Promise<Map<string, Record<string, unknown>>> {
+    const ids = [...new Set(errorIds.filter((x): x is string => !!x))];
+    const out = new Map<string, Record<string, unknown>>();
+    for (let i = 0; i < ids.length; i += 500) {
+      const rows = await this.db.selectFrom('error_events').where('tenant_id', '=', tenantId).select(['error_id', 'detail']).where('error_id', 'in', ids.slice(i, i + 500)).execute();
+      for (const r of rows) out.set(r.error_id, parseJsonColumn<Record<string, unknown>>(r.detail) ?? {});
+    }
+    return out;
+  }
+
+  item(a: Audit, details?: Map<string, Record<string, unknown>>): TimelineItem {
     const tool = a.tool_name ?? undefined;
-    const base = { id: a.id, ts: toIso(Number(a.ts)), ...(a.latency_ms !== null ? { durationMs: Math.max(0, Number(a.latency_ms)) } : {}), auditId: a.id, decision: a.decision, status: a.status, ...(a.error_id ? { errorId: a.error_id } : {}), ...(a.via ? { via: a.via as TimelineItem['via'] } : {}) };
+    const error = timelineError(a, a.error_id ? details?.get(a.error_id) : undefined);
+    const base = { id: a.id, ts: toIso(Number(a.ts)), ...(a.latency_ms !== null ? { durationMs: Math.max(0, Number(a.latency_ms)) } : {}), auditId: a.id, decision: a.decision, status: a.status, ...(a.error_id ? { errorId: a.error_id } : {}), ...(error ? { error } : {}), ...(a.via ? { via: a.via as TimelineItem['via'] } : {}) };
     if (a.kind === 'script_run') return { ...base, kind: 'script', tool: 'run_script', write: false, dryRun: bool(a.dry_run), summary: `run_script (${bool(a.dry_run) ? 'dry run' : 'execute'})${a.error_message ? `: ${a.error_message.slice(0, 120)}` : ''}`, ...(a.script_run_id ? { scriptRunId: a.script_run_id } : {}) };
     if (a.kind === 'tool_search') {
       const p = parseJsonColumn<{ query?: string }>(a.params_redacted);
@@ -100,13 +112,14 @@ export class TracesService {
     const rows = (await this.c.dbs.audit.db.selectFrom('audit_log').selectAll().where('task_id', '=', taskId).orderBy('seq').limit(TIMELINE_CAP + 1).execute()) as Audit[];
     const truncated = rows.length > TIMELINE_CAP;
     const audit = rows.slice(0, TIMELINE_CAP);
+    const details = audit.length ? await this.errorDetails(audit[0]!.tenant_id, audit.map((a) => a.error_id)) : undefined;
     const scripts = new Map<string, TimelineItem>();
     const out: TimelineItem[] = [];
-    for (const a of audit) if (a.kind === 'script_run' && a.script_run_id) scripts.set(a.script_run_id, { ...this.item(a), children: [] });
+    for (const a of audit) if (a.kind === 'script_run' && a.script_run_id) scripts.set(a.script_run_id, { ...this.item(a, details), children: [] });
     const orphans = new Map<string, TimelineItem[]>();
     for (const a of audit) {
       if (a.kind === 'script_run') continue;
-      const it = this.item(a);
+      const it = this.item(a, details);
       if (a.script_run_id && a.kind === 'tool_call') {
         const parent = scripts.get(a.script_run_id);
         if (parent) parent.children!.push(it);
@@ -158,8 +171,11 @@ export class TracesService {
       const code = (ev?.code ?? a.error_code ?? 'upstream_error') as ErrorCode;
       const cat = ERROR_CATALOG[code];
       const detail = parseJsonColumn<Record<string, unknown>>(ev?.detail) ?? {};
-      error = cat ? { code, title: cat.title, explanation: fillTemplate(cat.explanation, detail) } : { code, title: code, explanation: a.error_message ?? '' };
-    } else if (a.error_code) error = { code: a.error_code, title: ERROR_CATALOG[a.error_code as ErrorCode]?.title ?? a.error_code, explanation: a.error_message ?? '' };
+      error = cat ? { code, title: cat.title, explanation: fillTemplate(cat.explanation, detail), ...callErrorExtras(a, detail, cat.howToFix) } : { code, title: code, explanation: a.error_message ?? '', ...callErrorExtras(a, detail) };
+    } else if (a.error_code) {
+      const cat = ERROR_CATALOG[a.error_code as ErrorCode];
+      error = { code: a.error_code, title: cat?.title ?? a.error_code, explanation: a.error_message ?? '', ...callErrorExtras(a, {}, cat?.howToFix) };
+    }
     const storeOutputs = await this.c.settings.get('auditStoreFullOutput', a.tenant_id);
     return {
       auditId: a.id,
@@ -194,4 +210,25 @@ export class TracesService {
       principal: await this.principal(a.principal_type, a.user_id, a.api_key_id, a.credential_key),
     };
   }
+}
+
+/**
+ * The error of a failed call or script for the timeline (P1-17): the code and the message the agent got, plus the
+ * recorded cause when the message does not already say it ("The API is unreachable (transport)" + the DNS error).
+ */
+export function timelineError(a: Pick<Audit, 'status' | 'decision' | 'error_code' | 'error_message' | 'kind'>, detail?: Record<string, unknown>): TimelineItem['error'] {
+  const failed = a.status !== 'ok' || a.decision.startsWith('denied_');
+  if (!failed || (!a.error_message && !a.error_code)) return undefined;
+  let message = (a.error_message ?? '').trim();
+  const cause = typeof detail?.detail === 'string' ? detail.detail.trim() : '';
+  if (cause && !message.includes(cause.slice(0, 60))) message = message ? `${message.replace(/[.\s]+$/, '')}: ${cause}` : cause;
+  const code = a.error_code ?? (a.kind === 'script_run' ? a.status : undefined);
+  return { ...(code ? { code } : {}), message: (message || code || 'failed').slice(0, 600) };
+}
+
+/** What the agent got and what it was told to do next, for the call drawer (P1-17). */
+function callErrorExtras(a: Pick<Audit, 'error_message'>, detail: Record<string, unknown>, howToFix?: string): Partial<NonNullable<CallDetail['error']>> {
+  const retry = typeof detail.retryAfterSec === 'number' && Number.isFinite(detail.retryAfterSec) ? Math.max(0, Math.round(detail.retryAfterSec)) : undefined;
+  const fix = howToFix ? fillTemplate(howToFix, detail).trim() : '';
+  return { ...(a.error_message ? { message: a.error_message } : {}), ...(fix ? { howToFix: fix } : {}), ...(retry !== undefined ? { retryAfterSec: retry } : {}) };
 }

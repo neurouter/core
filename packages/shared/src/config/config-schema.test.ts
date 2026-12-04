@@ -87,7 +87,12 @@ describe('neurouter.yaml schema', () => {
   it('rejects credential-looking static headers', () => {
     const a = clone(SPEC_EXAMPLE);
     prod(a).headers = { Authorization: 'Bearer abc' };
+    expect(issues(a).join('\n')).toMatch(/Authorization is not a static header: set the credential under Authentication/);
+    prod(a).headers = { 'X-Api-Key': 'abc123' };
     expect(issues(a).join('\n')).toMatch(/looks like a credential/);
+    // P1-16: a credential-named header may carry a stored secret reference
+    prod(a).headers = { 'X-Api-Key': 'secret:acme_key', 'X-Client-Name': 'my-app' };
+    expect(issues(a).join('\n')).not.toMatch(/headers/);
   });
 
   it('rejects confirm: none on prod (but allows it on dev)', () => {

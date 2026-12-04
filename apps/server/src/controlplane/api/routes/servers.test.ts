@@ -107,6 +107,46 @@ describe('servers / specs / builds API', () => {
     expect(created.publishedOverlay.rev).toBe(1);
   });
 
+  it('P1-22: a preview reports measured stages, and creating the server from it reuses its compile', async () => {
+    const { readFile } = await import('node:fs/promises');
+    const { wizardCompiles } = await import('../../servers/compile-cache.js');
+    const content = (await readFile((await import('../../../test/fakes/app-context.js')).PETSTORE, 'utf8')).replace(/title: [^\n]+/, 'title: Reuse Pets');
+    const acc = await t.json(t.admin, { method: 'POST', url: '/api/spec-previews', payload: { source: { content } } }, 202);
+    await t.s.services.jobs.idle();
+    const p = await t.json(t.admin, { url: `/api/spec-previews/${acc.previewId}` }, 200);
+    expect(p).toMatchObject({ status: 'ready', suggestedSlug: 'reuse-pets' });
+    expect(p.stages.map((x: any) => [x.name, x.status])).toEqual([['fetch', 'ok'], ['parse', 'ok'], ['validate', 'ok'], ['normalize', 'ok'], ['generate', 'ok']]);
+    expect(p.stages.every((x: any) => typeof x.durationMs === 'number')).toBe(true);
+    const key = { bytes: Buffer.from(content), format: undefined, graphql: undefined, overlay: '', namespace: 'reuse_pets' };
+    const cached = wizardCompiles.peek(key);
+    expect(cached?.tools[0]?.pyName).toMatch(/^reuse_pets\./);
+    const created = await t.json(t.admin, { method: 'POST', url: '/api/servers', payload: { previewId: acc.previewId, slug: 'reuse-pets', name: 'Reuse Pets' } }, 201);
+    expect(created.visibleToolCount).toBe(19);
+    // the build took the preview's result (taking removes it), so nothing compiled it again
+    expect(wizardCompiles.peek(key)).toBeNull();
+  });
+
+  it('P1-22: a large spec answers at once, and creating the server right away waits for its compile', async () => {
+    // over the off-thread threshold: the preview answers before the compile ends
+    const content = `openapi: 3.1.0\ninfo: {title: Big Pets, version: "1", description: "${'x'.repeat(600 * 1024)}"}\npaths:\n  /a:\n    get: {operationId: a, responses: {"200": {description: ok}}}\n`;
+    const { previewId } = await t.json(t.admin, { method: 'POST', url: '/api/spec-previews', payload: { source: { content } } }, 202);
+    const created = await t.json(t.admin, { method: 'POST', url: '/api/servers', payload: { previewId, slug: 'big-pets', name: 'Big Pets' } }, 201);
+    expect(created).toMatchObject({ slug: 'big-pets', toolCount: 1, latestBuild: { status: 'ok' } });
+    await t.s.services.jobs.idle();
+  });
+
+  it('P1-22: a preview compiling elsewhere (another replica) cannot be edited or turned into a server', async () => {
+    const content = 'openapi: 3.1.0\ninfo: {title: Slow, version: "1"}\npaths:\n  /a:\n    get: {operationId: a, responses: {"200": {description: ok}}}\n';
+    const { previewId: id } = await t.json(t.admin, { method: 'POST', url: '/api/spec-previews', payload: { source: { content } } }, 202);
+    await t.s.services.jobs.idle();
+    const db = t.s.services.dbs.main.db;
+    const row = await db.selectFrom('spec_previews').selectAll().where('id', '=', id).executeTakeFirstOrThrow();
+    const st = JSON.parse(String(row.state));
+    await db.updateTable('spec_previews').set({ state: JSON.stringify({ ...st, result: { ...st.result, status: 'compiling' } }), status: 'compiling' }).where('id', '=', id).execute();
+    expect((await t.as(t.admin, { method: 'PATCH', url: `/api/spec-previews/${id}`, payload: { name: 'x' } })).statusCode).toBe(409);
+    expect((await t.as(t.admin, { method: 'POST', url: '/api/servers', payload: { previewId: id, slug: 'never-made', name: 'x' } })).statusCode).toBe(409);
+  });
+
   it('viewer can read but not write; anonymous is 401', async () => {
     const v = await t.user('viewer@test.dev', 'viewer');
     expect((await t.as(v, { url: '/api/servers' })).statusCode).toBe(200);
