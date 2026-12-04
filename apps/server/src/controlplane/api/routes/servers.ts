@@ -107,7 +107,7 @@ function compileInput(bytes: Uint8Array, slug: string, format?: string, graphql?
   return { spec: { bytes, ...(format ? { format: format as never } : {}), ...(graphql ? { graphql } : {}) }, ...(overlay ? { overlay } : {}), namespace: slug.replace(/-/g, '_') };
 }
 
-/** The cache key of a wizard compile: the same input `BuildsService.compileWith` builds the new server from. */
+/** The cache key of a wizard compile (the slug gives the namespace the result is renamed for, not the key). */
 function wizardKey(bytes: Uint8Array, slug: string, format: string | undefined, graphql: PreviewState['graphql'], overlay: string | undefined): CompileKeyInput {
   return { bytes, format, graphql, overlay: overlay ?? '', namespace: slug.replace(/-/g, '_') };
 }
@@ -285,8 +285,8 @@ export async function serverRoutes(app: FastifyInstance, c: ApiContext): Promise
       if (!p.content) throw AppError.notFound('Spec preview');
       const st = parseJsonColumn<PreviewState>(p.state)!;
       if (st.result.status === 'compiling') throw previewCompiling();
-      // P1-22: the preview's compile when nothing changed since (same slug and overlay), or the one a slug change
-      // started (draftUpdate); else compile once here. The build below takes this result instead of compiling again.
+      // P1-22: the preview's compile when its input is unchanged (the overlay; the slug only names the namespace,
+      // and the cache renames the result for it), else compile once here. The build takes this result.
       const key = wizardKey(p.content, body.slug, st.format, st.graphql, st.overlayYaml || undefined);
       const r = await wizardCompiles.getOrCompile(key, () => compileRunner.compile({ input: compileInput(p.content!, body.slug, st.format, st.graphql, st.overlayYaml || undefined) }));
       wizardCompiles.delete(key);
@@ -633,18 +633,15 @@ export async function serverRoutes(app: FastifyInstance, c: ApiContext): Promise
         throw new AppError('overlay_invalid', (err as Error).message, { extensions: { diagnostics: [] } });
       }
     }
-    const key = wizardKey(p.content!, st.slug ?? 'preview', st.format, st.graphql, st.overlayYaml || undefined);
-    const compileDraft = () => wizardCompiles.getOrCompile(key, () => compileRunner.compile({ input: compileInput(p.content!, st.slug ?? 'preview', st.format, st.graphql, st.overlayYaml || undefined) }));
     if (b.overlayOps?.length || b.graphql) {
       const t0 = c.clock.now();
-      const r = await compileDraft();
+      const key = wizardKey(p.content!, st.slug ?? 'preview', st.format, st.graphql, st.overlayYaml || undefined);
+      const r = await wizardCompiles.getOrCompile(key, () => compileRunner.compile({ input: compileInput(p.content!, st.slug ?? 'preview', st.format, st.graphql, st.overlayYaml || undefined) }));
       st.result = previewFrom(r, st.result.suggestedSlug, c.clock.now() - t0, st.result.diff);
       st.probeTools = c.ports.probeTools(r.tools);
-    } else if (b.slug && st.result.status === 'ready') {
-      // P1-22: a new slug is a new namespace, so Finish compiles again: start that compile now, in the background
-      // (queued; Finish waits for it instead of starting another)
-      void compileDraft().catch((err: unknown) => c.logger.warn({ err, previewId: p.id }, 'background compile for the new slug failed'));
     }
+    // a new slug compiles nothing: the slug only names the result's Python namespace, and Finish renames the
+    // preview's compile for it (P1-22)
     await db.updateTable('spec_previews').where('tenant_id', '=', tenantOf(req)).set({ state: toJsonColumn(st), status: st.result.status }).where('id', '=', p.id).execute();
     return previewOut(p.id, p.expires_at, st);
   });

@@ -3,7 +3,7 @@
  * lazily on `init` (this is the only place the model is loaded or downloaded) and answers
  * `embed` messages one at a time. Vectors are transferred, not copied.
  *
- * Messages in:  { type: 'init', model, dtype, modelsDir, allowRemote, pooling }
+ * Messages in:  { type: 'init', model, dtype, modelsDir, allowRemote, pooling, threads }
  *               { type: 'embed', id, texts }
  * Messages out: { type: 'ready', dims } | { type: 'init_error', message }
  *               { type: 'result', id, vectors } | { type: 'error', id, message }
@@ -28,7 +28,10 @@ async function init(msg: Extract<WorkerInbound, { type: 'init' }>): Promise<void
     // cache writes only happen when downloading; air-gapped images run with a read-only root filesystem
     t.env.useFSCache = msg.allowRemote;
     pooling = msg.pooling;
-    const pipe = await t.pipeline('feature-extraction', msg.model, { dtype: msg.dtype as 'q8', device: 'cpu' });
+    // R-04: a bounded thread count. ONNX Runtime's default is one (spinning) thread per core the host reports, so in a
+    // container limited to fewer CPUs, indexing alone used up the CPU quota and starved the request thread
+    const threads = Math.max(1, msg.threads ?? 1);
+    const pipe = await t.pipeline('feature-extraction', msg.model, { dtype: msg.dtype as 'q8', device: 'cpu', session_options: { intraOpNumThreads: threads, interOpNumThreads: 1, executionMode: 'sequential' } });
     extractor = pipe as unknown as Extractor;
     // warm-up pass also reports the real output dimension
     const probe = await extractor(['warm-up'], { pooling, normalize: true });

@@ -945,7 +945,7 @@ export class EvalsService {
   }
 
   /** Apply (§14.11): write the patch into the overlay draft, or publish it as a new revision. */
-  async apply(tenantId: string, id: string, mode: 'draft' | 'publish', message: string | null, by: string | null): Promise<{ suggestion: SuggestionRowDb; draftYaml?: string; revisionId?: string }> {
+  async apply(tenantId: string, id: string, mode: 'draft' | 'publish', message: string | null, by: string | null): Promise<{ suggestion: SuggestionRowDb; draftYaml?: string; revisionId?: string; buildId?: string }> {
     const sg = await this.suggestion(tenantId, id);
     const ops = EvalsService.patchOf(sg).ops;
     const draft = await this.d.db.selectFrom('overlay_drafts').where('tenant_id', '=', tenantId).selectAll().where('server_id', '=', sg.server_id).executeTakeFirst();
@@ -956,7 +956,7 @@ export class EvalsService {
       const r = await this.d.servers.publishOverlay(tenantId, sg.server_id, yaml, { message: message ?? `Apply suggestion ${sg.kind} (${JSON.parse(sg.tools).join(', ')})`, source: 'suggestion', createdBy: by, basedOnRev: null });
       if (draft) await this.d.db.deleteFrom('overlay_drafts').where('tenant_id', '=', tenantId).where('server_id', '=', sg.server_id).execute();
       await this.d.db.updateTable('suggestions').where('tenant_id', '=', tenantId).set({ status: 'applied', updated_at: now }).where('id', '=', id).execute();
-      return { suggestion: await this.suggestion(tenantId, id), revisionId: r.revisionId };
+      return { suggestion: await this.suggestion(tenantId, id), revisionId: r.revisionId, buildId: r.build.build.id };
     }
     const cur = await this.d.db.selectFrom('servers').where('tenant_id', '=', tenantId).select('published_overlay_revision_id').where('id', '=', sg.server_id).executeTakeFirst();
     const basedOn = cur?.published_overlay_revision_id ? ((await this.d.db.selectFrom('overlay_revisions').where('tenant_id', '=', tenantId).select('rev').where('id', '=', cur.published_overlay_revision_id).executeTakeFirst())?.rev ?? null) : null;

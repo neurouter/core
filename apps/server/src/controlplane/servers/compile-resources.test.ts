@@ -3,6 +3,7 @@ import { Worker } from 'node:worker_threads';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { COMPILER_VERSION } from '@neurouter/compiler';
 import { createTestContext, importPetstore, PETSTORE, type TestContext } from '../../test/fakes/app-context.js';
+import { serverCompiles } from './compile-cache.js';
 import { compileRunner, defaultCompileWorker, type CompileWorkerLike } from './compile-runner.js';
 
 /** Marks the server's latest build as made by an older compiler (another version gives another build hash). */
@@ -40,7 +41,7 @@ describe('compile resources: one compile per change, all through the runner (R-0
     expect(spy).toHaveBeenCalledTimes(1);
   });
 
-  it('an overlay publish compiles once; opening the overlay of an up-to-date build compiles nothing', async () => {
+  it('an overlay edit and its publish compile once (N-2); opening the overlay of an up-to-date build compiles nothing', async () => {
     let spy = vi.spyOn(compileRunner, 'compile');
     const d = await t.json(t.admin, { url: `/api/servers/${id}/overlay/draft` }, 200);
     expect(spy).not.toHaveBeenCalled();
@@ -49,16 +50,63 @@ describe('compile resources: one compile per change, all through the runner (R-0
     // a changed draft is validated by a compile (through the runner)
     expect(spy).toHaveBeenCalledTimes(1);
     expect(d2.preview.visibleCount).toBe(18);
-    spy.mockRestore();
-    spy = vi.spyOn(compileRunner, 'compile');
+    // opening the page again reads that validation; the publish builds from that same compile (N-2)
+    const d3 = await t.json(t.admin, { url: `/api/servers/${id}/overlay/draft` }, 200);
+    expect(d3.preview.visibleCount).toBe(18);
     const pub = await t.json(t.admin, { method: 'POST', url: `/api/servers/${id}/overlay/publish`, payload: { message: 'hide delete' }, headers: { 'if-match': d2.etag } }, 200);
     expect(pub.build.visibleCount).toBe(18);
     expect(spy).toHaveBeenCalledTimes(1);
     spy.mockRestore();
+    serverCompiles.clear();
     spy = vi.spyOn(compileRunner, 'compile');
     const after = await t.json(t.admin, { url: `/api/servers/${id}/overlay/draft` }, 200);
     expect(spy).not.toHaveBeenCalled();
     expect(after).toMatchObject({ changeCount: 0, validation: { ok: true }, preview: { toolCount: 19, visibleCount: 18 } });
+  });
+
+  it('N-1: after a publish that reuses an existing build, opening the overlay compiles nothing (and a server left so recovers)', async () => {
+    const s = await importPetstore(t, 'pets-reuse');
+    const publish = async (message: string) => {
+      const d = await t.json(t.admin, { url: `/api/servers/${s.id}/overlay/draft` }, 200);
+      const yaml = 'overlay: 1\ntools:\n  "operationId:deletePet": { hidden: true }\n';
+      const e = await t.json(t.admin, { method: 'PATCH', url: `/api/servers/${s.id}/overlay/draft`, payload: { yaml }, headers: { 'if-match': d.etag } }, 200);
+      return t.json(t.admin, { method: 'POST', url: `/api/servers/${s.id}/overlay/publish`, payload: { message }, headers: { 'if-match': e.etag } }, 200);
+    };
+    const first = await publish('hide delete');
+    // the same YAML again: the same build hash, so the existing build (made for revision 1) is reused for revision 2
+    const second = await publish('hide delete, again');
+    expect(second.revision.rev).toBe(2);
+    expect(second.build.id).toBe(first.build.id);
+    expect(second.build.overlayRev).toBe(1);
+    // a new process (nothing kept in memory): the page reads the build, by content, and compiles nothing
+    serverCompiles.clear();
+    const spy = vi.spyOn(compileRunner, 'compile');
+    for (let i = 0; i < 2; i++) {
+      const d = await t.json(t.admin, { url: `/api/servers/${s.id}/overlay/draft` }, 200);
+      expect(d).toMatchObject({ basedOnRev: 2, changeCount: 0, validation: { ok: true }, preview: { toolCount: 19, visibleCount: 18 } });
+    }
+    expect(spy).not.toHaveBeenCalled();
+  });
+
+  it('P1-22: Finish with a slug other than the suggested one reuses the preview compile, renamed for that slug', async () => {
+    const content = (await readFile(PETSTORE, 'utf8')).replace(/title: [^\n]+/, 'title: Slug Pets');
+    const { previewId } = await t.json(t.admin, { method: 'POST', url: '/api/spec-previews', payload: { source: { content } } }, 202);
+    await t.s.services.jobs.idle();
+    expect(await t.json(t.admin, { url: `/api/spec-previews/${previewId}` }, 200)).toMatchObject({ status: 'ready', suggestedSlug: 'slug-pets' });
+    const spy = vi.spyOn(compileRunner, 'compile');
+    // the wizard's Name step: a slug change compiles nothing
+    await t.json(t.admin, { method: 'PATCH', url: `/api/spec-previews/${previewId}`, payload: { slug: 'my-pets' } }, 200);
+    const created = await t.json(t.admin, { method: 'POST', url: '/api/servers', payload: { previewId, slug: 'my-pets', name: 'My Pets' } }, 201);
+    expect(spy).not.toHaveBeenCalled();
+    // and the server is exactly what compiling under its own slug gives
+    const tools = await t.s.services.builds.tools(created.latestBuild.id);
+    expect(tools.every((x) => x.pyName.startsWith('my_pets.'))).toBe(true);
+    const stubs = await t.json(t.admin, { url: `/api/builds/${created.latestBuild.id}/stubs` }, 200);
+    expect(stubs.namespaces.map((n: any) => n.name)).toEqual(['my_pets']);
+    expect(stubs.namespaces[0].pyi.startsWith('# my_pets.pyi ')).toBe(true);
+    spy.mockRestore();
+    const direct = await t.s.services.builds.compileWith(created.id, null);
+    expect(direct.tools.map((x) => [x.pyName, x.defHash])).toEqual(tools.map((x) => [x.pyName, x.defHash]));
   });
 
   it('a re-import with a changed spec compiles once, with the published overlay', async () => {

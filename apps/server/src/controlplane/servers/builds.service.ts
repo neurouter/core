@@ -1,6 +1,7 @@
-import { gunzipSync, gzipSync } from 'node:zlib';
+import { promisify } from 'node:util';
+import { gunzipSync, gzip, gzipSync } from 'node:zlib';
 import type { Kysely, Selectable } from 'kysely';
-import { COMPILER_VERSION, diffSpecs, type CompileResult } from '@neurouter/compiler';
+import { buildHash, COMPILER_VERSION, diffSpecs, type CompileResult } from '@neurouter/compiler';
 import type { Diagnostic, SpecFormat, ToolDef } from '@neurouter/shared';
 import type { CoordinationStore } from '../../kernel/coordination/types.js';
 import type { BuildsTable, MainDB } from '../../kernel/db/schema.js';
@@ -12,6 +13,7 @@ import { newId } from '../../kernel/lib/ids.js';
 import { parseJsonColumn, toJsonColumn } from '../../kernel/lib/json.js';
 import { CONFIG_CHANGED } from '../../kernel/runtime-config.js';
 import { AppError } from '../../kernel/lib/errors.js';
+import { serverCompiles, summarize, type CompileKeyInput, type CompileSummary } from './compile-cache.js';
 import { compileRunner, type CompileJob } from './compile-runner.js';
 
 export type BuildRow = Selectable<BuildsTable>;
@@ -36,6 +38,13 @@ export function gz(v: unknown): Buffer {
   return gzipSync(Buffer.from(JSON.stringify(v), 'utf8'));
 }
 
+const gzipAsync = promisify(gzip);
+
+/** `gz` compressed on the libuv pool: a large spec's mock model takes ~0.5 s to compress (R-04: not on the request thread). */
+export async function gzOff(v: unknown): Promise<Buffer> {
+  return gzipAsync(Buffer.from(JSON.stringify(v), 'utf8'));
+}
+
 export function gunz<T>(b: Buffer | null | undefined): T | null {
   return b ? (JSON.parse(gunzipSync(b).toString('utf8')) as T) : null;
 }
@@ -52,6 +61,12 @@ export function compileJobOf(s: { slug: string; spec_source: unknown; exposure: 
       options: { ...(exposure.discovery ? { discovery: exposure.discovery } : {}), ...(exposure.pinned ? { pinned: exposure.pinned } : {}) },
     },
   };
+}
+
+/** The cache key of a compile job (`CompileCache`). */
+export function compileKeyOf(job: CompileJob): CompileKeyInput {
+  const i = job.input;
+  return { bytes: i.spec.bytes, format: i.spec.format, graphql: i.spec.graphql, overlay: i.overlay, namespace: i.namespace, discovery: i.options?.discovery, pinned: i.options?.pinned };
 }
 
 /**
@@ -90,7 +105,21 @@ export class BuildsService {
    * `spec`: other bytes than the revision's (a re-import checks the new spec with the server's overlay).
    */
   async compileWith(serverId: string, overlayYaml: string | null, specRevisionId?: string, spec?: { bytes: Uint8Array; format: SpecFormat }): Promise<CompileResult> {
-    return (await compileRunner.compile(await this.compileJob(serverId, overlayYaml, specRevisionId, spec))).result;
+    const job = await this.compileJob(serverId, overlayYaml, specRevisionId, spec);
+    // new spec bytes (a re-import): its caller compiles them once and builds from that result
+    if (spec) return (await compileRunner.compile(job)).result;
+    // N-2: the compile that validated an overlay draft is the one its publish builds from
+    return serverCompiles.getOrCompile(compileKeyOf(job), () => compileRunner.compile(job));
+  }
+
+  /**
+   * The validation of an overlay on the server's current spec (the Overlay page): from the compile of the same
+   * input when one is kept (no result is unpacked), else one compile, kept for the publish that follows (N-2).
+   */
+  async validateOverlay(serverId: string, overlayYaml: string): Promise<CompileSummary> {
+    const job = await this.compileJob(serverId, overlayYaml);
+    const key = compileKeyOf(job);
+    return serverCompiles.summary(key) ?? summarize(await serverCompiles.getOrCompile(key, () => compileRunner.compile(job)));
   }
 
   /** The compile a build of the server runs: its spec, the overlay, its namespace and exposure options. */
@@ -101,6 +130,20 @@ export class BuildsService {
     const revId = specRevisionId ?? s.current_spec_revision_id;
     if (!revId) throw new Error('server has no spec');
     return compileJobOf(s, await this.specBytes(revId), overlayYaml);
+  }
+
+  /**
+   * The hash a build of the server's current spec and published overlay has with this compiler (`buildHash`): what
+   * that build compiled, by content. A publish that compiles to an existing hash reuses that build, which keeps
+   * the overlay revision it was first made for, so a build is matched on this, never on its revision ids.
+   */
+  async currentHash(s: { current_spec_revision_id: string | null; published_overlay_revision_id: string | null }): Promise<string | null> {
+    if (!s.current_spec_revision_id) return null;
+    // tenant-scope: child-of-scoped (ids from a tenant-scoped server and its revisions)
+    const spec = await this.db.selectFrom('spec_revisions').select('content_hash').where('id', '=', s.current_spec_revision_id).executeTakeFirst();
+    if (!spec) return null;
+    const yaml = await this.overlayYaml(s.published_overlay_revision_id);
+    return buildHash(spec.content_hash, yaml ? sha256Hex(yaml) : '');
   }
 
   async overlayYaml(overlayRevisionId: string | null): Promise<string | null> {
@@ -147,8 +190,8 @@ export class BuildsService {
       lint_score: result.lint.score,
       orphaned_overlay_keys: toJsonColumn(result.orphanedOverlayKeys),
       profiles: toJsonColumn(result.profiles),
-      python_stubs: gz(result.pythonStubs),
-      mock_model: result.mockModel ? gz(result.mockModel) : null,
+      python_stubs: await gzOff(result.pythonStubs),
+      mock_model: result.mockModel ? await gzOff(result.mockModel) : null,
       created_at: this.clock.now(),
     };
     await this.db.transaction().execute(async (trx) => {

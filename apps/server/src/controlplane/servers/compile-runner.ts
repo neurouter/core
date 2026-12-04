@@ -1,7 +1,8 @@
 import { totalmem } from 'node:os';
 import { deserialize, serialize } from 'node:v8';
 import { Worker, type ResourceLimits } from 'node:worker_threads';
-import { gunzipSync, gzipSync } from 'node:zlib';
+import { promisify } from 'node:util';
+import { gunzip, gunzipSync, gzipSync } from 'node:zlib';
 import { compile, type CompileResult, type CompileStage } from '@neurouter/compiler';
 import type { CompileInput } from '@neurouter/shared';
 import { AppError } from '../../kernel/lib/errors.js';
@@ -55,6 +56,13 @@ export function packResult(r: CompileResult): Buffer {
 
 export function unpackResult(b: Uint8Array): CompileResult {
   return deserialize(gunzipSync(b)) as CompileResult;
+}
+
+const gunzipAsync = promisify(gunzip);
+
+/** `unpackResult` with the gunzip on the libuv pool (R-04: only the deserialize runs on the request thread). */
+export async function unpackResultAsync(b: Uint8Array): Promise<CompileResult> {
+  return deserialize(await gunzipAsync(b)) as CompileResult;
 }
 
 /** The error of a compile that ran out of its heap: a clear import error, never a dead instance (R-02). */
@@ -194,7 +202,7 @@ export class CompileRunner {
       const result = await inProcess(job, onStage);
       return { result, packed: packResult(result) };
     }
-    return { result: unpackResult(packed), packed };
+    return { result: await unpackResultAsync(packed), packed };
   }
 }
 

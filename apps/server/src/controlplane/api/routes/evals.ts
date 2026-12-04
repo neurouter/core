@@ -344,7 +344,8 @@ export async function evalsRoutes(app: FastifyInstance, c0: ApiContext): Promise
     if (mode === 'publish') {
       const r = await ev.apply(tenantOf(req), sg.id, 'publish', req.body?.message ?? null, userOf(req));
       const rev = await db.selectFrom('overlay_revisions').where('tenant_id', '=', tenantOf(req)).selectAll().where('id', '=', r.revisionId!).executeTakeFirstOrThrow();
-      const b = await db.selectFrom('builds').where('tenant_id', '=', tenantOf(req)).selectAll().where('overlay_revision_id', '=', rev.id).orderBy('created_at', 'desc').executeTakeFirstOrThrow();
+      // the build the publish made or reused (a reused build keeps the revision it was first made for: N-1)
+      const b = await db.selectFrom('builds').where('tenant_id', '=', tenantOf(req)).selectAll().where('id', '=', r.buildId!).executeTakeFirstOrThrow();
       const pinned = await db.selectFrom('environments').where('tenant_id', '=', tenantOf(req)).select(['id', 'slug']).where('build_id', '=', b.id).execute();
       return { suggestion: await suggestionRow(r.suggestion), publish: { revision: await c.views.overlayRow(rev), build: await c.views.buildRow(b), pinnedEnvironments: pinned } };
     }
