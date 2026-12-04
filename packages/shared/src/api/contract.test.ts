@@ -20,7 +20,7 @@ const SPEC_KEYS = [
   // §14.3
   'metrics.overview', 'metrics.timeseries', 'metrics.toolUsage',
   // §14.4
-  'servers.list', 'servers.create', 'servers.get', 'servers.update', 'servers.delete', 'servers.connect',
+  'servers.list', 'servers.create', 'servers.get', 'servers.update', 'servers.delete', 'servers.connect', 'servers.rebuild',
   // §14.5
   'specs.list', 'specs.reimport', 'specs.get', 'specs.download', 'specs.diff', 'builds.list', 'builds.get', 'builds.stubs',
   // §14.6
