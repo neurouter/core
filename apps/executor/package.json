@@ -1,6 +1,6 @@
 {
   "name": "@neurouter/executor",
-  "version": "0.6.9",
+  "version": "0.6.10",
   "description": "Neurouter code-mode executor: sandboxed Python (Monty) for MCP code mode",
   "keywords": [
     "mcp",
