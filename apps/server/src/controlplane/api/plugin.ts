@@ -28,6 +28,11 @@ export const ROUTE_MODULES: ApiRouteModule[] = [authRoutes, serverRoutes, toolRo
 
 /** Console REST API (§14): session/CSRF/access gate, then every route module. */
 export async function apiPlugin(app: FastifyInstance, c: ApiContext): Promise<void> {
+  // R-08: `content-type: application/json` with an empty body (a DELETE, a POST whose body is all optional) is no
+  // body, not a 400; any other text is parsed as Fastify's default JSON parser does (this scope only)
+  const json = app.getDefaultJsonParser('error', 'error');
+  app.removeContentTypeParser('application/json');
+  app.addContentTypeParser('application/json', { parseAs: 'string' }, (req, body, done) => (typeof body === 'string' && body.trim() === '' ? done(null, undefined) : json(req, body as string, done)));
   installWebAuth(app, { db: c.dbs.main.db, sessions: c.sessions, audit: c.audit, demoReadOnly: c.config.env.NEUROUTER_DEMO_READ_ONLY, tenancy: c.tenancy, maintenance: c.config.env.NEUROUTER_MAINTENANCE });
   for (const m of ROUTE_MODULES) await m(app, c);
 }

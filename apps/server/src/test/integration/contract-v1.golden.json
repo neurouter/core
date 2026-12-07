@@ -2083,7 +2083,7 @@
   "content": [
    {
     "type": "text",
-    "text": "{\"id\":\"order_1\",\"customerId\":\"ectoderm\",\"status\":\"paid\",\"items\":[{\"sku\":\"SKU-QQNZ78\",\"quantity\":73,\"unitPrice\":472.9}],\"total\":184.68,\"currency\":\"EUR\",\"shippingAddress\":{\"line1\":\"6078 Rodriguez Mountain\",\"line2\":\"Suite 216\",\"city\":\"Jessycafurt\",\"postalCode\":\"44913-4299\",\"country\":\"KN\"},\"note\":\"We need to generate the online SCSI application!\",\"createdAt\":\"2026-01-15T04:38:59.755Z\"}"
+    "text": "{\"id\":\"order_1\",\"customerId\":\"customer_2\",\"status\":\"paid\",\"items\":[{\"sku\":\"SKU-QQNZ78\",\"quantity\":73,\"unitPrice\":472.9}],\"total\":184.68,\"currency\":\"EUR\",\"shippingAddress\":{\"line1\":\"6078 Rodriguez Mountain\",\"line2\":\"Suite 216\",\"city\":\"Jessycafurt\",\"postalCode\":\"44913-4299\",\"country\":\"KN\"},\"note\":\"We need to generate the online SCSI application!\",\"createdAt\":\"2026-01-15T04:38:59.755Z\"}"
    },
    {
     "type": "text",
@@ -2092,7 +2092,7 @@
   ],
   "structuredContent": {
    "id": "order_1",
-   "customerId": "ectoderm",
+   "customerId": "customer_2",
    "status": "paid",
    "items": [
     {
@@ -2122,7 +2122,7 @@
   "content": [
    {
     "type": "text",
-    "text": "{\"nextCursor\":\"2\",\"total_count\":20,\"items\":[{\"id\":\"order_1\",\"customerId\":\"ectoderm\",\"status\":\"paid\",\"items\":[{\"sku\":\"SKU-QQNZ78\",\"quantity\":73,\"unitPrice\":472.9}],\"total\":184.68,\"currency\":\"EUR\",\"shippingAddress\":{\"line1\":\"6078 Rodriguez Mountain\",\"line2\":\"Suite 216\",\"city\":\"Jessycafurt\",\"postalCode\":\"44913-4299\",\"country\":\"KN\"},\"note\":\"We need to generate the online SCSI application!\",\"createdAt\":\"2026-01-15T04:38:59.755Z\"},{\"id\":\"order_2\",\"customerId\":\"suitcase\",\"status\":\"cancelled\",\"items\":[{\"sku\":\"SKU-UGL10D\",\"quantity\":26,\"unitPrice\":46.75},{\"sku\":\"SKU-8UNWEE\",\"quantity\":83,\"unitPrice\":497.74},{\"sku\":\"SKU-UCFV3F\",\"quantity\":26,\"unitPrice\":350.8}],\"total\":1993.77,\"currency\":\"usd\",\"shippingAddress\":{\"line1\":\"776 Stark Summit\",\"line2\":\"Suite 518\",\"city\":\"East Sergio\",\"postalCode\":\"92121\",\"country\":\"BN\"},\"note\":\"parsing the panel won't do anything, we need to hack the cross-platform COM interface!\",\"createdAt\":\"2026-01-14T22:47:07.819Z\"}]}"
+    "text": "{\"nextCursor\":\"2\",\"total_count\":20,\"items\":[{\"id\":\"order_1\",\"customerId\":\"customer_2\",\"status\":\"paid\",\"items\":[{\"sku\":\"SKU-QQNZ78\",\"quantity\":73,\"unitPrice\":472.9}],\"total\":184.68,\"currency\":\"EUR\",\"shippingAddress\":{\"line1\":\"6078 Rodriguez Mountain\",\"line2\":\"Suite 216\",\"city\":\"Jessycafurt\",\"postalCode\":\"44913-4299\",\"country\":\"KN\"},\"note\":\"We need to generate the online SCSI application!\",\"createdAt\":\"2026-01-15T04:38:59.755Z\"},{\"id\":\"order_2\",\"customerId\":\"customer_16\",\"status\":\"cancelled\",\"items\":[{\"sku\":\"SKU-UGL10D\",\"quantity\":26,\"unitPrice\":46.75},{\"sku\":\"SKU-8UNWEE\",\"quantity\":83,\"unitPrice\":497.74},{\"sku\":\"SKU-UCFV3F\",\"quantity\":26,\"unitPrice\":350.8}],\"total\":1993.77,\"currency\":\"usd\",\"shippingAddress\":{\"line1\":\"776 Stark Summit\",\"line2\":\"Suite 518\",\"city\":\"East Sergio\",\"postalCode\":\"92121\",\"country\":\"BN\"},\"note\":\"parsing the panel won't do anything, we need to hack the cross-platform COM interface!\",\"createdAt\":\"2026-01-14T22:47:07.819Z\"}]}"
    }
   ],
   "structuredContent": {
@@ -2131,7 +2131,7 @@
    "items": [
     {
      "id": "order_1",
-     "customerId": "ectoderm",
+     "customerId": "customer_2",
      "status": "paid",
      "items": [
       {
@@ -2154,7 +2154,7 @@
     },
     {
      "id": "order_2",
-     "customerId": "suitcase",
+     "customerId": "customer_16",
      "status": "cancelled",
      "items": [
       {
@@ -2261,12 +2261,12 @@
   "content": [
    {
     "type": "text",
-    "text": "{\"id\":\"shipment_1\",\"orderId\":\"discourse\",\"carrier\":\"dhl\",\"trackingNumber\":\"pop\",\"status\":\"delivered\",\"estimatedDelivery\":\"2026-01-15\"}"
+    "text": "{\"id\":\"shipment_1\",\"orderId\":\"order_18\",\"carrier\":\"dhl\",\"trackingNumber\":\"pop\",\"status\":\"delivered\",\"estimatedDelivery\":\"2026-01-15\"}"
    }
   ],
   "structuredContent": {
    "id": "shipment_1",
-   "orderId": "discourse",
+   "orderId": "order_18",
    "carrier": "dhl",
    "trackingNumber": "pop",
    "status": "delivered",
@@ -2463,7 +2463,7 @@
       "additionalProperties": false
      },
      "args": "order_id*: string",
-     "score": 0.02254
+     "score": 0.022873
     },
     {
      "name": "create_refund",
@@ -2502,7 +2502,7 @@
       "additionalProperties": false
      },
      "args": "order_id*: string, amount*: number, reason*: \"damaged\"|\"not_received\"|\"wrong_item\"|\"goodwill\"",
-     "score": 0.021393
+     "score": 0.021893
     },
     {
      "name": "get_order",
@@ -2524,7 +2524,7 @@
       "additionalProperties": false
      },
      "args": "order_id*: string",
-     "score": 0.021129
+     "score": 0.021629
     },
     {
      "name": "cancel_order",
@@ -2556,7 +2556,7 @@
       "additionalProperties": false
      },
      "args": "order_id*: string, reason?: \"customer_request\"|\"out_of_stock\"|\"fraud\"|\"other\"",
-     "score": 0.020625
+     "score": 0.021125
     },
     {
      "name": "update_order",
@@ -2611,7 +2611,7 @@
       "additionalProperties": false
      },
      "args": "order_id*: string, shippingAddress?: object, note?: string",
-     "score": 0.020385
+     "score": 0.020885
     },
     {
      "name": "create_order",
@@ -2683,7 +2683,7 @@
       "additionalProperties": false
      },
      "args": "customerId*: string, items*: object[], shippingAddress?: object",
-     "score": 0.020152
+     "score": 0.020652
     },
     {
      "name": "list_orders",
@@ -2766,7 +2766,7 @@
   "content": [
    {
     "type": "text",
-    "text": "# In run_script call these as acme.<name>(...), e.g. acme.list_orders(...); helpers as ops.<name>(...).\n# Built-ins: len, range, enumerate, zip, sorted, reversed, min, max, sum, any, all, abs, round, divmod, pow, int, float, str, bool, list, dict, set, frozenset, tuple, isinstance, type, iter, next, repr, chr, ord, hex, print (type takes one argument). No map/filter (use comprehensions), no getattr/hasattr (results are dicts).\n\ndef list_orders(*, status: Literal[\"pending\", \"paid\", \"shipped\", \"delivered\", \"cancelled\", \"refunded\"] | None = None, customer_id: str | None = None, limit: int = 20, cursor: str | None = None) -> ListOrdersResult\n    \"\"\"List orders\"\"\"\n\ndef create_order(*, customerId: str, items: list[LineItem], shippingAddress: Address | None = None) -> dict[str, Any]\n    \"\"\"Create an order\"\"\"\n\ndef get_customer(*, customer_id: str) -> Customer\n    \"\"\"Get a customer\"\"\"\n\ndef create_customer(*, name: str, email: str, phone: str | None = None) -> dict[str, Any]\n    \"\"\"Create a customer\"\"\"\n\ndef cancel_order(*, order_id: str, reason: Literal[\"customer_request\", \"out_of_stock\", \"fraud\", \"other\"] | None = None) -> dict[str, Any]\n    \"\"\"Cancel an order\"\"\"\n\ndef list_customers(*, q: str | None = None, limit: int = 20, cursor: str | None = None) -> ListCustomersResult\n    \"\"\"List customers\"\"\"\n\ndef update_order(*, order_id: str, shippingAddress: Address | None = None, note: str | None = None) -> dict[str, Any]\n    \"\"\"Update an order\"\"\"\n\ndef get_order(*, order_id: str) -> Order\n    \"\"\"Get an order\"\"\""
+    "text": "# In run_script call these as acme.<name>(...), e.g. acme.list_orders(...); helpers as ops.<name>(...).\n# Built-ins: len, range, enumerate, zip, sorted, reversed, min, max, sum, any, all, abs, round, divmod, pow, int, float, str, bool, list, dict, set, frozenset, tuple, isinstance, type, iter, next, repr, chr, ord, hex, print (type takes one argument). No map/filter (use comprehensions), no getattr/hasattr (results are dicts).\n\ndef list_orders(*, status: Literal[\"pending\", \"paid\", \"shipped\", \"delivered\", \"cancelled\", \"refunded\"] | None = None, customer_id: str | None = None, limit: int = 20, cursor: str | None = None) -> ListOrdersResult\n    \"\"\"List orders\"\"\"\n\ndef get_customer(*, customer_id: str) -> Customer\n    \"\"\"Get a customer\"\"\"\n\ndef create_order(*, customerId: str, items: list[LineItem], shippingAddress: Address | None = None) -> dict[str, Any]\n    \"\"\"Create an order\"\"\"\n\ndef create_customer(*, name: str, email: str, phone: str | None = None) -> dict[str, Any]\n    \"\"\"Create a customer\"\"\"\n\ndef cancel_order(*, order_id: str, reason: Literal[\"customer_request\", \"out_of_stock\", \"fraud\", \"other\"] | None = None) -> dict[str, Any]\n    \"\"\"Cancel an order\"\"\"\n\ndef list_customers(*, q: str | None = None, limit: int = 20, cursor: str | None = None) -> ListCustomersResult\n    \"\"\"List customers\"\"\"\n\ndef update_order(*, order_id: str, shippingAddress: Address | None = None, note: str | None = None) -> dict[str, Any]\n    \"\"\"Update an order\"\"\"\n\ndef get_order(*, order_id: str) -> Order\n    \"\"\"Get an order\"\"\""
    }
   ],
   "structuredContent": {
@@ -2779,7 +2779,17 @@
      "write": false,
      "pySignature": "def list_orders(*, status: Literal[\"pending\", \"paid\", \"shipped\", \"delivered\", \"cancelled\", \"refunded\"] | None = None, customer_id: str | None = None, limit: int = 20, cursor: str | None = None) -> ListOrdersResult",
      "pyName": "acme.list_orders",
-     "score": 0.021393
+     "score": 0.021893
+    },
+    {
+     "name": "get_customer",
+     "title": "Get a customer",
+     "description": "Get a customer\n\nReturns one customer with their lifetime order count and spend.",
+     "readOnly": true,
+     "write": false,
+     "pySignature": "def get_customer(*, customer_id: str) -> Customer",
+     "pyName": "acme.get_customer",
+     "score": 0.021373
     },
     {
      "name": "create_order",
@@ -2792,16 +2802,6 @@
      "score": 0.021129
     },
     {
-     "name": "get_customer",
-     "title": "Get a customer",
-     "description": "Get a customer\n\nReturns one customer with their lifetime order count and spend.",
-     "readOnly": true,
-     "write": false,
-     "pySignature": "def get_customer(*, customer_id: str) -> Customer",
-     "pyName": "acme.get_customer",
-     "score": 0.020873
-    },
-    {
      "name": "create_customer",
      "title": "Create a customer",
      "description": "Create a customer\n\nCreates a customer account.",
@@ -2809,7 +2809,7 @@
      "write": true,
      "pySignature": "def create_customer(*, name: str, email: str, phone: str | None = None) -> dict[str, Any]",
      "pyName": "acme.create_customer",
-     "score": 0.020625
+     "score": 0.021125
     },
     {
      "name": "cancel_order",
@@ -4471,12 +4471,12 @@
   "content": [
    {
     "type": "text",
-    "text": "{\"id\":\"order_2\",\"customerId\":\"suitcase\",\"status\":\"cancelled\",\"items\":[{\"sku\":\"SKU-UGL10D\",\"quantity\":26,\"unitPrice\":46.75},{\"sku\":\"SKU-8UNWEE\",\"quantity\":83,\"unitPrice\":497.74},{\"sku\":\"SKU-UCFV3F\",\"quantity\":26,\"unitPrice\":350.8}],\"total\":1993.77,\"currency\":\"usd\",\"shippingAddress\":{\"line1\":\"776 Stark Summit\",\"line2\":\"Suite 518\",\"city\":\"East Sergio\",\"postalCode\":\"92121\",\"country\":\"BN\"},\"note\":\"parsing the panel won't do anything, we need to hack the cross-platform COM interface!\",\"createdAt\":\"2026-01-14T22:47:07.819Z\"}"
+    "text": "{\"id\":\"order_2\",\"customerId\":\"customer_16\",\"status\":\"cancelled\",\"items\":[{\"sku\":\"SKU-UGL10D\",\"quantity\":26,\"unitPrice\":46.75},{\"sku\":\"SKU-8UNWEE\",\"quantity\":83,\"unitPrice\":497.74},{\"sku\":\"SKU-UCFV3F\",\"quantity\":26,\"unitPrice\":350.8}],\"total\":1993.77,\"currency\":\"usd\",\"shippingAddress\":{\"line1\":\"776 Stark Summit\",\"line2\":\"Suite 518\",\"city\":\"East Sergio\",\"postalCode\":\"92121\",\"country\":\"BN\"},\"note\":\"parsing the panel won't do anything, we need to hack the cross-platform COM interface!\",\"createdAt\":\"2026-01-14T22:47:07.819Z\"}"
    }
   ],
   "structuredContent": {
    "id": "order_2",
-   "customerId": "suitcase",
+   "customerId": "customer_16",
    "status": "cancelled",
    "items": [
     {

@@ -4,13 +4,15 @@ import type { ToolDef } from '@neurouter/shared';
  * Data-plane functions the console uses, injected by the composition root (`deps.ts`) so the
  * control plane never imports the data plane (A1).
  */
-/** One Test connection probe (no credential is sent). */
+/** One Test connection probe (no credential is sent, except a saved environment's to its saved base URL). */
 export interface ConnectionProbe {
   ok: boolean;
   outcome: 'ok' | 'warning' | 'fail';
   latencyMs: number | null;
   status?: number;
   detail: string;
+  /** The probe sent the environment's credential and the API rejected it (401). */
+  credentialRejected?: true;
 }
 
 export interface ConsolePorts {

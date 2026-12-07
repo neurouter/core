@@ -1,5 +1,5 @@
 import type { Selectable } from 'kysely';
-import { ERROR_CATALOG, fillTemplate, type CallDetail, type ErrorCode, type PrincipalView, type TaskRow, type TimelineItem } from '@neurouter/shared';
+import { ERROR_CATALOG, errorTitle, fillTemplate, type CallDetail, type ErrorCode, type PrincipalView, type TaskRow, type TimelineItem } from '@neurouter/shared';
 import type { AuditLogTable, TasksTable } from '../../kernel/db/schema.js';
 import { toIso, toIsoOrNull } from '../../kernel/lib/clock.js';
 import { parseJsonColumn } from '../../kernel/lib/json.js';
@@ -171,10 +171,10 @@ export class TracesService {
       const code = (ev?.code ?? a.error_code ?? 'upstream_error') as ErrorCode;
       const cat = ERROR_CATALOG[code];
       const detail = parseJsonColumn<Record<string, unknown>>(ev?.detail) ?? {};
-      error = cat ? { code, title: cat.title, explanation: fillTemplate(cat.explanation, detail), ...callErrorExtras(a, detail, cat.howToFix) } : { code, title: code, explanation: a.error_message ?? '', ...callErrorExtras(a, detail) };
+      error = cat ? { code, title: errorTitle(code, detail), explanation: fillTemplate(cat.explanation, detail), ...callErrorExtras(a, detail, cat.howToFix) } : { code, title: code, explanation: a.error_message ?? '', ...callErrorExtras(a, detail) };
     } else if (a.error_code) {
       const cat = ERROR_CATALOG[a.error_code as ErrorCode];
-      error = { code: a.error_code, title: cat?.title ?? a.error_code, explanation: a.error_message ?? '', ...callErrorExtras(a, {}, cat?.howToFix) };
+      error = { code: a.error_code, title: errorTitle(a.error_code, a.upstream_status ? { status: a.upstream_status } : {}), explanation: a.error_message ?? '', ...callErrorExtras(a, {}, cat?.howToFix) };
     }
     const storeOutputs = await this.c.settings.get('auditStoreFullOutput', a.tenant_id);
     return {

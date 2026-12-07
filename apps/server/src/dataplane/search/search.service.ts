@@ -80,12 +80,19 @@ export class ToolSearchService {
     // name-coverage boost: prefer tools whose name words are all asked for (create an issue → issues_create
     // before issues_create_comment). Small enough to only reorder near-ties of the fused ranking.
     const qWords = new Set(stemWords(query));
+    // P1b-10: the stems make `user` and `users` one word, so the boost cannot tell the single-record tool from the
+    // list (and a keyword rank that counts how often a description repeats the word then decides). A tenth as much
+    // again for name words in the very form the query uses: "the current user" → get_user, "list users" → get_users.
+    const qForms = new Set(nameWords(query));
     const ranked = fused
       .map((c) => {
-        const words = stemWords(allowed.get(c.id) ?? '').filter((w) => !NAME_STOP.has(w));
+        const name = allowed.get(c.id) ?? '';
+        const words = stemWords(name).filter((w) => !NAME_STOP.has(w));
         const hit = (w: string) => qWords.has(w) || [...qWords].some((q) => q.length >= 4 && w.length >= 4 && (q.startsWith(w) || w.startsWith(q)));
         const covered = words.length ? words.filter(hit).length / words.length : 0;
-        return { ...c, score: c.score + covered * 0.01 };
+        const forms = nameWords(name).filter((w) => !NAME_STOP.has(w));
+        const sameForm = forms.length ? forms.filter((w) => qForms.has(w)).length / forms.length : 0;
+        return { ...c, score: c.score + covered * 0.01 + sameForm * 0.001 };
       })
       .sort((a, b) => b.score - a.score || (allowed.get(a.id) ?? '').localeCompare(allowed.get(b.id) ?? ''))
       .slice(0, limit);
@@ -95,6 +102,11 @@ export class ToolSearchService {
 
 /** Connector words that carry no meaning in tool names (`issues_list_for_repo`). */
 const NAME_STOP = new Set(['for', 'by', 'in', 'of', 'the', 'a', 'an', 'to', 'on', 'and', 'or', 'with', 'from']);
+
+/** Lower-cased words as written (`get_users` → get, users). */
+function nameWords(s: string): string[] {
+  return s.toLowerCase().match(/[a-z0-9]+/g) ?? [];
+}
 
 /** Lower-cased word stems (`issues_create` → issue, create). */
 export function stemWords(s: string): string[] {

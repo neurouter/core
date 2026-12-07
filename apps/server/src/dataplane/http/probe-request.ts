@@ -77,9 +77,17 @@ export function probeOperation(tools: readonly ToolDef[]): (ToolDef & { binding:
 
 /**
  * The request the probe sends for `tool`: built by the same {@link buildHttpRequest} as a real call (base URL +
- * path template, overlay defaults), without a credential and without the environment's static headers. The host
- * check is the call's business, not the probe's: the probe may test an unsaved base URL.
+ * path template, overlay defaults). `auth`: the environment's resolved credential and static headers, given only when
+ * the probe tests the saved base URL (P1b-15); without it the request carries neither. The host check is the call's
+ * business, not the probe's: the probe may test an unsaved base URL.
  */
-export function probeRequest(tool: ToolDef, baseUrl: string, version: string): BuiltRequest {
-  return buildHttpRequest(tool, bareArgs(tool), { baseUrl, headers: {}, allowedHosts: [new URL(callBaseUrl(tool, baseUrl)).host], credentials: { headers: {}, query: {} } }, version);
+export function probeRequest(tool: ToolDef, baseUrl: string, version: string, auth: ProbeAuth | null = null): BuiltRequest {
+  return buildHttpRequest(tool, bareArgs(tool), { baseUrl, headers: auth?.staticHeaders ?? {}, allowedHosts: [new URL(callBaseUrl(tool, baseUrl)).host], credentials: { headers: auth?.headers ?? {}, query: auth?.query ?? {} } }, version);
+}
+
+/** A resolved credential (and static headers) the probe sends, as a call to the environment would. */
+export interface ProbeAuth {
+  headers: Record<string, string>;
+  query: Record<string, string>;
+  staticHeaders: Record<string, string>;
 }

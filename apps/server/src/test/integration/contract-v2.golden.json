@@ -3390,14 +3390,14 @@
   "content": [
    {
     "type": "text",
-    "text": "{\"ok\":true,\"data\":{\"id\":\"order_1\",\"customerId\":\"ectoderm\",\"status\":\"paid\",\"items\":[{\"sku\":\"SKU-QQNZ78\",\"quantity\":73,\"unitPrice\":472.9}],\"total\":184.68,\"currency\":\"EUR\",\"shippingAddress\":{\"line1\":\"6078 Rodriguez Mountain\",\"line2\":\"Suite 216\",\"city\":\"Jessycafurt\",\"postalCode\":\"44913-4299\",\"country\":\"KN\"},\"note\":\"We need to generate the online SCSI application!\",\"createdAt\":\"2026-01-15T04:38:59.755Z\"},\"page\":null,\"truncated\":null,\"error\":null,\"state\":{\"env\":\"mock\",\"writes\":\"on\",\"task\":\"t_<id>\",\"call\":1}}"
+    "text": "{\"ok\":true,\"data\":{\"id\":\"order_1\",\"customerId\":\"customer_2\",\"status\":\"paid\",\"items\":[{\"sku\":\"SKU-QQNZ78\",\"quantity\":73,\"unitPrice\":472.9}],\"total\":184.68,\"currency\":\"EUR\",\"shippingAddress\":{\"line1\":\"6078 Rodriguez Mountain\",\"line2\":\"Suite 216\",\"city\":\"Jessycafurt\",\"postalCode\":\"44913-4299\",\"country\":\"KN\"},\"note\":\"We need to generate the online SCSI application!\",\"createdAt\":\"2026-01-15T04:38:59.755Z\"},\"page\":null,\"truncated\":null,\"error\":null,\"state\":{\"env\":\"mock\",\"writes\":\"on\",\"task\":\"t_<id>\",\"call\":1}}"
    }
   ],
   "structuredContent": {
    "ok": true,
    "data": {
     "id": "order_1",
-    "customerId": "ectoderm",
+    "customerId": "customer_2",
     "status": "paid",
     "items": [
      {
@@ -3437,14 +3437,14 @@
   "content": [
    {
     "type": "text",
-    "text": "{\"ok\":true,\"data\":{\"id\":\"order_1\",\"customerId\":\"ectoderm\",\"status\":\"paid\",\"items\":[{\"sku\":\"SKU-QQNZ78\",\"quantity\":73,\"unitPrice\":472.9}],\"total\":184.68,\"currency\":\"EUR\",\"shippingAddress\":{\"line1\":\"6078 Rodriguez Mountain\",\"line2\":\"Suite 216\",\"city\":\"Jessycafurt\",\"postalCode\":\"44913-4299\",\"country\":\"KN\"},\"note\":\"We need to generate the online SCSI application!\",\"createdAt\":\"2026-01-15T04:38:59.755Z\"},\"page\":null,\"truncated\":null,\"error\":null,\"state\":{\"task\":\"t_<id>\",\"call\":2,\"streak\":2}}"
+    "text": "{\"ok\":true,\"data\":{\"id\":\"order_1\",\"customerId\":\"customer_2\",\"status\":\"paid\",\"items\":[{\"sku\":\"SKU-QQNZ78\",\"quantity\":73,\"unitPrice\":472.9}],\"total\":184.68,\"currency\":\"EUR\",\"shippingAddress\":{\"line1\":\"6078 Rodriguez Mountain\",\"line2\":\"Suite 216\",\"city\":\"Jessycafurt\",\"postalCode\":\"44913-4299\",\"country\":\"KN\"},\"note\":\"We need to generate the online SCSI application!\",\"createdAt\":\"2026-01-15T04:38:59.755Z\"},\"page\":null,\"truncated\":null,\"error\":null,\"state\":{\"task\":\"t_<id>\",\"call\":2,\"streak\":2}}"
    }
   ],
   "structuredContent": {
    "ok": true,
    "data": {
     "id": "order_1",
-    "customerId": "ectoderm",
+    "customerId": "customer_2",
     "status": "paid",
     "items": [
      {
@@ -3483,7 +3483,7 @@
   "content": [
    {
     "type": "text",
-    "text": "{\"ok\":true,\"data\":{\"nextCursor\":\"2\",\"total_count\":20,\"items\":[{\"id\":\"order_1\",\"customerId\":\"ectoderm\",\"status\":\"paid\",\"items\":[{\"sku\":\"SKU-QQNZ78\",\"quantity\":73,\"unitPrice\":472.9}],\"total\":184.68,\"currency\":\"EUR\",\"shippingAddress\":{\"line1\":\"6078 Rodriguez Mountain\",\"line2\":\"Suite 216\",\"city\":\"Jessycafurt\",\"postalCode\":\"44913-4299\",\"country\":\"KN\"},\"note\":\"We need to generate the online SCSI application!\",\"createdAt\":\"2026-01-15T04:38:59.755Z\"},{\"id\":\"order_2\",\"customerId\":\"suitcase\",\"status\":\"cancelled\",\"items\":[{\"sku\":\"SKU-UGL10D\",\"quantity\":26,\"unitPrice\":46.75},{\"sku\":\"SKU-8UNWEE\",\"quantity\":83,\"unitPrice\":497.74},{\"sku\":\"SKU-UCFV3F\",\"quantity\":26,\"unitPrice\":350.8}],\"total\":1993.77,\"currency\":\"usd\",\"shippingAddress\":{\"line1\":\"776 Stark Summit\",\"line2\":\"Suite 518\",\"city\":\"East Sergio\",\"postalCode\":\"92121\",\"country\":\"BN\"},\"note\":\"parsing the panel won't do anything, we need to hack the cross-platform COM interface!\",\"createdAt\":\"2026-01-14T22:47:07.819Z\"}]},\"page\":{\"count\":2,\"total\":20,\"has_more\":true,\"next_cursor\":\"c_<cursor>\"},\"truncated\":null,\"error\":null,\"state\":{\"task\":\"t_<id>\",\"call\":3}}"
+    "text": "{\"ok\":true,\"data\":{\"nextCursor\":\"2\",\"total_count\":20,\"items\":[{\"id\":\"order_1\",\"customerId\":\"customer_2\",\"status\":\"paid\",\"items\":[{\"sku\":\"SKU-QQNZ78\",\"quantity\":73,\"unitPrice\":472.9}],\"total\":184.68,\"currency\":\"EUR\",\"shippingAddress\":{\"line1\":\"6078 Rodriguez Mountain\",\"line2\":\"Suite 216\",\"city\":\"Jessycafurt\",\"postalCode\":\"44913-4299\",\"country\":\"KN\"},\"note\":\"We need to generate the online SCSI application!\",\"createdAt\":\"2026-01-15T04:38:59.755Z\"},{\"id\":\"order_2\",\"customerId\":\"customer_16\",\"status\":\"cancelled\",\"items\":[{\"sku\":\"SKU-UGL10D\",\"quantity\":26,\"unitPrice\":46.75},{\"sku\":\"SKU-8UNWEE\",\"quantity\":83,\"unitPrice\":497.74},{\"sku\":\"SKU-UCFV3F\",\"quantity\":26,\"unitPrice\":350.8}],\"total\":1993.77,\"currency\":\"usd\",\"shippingAddress\":{\"line1\":\"776 Stark Summit\",\"line2\":\"Suite 518\",\"city\":\"East Sergio\",\"postalCode\":\"92121\",\"country\":\"BN\"},\"note\":\"parsing the panel won't do anything, we need to hack the cross-platform COM interface!\",\"createdAt\":\"2026-01-14T22:47:07.819Z\"}]},\"page\":{\"count\":2,\"total\":20,\"has_more\":true,\"next_cursor\":\"c_<cursor>\"},\"truncated\":null,\"error\":null,\"state\":{\"task\":\"t_<id>\",\"call\":3}}"
    }
   ],
   "structuredContent": {
@@ -3494,7 +3494,7 @@
     "items": [
      {
       "id": "order_1",
-      "customerId": "ectoderm",
+      "customerId": "customer_2",
       "status": "paid",
       "items": [
        {
@@ -3517,7 +3517,7 @@
      },
      {
       "id": "order_2",
-      "customerId": "suitcase",
+      "customerId": "customer_16",
       "status": "cancelled",
       "items": [
        {
@@ -3572,7 +3572,7 @@
   "content": [
    {
     "type": "text",
-    "text": "{\"ok\":true,\"data\":{\"nextCursor\":\"4\",\"total_count\":20,\"items\":[{\"id\":\"order_3\",\"customerId\":\"provision\",\"status\":\"delivered\",\"items\":[{\"sku\":\"SKU-AVYNBN\",\"quantity\":84,\"unitPrice\":632.3},{\"sku\":\"SKU-HQ07YH\",\"quantity\":47,\"unitPrice\":192.9},{\"sku\":\"SKU-NOUR5F\",\"quantity\":101,\"unitPrice\":998.41}],\"total\":1804.82,\"currency\":\"usd\",\"shippingAddress\":{\"line1\":\"75115 Bertram Plain\",\"line2\":\"Suite 228\",\"city\":\"Rowlett\",\"postalCode\":\"76532\",\"country\":\"PN\"},\"note\":\"I'll hack the 1080p XML microchip, that should hard drive the IB program!\",\"createdAt\":\"2026-01-14T17:32:07.646Z\"},{\"id\":\"order_4\",\"customerId\":\"pasta\",\"status\":\"cancelled\",\"items\":[{\"sku\":\"SKU-YGE8WX\",\"quantity\":89,\"unitPrice\":391.16},{\"sku\":\"SKU-PLMB05\",\"quantity\":46,\"unitPrice\":417.16}],\"total\":941.63,\"currency\":\"chf\",\"shippingAddress\":{\"line1\":\"597 S Central Avenue\",\"line2\":\"Suite 653\",\"city\":\"Port Francisca\",\"postalCode\":\"69114\",\"country\":\"BI\"},\"note\":\"You can't back up the sensor without backing up the wireless XSS array!\",\"createdAt\":\"2026-01-14T10:46:18.257Z\"}]},\"page\":{\"count\":2,\"total\":20,\"has_more\":true,\"next_cursor\":\"c_<cursor>\"},\"truncated\":null,\"error\":null,\"state\":{\"task\":\"t_<id>\",\"call\":4}}"
+    "text": "{\"ok\":true,\"data\":{\"nextCursor\":\"4\",\"total_count\":20,\"items\":[{\"id\":\"order_3\",\"customerId\":\"customer_9\",\"status\":\"delivered\",\"items\":[{\"sku\":\"SKU-AVYNBN\",\"quantity\":84,\"unitPrice\":632.3},{\"sku\":\"SKU-HQ07YH\",\"quantity\":47,\"unitPrice\":192.9},{\"sku\":\"SKU-NOUR5F\",\"quantity\":101,\"unitPrice\":998.41}],\"total\":1804.82,\"currency\":\"usd\",\"shippingAddress\":{\"line1\":\"75115 Bertram Plain\",\"line2\":\"Suite 228\",\"city\":\"Rowlett\",\"postalCode\":\"76532\",\"country\":\"PN\"},\"note\":\"I'll hack the 1080p XML microchip, that should hard drive the IB program!\",\"createdAt\":\"2026-01-14T17:32:07.646Z\"},{\"id\":\"order_4\",\"customerId\":\"customer_10\",\"status\":\"cancelled\",\"items\":[{\"sku\":\"SKU-YGE8WX\",\"quantity\":89,\"unitPrice\":391.16},{\"sku\":\"SKU-PLMB05\",\"quantity\":46,\"unitPrice\":417.16}],\"total\":941.63,\"currency\":\"chf\",\"shippingAddress\":{\"line1\":\"597 S Central Avenue\",\"line2\":\"Suite 653\",\"city\":\"Port Francisca\",\"postalCode\":\"69114\",\"country\":\"BI\"},\"note\":\"You can't back up the sensor without backing up the wireless XSS array!\",\"createdAt\":\"2026-01-14T10:46:18.257Z\"}]},\"page\":{\"count\":2,\"total\":20,\"has_more\":true,\"next_cursor\":\"c_<cursor>\"},\"truncated\":null,\"error\":null,\"state\":{\"task\":\"t_<id>\",\"call\":4}}"
    }
   ],
   "structuredContent": {
@@ -3583,7 +3583,7 @@
     "items": [
      {
       "id": "order_3",
-      "customerId": "provision",
+      "customerId": "customer_9",
       "status": "delivered",
       "items": [
        {
@@ -3616,7 +3616,7 @@
      },
      {
       "id": "order_4",
-      "customerId": "pasta",
+      "customerId": "customer_10",
       "status": "cancelled",
       "items": [
        {
@@ -4805,7 +4805,7 @@
   "content": [
    {
     "type": "text",
-    "text": "{\"ok\":true,\"data\":{\"tools\":[{\"name\":\"list_orders\",\"purpose\":\"Lists orders, newest first.\",\"signature\":\"acme.list_orders(*, status: Literal[\\\"pending\\\", \\\"paid\\\", \\\"shipped\\\", \\\"delivered\\\", \\\"cancelled\\\", \\\"refunded\\\"] | None = None, customer_id: str | None = None, limit: int = 20, cursor: str | None = None, fields: list[str] | None = None) -> ListOrdersResult\",\"example\":\"acme.list_orders(limit=5)\",\"read_only\":true,\"destructive\":false},{\"name\":\"create_order\",\"purpose\":\"Creates a pending order for a customer with one or more line items.\",\"signature\":\"acme.create_order(*, customer_id: str, items: list[LineItem2], shipping_address: Address | None = None, fields: list[str] | None = None) -> dict[str, Any]\",\"example\":\"acme.create_order(customer_id=\\\"customer_1\\\", items=[{\\\"sku\\\": \\\"product_1\\\", \\\"quantity\\\": 1}])\",\"read_only\":false,\"destructive\":false},{\"name\":\"get_customer\",\"purpose\":\"Returns one customer with their lifetime order count and spend.\",\"signature\":\"acme.get_customer(*, customer_id: str, fields: list[str] | None = None) -> Customer\",\"example\":\"acme.get_customer(customer_id=\\\"customer_1\\\")\",\"read_only\":true,\"destructive\":false}],\"shown\":3,\"total_matches\":13,\"match\":\"strong\",\"more\":{\"count\":10,\"next\":{\"tool\":\"search_tools\",\"args\":{\"query\":\"find orders of a customer\",\"limit\":13}}}},\"page\":{\"count\":3,\"total\":13,\"has_more\":false,\"next_cursor\":null},\"truncated\":null,\"error\":null,\"state\":{\"task\":\"t_<id>\",\"call\":27},\"hint\":\"Showing 3 of 13 matches; more: search_tools({\\\"query\\\":\\\"find orders of a customer\\\",\\\"limit\\\":13}).\"}"
+    "text": "{\"ok\":true,\"data\":{\"tools\":[{\"name\":\"list_orders\",\"purpose\":\"Lists orders, newest first.\",\"signature\":\"acme.list_orders(*, status: Literal[\\\"pending\\\", \\\"paid\\\", \\\"shipped\\\", \\\"delivered\\\", \\\"cancelled\\\", \\\"refunded\\\"] | None = None, customer_id: str | None = None, limit: int = 20, cursor: str | None = None, fields: list[str] | None = None) -> ListOrdersResult\",\"example\":\"acme.list_orders(limit=5)\",\"read_only\":true,\"destructive\":false},{\"name\":\"get_customer\",\"purpose\":\"Returns one customer with their lifetime order count and spend.\",\"signature\":\"acme.get_customer(*, customer_id: str, fields: list[str] | None = None) -> Customer\",\"example\":\"acme.get_customer(customer_id=\\\"customer_1\\\")\",\"read_only\":true,\"destructive\":false},{\"name\":\"create_order\",\"purpose\":\"Creates a pending order for a customer with one or more line items.\",\"signature\":\"acme.create_order(*, customer_id: str, items: list[LineItem2], shipping_address: Address | None = None, fields: list[str] | None = None) -> dict[str, Any]\",\"example\":\"acme.create_order(customer_id=\\\"customer_1\\\", items=[{\\\"sku\\\": \\\"product_1\\\", \\\"quantity\\\": 1}])\",\"read_only\":false,\"destructive\":false}],\"shown\":3,\"total_matches\":13,\"match\":\"strong\",\"more\":{\"count\":10,\"next\":{\"tool\":\"search_tools\",\"args\":{\"query\":\"find orders of a customer\",\"limit\":13}}}},\"page\":{\"count\":3,\"total\":13,\"has_more\":false,\"next_cursor\":null},\"truncated\":null,\"error\":null,\"state\":{\"task\":\"t_<id>\",\"call\":27},\"hint\":\"Showing 3 of 13 matches; more: search_tools({\\\"query\\\":\\\"find orders of a customer\\\",\\\"limit\\\":13}).\"}"
    }
   ],
   "structuredContent": {
@@ -4822,20 +4822,20 @@
       "similarity": null
      },
      {
-      "name": "create_order",
-      "purpose": "Creates a pending order for a customer with one or more line items.",
-      "signature": "acme.create_order(*, customer_id: str, items: list[LineItem2], shipping_address: Address | None = None, fields: list[str] | None = None) -> dict[str, Any]",
-      "example": "acme.create_order(customer_id=\"customer_1\", items=[{\"sku\": \"product_1\", \"quantity\": 1}])",
-      "read_only": false,
-      "destructive": false,
-      "similarity": null
-     },
-     {
       "name": "get_customer",
       "purpose": "Returns one customer with their lifetime order count and spend.",
       "signature": "acme.get_customer(*, customer_id: str, fields: list[str] | None = None) -> Customer",
       "example": "acme.get_customer(customer_id=\"customer_1\")",
       "read_only": true,
+      "destructive": false,
+      "similarity": null
+     },
+     {
+      "name": "create_order",
+      "purpose": "Creates a pending order for a customer with one or more line items.",
+      "signature": "acme.create_order(*, customer_id: str, items: list[LineItem2], shipping_address: Address | None = None, fields: list[str] | None = None) -> dict[str, Any]",
+      "example": "acme.create_order(customer_id=\"customer_1\", items=[{\"sku\": \"product_1\", \"quantity\": 1}])",
+      "read_only": false,
       "destructive": false,
       "similarity": null
      }
@@ -5452,14 +5452,14 @@
   "content": [
    {
     "type": "text",
-    "text": "{\"ok\":true,\"data\":{\"id\":\"order_2\",\"customerId\":\"suitcase\",\"status\":\"cancelled\",\"items\":[{\"sku\":\"SKU-UGL10D\",\"quantity\":26,\"unitPrice\":46.75},{\"sku\":\"SKU-8UNWEE\",\"quantity\":83,\"unitPrice\":497.74},{\"sku\":\"SKU-UCFV3F\",\"quantity\":26,\"unitPrice\":350.8}],\"total\":1993.77,\"currency\":\"usd\",\"shippingAddress\":{\"line1\":\"776 Stark Summit\",\"line2\":\"Suite 518\",\"city\":\"East Sergio\",\"postalCode\":\"92121\",\"country\":\"BN\"},\"note\":\"parsing the panel won't do anything, we need to hack the cross-platform COM interface!\",\"createdAt\":\"2026-01-14T22:47:07.819Z\"},\"page\":null,\"truncated\":null,\"error\":null,\"state\":{\"task\":\"t_<id>\",\"call\":45}}"
+    "text": "{\"ok\":true,\"data\":{\"id\":\"order_2\",\"customerId\":\"customer_16\",\"status\":\"cancelled\",\"items\":[{\"sku\":\"SKU-UGL10D\",\"quantity\":26,\"unitPrice\":46.75},{\"sku\":\"SKU-8UNWEE\",\"quantity\":83,\"unitPrice\":497.74},{\"sku\":\"SKU-UCFV3F\",\"quantity\":26,\"unitPrice\":350.8}],\"total\":1993.77,\"currency\":\"usd\",\"shippingAddress\":{\"line1\":\"776 Stark Summit\",\"line2\":\"Suite 518\",\"city\":\"East Sergio\",\"postalCode\":\"92121\",\"country\":\"BN\"},\"note\":\"parsing the panel won't do anything, we need to hack the cross-platform COM interface!\",\"createdAt\":\"2026-01-14T22:47:07.819Z\"},\"page\":null,\"truncated\":null,\"error\":null,\"state\":{\"task\":\"t_<id>\",\"call\":45}}"
    }
   ],
   "structuredContent": {
    "ok": true,
    "data": {
     "id": "order_2",
-    "customerId": "suitcase",
+    "customerId": "customer_16",
     "status": "cancelled",
     "items": [
      {
@@ -6272,14 +6272,14 @@
   "content": [
    {
     "type": "text",
-    "text": "{\"ok\":true,\"data\":{\"id\":\"order_4\",\"customerId\":\"pasta\",\"status\":\"cancelled\",\"items\":[{\"sku\":\"SKU-YGE8WX\",\"quantity\":89,\"unitPrice\":391.16},{\"sku\":\"SKU-PLMB05\",\"quantity\":46,\"unitPrice\":417.16}],\"total\":941.63,\"currency\":\"chf\",\"shippingAddress\":{\"line1\":\"597 S Central Avenue\",\"line2\":\"Suite 653\",\"city\":\"Port Francisca\",\"postalCode\":\"69114\",\"country\":\"BI\"},\"note\":\"gift\",\"createdAt\":\"2026-01-14T10:46:18.257Z\"},\"page\":null,\"truncated\":null,\"error\":null,\"state\":{\"env\":\"mock\",\"writes\":\"on\",\"task\":\"t_<id>\",\"call\":64,\"wrote\":\"update_order → order order_4\"}}"
+    "text": "{\"ok\":true,\"data\":{\"id\":\"order_4\",\"customerId\":\"customer_10\",\"status\":\"cancelled\",\"items\":[{\"sku\":\"SKU-YGE8WX\",\"quantity\":89,\"unitPrice\":391.16},{\"sku\":\"SKU-PLMB05\",\"quantity\":46,\"unitPrice\":417.16}],\"total\":941.63,\"currency\":\"chf\",\"shippingAddress\":{\"line1\":\"597 S Central Avenue\",\"line2\":\"Suite 653\",\"city\":\"Port Francisca\",\"postalCode\":\"69114\",\"country\":\"BI\"},\"note\":\"gift\",\"createdAt\":\"2026-01-14T10:46:18.257Z\"},\"page\":null,\"truncated\":null,\"error\":null,\"state\":{\"env\":\"mock\",\"writes\":\"on\",\"task\":\"t_<id>\",\"call\":64,\"wrote\":\"update_order → order order_4\"}}"
    }
   ],
   "structuredContent": {
    "ok": true,
    "data": {
     "id": "order_4",
-    "customerId": "pasta",
+    "customerId": "customer_10",
     "status": "cancelled",
     "items": [
      {
@@ -6642,7 +6642,7 @@
   "content": [
    {
     "type": "text",
-    "text": "{\"ok\":true,\"data\":{\"results\":[{\"name\":\"get_order\",\"ok\":true,\"data\":{\"id\":\"order_1\",\"customerId\":\"ectoderm\",\"status\":\"paid\",\"items\":[{\"sku\":\"SKU-QQNZ78\",\"quantity\":73,\"unitPrice\":472.9}],\"total\":184.68,\"currency\":\"EUR\",\"shippingAddress\":{\"line1\":\"6078 Rodriguez Mountain\",\"line2\":\"Suite 216\",\"city\":\"Jessycafurt\",\"postalCode\":\"44913-4299\",\"country\":\"KN\"},\"note\":\"We need to generate the online SCSI application!\",\"createdAt\":\"2026-01-15T04:38:59.755Z\"},\"page\":null,\"truncated\":null,\"error\":null},{\"name\":\"get_order\",\"ok\":false,\"data\":null,\"page\":null,\"truncated\":null,\"error\":{\"code\":\"not_found\",\"message\":\"No order 'ord_doesnotexist' in mock. Nothing changed.\",\"retry\":\"after_fix\",\"next\":[{\"tool\":\"list_orders\",\"args\":{\"limit\":20}}],\"upstream\":{\"status\":404,\"detail\":\"order ord_doesnotexist not found\"},\"error_id\":\"err_<id>\"}},{\"name\":\"list_products\",\"ok\":true,\"data\":{\"total_count\":20,\"items\":[{\"sku\":\"product_1\",\"name\":\"Elegant Metal Gloves\",\"price\":392.37,\"currency\":\"cad\",\"stock\":97},{\"sku\":\"product_2\",\"name\":\"Oriental Metal Pizza\",\"price\":1362.64,\"currency\":\"usd\",\"stock\":83}]},\"page\":{\"count\":2,\"total\":20,\"has_more\":true,\"next_cursor\":null},\"truncated\":null,\"error\":null}]},\"page\":null,\"truncated\":null,\"error\":null,\"state\":{\"env\":\"mock\",\"writes\":\"on\",\"task\":\"t_<id>\",\"call\":1},\"hint\":\"2 of 3 calls ok; 1 failed (1 not found): see results[i].error.\"}"
+    "text": "{\"ok\":true,\"data\":{\"results\":[{\"name\":\"get_order\",\"ok\":true,\"data\":{\"id\":\"order_1\",\"customerId\":\"customer_2\",\"status\":\"paid\",\"items\":[{\"sku\":\"SKU-QQNZ78\",\"quantity\":73,\"unitPrice\":472.9}],\"total\":184.68,\"currency\":\"EUR\",\"shippingAddress\":{\"line1\":\"6078 Rodriguez Mountain\",\"line2\":\"Suite 216\",\"city\":\"Jessycafurt\",\"postalCode\":\"44913-4299\",\"country\":\"KN\"},\"note\":\"We need to generate the online SCSI application!\",\"createdAt\":\"2026-01-15T04:38:59.755Z\"},\"page\":null,\"truncated\":null,\"error\":null},{\"name\":\"get_order\",\"ok\":false,\"data\":null,\"page\":null,\"truncated\":null,\"error\":{\"code\":\"not_found\",\"message\":\"No order 'ord_doesnotexist' in mock. Nothing changed.\",\"retry\":\"after_fix\",\"next\":[{\"tool\":\"list_orders\",\"args\":{\"limit\":20}}],\"upstream\":{\"status\":404,\"detail\":\"order ord_doesnotexist not found\"},\"error_id\":\"err_<id>\"}},{\"name\":\"list_products\",\"ok\":true,\"data\":{\"total_count\":20,\"items\":[{\"sku\":\"product_1\",\"name\":\"Elegant Metal Gloves\",\"price\":392.37,\"currency\":\"cad\",\"stock\":97},{\"sku\":\"product_2\",\"name\":\"Oriental Metal Pizza\",\"price\":1362.64,\"currency\":\"usd\",\"stock\":83}]},\"page\":{\"count\":2,\"total\":20,\"has_more\":true,\"next_cursor\":null},\"truncated\":null,\"error\":null}]},\"page\":null,\"truncated\":null,\"error\":null,\"state\":{\"env\":\"mock\",\"writes\":\"on\",\"task\":\"t_<id>\",\"call\":1},\"hint\":\"2 of 3 calls ok; 1 failed (1 not found): see results[i].error.\"}"
    }
   ],
   "structuredContent": {
@@ -6654,7 +6654,7 @@
       "ok": true,
       "data": {
        "id": "order_1",
-       "customerId": "ectoderm",
+       "customerId": "customer_2",
        "status": "paid",
        "items": [
         {
@@ -6754,7 +6754,7 @@
   "content": [
    {
     "type": "text",
-    "text": "{\"ok\":true,\"data\":{\"results\":[{\"name\":\"get_order\",\"ok\":true,\"data\":{\"id\":\"order_2\",\"customerId\":\"suitcase\",\"status\":\"cancelled\",\"items\":[{\"sku\":\"SKU-UGL10D\",\"quantity\":26,\"unitPrice\":46.75},{\"sku\":\"SKU-8UNWEE\",\"quantity\":83,\"unitPrice\":497.74},{\"sku\":\"SKU-UCFV3F\",\"quantity\":26,\"unitPrice\":350.8}],\"total\":1993.77,\"currency\":\"usd\",\"shippingAddress\":{\"line1\":\"776 Stark Summit\",\"line2\":\"Suite 518\",\"city\":\"East Sergio\",\"postalCode\":\"92121\",\"country\":\"BN\"},\"note\":\"parsing the panel won't do anything, we need to hack the cross-platform COM interface!\",\"createdAt\":\"2026-01-14T22:47:07.819Z\"},\"page\":null,\"truncated\":null,\"error\":null},{\"name\":\"cancel_order\",\"ok\":false,\"data\":{\"plan\":{\"tool\":\"cancel_order\",\"target\":\"order order_2\",\"method\":\"POST\",\"path\":\"/orders/{orderId}/cancel\",\"args\":{\"order_id\":\"order_2\",\"reason\":\"other\"},\"reversible\":false,\"effect\":\"Cancels an order that has not shipped. Paid orders are refunded in full automatically.\"}},\"page\":null,\"truncated\":null,\"error\":{\"code\":\"confirmation_required\",\"message\":\"cancel_order is destructive and irreversible; nothing changed yet. Repeat with the confirm token to execute.\",\"retry\":\"after_fix\",\"next\":[{\"tool\":\"cancel_order\",\"args\":{\"order_id\":\"order_2\",\"reason\":\"other\",\"confirm\":\"ct_<token>\"}}]}}]},\"page\":null,\"truncated\":null,\"error\":null,\"state\":{\"env\":\"mock\",\"writes\":\"on\",\"task\":\"t_<id>\",\"call\":2},\"hint\":\"1 of 2 calls ok; 1 failed: see results[i].error.\"}"
+    "text": "{\"ok\":true,\"data\":{\"results\":[{\"name\":\"get_order\",\"ok\":true,\"data\":{\"id\":\"order_2\",\"customerId\":\"customer_16\",\"status\":\"cancelled\",\"items\":[{\"sku\":\"SKU-UGL10D\",\"quantity\":26,\"unitPrice\":46.75},{\"sku\":\"SKU-8UNWEE\",\"quantity\":83,\"unitPrice\":497.74},{\"sku\":\"SKU-UCFV3F\",\"quantity\":26,\"unitPrice\":350.8}],\"total\":1993.77,\"currency\":\"usd\",\"shippingAddress\":{\"line1\":\"776 Stark Summit\",\"line2\":\"Suite 518\",\"city\":\"East Sergio\",\"postalCode\":\"92121\",\"country\":\"BN\"},\"note\":\"parsing the panel won't do anything, we need to hack the cross-platform COM interface!\",\"createdAt\":\"2026-01-14T22:47:07.819Z\"},\"page\":null,\"truncated\":null,\"error\":null},{\"name\":\"cancel_order\",\"ok\":false,\"data\":{\"plan\":{\"tool\":\"cancel_order\",\"target\":\"order order_2\",\"method\":\"POST\",\"path\":\"/orders/{orderId}/cancel\",\"args\":{\"order_id\":\"order_2\",\"reason\":\"other\"},\"reversible\":false,\"effect\":\"Cancels an order that has not shipped. Paid orders are refunded in full automatically.\"}},\"page\":null,\"truncated\":null,\"error\":{\"code\":\"confirmation_required\",\"message\":\"cancel_order is destructive and irreversible; nothing changed yet. Repeat with the confirm token to execute.\",\"retry\":\"after_fix\",\"next\":[{\"tool\":\"cancel_order\",\"args\":{\"order_id\":\"order_2\",\"reason\":\"other\",\"confirm\":\"ct_<token>\"}}]}}]},\"page\":null,\"truncated\":null,\"error\":null,\"state\":{\"env\":\"mock\",\"writes\":\"on\",\"task\":\"t_<id>\",\"call\":2},\"hint\":\"1 of 2 calls ok; 1 failed: see results[i].error.\"}"
    }
   ],
   "structuredContent": {
@@ -6766,7 +6766,7 @@
       "ok": true,
       "data": {
        "id": "order_2",
-       "customerId": "suitcase",
+       "customerId": "customer_16",
        "status": "cancelled",
        "items": [
         {
@@ -6902,14 +6902,14 @@
   "content": [
    {
     "type": "text",
-    "text": "{\"ok\":true,\"data\":{\"id\":\"order_1\",\"customerId\":\"ectoderm\",\"status\":\"paid\",\"items\":[{\"sku\":\"SKU-QQNZ78\",\"quantity\":73,\"unitPrice\":472.9}],\"total\":184.68,\"currency\":\"EUR\",\"shippingAddress\":{\"line1\":\"6078 Rodriguez Mountain\",\"line2\":\"Suite 216\",\"city\":\"Jessycafurt\",\"postalCode\":\"44913-4299\",\"country\":\"KN\"},\"note\":\"We need to generate the online SCSI application!\",\"createdAt\":\"2026-01-15T04:38:59.755Z\"},\"page\":null,\"truncated\":null,\"error\":null,\"state\":{\"task\":\"t_<id>\",\"call\":4},\"hint\":\"Read as call_tool({\\\"name\\\":\\\"get_order\\\",\\\"arguments\\\":{…}}); pass name and arguments at the top level.\"}"
+    "text": "{\"ok\":true,\"data\":{\"id\":\"order_1\",\"customerId\":\"customer_2\",\"status\":\"paid\",\"items\":[{\"sku\":\"SKU-QQNZ78\",\"quantity\":73,\"unitPrice\":472.9}],\"total\":184.68,\"currency\":\"EUR\",\"shippingAddress\":{\"line1\":\"6078 Rodriguez Mountain\",\"line2\":\"Suite 216\",\"city\":\"Jessycafurt\",\"postalCode\":\"44913-4299\",\"country\":\"KN\"},\"note\":\"We need to generate the online SCSI application!\",\"createdAt\":\"2026-01-15T04:38:59.755Z\"},\"page\":null,\"truncated\":null,\"error\":null,\"state\":{\"task\":\"t_<id>\",\"call\":4},\"hint\":\"Read as call_tool({\\\"name\\\":\\\"get_order\\\",\\\"arguments\\\":{…}}); pass name and arguments at the top level.\"}"
    }
   ],
   "structuredContent": {
    "ok": true,
    "data": {
     "id": "order_1",
-    "customerId": "ectoderm",
+    "customerId": "customer_2",
     "status": "paid",
     "items": [
      {

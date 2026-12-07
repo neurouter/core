@@ -185,6 +185,60 @@ function qualify(type: string, names: ReadonlySet<string>, alias: string): strin
   return type.replace(/"(?:[^"\\]|\\.)*"|[A-Za-z_][A-Za-z0-9_]*/g, (m) => (m.startsWith('"') || !names.has(m) ? m : `${alias}.${m}`));
 }
 
+/** The parts of a union type at bracket depth 0 (`list[str | int] | None` → `list[str | int]`, `None`). */
+function unionParts(type: string): string[] {
+  const out: string[] = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < type.length; i++) {
+    const c = type[i];
+    if (c === '[') depth++;
+    else if (c === ']') depth--;
+    else if (c === '"') {
+      // a quoted literal may hold brackets or bars
+      for (i++; i < type.length && type[i] !== '"'; i++) if (type[i] === '\\') i++;
+    } else if (depth === 0 && type.startsWith(' | ', i)) {
+      out.push(type.slice(start, i));
+      start = i + 3;
+      i += 2;
+    }
+  }
+  out.push(type.slice(start));
+  return out;
+}
+
+/** The other spellings of a scalar the gateway reads as that scalar (`coerceScalar` in the data plane). */
+const SCALAR_SPELLINGS: Record<string, string[]> = { str: ['str', 'float'], int: ['int', 'str'], float: ['float', 'str'], bool: ['bool', 'str'] };
+const wrappable = (p: string) => p in SCALAR_SPELLINGS || p.startsWith('Literal[');
+/** A TypedDict of the namespace module (`_nr_t_ns.Filter`): a dict built in a variable is `dict[str, …]` to the checker. */
+const typedDict = (p: string) => /^[A-Za-z_]\w*\.[A-Za-z_]\w*$/.test(p);
+const spellings = (p: string) => SCALAR_SPELLINGS[p] ?? (typedDict(p) ? [p, 'dict[str, Any]'] : [p]);
+
+/**
+ * The type of a top-level argument in the type check: what the gateway accepts for it (P1-14), not only the spec's
+ * type. The gateway reads a number or boolean for a string as its text, a list of scalars for a string as the comma
+ * list such a string holds (`latitude=[60.17, 61.5]` → `"60.17,61.5"`), a numeric or `"true"`/`"false"` string for a
+ * number or boolean, and one value for a list as a list of one. Lists are `Sequence`s here, so a `list[float]` variable
+ * is accepted where items may be `str | float`. An object argument also takes a `dict[str, Any]`: a dict built in a
+ * variable (`f = {"team": …}; fn(filter=f)`) is no TypedDict to the checker, and the gateway validates its fields.
+ * Literals and the fields inside objects keep their types.
+ */
+export function looseArgType(type: string): string {
+  const out: string[] = [];
+  for (const p of unionParts(type)) {
+    const list = /^list\[(.*)\]$/s.exec(p);
+    if (p === 'str') out.push('str', 'float', 'Sequence[str | float]');
+    else if (list) {
+      const items = unionParts(list[1]!);
+      const loose = [...new Set(items.flatMap(spellings))];
+      out.push(`Sequence[${loose.join(' | ')}]`, ...loose.filter((x) => wrappable(x)));
+    } else out.push(...spellings(p));
+  }
+  const uniq = [...new Set(out)];
+  if (uniq.includes('Any')) return 'Any';
+  return [...uniq.filter((x) => x !== 'None'), ...(uniq.includes('None') ? ['None'] : [])].join(' | ');
+}
+
 export interface ScriptApi {
   /** agent-facing `.pyi` of the namespace (also the executor module's stubs) */
   stubs: string;
@@ -235,23 +289,25 @@ export function scriptApi(tools: ToolDef[], ns: string, opts: ScriptApiOptions =
   const alias = `_nr_t_${ns}`;
   const names = new Set(reg.classes.map((c) => /^(?:class ([A-Za-z_][A-Za-z0-9_]*)|([A-Za-z_][A-Za-z0-9_]*) = TypedDict)/.exec(c)).map((m) => m?.[1] ?? m?.[2]).filter((x): x is string => Boolean(x)));
   const q = (s: string) => qualify(s, names, alias);
-  // the gateway reads a number for a string argument as its text (Open-Meteo's string `latitude`), so the type
-  // check takes one too; the stubs agents read keep the spec's type
-  const loose = (type: string) => (type === 'str' ? 'str | float' : type === 'str | None' ? 'str | float | None' : type);
+  // the type check takes what the gateway accepts for an argument (`looseArgType`); the stubs agents read keep the
+  // spec's types, and the server's own extra parameters (cursor, limit, fields) keep theirs
   const fnClasses = parts.map(({ t, p, list }) => {
     const cls = `_nr_f_${ns}_${p.fn}`;
-    const args = paramList(p.params.map((x) => ({ ...x, type: loose(q(x.type)) })));
+    const apiArgs = new Set(Object.keys(isObj(t.inputSchema.properties) ? t.inputSchema.properties : {}));
+    const loose = (x: FunctionParts['params'][number]) => (apiArgs.has(x.arg) ? looseArgType(q(x.type)) : q(x.type));
+    const args = paramList(p.params.map((x) => ({ ...x, type: loose(x) })));
     const body = [`    def __call__(self${args.length ? `, *, ${args.join(', ')}` : ''}) -> ${q(p.ret)}: ...`];
     if (list) {
       const hasCursor = p.params.some((x) => x.py === 'cursor');
       const pageArgs = [...args, ...(hasCursor ? [] : ['cursor: str | None = None'])];
-      const optional = p.params.map((x) => `${x.py}: ${loose(q(x.type)).replace(/ \| None$/, '')} | None = None`);
+      const optional = p.params.map((x) => `${x.py}: ${loose(x).replace(/ \| None$/, '')} | None = None`);
       body.push(`    def page(self, *, ${pageArgs.join(', ')}) -> _nr_Result: ...`);
       body.push(`    def pages(self, args: dict[str, Any] | None = None, max_items: int = 500${optional.length ? `, *, ${optional.join(', ')}` : ''}) -> list[${q(itemType.get(t.name) ?? 'Any')}]: ...`);
     }
     return { name: p.fn, cls, text: `class ${cls}:\n${body.join('\n')}\n` };
   });
   const typeStubs = [
+    'from typing import Any, Sequence',
     `import ${ns} as ${alias}`,
     'class _nr_Page:\n    count: int\n    total: int\n    has_more: bool\n    next_cursor: str\n',
     'class _nr_Result:\n    data: Any\n    items: list[Any]\n    page: _nr_Page\n    def next(self) -> "_nr_Result": ...\n    def pages(self, max_items: int = 500) -> list[Any]: ...\n',

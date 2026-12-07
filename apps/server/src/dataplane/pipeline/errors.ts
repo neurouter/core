@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from 'node:crypto';
 import type { Kysely } from 'kysely';
-import { ERROR_CATALOG, fillTemplate, type ErrorCode } from '@neurouter/shared';
+import { ERROR_CATALOG, errorTitle, fillTemplate, type ErrorCode } from '@neurouter/shared';
 import type { MainDB } from '../../kernel/db/schema.js';
 import { toJsonColumn } from '../../kernel/lib/json.js';
 
@@ -72,7 +72,7 @@ export class ErrorEvents {
 /** Explanation for an error code with its placeholders filled. */
 export function explain(code: ErrorCode, detail: Record<string, unknown>): { code: ErrorCode; title: string; explanation: string; how_to_fix: string } {
   const c = ERROR_CATALOG[code] ?? ERROR_CATALOG.upstream_error;
-  return { code, title: c.title, explanation: fillTemplate(c.explanation, detail), how_to_fix: fillTemplate(c.howToFix, detail) };
+  return { code, title: ERROR_CATALOG[code] ? errorTitle(code, detail) : c.title, explanation: fillTemplate(c.explanation, detail), how_to_fix: fillTemplate(c.howToFix, detail) };
 }
 
 export { errorResult, hintsFor, type ToolErrorResult } from '../envelope/v1.js';

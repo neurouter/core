@@ -421,8 +421,12 @@ export function linkQuery(url: string, baseUrl: string): Record<string, string |
  * Page-number APIs without a page size: `seen` (carried in the page cursor, `p.b`) is the number of items on the pages
  * before this one, so a total still decides past page 2 when the pages differ in length. Without it, the earlier
  * pages are assumed to be as long as this one.
+ *
+ * `viaLink`: this request followed a next link of the previous page (`Link: rel=next` or a body URL). An API that gave
+ * one there and none now is on its last page (R-10: without it, a short last page reached by link was taken for page
+ * 3 of 3 equal pages, and a total of 50 after 20 + 20 + 10 items promised a 4th, empty page).
  */
-export function nextSignals(plan: PagingPlan, specArgs: Record<string, unknown>, body: unknown, headers: Record<string, string>, baseUrl: string, sizeDefault: number | undefined, seen?: number): NextSignals {
+export function nextSignals(plan: PagingPlan, specArgs: Record<string, unknown>, body: unknown, headers: Record<string, string>, baseUrl: string, sizeDefault: number | undefined, seen?: number, viaLink = false): NextSignals {
   const items = itemsOf(body, plan.listKey) ?? [];
   const count = items.length;
   const total = upstreamTotal(body);
@@ -441,6 +445,7 @@ export function nextSignals(plan: PagingPlan, specArgs: Record<string, unknown>,
   else if (link) more = true;
   else if (sig.token) more = true;
   else if (sig.ended) more = false;
+  else if (viaLink) more = false;
   else if (total !== null && before !== null) more = before + count < total;
   else if (plan.link) more = false;
   else if (size !== undefined && (plan.page || plan.offset)) more = count >= size;

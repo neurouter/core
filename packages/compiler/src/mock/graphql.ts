@@ -106,7 +106,7 @@ const num = (v: unknown): number | null => (typeof v === 'number' && Number.isIn
  * A root list field's page: with a page size argument, the mock holds GRAPHQL_MOCK_LIST_TOTAL items and answers the
  * slice asked for (so paging ends, as on a real API); without one, the five items as before.
  */
-function rootPage(args: Record<string, unknown>, connection: boolean): { count: number; offset: number } | null {
+function rootPage(args: Record<string, unknown>, connection: boolean, total = GRAPHQL_MOCK_LIST_TOTAL): { count: number; offset: number; total: number } | null {
   // a connection pages by default (first 10, as Relay servers commonly do), so its page info is consistent
   const size = num(args.take) ?? num(args.first) ?? num(args.limit) ?? num(args.pageSize) ?? num(args.page_size) ?? (connection ? 10 : null);
   if (size === null) return null;
@@ -114,21 +114,67 @@ function rootPage(args: Record<string, unknown>, connection: boolean): { count: 
   // a Relay `after` cursor of this mock is the index of the last item served
   const after = typeof args.after === 'string' && /^\d+$/.test(args.after) ? Number(args.after) + 1 : null;
   const offset = num(args.skip) ?? num(args.offset) ?? after ?? (page !== null && page > 0 ? (page - 1) * size : 0);
-  return { count: Math.max(0, Math.min(size, GRAPHQL_MOCK_LIST_TOTAL - offset)), offset };
+  return { count: Math.max(0, Math.min(size, total - offset)), offset, total };
+}
+
+/** A filter on one of these fields names one item (Linear `teams(filter: {key: {eq: "ENG"}})`). */
+const IDENTIFYING = /^(id|key|slug|email|identifier|urlKey|url_key|number)$/;
+
+/**
+ * What a root list's `filter` argument pins, as values every item takes: `{key: {eq: "ENG"}}` (also `eqIgnoreCase` and
+ * the first of `in`), nested (`{state: {name: {eq: "Done"}}}`) and under `and`. `unique` when it pins an identifying
+ * field of the item itself, so the list holds that one item.
+ */
+function filterValues(type: GraphQLObjectType, filter: unknown, depth = 0): { values: Obj; unique: boolean } {
+  const out = { values: {} as Obj, unique: false };
+  if (!isObj(filter) || depth > 4) return out;
+  for (const [k, v] of Object.entries(filter)) {
+    if (k === 'and' && Array.isArray(v)) {
+      for (const part of v) {
+        const sub = filterValues(type, part, depth);
+        Object.assign(out.values, sub.values);
+        out.unique ||= sub.unique;
+      }
+      continue;
+    }
+    const field = type.getFields()[k];
+    if (!field || !isObj(v)) continue;
+    const ft = isNonNullType(field.type) ? field.type.ofType : field.type;
+    if (isListType(ft)) continue;
+    const named = getNamedType(ft);
+    if (isScalarType(named) || isEnumType(named)) {
+      const value = v.eq ?? v.eqIgnoreCase ?? (Array.isArray(v.in) && v.in.length ? v.in[0] : undefined);
+      if (value === undefined || value === null) continue;
+      out.values[k] = value;
+      if (depth === 0 && IDENTIFYING.test(k) && v.in === undefined) out.unique = true;
+    } else if (isObjectType(named)) {
+      const sub = filterValues(named, v, depth + 1);
+      if (Object.keys(sub.values).length) out.values[k] = { __typename: named.name, ...sub.values };
+    }
+  }
+  return out;
+}
+
+/** Applies a filter's pinned values to a mocked item (an object of the list's type). */
+function pinned(item: unknown, values: Obj): unknown {
+  return isObj(item) && !item.__abstract && Object.keys(values).length ? { ...item, ...values } : item;
 }
 
 /** A mocked root connection page: `nodes`, `edges` and `pageInfo` agree, and the last page says so. */
-function connectionPage(type: GraphQLObjectType, page: { count: number; offset: number }, f: Faker): Obj {
-  const fields = type.getFields();
-  const nodeType = (getNamedType(fields.edges!.type) as GraphQLObjectType).getFields().node!.type;
-  const nodes = Array.from({ length: page.count }, () => mockFor(nodeType, 'node', f, 2));
+function connectionPage(type: GraphQLObjectType, page: { count: number; offset: number; total: number }, f: Faker, values: Obj = {}): Obj {
+  const nodeType = connectionNodeType(type);
+  const nodes = Array.from({ length: page.count }, () => pinned(mockFor(nodeType, 'node', f, 2), values));
   const end = page.offset + page.count;
   return {
     nodes,
     edges: nodes.map((node, i) => ({ cursor: String(page.offset + i), node })),
-    pageInfo: { hasNextPage: end < GRAPHQL_MOCK_LIST_TOTAL, hasPreviousPage: page.offset > 0, endCursor: page.count ? String(end - 1) : null, startCursor: page.count ? String(page.offset) : null },
-    totalCount: GRAPHQL_MOCK_LIST_TOTAL,
+    pageInfo: { hasNextPage: end < page.total, hasPreviousPage: page.offset > 0, endCursor: page.count ? String(end - 1) : null, startCursor: page.count ? String(page.offset) : null },
+    totalCount: page.total,
   };
+}
+
+function connectionNodeType(type: GraphQLObjectType): GraphQLOutputType {
+  return (getNamedType(type.getFields().edges!.type) as GraphQLObjectType).getFields().node!.type;
 }
 
 export async function handleGraphqlMock(model: GraphqlMockModel, body: { query?: string; variables?: Obj; operationName?: string }): Promise<unknown> {
@@ -147,9 +193,17 @@ export async function handleGraphqlMock(model: GraphqlMockModel, body: { query?:
     if (isObj(source) && info.fieldName in source) return source[info.fieldName];
     const inner = isNonNullType(info.returnType) ? info.returnType.ofType : info.returnType;
     const connection = isObjectType(inner) && connectionList(inner) !== null;
-    const page = info.path.prev === undefined ? rootPage(args, connection) : null;
-    if (page && connection) return connectionPage(inner as GraphQLObjectType, page, faker);
-    if (page && isListType(inner)) return Array.from({ length: page.count }, () => mockFor(inner.ofType as GraphQLOutputType, info.fieldName, faker, 2));
+    const root = info.path.prev === undefined;
+    // a root list's `filter`: its items take the values it pins, and an identifying field narrows it to one item
+    const itemType = root ? getNamedType(connection ? connectionNodeType(inner as GraphQLObjectType) : isListType(inner) ? inner.ofType : inner) : null;
+    const filter = itemType && isObjectType(itemType) && isObj(args.filter) ? filterValues(itemType, args.filter) : { values: {}, unique: false };
+    const page = root ? rootPage(args, connection, filter.unique ? 1 : GRAPHQL_MOCK_LIST_TOTAL) : null;
+    if (page && connection) return connectionPage(inner as GraphQLObjectType, page, faker, filter.values);
+    if (page && isListType(inner)) return Array.from({ length: page.count }, () => pinned(mockFor(inner.ofType as GraphQLOutputType, info.fieldName, faker, 2), filter.values));
+    if (root && isListType(inner) && Object.keys(filter.values).length) {
+      const items = Array.from({ length: filter.unique ? 1 : 5 }, () => pinned(mockFor(inner.ofType as GraphQLOutputType, info.fieldName, faker, 2), filter.values));
+      return items;
+    }
     return mockFor(info.returnType, info.fieldName, faker, info.path.key && typeof info.path.key === 'number' ? 2 : 1);
   };
   const typeResolver: GraphQLTypeResolver<unknown, unknown> = (value, _ctx, _info, abstract) => {

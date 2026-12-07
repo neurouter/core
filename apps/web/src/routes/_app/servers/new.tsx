@@ -88,14 +88,18 @@ const DEFAULT_ENV: EnvDraft = { add: false, slug: 'dev', kind: 'dev', baseUrl: '
  * A GraphQL endpoint was just introspected from the server, so it is a live upstream: the environment starts
  * ON with its origin and the introspection header (a reference, or just the header name for a literal value).
  * An OpenAPI `servers[0].url` is only a declaration (often production or a placeholder): it fills the base
- * URL, but adding the environment stays opt-in.
+ * URL and the credential type the spec's security schemes ask for, but adding the environment stays opt-in.
  */
 export function envDraftFromHint(h: SpecPreview['environmentHint']): EnvDraft {
   if (!h) return DEFAULT_ENV;
   const env: EnvDraft = { ...DEFAULT_ENV, baseUrl: h.baseUrl };
-  if (h.source !== 'graphql_endpoint') return env;
-  if (!h.auth) return { ...env, add: true, authType: 'none' };
-  return { ...env, add: true, authType: h.auth.type, headerName: h.auth.type === 'header' ? h.auth.headerName : DEFAULT_ENV.headerName, secretRef: h.auth.secretRef ?? '' };
+  // a query-parameter key has no form in this step: the default stays
+  const a0 = h.auth;
+  const auth = a0 && a0.type !== 'query' ? { ...a0, type: a0.type } : null;
+  const withAuth = (a: NonNullable<typeof auth>): EnvDraft => ({ ...env, authType: a.type, headerName: a.type === 'header' ? a.headerName : DEFAULT_ENV.headerName, secretRef: a.secretRef ?? '' });
+  if (h.source !== 'graphql_endpoint') return auth ? withAuth(auth) : env;
+  if (!auth) return { ...env, add: true, authType: 'none' };
+  return { ...withAuth(auth), add: true };
 }
 
 /** The wizard's environment draft: what the user changed (sessionStorage) over the import's prefill. */
