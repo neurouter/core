@@ -13,6 +13,7 @@ import { redactDatabaseUrl } from './kernel/db/url.js';
 import { JobScheduler } from './kernel/jobs/scheduler.js';
 import { systemClock } from './kernel/lib/clock.js';
 import { createLogger } from './kernel/lib/logger.js';
+import { watchLoopStalls } from './kernel/observability/loop-stalls.js';
 import { SERVER_VERSION } from './version.js';
 import { routePlugins } from './routes.js';
 import type { NeurouterExtensions } from './extensions.js';
@@ -155,6 +156,8 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   registerJobs(scheduler, services);
   if (opts.jobs ?? listen) scheduler.start();
   if (services.embedder.status() === 'idle') services.embedder.warmUp();
+  // R-04: a stalled request thread leaves no trace otherwise (no request is answered, nothing is logged)
+  const stopStallWatch = listen ? watchLoopStalls(logger) : () => {};
   logger.info({ publicUrl: config.publicUrl, version: SERVER_VERSION }, 'neurouter server ready');
   // first start: print a one-time console sign-in link until an admin has signed in (§13.1)
   if (listen && config.localLink && !(await services.settings.get('firstAdminSignedIn'))) {
@@ -176,6 +179,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     close: async () => {
       if (closed) return;
       closed = true;
+      stopStallWatch();
       await app.close();
       await scheduler.stop();
       await services.shutdown();

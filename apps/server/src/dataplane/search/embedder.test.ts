@@ -47,7 +47,7 @@ describe('WorkerEmbedder', () => {
     e.warmUp();
     e.warmUp();
     expect(workers).toHaveLength(1);
-    expect(workers[0]!.sent[0]).toEqual({ type: 'init', model: 'onnx-community/granite-embedding-small-english-r2-ONNX', dtype: 'q8', modelsDir: '/models', allowRemote: false, pooling: 'cls' });
+    expect(workers[0]!.sent[0]).toEqual({ type: 'init', model: 'onnx-community/granite-embedding-small-english-r2-ONNX', dtype: 'q8', modelsDir: '/models', allowRemote: false, pooling: 'cls', threads: 1 });
     expect(e.status()).toBe('loading');
     workers[0]!.reply({ type: 'ready', dims: 4 });
     expect(e.status()).toBe('ready');

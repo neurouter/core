@@ -4,18 +4,30 @@ import { CompileCache, compileKey } from './compile-cache.js';
 import { packResult, type Compiled } from './compile-runner.js';
 
 const result = (format: string, ok = true, title = 'T'): Compiled => {
-  const r = { ok, format, title, tools: [], baseTools: [] } as unknown as CompileResult;
+  const r = { ok, format, title, tools: [], baseTools: [], pythonStubs: {}, diagnostics: [], lint: { score: 90 } } as unknown as CompileResult;
   return { result: r, packed: packResult(r) };
 };
 const input = (over: Partial<Parameters<typeof compileKey>[0]> = {}) => ({ bytes: Buffer.from('openapi: 3.1.0'), namespace: 'pets', ...over });
 
 describe('CompileCache (P1-22: Finish reuses the preview compile)', () => {
-  it('keys on every compile input; discovery/pinned default like lint', () => {
+  it('keys on every compile input but the namespace; discovery/pinned default like lint', () => {
     expect(compileKey(input())).toBe(compileKey(input({ discovery: 'auto', pinned: [] })));
-    expect(compileKey(input())).not.toBe(compileKey(input({ namespace: 'other' })));
+    // the namespace only names things in the result: the cache renames a hit for it (withNamespace)
+    expect(compileKey(input())).toBe(compileKey(input({ namespace: 'other' })));
     expect(compileKey(input())).not.toBe(compileKey(input({ overlay: 'overlay: 1\n' })));
     expect(compileKey(input())).not.toBe(compileKey(input({ graphql: { selectionDepth: 3 } })));
     expect(compileKey(input())).not.toBe(compileKey(input({ bytes: Buffer.from('openapi: 3.0.0') })));
+  });
+
+  it('P1-22: a hit is renamed for the namespace asked for; N-2: its summary reads without unpacking', () => {
+    const c = new CompileCache();
+    const tool = (name: string, hidden: boolean) => ({ name, pyName: `preview.${name}`, hidden, binding: { type: 'http' } });
+    const r = { ok: true, format: 'openapi-3.1', title: 'T', tools: [tool('list_pets', false), tool('drop_pet', true)], baseTools: [], pythonStubs: { preview: '# preview.pyi  (generated)\n' }, diagnostics: [], lint: { score: 77 } } as unknown as CompileResult;
+    c.put(input({ namespace: 'preview' }), { result: r, packed: packResult(r) });
+    const hit = c.peek(input({ namespace: 'my_pets' }))!;
+    expect(hit.tools.map((t) => t.pyName)).toEqual(['my_pets.list_pets', 'my_pets.drop_pet']);
+    expect(hit.pythonStubs).toEqual({ my_pets: '# my_pets.pyi  (generated)\n' });
+    expect(c.summary(input({ namespace: 'any' }))).toEqual({ ok: true, diagnostics: [], toolCount: 2, visibleCount: 1, lintScore: 77 });
   });
 
   it('finds a result by the hint it was compiled with and by the detected format; take consumes both', () => {
@@ -34,29 +46,29 @@ describe('CompileCache (P1-22: Finish reuses the preview compile)', () => {
     const c = new CompileCache(2, 1000, () => now);
     c.put(input(), result('openapi-3.1', false));
     expect(c.size).toBe(0);
-    c.put(input({ namespace: 'a' }), result('openapi-3.1'));
-    c.put(input({ namespace: 'b' }), result('openapi-3.1'));
-    c.put(input({ namespace: 'c' }), result('openapi-3.1'));
-    expect(c.peek(input({ namespace: 'a' }))).toBeNull();
-    expect(c.peek(input({ namespace: 'c' }))).not.toBeNull();
+    c.put(input({ overlay: 'o-a' }), result('openapi-3.1'));
+    c.put(input({ overlay: 'o-b' }), result('openapi-3.1'));
+    c.put(input({ overlay: 'o-c' }), result('openapi-3.1'));
+    expect(c.peek(input({ overlay: 'o-a' }))).toBeNull();
+    expect(c.peek(input({ overlay: 'o-c' }))).not.toBeNull();
     now = 1001;
-    expect(c.peek(input({ namespace: 'c' }))).toBeNull();
+    expect(c.peek(input({ overlay: 'o-c' }))).toBeNull();
   });
 
   it('R-02: keeps packed results only, within a byte budget', () => {
     const c = new CompileCache(2, 60_000, Date.now, 1000);
     const small = result('openapi-3.1');
-    c.put(input({ namespace: 'a' }), small);
+    c.put(input({ overlay: 'o-a' }), small);
     expect(c.bytes).toBe(small.packed.byteLength);
     // an entry over the whole budget is not kept
     const big = { result: small.result, packed: Buffer.alloc(2000) };
-    c.put(input({ namespace: 'b' }), big);
-    expect(c.has(input({ namespace: 'b' }))).toBe(false);
-    expect(c.has(input({ namespace: 'a' }))).toBe(true);
+    c.put(input({ overlay: 'o-b' }), big);
+    expect(c.has(input({ overlay: 'o-b' }))).toBe(false);
+    expect(c.has(input({ overlay: 'o-a' }))).toBe(true);
     // two that do not fit together: the older goes
     const half = { result: small.result, packed: Buffer.alloc(995) };
-    c.put(input({ namespace: 'c' }), half);
-    expect(c.has(input({ namespace: 'a' }))).toBe(false);
+    c.put(input({ overlay: 'o-c' }), half);
+    expect(c.has(input({ overlay: 'o-a' }))).toBe(false);
     expect(c.bytes).toBe(995);
   });
 
@@ -70,15 +82,15 @@ describe('CompileCache (P1-22: Finish reuses the preview compile)', () => {
       await gate;
       return result('openapi-3.1', true, 'Shared');
     };
-    const a = c.getOrCompile(input({ namespace: 's' }), run);
-    const b = c.getOrCompile(input({ namespace: 's' }), run);
+    const a = c.getOrCompile(input({ overlay: 'o-s' }), run);
+    const b = c.getOrCompile(input({ overlay: 'o-s' }), run);
     release();
     expect((await a).title).toBe('Shared');
     expect((await b).title).toBe('Shared');
     expect(runs).toBe(1);
-    expect((await c.getOrCompile(input({ namespace: 's' }), run)).title).toBe('Shared');
+    expect((await c.getOrCompile(input({ overlay: 'o-s' }), run)).title).toBe('Shared');
     expect(runs).toBe(1);
-    c.delete(input({ namespace: 's' }));
+    c.delete(input({ overlay: 'o-s' }));
     expect(c.size).toBe(0);
   });
 });
