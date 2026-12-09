@@ -86,8 +86,11 @@ function scalarSchema(name: string): JsonSchema {
  * tool repeats its `$defs` (MCP clients take each tool's input schema on its own), so a filter API whose inputs all
  * link to each other would otherwise list the whole filter graph in every tool: the argument's fields, the operators
  * on them (`StringWhere`) and the fields of directly linked types stay checked, deeper links accept any object.
+ * `maxBytes` is each tool's total (P3, 0.3.8: it was 64 KB, and a 16-tool GraphQL API listed 197 KB of tools, 92 % of
+ * it filter inputs): past it, linked filter types are open stubs. A filter type too wide for it (Linear's `IssueFilter`,
+ * 71 fields) keeps its fields and their operators without descriptions, up to `hardMaxBytes`.
  */
-export const GRAPHQL_INPUT_LIMITS = { maxBytes: 64 * 1024, maxNodes: 1500, maxDepth: 2 };
+export const GRAPHQL_INPUT_LIMITS = { maxBytes: 4 * 1024, hardMaxBytes: 16 * 1024, maxNodes: 1500, maxDepth: 2 };
 /** Fields one tool's generated selection set may hold; past it, nested objects are no longer selected. */
 export const GRAPHQL_SELECTION_LIMIT = 400;
 
@@ -158,10 +161,18 @@ function nodeCount(v: unknown): number {
 
 const jsonBytes = (v: unknown) => Buffer.byteLength(JSON.stringify(v));
 
-/** An input object left out of a schema: any object is accepted (the API still validates it). */
-function inputStub(name: string, why: 'size' | 'depth' = 'size'): JsonSchema {
+/**
+ * An input object left out of a schema: any object is accepted (the API still validates it). `brief`: without the
+ * description (a tool whose filter types link to dozens of others; the title and the omitted marker still name it).
+ */
+function inputStub(name: string, why: 'size' | 'depth' = 'size', brief = false): JsonSchema {
   const reason = why === 'depth' ? 'nested too deep to include; the API checks it' : 'too large to include';
-  return { type: 'object', title: name, description: `A ${name} object (schema omitted: ${reason})`, [OMITTED_KEY]: name };
+  return { type: 'object', title: name, ...(brief ? {} : { description: `A ${name} object (schema omitted: ${reason})` }), [OMITTED_KEY]: name };
+}
+
+/** An input object whose fields are all scalars and enums (`StringComparator`, `IntWhere`): the operators of a filter. */
+function isLeafInput(t: GraphQLInputObjectType): boolean {
+  return Object.values(t.getFields()).every((f) => !isInputObjectType(getNamedType(f.type)));
 }
 
 /** Links from the arguments' own input types (0) to every input type below them (shortest path). */
@@ -204,7 +215,7 @@ export interface InputSchemaResult {
  * GRAPHQL_INPUT_LIMITS, the `$defs` farthest from the arguments become open stubs; if the arguments alone are
  * still too large, every nested type is referenced, and last the arguments' own input objects become stubs.
  */
-export function argumentSchemas(args: readonly GraphQLArgument[], recursive: Set<string>, limits: { maxBytes: number; maxNodes: number; maxDepth?: number } = GRAPHQL_INPUT_LIMITS): InputSchemaResult {
+export function argumentSchemas(args: readonly GraphQLArgument[], recursive: Set<string>, limits: { maxBytes: number; hardMaxBytes?: number; maxNodes: number; maxDepth?: number } = GRAPHQL_INPUT_LIMITS): InputSchemaResult {
   // nested uses of each input type (below the argument roots), each type expanded once
   const uses = new Map<string, number>();
   const expanded = new Set<string>();
@@ -231,11 +242,12 @@ export function argumentSchemas(args: readonly GraphQLArgument[], recursive: Set
     additionalProperties: false,
     ...(Object.keys(defs).length ? { $defs: defs } : {}),
   });
-  const fits = (schema: JsonSchema) => jsonBytes(schema) <= limits.maxBytes && nodeCount(schema) <= limits.maxNodes;
+  const hard = Math.max(limits.maxBytes, limits.hardMaxBytes ?? limits.maxBytes);
+  const fits = (schema: JsonSchema, cap = limits.maxBytes) => jsonBytes(schema) <= cap && nodeCount(schema) <= limits.maxNodes;
   const dist = inputDistances(args);
   const tooDeep = (n: string) => (dist.get(n) ?? 0) > (limits.maxDepth ?? Infinity);
 
-  const build = (mode: 'inline' | 'refs' | 'stubs'): InputSchemaResult | null => {
+  const build = (mode: 'inline' | 'refs' | 'stubs', brief = false): InputSchemaResult | null => {
     const queue: GraphQLInputObjectType[] = [];
     const queued = new Set<string>();
     const stubbedRoots: string[] = [];
@@ -248,7 +260,7 @@ export function argumentSchemas(args: readonly GraphQLArgument[], recursive: Set
       if (isInputObjectType(t)) {
         if (mode === 'stubs' && !nested) {
           if (!stubbedRoots.includes(t.name)) stubbedRoots.push(t.name);
-          return inputStub(t.name);
+          return inputStub(t.name, 'size', brief);
         }
         if (nested && (shared(t.name) || tooDeep(t.name))) {
           if (!queued.has(t.name)) {
@@ -265,10 +277,10 @@ export function argumentSchemas(args: readonly GraphQLArgument[], recursive: Set
       const props: Record<string, JsonSchema> = {};
       const req: string[] = [];
       for (const f of Object.values(t.getFields())) {
-        props[f.name] = { ...emit(f.type, true), ...(f.description ? { description: f.description } : {}) };
+        props[f.name] = { ...emit(f.type, true), ...(f.description && !brief ? { description: f.description } : {}) };
         if (isNonNullType(f.type) && argDefault(f as never) === undefined) req.push(f.name);
       }
-      return { type: 'object', title: t.name, ...(t.description ? { description: t.description } : {}), properties: props, ...(req.length ? { required: req } : {}), additionalProperties: false };
+      return { type: 'object', title: t.name, ...(t.description && !brief ? { description: t.description } : {}), properties: props, ...(req.length ? { required: req } : {}), additionalProperties: false };
     };
     const properties: Record<string, JsonSchema> = {};
     for (const a of args) {
@@ -284,7 +296,7 @@ export function argumentSchemas(args: readonly GraphQLArgument[], recursive: Set
       let b = 0;
       for (let i = from; i < queue.length; i++) {
         const n = queue[i]!.name;
-        const st = inputStub(n, tooDeep(n) ? 'depth' : 'size');
+        const st = inputStub(n, tooDeep(n) ? 'depth' : 'size', brief);
         stubs.set(n, st);
         b += entry(n, st);
       }
@@ -294,18 +306,24 @@ export function argumentSchemas(args: readonly GraphQLArgument[], recursive: Set
     const r0 = reserve(0);
     let bytes = jsonBytes(root) + (queue.length ? 11 : 0) + r0.bytes;
     let nodes = nodeCount(root) + (queue.length ? 1 : 0) + r0.nodes;
-    // the arguments alone do not fit: the caller retries with fewer types inline
-    if (mode !== 'stubs' && (bytes > limits.maxBytes || nodes > limits.maxNodes)) return null;
+    // the arguments alone do not fit: the caller retries with fewer types inline (brief: within the hard cap)
+    if (mode !== 'stubs' && (bytes > (brief ? hard : limits.maxBytes) || nodes > limits.maxNodes)) return null;
     const full = new Map<string, JsonSchema>();
-    for (let i = 0; i < queue.length; i++) {
-      const t = queue[i]!;
+    // the operators of a filter (`StringWhere`, `IntComparator`) first, so a common filter (`{name: {eq: …}}`) stays
+    // checked and described; then the linked filters (relations), nearest first, while the budget lasts
+    const done = new Set<string>();
+    const nextType = (): GraphQLInputObjectType | undefined => queue.find((t) => !done.has(t.name) && isLeafInput(t)) ?? queue.find((t) => !done.has(t.name));
+    for (let t = nextType(); t; t = nextType()) {
+      done.add(t.name);
       if (tooDeep(t.name)) continue; // stays a stub
       const before = queue.length;
       const b = body(t);
       const extra = reserve(before);
       const dBytes = entry(t.name, b) - entry(t.name, stubs.get(t.name)!) + extra.bytes;
       const dNodes = nodeCount(b) - 1 + extra.nodes;
-      if (bytes + dBytes > limits.maxBytes || nodes + dNodes > limits.maxNodes) {
+      // brief: the operators of the arguments' filters may use the hard cap; everything else the tool's budget
+      const cap = brief && isLeafInput(t) ? hard : limits.maxBytes;
+      if (bytes + dBytes > cap || nodes + dNodes > limits.maxNodes) {
         // keep the stub; forget the references only this body made
         for (const u of queue.splice(before)) {
           queued.delete(u.name);
@@ -329,9 +347,26 @@ export function argumentSchemas(args: readonly GraphQLArgument[], recursive: Set
 
   // the arguments alone too large with their input types inlined: reference every nested type instead;
   // still too large: the arguments' own input objects become stubs
+  // still too large: without the descriptions of nested input fields and stubs (the arguments' own keep theirs);
+  // last, the arguments' own input objects become stubs
+  // a result that left a filter's operators out (`StringComparator`) is not taken while a brief one can keep them
+  const leafOmitted = (x: InputSchemaResult) => x.omitted.some((n) => !tooDeep(n) && isLeafInputName(n));
+  const isLeafInputName = (n: string) => {
+    const t = byName.get(n);
+    return !!t && isLeafInput(t);
+  };
+  const byName = new Map<string, GraphQLInputObjectType>();
+  const collect = (t: GraphQLInputType): void => {
+    const u = getNamedType(t);
+    if (!isInputObjectType(u) || byName.has(u.name)) return;
+    byName.set(u.name, u);
+    for (const f of Object.values(u.getFields())) collect(f.type);
+  };
+  for (const a of args) collect(a.type);
   let r = build('inline');
   if (!r || !fits(r.schema)) r = build('refs');
-  if (!r || !fits(r.schema)) r = build('stubs')!;
+  if (!r || !fits(r.schema) || leafOmitted(r)) r = build('refs', true) ?? r;
+  if (!r || !fits(r.schema, hard)) r = build('stubs', true)!;
   return r;
 }
 
@@ -588,7 +623,7 @@ export function compileGraphql(schema: GraphQLSchema, opts: { selectionDepth: nu
       }
     }
   }
-  if (trimmedInputs.length) diagnostics.push({ severity: 'info', code: 'input_schema_trimmed', message: `${trimmedInputs.length} tool input schema(s) leave nested input types open (any object, the API checks them): types more than ${GRAPHQL_INPUT_LIMITS.maxDepth} links below an argument's type, or past ${GRAPHQL_INPUT_LIMITS.maxBytes / 1024} KB or ${GRAPHQL_INPUT_LIMITS.maxNodes} subschemas: ${listed(trimmedInputs)}` });
+  if (trimmedInputs.length) diagnostics.push({ severity: 'info', code: 'input_schema_trimmed', message: `${trimmedInputs.length} tool input schema(s) leave nested input types open (any object, the API checks them): types more than ${GRAPHQL_INPUT_LIMITS.maxDepth} links below an argument's type, or past ${GRAPHQL_INPUT_LIMITS.maxBytes / 1024} KB per tool (${GRAPHQL_INPUT_LIMITS.hardMaxBytes / 1024} KB without descriptions for a wide filter) or ${GRAPHQL_INPUT_LIMITS.maxNodes} subschemas: ${listed(trimmedInputs)}` });
   if (trimmedSelections.length) diagnostics.push({ severity: 'info', code: 'selection_trimmed', message: `${trimmedSelections.length} generated selection set(s) reached ${GRAPHQL_SELECTION_LIMIT} fields; nested objects past it are not selected (an overlay \`graphql.selection\` can pick them): ${listed(trimmedSelections)}` });
   if (drafts.length > opts.maxTools) {
     diagnostics.push({ severity: 'error', code: 'too_many_tools', message: `The schema has ${drafts.length} root fields; the limit is ${opts.maxTools}.` });
