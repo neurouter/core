@@ -3,7 +3,7 @@ import { GENERATOR_MARKER, GENERATOR_PROMPT_VERSION, GENERATOR_SYSTEM, markerMes
 import { parseJsonText, textOf, type LlmClient, type LlmUsage } from './llm/types.js';
 import { DEFAULT_MAX_GENERATOR_TOKENS, estimateTokens, GENERATOR_MAX_OUTPUT_TOKENS, MAX_CALL_PROMPT_TOKENS, MIN_CALL_PROMPT_TOKENS, selectGeneratorInput } from './select.js';
 import { stampToolKeys } from './tool-identity.js';
-import { calibrateTask } from './calibrate.js';
+import { calibrateOnReference, calibrateTask } from './calibrate.js';
 import { computeGroundTruth, type GroundTruth, type RefSession } from './groundtruth.js';
 import { upgradeTask } from './migrate.js';
 import { planTopics, topicOf } from './select.js';
@@ -131,18 +131,21 @@ export async function generateSuite(opts: GenerateSuiteOptions): Promise<Generat
   for (const [ci, category] of cats.entries()) {
     let errors: string[] = [];
     let accepted: EvalTask[] = [];
+    // the first round's rejections: reported when no retry follows them
+    let firstFailures: GenerateDiagnostic[] = [];
     for (let round = 0; round < 2; round++) {
       const count = counts[category] - accepted.length;
       if (count <= 0) break;
-      // share of what is left: this call and one per remaining category (a retry takes from later shares)
-      const callsLeft = cats.length - ci;
-      const share = (budget - usage.totalTokens) / Math.max(1, callsLeft) - GENERATOR_MAX_OUTPUT_TOKENS / 2;
-      const promptBudget = Math.min(MAX_CALL_PROMPT_TOKENS, Math.floor(share));
-      if (promptBudget < MIN_CALL_PROMPT_TOKENS) {
-        diagnostics.push({ category, key: null, message: `generator token budget exhausted (${usage.totalTokens} of ${budget} tokens used); raise --max-generator-tokens` });
+      const plan = planGeneratorCall(budget, usage.totalTokens, cats.length - ci, count, round > 0);
+      if (!plan) {
+        const left = Math.max(0, budget - usage.totalTokens);
+        const part = Math.floor(left / (cats.length - ci));
+        const what = round === 0 ? 'skipped' : `retry skipped (${accepted.length} task(s) of this category kept)`;
+        const why = round === 0 || cats.length - ci === 1 ? `below the ${minGeneratorCallTokens(count)} one call needs` : `this category's part of it (${part}, the rest is for the ${cats.length - ci - 1} after it) is below the ${minGeneratorCallTokens(count)} one call needs`;
+        diagnostics.push(...firstFailures, { category, key: null, message: `${what}: generator token budget exhausted: ${left} of ${budget} tokens left (${usage.totalTokens} used), ${why}; raise --max-generator-tokens` });
         break;
       }
-      const picked = selectGeneratorInput(opts.tools, { category, budgetTokens: promptBudget, seed: seed + round, samples: opts.samples, instructions: opts.instructions ?? null });
+      const picked = selectGeneratorInput(opts.tools, { category, budgetTokens: plan.promptTokens, seed: seed + round, samples: opts.samples, instructions: opts.instructions ?? null });
       usage.toolsWithSchemas[category] = picked.tools.length;
       // topic balance: one sampled topic per task (impossible tasks are about what the API lacks)
       const topics = category === 'impossible' ? [] : planTopics(picked.tools, count, seed + round * 31 + ci);
@@ -161,7 +164,11 @@ export async function generateSuite(opts: GenerateSuiteOptions): Promise<Generat
       };
       let raw: GeneratedTask[];
       try {
-        const out = await callGenerator(opts, input);
+        // the call's output may use what the prompt leaves of the budget after one minimal call for each later category
+        // (at least its reserve, at most the call maximum): a long answer cannot starve the categories after it
+        const laterNeed = cats.slice(ci + 1).reduce((n, c) => n + minGeneratorCallTokens(counts[c]), 0);
+        const maxOut = Math.max(plan.outputTokens, Math.min(GENERATOR_MAX_OUTPUT_TOKENS, budget - usage.totalTokens - estimateTokens(input) - GENERATOR_PROMPT_OVERHEAD_TOKENS - laterNeed));
+        const out = await callGenerator(opts, input, maxOut);
         addUsage(usage, out.usage, input);
         raw = out.tasks;
       } catch (err) {
@@ -169,6 +176,7 @@ export async function generateSuite(opts: GenerateSuiteOptions): Promise<Generat
         addUsage(usage, (err as { usage?: LlmUsage }).usage, input);
         errors = [`generation failed: ${(err as Error).message}`];
         if (round === 1) diagnostics.push({ category, key: null, message: errors[0]! });
+        else firstFailures = [{ category, key: null, message: errors[0]! }];
         continue;
       }
       errors = [];
@@ -187,6 +195,7 @@ export async function generateSuite(opts: GenerateSuiteOptions): Promise<Generat
       }
       if (!raw.length) roundFailures.push({ category, key: null, message: 'the generator returned no tasks' });
       if (round === 1) diagnostics.push(...roundFailures);
+      else firstFailures = roundFailures;
       if (accepted.length >= counts[category] || (!errors.length && raw.length)) break;
       if (!errors.length) errors = ['you returned no tasks'];
     }
@@ -203,6 +212,45 @@ export async function generateSuite(opts: GenerateSuiteOptions): Promise<Generat
   const cal = calibrations.filter((c) => kept.has(c.key) || [...kept].some((k) => k.startsWith(`${c.key}-`)));
   const calibration: SuiteCalibration | null = opts.openReference ? { at: new Date().toISOString(), mockDataVersion: GENERATED_MOCK_DATA_VERSION, passed: cal.length, rejected: diagnostics.filter((d) => d.message.includes('calibration')).length, flagged: 0, model: null, tasks: cal } : null;
   return { tasks, diagnostics, generator: { model: opts.model, promptVersion: GENERATOR_PROMPT_VERSION, seed, counts, provider: opts.llm.provider, usage, mockDataVersion: GENERATED_MOCK_DATA_VERSION, coverage, calibration } };
+}
+
+/**
+ * Output tokens reserved for one generator call writing `count` tasks: a base (reasoning, JSON frame) plus a share per
+ * task, at most the call's `max_tokens`. Measured in the 0.6.10 mock-eval run: about 3k output tokens per call of 1-2
+ * tasks with reasoning on.
+ */
+export function generatorOutputReserve(count: number): number {
+  return Math.min(GENERATOR_MAX_OUTPUT_TOKENS, GENERATOR_OUTPUT_BASE_TOKENS + Math.max(1, count) * GENERATOR_OUTPUT_TOKENS_PER_TASK);
+}
+export const GENERATOR_OUTPUT_BASE_TOKENS = 1_500;
+export const GENERATOR_OUTPUT_TOKENS_PER_TASK = 1_500;
+
+/**
+ * Input tokens of every generator call besides the selected tools, catalog and samples: the system prompt, the output
+ * schema and the request text (≈ 4 characters per token). The per-call share pays for them first.
+ */
+export const GENERATOR_PROMPT_OVERHEAD_TOKENS = estimateTokens(GENERATOR_SYSTEM) + estimateTokens(GENERATED_TASKS_SCHEMA) + 500;
+
+/** The fewest tokens a generator call for `count` tasks is worth making with (a minimal prompt, its overhead and its output reserve). */
+export function minGeneratorCallTokens(count: number): number {
+  return MIN_CALL_PROMPT_TOKENS + GENERATOR_PROMPT_OVERHEAD_TOKENS + generatorOutputReserve(count);
+}
+
+/**
+ * The token plan of one generator call. What is left of the budget is split evenly over this category and the ones
+ * after it (a retry shares its category's part), so the first category is never starved by the later ones. When an even
+ * part is below one minimal call but what is left still pays for one, a first call gets that minimum (the later
+ * categories then report the budget as exhausted, with what was used); a retry never takes from the later categories.
+ * `null`: no call fits.
+ */
+export function planGeneratorCall(budget: number, used: number, categoriesLeft: number, count: number, retry = false): { promptTokens: number; outputTokens: number } | null {
+  const left = budget - used;
+  const outputTokens = generatorOutputReserve(count);
+  const need = minGeneratorCallTokens(count);
+  const even = left / Math.max(1, categoriesLeft);
+  const share = even >= need ? even : !retry && left >= need ? need : 0;
+  if (!share) return null;
+  return { promptTokens: Math.min(MAX_CALL_PROMPT_TOKENS, Math.floor(share - outputTokens - GENERATOR_PROMPT_OVERHEAD_TOKENS)), outputTokens };
 }
 
 /** Prompts this similar (token Jaccard) are near-duplicates. */
@@ -233,11 +281,11 @@ function addUsage(u: GeneratorUsage, got: LlmUsage | undefined, input: Generator
   u.totalTokens = u.inputTokens + u.cacheReadTokens + u.outputTokens;
 }
 
-async function callGenerator(opts: GenerateSuiteOptions, input: GeneratorCategoryInput): Promise<{ tasks: GeneratedTask[]; usage: LlmUsage | undefined }> {
+async function callGenerator(opts: GenerateSuiteOptions, input: GeneratorCategoryInput, maxTokens: number): Promise<{ tasks: GeneratedTask[]; usage: LlmUsage | undefined }> {
   const res = await opts.llm.create(
     {
       model: opts.model,
-      max_tokens: GENERATOR_MAX_OUTPUT_TOKENS,
+      max_tokens: maxTokens,
       system: GENERATOR_SYSTEM,
       messages: [
         {
@@ -290,9 +338,18 @@ export function normalizeAssertion(a: unknown): unknown {
   return typed;
 }
 
+/** Fields of a `called` assertion: an object of only these, with a `tool` name and no `type`, is a `called` assertion. */
+const CALLED_FIELDS = new Set(['tool', 'args', 'arguments', 'argsMatch', 'minTimes', 'anyOf', 'toolKey', 'incidental']);
+
 function normalizeKeyed(a: unknown): unknown {
   if (!a || typeof a !== 'object' || Array.isArray(a) || 'type' in a) return a;
   const entries = Object.entries(a as Record<string, unknown>);
+  // the reference-call shape (`{"tool": "x", "args": {…}}`) written as an assertion: a `called` check (T4)
+  const o = a as Record<string, unknown>;
+  if (typeof o.tool === 'string' && entries.every(([k]) => CALLED_FIELDS.has(k))) {
+    const { arguments: args, ...rest } = o;
+    return { type: 'called', ...rest, ...(args !== undefined && rest.args === undefined ? { args } : {}) };
+  }
   if (entries.length !== 1) return a;
   const [type, v] = entries[0]!;
   if (!(ASSERTION_TYPES as readonly string[]).includes(type)) return a;
@@ -384,16 +441,14 @@ export async function validateGenerated(
   if (opts.openReference) {
     // the reference runs on the data the task assumes: its seed state applied to a fresh namespace
     const open = () => opts.openReference!(task.seedState ?? null);
-    let gt: GroundTruth;
-    let gt2: GroundTruth;
     try {
-      gt = await computeGroundTruth(refs, open);
+      const gt: GroundTruth = await computeGroundTruth(refs, open);
       task = upgradeTask(task, { tools: upTools, groundTruth: gt }).task;
-      gt2 = refs.length ? await computeGroundTruth(task.referenceCalls, open) : gt;
+      // the upgraded task on a fresh reference session (state assertions read its mock state, T1)
+      calibration = refs.length || task.assertions.some((a) => a.type === 'state') ? (await calibrateOnReference(task, open)).calibration : await calibrateTask(task, gt);
     } catch (err) {
       return { ok: false, errors: [`calibration: reference execution failed: ${(err as Error).message}`] };
     }
-    calibration = await calibrateTask(task, gt2);
     if (calibration.status === 'rejected') return { ok: false, errors: calibration.reasons.map((r) => `calibration: ${r}`) };
   } else task = upgradeTask(task, { tools: upTools }).task;
   task = keyed.length ? stampToolKeys(task, keyed) : task;

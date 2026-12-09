@@ -9,6 +9,7 @@ import type { ReferenceCall } from '@neurouter/shared';
 import type { McpCallResult } from './mcp.js';
 import { resultText } from './mcp.js';
 import type { ObservedCall } from './types.js';
+import type { StateReader } from './check.js';
 
 export interface RefOutcome {
   tool: string;
@@ -29,6 +30,8 @@ export interface GroundTruth {
 /** One reference session: a fresh mock namespace with the attempt's seed and data version. */
 export interface RefSession {
   call(tool: string, args: Record<string, unknown>): Promise<RefOutcome>;
+  /** The session's mock state after its calls (`state` assertions in the calibration gate); absent off the mock. */
+  stateReader?: StateReader;
   close?(): Promise<void>;
 }
 
@@ -156,11 +159,12 @@ export function resolveArgs<T>(v: T, gt: GroundTruth | null | undefined): T {
 
 /**
  * Executes a task's reference calls in one fresh session (each call's `$from` arguments resolved from
- * the earlier outcomes), then each reference's alternative tools with the same arguments.
+ * the earlier outcomes), then each reference's alternative tools with the same arguments. `inspect` runs on
+ * the session before it closes (a session is opened for it even without reference calls).
  */
-export async function computeGroundTruth(refs: ReferenceCall[], open: () => Promise<RefSession>): Promise<GroundTruth> {
+export async function computeGroundTruth(refs: ReferenceCall[], open: () => Promise<RefSession>, opts: { inspect?: (gt: GroundTruth, session: RefSession) => Promise<void> } = {}): Promise<GroundTruth> {
   const gt: GroundTruth = { refs: [] };
-  if (!refs.length) return gt;
+  if (!refs.length && !opts.inspect) return gt;
   const s = await open();
   try {
     for (const r of refs) {
@@ -184,6 +188,8 @@ export async function computeGroundTruth(refs: ReferenceCall[], open: () => Prom
       for (const a of r.alternatives) alts[a.tool] = await s.call(a.tool, args).catch((err: unknown) => ({ tool: a.tool, ok: false, data: null, error: (err as Error).message }));
       (gt.alternatives ??= {})[i] = alts;
     }
+    // before the namespace goes away: what the reference path left behind (state assertions)
+    if (opts.inspect) await opts.inspect(gt, s);
   } finally {
     await s.close?.().catch(() => {});
   }

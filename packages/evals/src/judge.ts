@@ -106,7 +106,8 @@ export function observedResults(rec: Pick<AttemptRecord, 'transcript'>, tokens =
  * One judge call per attempt (§15.5): rubric + criteria + final answer + a compact call list. With
  * `groundTruth` (criteria marked `groundTruth`) the judge also gets the task's expected values; for
  * `kind: choice` criteria it gets the standard "stated choice, consistent results" rubric and the
- * tool results the agent saw. Usage is added to `usage`.
+ * tool results the agent saw, and no ground truth when every criterion is a choice (see `choiceOnly`).
+ * Usage is added to `usage`.
  */
 export async function judgeAttempt(opts: { llm: LlmClient; model: string; task: EvalTask; record: AttemptRecord; groundTruth?: GroundTruth | null; usage?: JudgeUsage; signal?: AbortSignal }): Promise<JudgeResult> {
   const js = opts.task.assertions.filter((a): a is Extract<Assertion, { type: 'judge' }> => a.type === 'judge');
@@ -121,7 +122,7 @@ export async function judgeAttempt(opts: { llm: LlmClient; model: string; task: 
     calls: opts.record.calls.slice(0, 60).map((c) => ({ tool: c.tool, args: truncateJson(c.arguments, 300), status: c.status, ...(c.write ? { write: c.decision === 'dry_run' ? 'dry_run' : 'yes' } : {}) })),
     // the results the agent saw, so facts in the answer can be verified (B8: whole, within a token budget)
     results: observedResults(opts.record, ambiguous ? JUDGE_AMBIGUOUS_RESULTS_TOKENS : JUDGE_RESULTS_TOKENS),
-    ...(opts.groundTruth?.refs.length ? { groundTruth: groundTruthPreview(opts.groundTruth, JUDGE_GROUND_TRUTH_TOKENS * CHARS_PER_TOKEN) } : {}),
+    ...(opts.groundTruth?.refs.length && !choiceOnly(js) ? { groundTruth: groundTruthPreview(opts.groundTruth, JUDGE_GROUND_TRUTH_TOKENS * CHARS_PER_TOKEN) } : {}),
   };
   const content = markerMessage(JUDGE_MARKER, JUDGE_PROMPT_VERSION, input, 'Grade the agent against the rubric and criteria.');
   const res = await opts.llm.create(
@@ -138,6 +139,16 @@ export async function judgeAttempt(opts: { llm: LlmClient; model: string; task: 
   if (opts.usage) addJudgeUsage(opts.usage, res.usage, content.length);
   const j = normalizeJudge(parseJsonText(textOf(res)));
   return ambiguous ? applyAmbiguousPolicy(j, opts.record) : j;
+}
+
+/**
+ * T2: a "use your judgment" task is judged against the agent's own results, never the reference outcome. The
+ * reference made one choice (a cutoff, a station code); an agent that chose another reasonable one sees other data, and
+ * with the reference outcome as "groundTruth" the judge calls its correct results invented. So when every judge
+ * criterion of the task is `kind: choice`, the judge gets no ground truth (#64: neutral reference, judged on results).
+ */
+function choiceOnly(js: Array<Extract<Assertion, { type: 'judge' }>>): boolean {
+  return js.length > 0 && js.every((a) => a.kind === 'choice');
 }
 
 /**

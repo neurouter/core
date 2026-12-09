@@ -9,7 +9,7 @@
  */
 import type { Assertion } from '@neurouter/shared';
 import { BEGIN_TASK_TOOL, checkAttempt, END_TASK_TOOL, UNMET_NEED_TOOL, type StateReader } from './check.js';
-import { formatGroundTruthPath, groundTruthPreview, hasWildcard, resolveArgs, resolvePath, type GroundTruth } from './groundtruth.js';
+import { computeGroundTruth, formatGroundTruthPath, groundTruthPreview, hasWildcard, resolveArgs, resolvePath, type GroundTruth, type RefSession } from './groundtruth.js';
 import type { AgentCall, AttemptRecord, EvalTask, ObservedCall, SuiteCalibration, TaskCalibration } from './types.js';
 
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
@@ -365,11 +365,37 @@ export async function calibrateTask(task: EvalTask, gt: GroundTruth, opts: { sta
     }
   }
   if ((task.category === 'single' || task.category === 'multi') && !task.referenceCalls.length) reasons.push('no reference calls');
+  // T5: an ambiguous task is graded on asking or a stated assumption, which only a judge checks; without one any
+  // answer that writes nothing passes
+  if (task.category === 'ambiguous' && !task.assertions.some((a) => a.type === 'judge')) reasons.push('ambiguous task without a judge assertion: asking or stating an assumption is never checked, so any answer without writes passes; add a judge (clarification, or {kind: "choice"})');
   const rec = referenceRecord(task, gt);
   // judge assertions need a model: not calibrated here (treated as passing)
   const check = await checkAttempt(task, rec, { groundTruth: gt, judge: { score: 1, verdict: 'pass', reasons: ['calibration: judge not run'] }, ...(opts.stateReader ? { stateReader: opts.stateReader } : {}) });
-  for (const r of check.results) if (!r.passed && r.assertion.type !== 'framing' && !(r.assertion.type === 'state' && !opts.stateReader)) reasons.push(`the reference fails its own ${r.assertion.type} assertion: ${r.detail}`);
+  for (const r of check.results) {
+    if (r.passed || r.assertion.type === 'framing') continue;
+    // T1: state assertions are checked on the reference's mock state; without one they cannot be calibrated
+    if (r.assertion.type === 'state' && !opts.stateReader) reasons.push(`state assertion on ${r.assertion.resource} cannot be checked: no mock state to read (state assertions need an OpenAPI mock environment)`);
+    else reasons.push(`the reference fails its own ${r.assertion.type} assertion: ${r.detail}`);
+  }
   return { key: task.key, status: reasons.length ? 'rejected' : 'passed', reasons: [...new Set(reasons)], groundTruth: groundTruthPreview(gt, 400) };
+}
+
+/**
+ * Ground truth and calibration of one task on one reference session: a task with `state` assertions is checked on the
+ * mock state its reference calls left, read before the session closes (T1).
+ */
+export async function calibrateOnReference(task: EvalTask, open: () => Promise<RefSession>): Promise<{ groundTruth: GroundTruth; calibration: TaskCalibration }> {
+  if (!task.assertions.some((a) => a.type === 'state')) {
+    const gt = await computeGroundTruth(task.referenceCalls, open);
+    return { groundTruth: gt, calibration: await calibrateTask(task, gt) };
+  }
+  let calibration: TaskCalibration | undefined;
+  const gt = await computeGroundTruth(task.referenceCalls, open, {
+    inspect: async (g, s) => {
+      calibration = await calibrateTask(task, g, s.stateReader ? { stateReader: s.stateReader } : {});
+    },
+  });
+  return { groundTruth: gt, calibration: calibration ?? (await calibrateTask(task, gt)) };
 }
 
 export async function calibrateSuite(tasks: EvalTask[], groundTruthOf: (task: EvalTask) => Promise<GroundTruth>, opts: { mockDataVersion: number; stateReader?: (task: EvalTask) => StateReader | undefined; now?: () => Date } = { mockDataVersion: 2 }): Promise<SuiteCalibration> {

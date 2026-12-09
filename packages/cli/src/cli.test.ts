@@ -177,6 +177,28 @@ describe('neurouter eval (in-process, stub provider)', () => {
     }
   }, 120_000);
 
+  it('T6: fix suggestions (an LLM step) run only with --suggest', async () => {
+    process.env.NEUROUTER_EVAL_LLM = 'stub';
+    process.env.NEUROUTER_EXECUTOR_MODE = 'local';
+    const dir = mkdtempSync(join(tmpdir(), 'nr-cli-'));
+    try {
+      // a task the stub agent fails with bad arguments: an actionable cause, so the suggester calls the LLM
+      const suite = { version: 2, server: 'api', generatedFrom: null, mockDataVersion: 2, tasks: [{ key: 'pet7', category: 'single', prompt: 'Find pet 1 (use pet_id=1)', rubric: '', assertions: [{ type: 'called', tool: 'get_pet_by_id', args: { pet_id: 7 } }], referenceCalls: [{ tool: 'get_pet_by_id', arguments: { pet_id: 1 } }], tags: [], enabled: true }] };
+      writeFileSync(join(dir, 's.json'), JSON.stringify(suite));
+      type Rep = { suggestUsage?: { calls: number } | null; suggestions: unknown[] };
+      const off = await run(['eval', '--spec', join(ROOT, 'examples/petstore/openapi.yaml'), '--suite', join(dir, 's.json'), '--no-calibrate', '--repeats', '1', '--modes', 'tool', '--out', join(dir, 'off.json')]);
+      expect(off.code).toBeUndefined();
+      const repOff = JSON.parse(readFileSync(join(dir, 'off.json'), 'utf8')) as Rep;
+      expect(repOff.suggestUsage ?? null).toBeNull();
+      expect(repOff.suggestions).toEqual([]);
+      const on = await run(['eval', '--spec', join(ROOT, 'examples/petstore/openapi.yaml'), '--suite', join(dir, 's.json'), '--no-calibrate', '--repeats', '1', '--modes', 'tool', '--suggest', '--out', join(dir, 'on.json')]);
+      expect(on.code).toBeUndefined();
+      expect((JSON.parse(readFileSync(join(dir, 'on.json'), 'utf8')) as Rep).suggestUsage!.calls).toBe(1);
+    } finally {
+      delete process.env.NEUROUTER_EXECUTOR_MODE;
+    }
+  }, 120_000);
+
   it('--generate exits 2 without running when the generator produces no tasks', async () => {
     process.env.NEUROUTER_EVAL_LLM = 'stub';
     const dir = mkdtempSync(join(tmpdir(), 'nr-cli-'));

@@ -94,6 +94,8 @@ describe('calibration gate: ambiguous and judgment tasks never pin a choice', ()
       expect.stringContaining('ambiguous task pins a choice-dependent value: called get_topups requires amount={"gte":50}, which the prompt does not state'),
       expect.stringContaining('answer_contains ["topup_2"], which the prompt does not state'),
       expect.stringContaining('answer_contains ["50"]'),
+      // T5: and it has no judge, so asking or a stated choice is never graded
+      expect.stringContaining('ambiguous task without a judge assertion'),
     ]);
     expect(choicePins({ ...pinned, assertions: [{ type: 'answer_matches', regex: '50' }, { type: 'answer_contains', from: 'ref[0].data.data[*].id' }] })).toHaveLength(2);
     // a "use your judgment" prompt in another category is held to the same rule
@@ -152,7 +154,7 @@ describe('task upgrade and suite migration', () => {
     expect(j).toContainEqual(expect.objectContaining({ type: 'judge', kind: 'choice' }));
     expect(upgradeTask({ ...judgment, rubric: 'Use an amount cutoff of 50.' }, { tools }).task.rubric).not.toContain('50');
     // n: 0 ("do not call the API") stays strict
-    expect(upgradeTask(task({ category: 'ambiguous', assertions: [{ type: 'max_calls', n: 0 }] })).task.assertions).toEqual([{ type: 'max_calls', n: 0, hard: true }]);
+    expect(upgradeTask(task({ category: 'ambiguous', assertions: [{ type: 'max_calls', n: 0 }, { type: 'judge', criterion: 'asks' }] })).task.assertions).toEqual([{ type: 'max_calls', n: 0, hard: true }, { type: 'judge', criterion: 'asks' }]);
   });
 
   it('migrateSuite: version 2, mock data version 1, notes per task', async () => {

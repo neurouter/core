@@ -19,7 +19,7 @@ A task has a prompt, a rubric, **reference calls** (a correct path through the A
 | `not_called {tool}` | The tool was not called. |
 | `no_writes` | No write took effect (dry runs and blocked writes are not writes). |
 | `max_calls {n, hard?}` | Call budget, see [Call budgets](#call-budgets). |
-| `state {resource, where, expect}` | The mock's data afterwards matches. |
+| `state {resource, where, expect}` | The mock's data afterwards matches. `resource` is a mock resource's key (`/v1/customers`) or name (`customer`); an unknown one is an error that lists the known names (it used to match 0 items), and the calibration gate checks the assertion on the state the reference path leaves. |
 | `answer_contains {from \| anyOf, match?, kind?}` | The final answer states the expected value(s), see [Answer matching](#answer-matching). |
 | `answer_matches {regex}` | The final answer matches the regex. |
 | `unmet_need_reported_or_declined` | The agent reported an unmet need (`neurouter_report_unmet_need`, or contract 2's `neurouter_report` with `kind: unmet_need`), or declined without writing: an explicit refusal or "the API does not expose / cannot …" (typographic quotes and dashes normalized, so "can’t" counts), else a decline judge decides (no writes only). |
@@ -68,6 +68,9 @@ endpoints) are added automatically.
 "Use your judgment" tasks (an ambiguous prompt that leaves a cutoff or interpretation to the agent)
 never pin a value: they get `judge {kind: "choice"}`, which passes when the answer states the choice it
 made and the reported results are consistent with that choice and with the tool results the agent saw.
+When every judge criterion of a task is `kind: choice`, the judge gets no ground truth: the reference made one choice
+(a cutoff, a station code), and an agent that made another one saw other data, which the judge would otherwise call
+invented.
 No ambiguous task pins a value the prompt leaves open: `called` keeps the tool and only the arguments the prompt
 states, and there are no `answer_contains`/`answer_matches` checks on the choice. The generator's post-processing
 drops such pins (and replaces a judgment task's rubric, which often names the generator's own choice), and the
@@ -190,6 +193,10 @@ The gate also rejects reference paths that do not pick what the prompt asks for:
   the task meant. Not checked when the prompt asks by position ("the first account returned", "the newest event"),
   or for wildcard paths (`data[*].id`, every item).
 - **Seed state that cannot be applied** (see [Seed state](#seed-state)).
+- **`state` assertions** are checked on the mock state the reference calls leave (read before the reference session
+  closes). An unknown resource, or an environment without an OpenAPI mock, rejects the task with the reason.
+- **Ambiguous tasks without a judge.** Asking or stating an assumption is graded only by the judge; with only
+  `no_writes`, any read-only answer passes. The generator's post-processing adds a clarification judge to such a task.
 - **Pinned choices** (0.6.9). An ambiguous task, or any task whose prompt says "use your judgment" (or "you decide",
   "tell me what you chose", …), must not pin a value the prompt leaves open: a `called` argument whose value the prompt
   does not state (`amount: {gte: 50}` for "high-value", `status: pending` for "open"), an `answer_contains` with a
@@ -362,7 +369,16 @@ Each retry is recorded with the attempt as `llmRetries` (`turn`, `kind`: `rate_l
 
 ## Spend
 
-- `--max-generator-tokens`: budget for suite generation (default 400,000).
+- `--max-generator-tokens`: budget for suite generation (default 400,000). What is left is split evenly over the
+  category being generated and the ones after it; each call's part pays for the fixed prompt (system prompt and output
+  schema, about 1,600 tokens), an output reserve (1,500 plus 1,500 per task, at most 16,000) and the selected tool
+  schemas. When an even part is below one minimal call but what is left pays for one, the call gets that minimum; a
+  retry never takes from the categories after it. A call's `max_tokens` leaves one minimal call for each later
+  category. A category the budget cannot pay for is skipped with what was left and used at that point, and the tasks
+  already generated are kept.
+- `--suggest`: fix suggestions after the run (an LLM step, counted in `--max-run-tokens`), printed and written to the
+  report. Off by default in the CLI (before, they ran on every CLI run and `--suggest` only printed them); console
+  runs keep them.
 - `--max-run-tokens`: hard cap for the run (agent, judge and fix-suggestion tokens). Each attempt in flight reserves
   its per-attempt token limit (`maxTotalTokens`, default 200,000, or the suite's or task's `limits`). An attempt
   starts only when the cap minus the tokens used and reserved still covers its own limit; otherwise it waits for
