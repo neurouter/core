@@ -361,3 +361,49 @@ describe('GraphQL mock: `where`, `orderBy` and skip/take/last (Prisma style, P4b
     expect(one.data.station).toEqual(all.find((s) => s.shortCode === all[3]!.shortCode));
   });
 });
+
+describe('mock: an API that wraps each object in {data} (Asana style, P4)', () => {
+  const task = { type: 'object', properties: { gid: { type: 'string', examples: ['12345'] }, resource_type: { type: 'string', examples: ['task'] }, name: { type: 'string', examples: ['Buy catnip'] }, completed: { type: 'boolean' } } };
+  const compact = { type: 'object', properties: { gid: { type: 'string', examples: ['12345'] }, name: { type: 'string' } } };
+  const ok = (schema: unknown, status = '200') => ({ [status]: { description: 'ok', content: { 'application/json': { schema } } } });
+  const list = { type: 'object', properties: { data: { type: 'array', items: compact }, next_page: { type: 'object', nullable: true, properties: { offset: { type: 'string' }, path: { type: 'string' }, uri: { type: 'string' } } } } };
+  const SPEC = JSON.stringify({
+    openapi: '3.0.0',
+    info: { title: 'Tasks', version: '1' },
+    paths: {
+      '/tasks': {
+        get: { operationId: 'getTasks', parameters: [{ name: 'limit', in: 'query', schema: { type: 'integer' } }, { name: 'offset', in: 'query', schema: { type: 'string' } }], responses: ok(list) },
+        post: { operationId: 'createTask', requestBody: { content: { 'application/json': { schema: { type: 'object', properties: { data: task } } } } }, responses: ok({ type: 'object', properties: { data: task } }, '201') },
+      },
+      '/tasks/{task_gid}': { get: { operationId: 'getTask', parameters: [{ name: 'task_gid', in: 'path', required: true, schema: { type: 'string' } }], responses: ok({ type: 'object', properties: { data: task } }) } },
+      '/projects/{project_gid}/tasks': { get: { operationId: 'getTasksForProject', parameters: [{ name: 'project_gid', in: 'path', required: true, schema: { type: 'string' } }, { name: 'limit', in: 'query', schema: { type: 'integer' } }], responses: ok(list) } },
+    },
+  });
+  const call = async (r: Awaited<ReturnType<typeof compileText>>, store: MockStore, method: string, path: string, body?: unknown) => (await handleMockRequest(r.mockModel!, store, 'env', { method, path, ...(body ? { body } : {}) })).body as Obj;
+
+  it('the ids a list shows can be fetched, and list items are the items, not the single-object envelope', async () => {
+    const r = await compileText(SPEC);
+    const store = new MockStore();
+    const page = (await call(r, store, 'GET', '/tasks?limit=2')).data as Obj[];
+    expect(page).toHaveLength(2);
+    for (const it of page) {
+      expect(it.data).toBeUndefined();
+      expect(typeof it.name).toBe('string');
+      const one = await call(r, store, 'GET', `/tasks/${String(it.gid)}`);
+      expect((one.data as Obj).gid).toBe(it.gid);
+      expect((one.data as Obj).name).toBe(it.name);
+    }
+    expect(new Set(page.map((x) => x.gid)).size).toBe(2);
+    // a list of the same resource under another path shows fetchable ids too
+    const scoped = (await call(r, store, 'GET', '/projects/9001/tasks?limit=3')).data as Obj[];
+    for (const it of scoped) expect(((await call(r, store, 'GET', `/tasks/${String(it.gid)}`)).data as Obj).gid).toBe(it.gid);
+  });
+
+  it('a create takes the {data} body and returns {data}; the new id is fetchable', async () => {
+    const r = await compileText(SPEC);
+    const store = new MockStore();
+    const made = (await call(r, store, 'POST', '/tasks', { data: { name: 'Write the report' } })).data as Obj;
+    expect(made.name).toBe('Write the report');
+    expect(((await call(r, store, 'GET', `/tasks/${String(made.gid)}`)).data as Obj).name).toBe('Write the report');
+  });
+});

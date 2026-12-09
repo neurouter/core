@@ -504,6 +504,9 @@ async function dispatch(model: OpenApiMockModel, store: MockStateStore, ns: Mock
   }
   const scope = Object.fromEntries(resource.scopeParams.map((p) => [p, params[p] ?? '']));
   const canon = canonicalOf(model, resource, scope);
+  // an API that wraps the one object (`{data: {...}}`, Asana): the store holds the inner object (P4)
+  const wrap = (item: Obj): Obj => (op.envelope ? { [op.envelope]: item } : item);
+  if (op.bodyEnvelope && isObj(body) && isObj(body[op.bodyEnvelope])) body = body[op.bodyEnvelope];
 
   switch (op.kind) {
     case 'list': {
@@ -555,14 +558,14 @@ async function dispatch(model: OpenApiMockModel, store: MockStateStore, ns: Mock
         return it;
       });
       if (canon) await canon.mirror(item);
-      return { status: op.successStatus === 200 ? 200 : op.successStatus, headers: JSON_HEADERS, body: item };
+      return { status: op.successStatus === 200 ? 200 : op.successStatus, headers: JSON_HEADERS, body: wrap(item) };
     }
     case 'read': {
       const found = await store.get(ns, resource, scope, params[op.idParam!] ?? '');
       const item = found && canon ? ((await canon.unify([found]))[0] ?? null) : found;
       if (!item) return problem(404, 'Not Found', `${resource.name} ${params[op.idParam!]} not found`);
       const expand = expandPaths(query, null);
-      return { status: 200, headers: JSON_HEADERS, body: expand.length ? await expandItem(item, expand) : item };
+      return { status: 200, headers: JSON_HEADERS, body: wrap(expand.length ? await expandItem(item, expand) : item) };
     }
     case 'update':
     case 'replace': {
@@ -577,7 +580,7 @@ async function dispatch(model: OpenApiMockModel, store: MockStateStore, ns: Mock
       // last writer wins; a concurrent delete in between makes it a 404
       if (!(await store.put(ns, resource, scope, id, next))) return problem(404, 'Not Found', `${resource.name} ${id} not found`);
       if (canon) await canon.mirror(next);
-      return { status: op.successStatus === 204 ? 200 : op.successStatus, headers: JSON_HEADERS, body: next };
+      return { status: op.successStatus === 204 ? 200 : op.successStatus, headers: JSON_HEADERS, body: wrap(next) };
     }
     case 'delete': {
       const id = params[op.idParam!] ?? '';
