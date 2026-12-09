@@ -327,9 +327,19 @@ export function newItem(resource: MockResource, seed: number, index: number, sco
     for (const [field, ref] of Object.entries(resource.refs ?? {}))
       if (typeof item[field] === 'string') item[field] = mockIdOf(ref, 1 + (hashSeed(seed, 'ref', field) % SEED_ITEMS));
   const props = isObj(resource.itemSchema.properties) ? resource.itemSchema.properties : {};
-  for (const sp of resource.scopeParams) if (sp in props && scope[sp] !== undefined) item[sp] = scope[sp];
+  for (const sp of resource.scopeParams) {
+    if (scope[sp] === undefined) continue;
+    if (sp in props) item[sp] = scope[sp];
+    // version 2: the field a scope param names in another case (`/Accounts/{AccountSid}/…` → `account_sid`), P8
+    else if (dv >= 2) {
+      const field = Object.keys(props).find((k) => k !== resource.idField && squash(k) === squash(sp));
+      if (field) item[field] = scope[sp];
+    }
+  }
   return item;
 }
+
+const squash = (k: string): string => k.replace(/[_-]/g, '').toLowerCase();
 
 /** The id of item `index` of a resource: the index for integer ids, else a string that meets the id's constraints (`mockIdString`). */
 export function mockIdOf(resource: Pick<MockResource, 'idType' | 'name' | 'idConstraints'>, index: number): string | number {

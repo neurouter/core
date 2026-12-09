@@ -157,6 +157,8 @@ export interface GenCtx {
   dv?: MockDataVersion;
   /** the resource the item belongs to (`repo`, `customer`, …): drives name heuristics in version 2 */
   resource?: string;
+  /** the description of the object a field belongs to (`businessId: {value}` "Business ID, for example 0116297-6") */
+  parentDescription?: string;
 }
 
 /** Below this depth objects are generated compactly (required fields only, empty optional lists). */
@@ -363,6 +365,9 @@ function realisticString(name: string, schema: JsonSchema, ctx: GenCtx): string 
   // camelCase as snake_case (`postalCode` → `postal_code`)
   const n = name.replace(/([a-z0-9])([A-Z])/g, '$1_$2').toLowerCase();
   const res = (ctx.resource ?? '').toLowerCase();
+  // an amount sent as a string (Twilio `price: "-0.00750"`): a decimal, not a word (P8)
+  if (/(^|_)(price|amount|cost|fee|total|subtotal|balance)$/.test(n) && schema.pattern === undefined && schema.format === undefined && !Array.isArray(schema.enum))
+    return f.number.float({ min: 0.01, max: 100, fractionDigits: 2 }).toFixed(2);
   if (n === 'currency' || n.endsWith('_currency') || schema.format === 'currency') {
     const c = f.helpers.arrayElement(CURRENCIES);
     return typeof schema.pattern === 'string' && /A-Z/.test(schema.pattern) ? c.toUpperCase() : c;
@@ -432,9 +437,37 @@ function heuristicString(name: string, schema: JsonSchema, ctx: GenCtx): string 
   if (n === 'phone') return f.phone.number();
   if (n === 'color') return f.color.rgb({ prefix: '' });
   if (n === 'sha') return f.git.commitSha();
+  // version 2: shaped like the description's example ("Business ID, for example 0116297-6" → 4829104-3), P6
+  if ((ctx.dv ?? MOCK_DATA_VERSION) !== 1) {
+    // a wrapper's `value` takes the wrapper's example (`businessId: {value, source}`)
+    const ex = exampleShaped(schema, ctx) ?? (n === 'value' && ctx.parentDescription ? exampleShaped({ ...schema, description: ctx.parentDescription }, ctx) : null);
+    if (ex !== null) return ex;
+  }
   if (typeof schema.pattern === 'string' || schema.minLength !== undefined || schema.maxLength !== undefined) return lengthString(schema, ctx);
   // version 2: an English word, not lorem ipsum
   return (ctx.dv ?? MOCK_DATA_VERSION) !== 1 ? f.word.noun() : f.lorem.word();
+}
+
+/** An example a description gives (`for example 0116297-6`, `e.g. AC123…`): a token with a digit in it. */
+const DESCRIBED_EXAMPLE = /\b(?:for example|for instance|e\.g\.|example:)\s*[:`"']?([A-Za-z0-9][\w.+:/-]*\d[\w.+:/-]*)/i;
+
+/** A value of the description's example's shape: its digits drawn again, everything else kept (prefixes, separators). */
+function exampleShaped(schema: JsonSchema, ctx: GenCtx): string | null {
+  if (typeof schema.description !== 'string' || schema.pattern !== undefined || Array.isArray(schema.enum)) return null;
+  const m = DESCRIBED_EXAMPLE.exec(schema.description);
+  const ex = m?.[1]?.replace(/[.:]+$/, '');
+  if (!ex || ex.length > 40) return null;
+  return ex.replace(/\d/g, () => String(ctx.faker.number.int({ min: 0, max: 9 })));
+}
+
+/** A date string in RFC 2822 form (`format: date-time-rfc-2822`, or a description that says "RFC 2822"). */
+function isRfc2822(schema: JsonSchema): boolean {
+  return (typeof schema.format === 'string' && /rfc[-_ ]?2822/i.test(schema.format)) || (schema.format === undefined && typeof schema.description === 'string' && /\bRFC[- ]?2822\b/i.test(schema.description));
+}
+
+/** `Tue, 13 Jan 2026 06:12:40 +0000` (as Twilio sends dates). */
+function rfc2822(d: Date): string {
+  return d.toUTCString().replace(/GMT$/, '+0000');
 }
 
 /** A string of the schema's length (long strings capped at 24 characters, never below minLength). */
@@ -453,6 +486,8 @@ function stringFor(name: string, schema: JsonSchema, ctx: GenCtx): string {
   const v2 = (ctx.dv ?? MOCK_DATA_VERSION) !== 1;
   const candidates: Array<() => string | null> = [
     () => (v2 && (schema.format === 'date-time' || schema.format === 'date') ? (schema.format === 'date' ? recentByIndex(ctx).toISOString().slice(0, 10) : recentByIndex(ctx).toISOString()) : null),
+    // version 2: an RFC 2822 date (Twilio `date_sent`, format `date-time-rfc-2822` or said in the description), P8
+    () => (v2 && isRfc2822(schema) ? rfc2822(recentByIndex(ctx)) : null),
     () => (typeof schema.format === 'string' ? formatValue(schema.format, f) : null),
     () => heuristicString(name, schema, ctx),
     () => (typeof schema.pattern === 'string' && patternOf(schema) ? fromPattern(schema.pattern, ctx) : null),
@@ -852,7 +887,8 @@ export function generateValue(schema: unknown, name: string, ctx: GenCtx): unkno
       for (const [k, v] of Object.entries(schema.properties)) {
         // keep objects compact below the top level: required + a few optional fields
         if (!required.has(k) && (compact || (ctx.depth >= 2 && Object.keys(out).length >= 6))) continue;
-        out[k] = ctx.depth > MAX_DEPTH ? minimalValue(isObj(v) ? (v as JsonSchema) : {}, ctx) : generateValue(v, k, { ...ctx, depth: ctx.depth + 1, ...(resource !== undefined ? { resource } : {}) });
+        const { parentDescription: _p, ...base } = ctx;
+        out[k] = ctx.depth > MAX_DEPTH ? minimalValue(isObj(v) ? (v as JsonSchema) : {}, ctx) : generateValue(v, k, { ...base, depth: ctx.depth + 1, ...(resource !== undefined ? { resource } : {}), ...(typeof schema.description === 'string' ? { parentDescription: schema.description } : {}) });
       }
       return out;
     }

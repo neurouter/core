@@ -599,6 +599,24 @@ export function buildMockModel(tools: ToolDef[]): OpenApiMockModel {
           else if (['cursor', 'page_token', 'pagetoken', 'after'].includes(n)) base.paging.cursor = p.name;
         }
         if (shape.key && isObj(out)) base.listWrapper = { arrayProp: shape.key, schema: out };
+        // a query param named like a field of the items filters them, as on a resource's list (P6: PRH `businessId`,
+        // an object `{value, source}` compared by its value); applied from data version 2
+        const items = listItemsOf(out, shape.key);
+        if (items) {
+          const fields = objectProps(items);
+          const defs = defsOf(items);
+          for (const p of b.params) {
+            if (p.in !== 'query' || base.paging.limit === p.name || base.paging.page === p.name || base.paging.offset === p.name || base.paging.cursor === p.name) continue;
+            const field = p.name in fields ? p.name : Object.keys(fields).find((f) => f.toLowerCase() === p.name.toLowerCase());
+            if (!field) continue;
+            // an exact value (an id or code, an enum, a number, a flag): a search term (`name=…`) may match loosely
+            // upstream, so a free-text field is not narrowed by equality
+            const fs = derefSchema(fields[field]!, defs);
+            const t = scalarTypeOf(fs);
+            const exact = EXACT_FIELD.test(field) || Array.isArray(fs.enum) || (t !== null && t !== 'string');
+            if ((t && exact) || (!t && EXACT_FIELD.test(field) && Object.keys(objectProps(withDefs(fs, defs))).some((k) => MATCH_KEYS.includes(k)))) base.filters[p.name] = field;
+          }
+        }
       }
     }
     // default scope values from examples
@@ -614,6 +632,22 @@ export function buildMockModel(tools: ToolDef[]): OpenApiMockModel {
   // most specific first: more literal segments, then fewer params
   operations.sort((a, b) => specificity(b.pathTemplate) - specificity(a.pathTemplate));
   return { kind: 'openapi', resources, operations };
+}
+
+/** A field holding an exact value (`id`, `business_id`, `businessId`, `country_code`, `AccountSid`). */
+const EXACT_FIELD = /(^|_)(id|code|key|number|sid)$|[a-z0-9](Id|ID|Code|Key|Number|Sid)$/;
+
+/** The sub-fields an object field is compared by when a filter names it (`businessId: {value, source}`). */
+export const MATCH_KEYS = ['value', 'id', 'code', 'key', 'name'];
+
+/** The item schema of a list response (a bare array, or the wrapper's `key` array). */
+function listItemsOf(out: JsonSchema | null, key: string | null): JsonSchema | null {
+  if (!isObj(out)) return null;
+  if (out.type === 'array') return itemsOf(out);
+  if (!key || !isObj(out.properties)) return null;
+  const defs = defsOf(out);
+  const arr = (out.properties as Obj)[key];
+  return isObj(arr) ? itemsOf(withDefs(derefSchema(arr, defs), defs) as JsonSchema) : null;
 }
 
 /**

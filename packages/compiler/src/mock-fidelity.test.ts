@@ -442,3 +442,122 @@ describe('mock: a cursor list of scalars (Slack conversations.members) issues re
     expect(new Set(seen).size).toBe(seen.length);
   });
 });
+
+describe('mock: a declared query filter named like an item field narrows a search list (PRH style, P6)', () => {
+  const SPEC = JSON.stringify({
+    openapi: '3.0.0',
+    info: { title: 'Registry', version: '1' },
+    paths: {
+      '/companies': {
+        get: {
+          operationId: 'get_companies',
+          parameters: [{ name: 'name', in: 'query', schema: { type: 'string' } }, { name: 'businessId', in: 'query', schema: { type: 'string' } }, { name: 'page', in: 'query', schema: { type: 'integer' } }],
+          responses: {
+            '200': {
+              description: 'ok',
+              content: {
+                'application/json': {
+                  schema: {
+                    type: 'object',
+                    required: ['totalResults', 'companies'],
+                    properties: {
+                      totalResults: { type: 'integer' },
+                      companies: {
+                        type: 'array',
+                        items: {
+                          type: 'object',
+                          required: ['businessId'],
+                          properties: {
+                            businessId: { type: 'object', description: 'Business ID, for example 0116297-6', required: ['value'], properties: { value: { type: 'string', minLength: 9, maxLength: 9 }, source: { type: 'string' } } },
+                            website: { type: 'string' },
+                          },
+                        },
+                      },
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+    },
+  });
+
+  it('ids follow the described example, and filtering by one returns that company only', async () => {
+    const r = await compileText(SPEC);
+    const store = new MockStore();
+    const all = (await get(r, store, '/companies')).body as { totalResults: number; companies: Array<{ businessId: { value: string } }> };
+    expect(all.companies.length).toBeGreaterThan(1);
+    for (const c of all.companies) expect(c.businessId.value).toMatch(/^\d{7}-\d$/);
+    const id = all.companies[1]!.businessId.value;
+    const one = (await get(r, store, `/companies?businessId=${id}`)).body as typeof all;
+    expect(one.companies.map((c) => c.businessId.value)).toEqual([id]);
+    expect(one.totalResults).toBe(1);
+    expect(((await get(r, store, '/companies?businessId=0000000-0')).body as typeof all).companies).toEqual([]);
+  });
+});
+
+describe('mock: Twilio-style lists under /Accounts/{AccountSid} (P8)', () => {
+  const MSG = {
+    type: 'object',
+    properties: {
+      sid: { type: 'string', minLength: 34, maxLength: 34, pattern: '^(SM|MM)[0-9a-fA-F]{32}$' },
+      account_sid: { type: 'string', minLength: 34, maxLength: 34, pattern: '^AC[0-9a-fA-F]{32}$' },
+      date_sent: { type: ['string', 'null'], format: 'date-time-rfc-2822' },
+      date_updated: { type: ['string', 'null'], description: 'The RFC 2822 timestamp of the last update.' },
+      price: { type: ['string', 'null'], description: 'The amount billed.' },
+    },
+  };
+  const PAGE = { end: { type: 'integer' }, first_page_uri: { type: 'string', format: 'uri' }, next_page_uri: { type: 'string', format: 'uri', nullable: true }, page: { type: 'integer' }, page_size: { type: 'integer' }, previous_page_uri: { type: 'string', format: 'uri', nullable: true }, start: { type: 'integer' }, uri: { type: 'string', format: 'uri' } };
+  const acct = { name: 'AccountSid', in: 'path', required: true, schema: { type: 'string' } };
+  const SPEC = JSON.stringify({
+    openapi: '3.0.0',
+    info: { title: 'Messaging', version: '1' },
+    paths: {
+      '/2010-04-01/Accounts/{AccountSid}/Messages.json': {
+        get: {
+          operationId: 'ListMessage',
+          parameters: [acct, { name: 'PageSize', in: 'query', schema: { type: 'integer' } }, { name: 'Page', in: 'query', schema: { type: 'integer' } }, { name: 'PageToken', in: 'query', schema: { type: 'string' } }],
+          responses: { '200': { description: 'ok', content: { 'application/json': { schema: { type: 'object', properties: { messages: { type: 'array', items: MSG }, ...PAGE } } } } } },
+        },
+      },
+      '/2010-04-01/Accounts/{AccountSid}/Messages/{Sid}.json': {
+        get: { operationId: 'FetchMessage', parameters: [acct, { name: 'Sid', in: 'path', required: true, schema: { type: 'string' } }], responses: { '200': { description: 'ok', content: { 'application/json': { schema: MSG } } } } },
+      },
+    },
+  });
+  const ACCT = `AC${'0'.repeat(31)}7`;
+
+  it("items take the path's account, dates are RFC 2822, prices are decimals", async () => {
+    const r = await compileText(SPEC);
+    const b = (await get(r, new MockStore(), `/2010-04-01/Accounts/${ACCT}/Messages.json?PageSize=3`)).body as { messages: Array<Record<string, string>> };
+    expect(b.messages).toHaveLength(3);
+    for (const m of b.messages) {
+      expect(m.account_sid).toBe(ACCT);
+      expect(m.date_sent).toMatch(/^[A-Z][a-z]{2}, \d{2} [A-Z][a-z]{2} \d{4} \d{2}:\d{2}:\d{2} \+0000$/);
+      expect(m.date_updated).toMatch(/^[A-Z][a-z]{2}, \d{2} [A-Z][a-z]{2} \d{4} \d{2}:\d{2}:\d{2} \+0000$/);
+      expect(m.price).toMatch(/^-?\d+\.\d+$/);
+    }
+  });
+
+  it('page metadata describes the request (pages count from 0), and next_page_uri walks to the end', async () => {
+    const r = await compileText(SPEC);
+    const store = new MockStore();
+    const path = `/2010-04-01/Accounts/${ACCT}/Messages.json`;
+    const b = (await get(r, store, `${path}?PageSize=5&Page=1`)).body as Record<string, unknown> & { messages: unknown[] };
+    expect(b).toMatchObject({ page: 1, page_size: 5, start: 5, end: 9, uri: `${path}?PageSize=5&Page=1`, first_page_uri: `${path}?PageSize=5&Page=0`, previous_page_uri: `${path}?PageSize=5&Page=0` });
+    const first = (await get(r, store, `${path}?PageSize=5`)).body as { messages: Array<{ sid: string }> };
+    expect((b.messages as Array<{ sid: string }>)[0]!.sid).not.toBe(first.messages[0]!.sid);
+    let next = (await get(r, store, `${path}?PageSize=5`)).body as { next_page_uri: string | null; previous_page_uri: string | null; messages: Array<{ sid: string }> };
+    expect(next.previous_page_uri).toBeNull();
+    const sids = next.messages.map((m) => m.sid);
+    for (let i = 0; i < 20 && next.next_page_uri; i++) {
+      next = (await get(r, store, next.next_page_uri)).body as typeof next;
+      sids.push(...next.messages.map((m) => m.sid));
+    }
+    expect(next.next_page_uri).toBeNull();
+    expect(new Set(sids).size).toBe(sids.length);
+    expect(sids.length).toBeGreaterThanOrEqual(10);
+  });
+});
