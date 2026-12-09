@@ -583,7 +583,7 @@ export function buildMockModel(tools: ToolDef[]): OpenApiMockModel {
     }
     // a GET list without a resource (a search, no item path): paged over generated items (handler `statelessList`)
     if (b.method === 'GET' && !base.resource && base.kind === 'action') {
-      const shape = schemaListKey(out);
+      const shape = schemaListKey(out) || cursorList(out, b.params);
       if (shape) {
         for (const p of b.params) {
           if (p.in !== 'query') continue;
@@ -614,6 +614,19 @@ export function buildMockModel(tools: ToolDef[]): OpenApiMockModel {
   // most specific first: more literal segments, then fewer params
   operations.sort((a, b) => specificity(b.pathTemplate) - specificity(a.pathTemplate));
   return { kind: 'openapi', resources, operations };
+}
+
+/**
+ * A response with one array next to other keys (Slack `conversations.members`: `{ok, members: [ids], response_metadata}`)
+ * whose request takes a cursor: a list the cursor pages, even of scalars (P5: it answered one page with a generated
+ * word as its next cursor, and a paging loop never ended).
+ */
+function cursorList(out: JsonSchema | null, params: HttpBinding['params']): { key: string } | null {
+  if (!isObj(out) || !isObj(out.properties)) return null;
+  if (!params.some((p) => p.in === 'query' && ['cursor', 'page_token', 'pagetoken'].includes(p.name.toLowerCase()))) return null;
+  const defs = defsOf(out);
+  const arrays = Object.entries(out.properties as Obj).filter(([, v]) => isObj(v) && derefSchema(v, defs).type === 'array');
+  return arrays.length === 1 ? { key: arrays[0]![0] } : null;
 }
 
 /** The top-level resource a GET list at `segs` lists (see the list alias above), or null. */

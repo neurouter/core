@@ -595,6 +595,8 @@ export class ScriptRunner {
     // a direct call that set its page size chose to read one page; one that did not gets the note
     const sized = Boolean((plan.size && args[plan.size.arg] !== undefined) || (plan.names.limit && args[plan.names.limit] !== undefined));
     lists?.seen(name, kwargs.page === true, cursor ?? null, page, sized);
+    // the API repeated its cursor: a .pages() walk ended there (P5); the run says so
+    if (out.draft.truncated?.note) lists?.note(`${name}: ${out.draft.truncated.note}`);
     if (kwargs.page !== true) return { ok: true, value: { ok: true, data } };
     return { ok: true, value: { ok: true, data, items: itemsOf(data, plan.listKey), page } };
   }
@@ -1109,6 +1111,12 @@ export class ListReads {
   private readonly firstPageOnly = new Map<string, number>();
   /** per function: each open walk's next cursor → the items that walk read so far (empty: every walk read to the end) */
   private readonly open = new Map<string, Map<string, number>>();
+  private readonly extra = new Set<string>();
+
+  /** A note a call's result carried (an upstream that repeated its cursor). */
+  note(text: string): void {
+    this.extra.add(text);
+  }
 
   seen(fn: string, paged: boolean, cursor: string | null, page: { count: number; has_more: boolean; next_cursor: string | null } | null, sized = false): void {
     if (!page) return;
@@ -1128,6 +1136,7 @@ export class ListReads {
     const out: string[] = [];
     for (const [fn, n] of this.firstPageOnly) if (!(this.open.get(fn)?.size === 0)) out.push(`${fn}(…) returned its first page only (${n} items; more exist): ${fn}.pages(…) reads all.`);
     for (const [fn, walks] of this.open) if (walks.size) out.push(`${fn} pages stopped after ${Math.max(...walks.values())} items while more exist (max_items, or no .next()).`);
+    out.push(...this.extra);
     return out.slice(0, 3);
   }
 }

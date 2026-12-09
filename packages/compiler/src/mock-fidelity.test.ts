@@ -407,3 +407,38 @@ describe('mock: an API that wraps each object in {data} (Asana style, P4)', () =
     expect(((await call(r, store, 'GET', `/tasks/${String(made.gid)}`)).data as Obj).name).toBe('Write the report');
   });
 });
+
+describe('mock: a cursor list of scalars (Slack conversations.members) issues real cursors and ends with "" (P5)', () => {
+  const SPEC = JSON.stringify({
+    openapi: '3.0.0',
+    info: { title: 'Slack', version: '1' },
+    paths: {
+      '/conversations.members': {
+        get: {
+          operationId: 'conversations_members',
+          parameters: [{ name: 'channel', in: 'query', schema: { type: 'string' } }, { name: 'cursor', in: 'query', schema: { type: 'string' } }, { name: 'limit', in: 'query', schema: { type: 'integer' } }],
+          responses: { '200': { description: 'ok', content: { 'application/json': { schema: { type: 'object', additionalProperties: false, required: ['ok', 'members', 'response_metadata'], properties: { ok: { type: 'boolean', enum: [true] }, members: { type: 'array', items: { type: 'string', pattern: '^[UW][A-Z0-9]{2,}$' } }, response_metadata: { type: 'object', required: ['next_cursor'], properties: { next_cursor: { type: 'string' } } } } } } } } },
+        },
+      },
+    },
+  });
+
+  it('pages walk to the end: every member once, then next_cursor ""', async () => {
+    const r = await compileText(SPEC);
+    const store = new MockStore();
+    const seen: string[] = [];
+    const cursors: string[] = [];
+    let cursor = '';
+    for (let i = 0; i < 20; i++) {
+      const b = (await get(r, store, `/conversations.members?channel=C1&limit=20${cursor ? `&cursor=${cursor}` : ''}`)).body as { members: string[]; response_metadata: { next_cursor: string } };
+      seen.push(...b.members);
+      cursor = b.response_metadata.next_cursor;
+      if (!cursor) break;
+      cursors.push(cursor);
+    }
+    expect(cursor).toBe('');
+    expect(new Set(cursors).size).toBe(cursors.length);
+    expect(seen.length).toBeGreaterThan(20);
+    expect(new Set(seen).size).toBe(seen.length);
+  });
+});

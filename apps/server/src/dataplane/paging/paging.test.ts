@@ -147,3 +147,18 @@ describe('fields projection', () => {
     expect(clippedFields(['body', 'items[3].body', 'items[4].body'])).toEqual(['body', 'items.body']);
   });
 });
+
+describe('a next cursor that repeats the one sent ends paging (P5)', () => {
+  const slackTool = listTool('conversations_members', [{ name: 'channel' }, { name: 'cursor' }, { name: 'limit', type: 'integer', default: 100 }], wrapper('members', { ok: { type: 'boolean' }, response_metadata: { type: 'object', properties: { next_cursor: { type: 'string' } } } }));
+  const body = (cursor: string) => ({ ok: true, members: ['U1', 'U2'], response_metadata: { next_cursor: cursor } });
+
+  it('the first page with a token has more; the token answered with itself is the end, marked repeated', () => {
+    const plan = pagingPlan(slackTool);
+    expect(nextSignals(plan, { channel: 'C1', limit: 2 }, body('wilderness'), {}, 'https://slack.test', 100)).toMatchObject({ more: true, next: { k: 'u', v: 'wilderness' } });
+    const again = nextSignals(plan, { channel: 'C1', limit: 2, cursor: 'wilderness' }, body('wilderness'), {}, 'https://slack.test', 100);
+    expect(again).toMatchObject({ more: false, next: null, repeated: true });
+    // another token goes on; an empty one ends without a note
+    expect(nextSignals(plan, { channel: 'C1', cursor: 'a' }, body('b'), {}, 'https://slack.test', 100)).toMatchObject({ more: true, next: { k: 'u', v: 'b' } });
+    expect(nextSignals(plan, { channel: 'C1', cursor: 'a' }, body(''), {}, 'https://slack.test', 100).repeated).toBeUndefined();
+  });
+});
