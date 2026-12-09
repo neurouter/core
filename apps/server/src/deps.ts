@@ -67,6 +67,7 @@ import { UsersService } from './controlplane/users/users.service.js';
 import { InvitesService } from './controlplane/members/invites.service.js';
 import { ExecutorHealth } from './dataplane/code/executor-health.js';
 import { EvalsService } from './controlplane/evals/evals.service.js';
+import { stateResourceOf } from '@neurouter/evals';
 import { applySeedState, MemoryMockStateStore, sampleEntities, seedStateCollections, SeedStateError, type GraphqlMockModel, type MockStateStore, type OpenApiMockModel } from '@neurouter/compiler';
 import { AuthorizationService } from './controlplane/oauth/authorize.js';
 import { CimdResolver } from './controlplane/oauth/cimd.js';
@@ -482,8 +483,9 @@ export function createServices(input: ServiceInputs) {
       },
       mockState: (ns) => async (resource, scope, where) => {
         const m = await mockModelFor(ns.tenantId, ns.environmentId);
-        const r = m ? (m.resources[resource] ?? Object.values(m.resources).find((x) => x.name === resource)) : undefined;
-        if (!m || !r) return [];
+        // T1: an unknown resource, or an environment without an OpenAPI mock, is an error (it used to read as 0 items)
+        if (!m) throw new Error('state assertions need an OpenAPI mock environment (this environment has no mock state)');
+        const r = stateResourceOf(m.resources, resource);
         const sc = { ...Object.fromEntries(r.scopeParams.map((p) => [p, r.defaultScope[p] ?? 'demo'])), ...(scope ?? {}) };
         return (await mockStore.list(ns, r, sc)).filter((it) => Object.entries(where).every(([k, v]) => JSON.stringify((it as Record<string, unknown>)[k]) === JSON.stringify(v)));
       },

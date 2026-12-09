@@ -82,7 +82,7 @@ export function buildProgram(): Command {
     .option('--md <file>', 'write the Markdown report')
     .option('--transcripts <file>', 'write every attempt (full transcript, observed calls, assertion results) as JSON, for debugging')
     .option('--transcript-max-chars <n>', 'with --transcripts: trim each transcript item (text, tool result) to n characters (default: untrimmed)')
-    .option('--suggest', 'print fix suggestions', false)
+    .option('--suggest', 'generate fix suggestions after the run (an LLM step counted in --max-run-tokens) and print them; off by default', false)
     .option('--embeddings', 'enable local search embeddings', false)
     .option('--contract <1|2>', 'with --spec: the agent contract of the server eval creates (default: NEUROUTER_NEW_SERVER_CONTRACT, i.e. 2); recorded in the report as run.contract')
     .option('--max-run-tokens <n>', 'hard token cap for the run (agent + judge tokens): every attempt in flight reserves its per-attempt token limit, an attempt starts only while the cap still covers it; otherwise the run stops and is marked incomplete')

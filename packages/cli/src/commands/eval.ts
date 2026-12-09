@@ -214,7 +214,7 @@ export async function cmdEval(o: EvalOpts): Promise<void> {
     // --transcripts writes what the agent saw and said, untrimmed (the console keeps 4,096 chars per item)
     if (o.transcriptMaxChars !== undefined && !(Number(o.transcriptMaxChars) > 0)) throw new Error('--transcript-max-chars must be a positive number');
     const transcriptMaxChars = o.transcriptMaxChars !== undefined ? Math.floor(Number(o.transcriptMaxChars)) : o.transcripts ? null : undefined;
-    const run = await s.evals.createRun(tenant, { serverId, suiteId, environmentId: envRow.id, models: o.models ? o.models.split(',').map((m) => m.trim()) : null, modes, repeats: Number(o.repeats), trigger: 'cli', createdBy: null, wait: true, ...(transcriptMaxChars !== undefined ? { transcriptMaxChars } : {}), ...(maxRunTokens ? { maxRunTokens } : {}), ...(concurrency ? { concurrency } : {}), callBudget });
+    const run = await s.evals.createRun(tenant, { serverId, suiteId, environmentId: envRow.id, models: o.models ? o.models.split(',').map((m) => m.trim()) : null, modes, repeats: Number(o.repeats), trigger: 'cli', createdBy: null, wait: true, ...(transcriptMaxChars !== undefined ? { transcriptMaxChars } : {}), ...(maxRunTokens ? { maxRunTokens } : {}), ...(concurrency ? { concurrency } : {}), callBudget, suggest: o.suggest === true });
     if (run.status !== 'succeeded') throw new Error(`eval run ${run.status}: ${run.error ?? ''}`);
     // B3: the suggestion step's LLM usage is stored with the score; the report lists it on its own
     const { suggestUsage, ...score } = s.evals.score(run)!;

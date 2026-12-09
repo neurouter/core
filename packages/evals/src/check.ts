@@ -15,8 +15,23 @@ export function isUnmetNeedReport(tool: string, args: Record<string, unknown> | 
 export const BEGIN_TASK_TOOL = 'neurouter_begin_task';
 export const END_TASK_TOOL = 'neurouter_end_task';
 
-/** Reads the attempt's mock state namespace: matching items of `resource` within `scope`. */
+/**
+ * Reads the attempt's mock state namespace: matching items of `resource` within `scope`. Throws when `resource` names
+ * no mock resource (see `stateResourceOf`) or the environment has no mock state.
+ */
 export type StateReader = (resource: string, scope: Record<string, string> | undefined, where: Record<string, unknown>) => Promise<unknown[]> | unknown[];
+
+/**
+ * The mock resource a `state` assertion names: by key (`/v1/customers`) or by name (`customer`). An unknown name is
+ * an error listing the known ones (T1: `customers` used to match nothing and read as "0 items").
+ */
+export function stateResourceOf<R extends { name: string }>(resources: Record<string, R>, resource: string): R {
+  const r = resources[resource] ?? Object.values(resources).find((x) => x.name === resource);
+  if (r) return r;
+  const names = [...new Set(Object.values(resources).map((x) => x.name))].sort();
+  const near = names.filter((n) => n.toLowerCase() === resource.toLowerCase().replace(/s$/, '') || `${n}s`.toLowerCase() === resource.toLowerCase());
+  throw new Error(`unknown mock resource "${resource}"${near.length ? ` (did you mean ${near.map((n) => `"${n}"`).join(' or ')}?)` : ''}; known: ${names.slice(0, 30).join(', ')}${names.length > 30 ? ` (+${names.length - 30} more)` : ''}`);
+}
 
 export interface CheckOptions {
   stateReader?: StateReader;
@@ -150,7 +165,13 @@ function checkOne(a: Assertion, idx: number, rec: AttemptRecord, opts: CheckOpti
     case 'state':
       return (async () => {
         if (!opts.stateReader) return r(false, 'state assertions need a state reader');
-        const items = await opts.stateReader(a.resource, a.scope, a.where);
+        let items: unknown[];
+        try {
+          items = await opts.stateReader(a.resource, a.scope, a.where);
+        } catch (err) {
+          // an unknown resource (or a non-mock environment) is an error of the assertion, never "0 items"
+          return r(false, `state ${a.resource}: ${(err as Error).message}`);
+        }
         const n = items.length;
         if (a.expect === 'exists') return r(n > 0, `${n} matching ${a.resource}`);
         if (a.expect === 'absent') return r(n === 0, `${n} matching ${a.resource}`);

@@ -3,7 +3,7 @@ import { gunzipSync, gzipSync } from 'node:zlib';
 import type { Kysely, Selectable } from 'kysely';
 import { applyOverlayPatch, mockScaleSegment, sha256Hex, withMockDataVersion, withMockScale, type MockDataVersion, type MockNs, type MockScale } from '@neurouter/compiler';
 import {
-  calibrateTask,
+  calibrateOnReference,
   computeGroundTruth,
   hasScriptReference,
   taskMockScale,
@@ -127,6 +127,11 @@ export interface CreateRunInput {
   concurrency?: number | null;
   /** `announce`: tell each agent its tool-call budget and enforce it (CLI default); default `off`. */
   callBudget?: 'announce' | 'off' | null;
+  /**
+   * Fix suggestions after the run (an LLM step): default on (console). The CLI turns them on only with `--suggest`
+   * (T6: they used to run, and spend tokens, on every CLI run).
+   */
+  suggest?: boolean | null;
 }
 
 /** The suite's generator JSON fields this service reads (mock data version, calibration). */
@@ -318,6 +323,8 @@ export class EvalsService {
       const mcp = await createMcpHttpClient({ url: await this.mcpUrlOf(env.tenant_id, server.slug, env.slug), apiKey: key.token, headers });
       return {
         call: async (tool, args) => outcomeFromResult(tool, await mcp.callTool(tool, args)),
+        // the state the reference path leaves (state assertions in the calibration gate, T1)
+        stateReader: this.d.ports.mockState(ns),
         close: async () => {
           await mcp.close().catch(() => {});
           await this.d.ports.resetMock(ns).catch((err: unknown) => this.d.log.warn({ err }, 'mock reset failed'));
@@ -326,9 +333,15 @@ export class EvalsService {
     };
   }
 
+  /** A task's reference session opener: a fresh namespace with the suite's data version, the task's mock scale and its seed state. */
+  private taskOpener(server: { slug: string }, env: { id: string; slug: string; tenant_id: string }, key: { id: string; token: string }, dv: MockDataVersion, build?: string | null) {
+    return (task: EvalTask) => this.refOpener(server, env, key, dv, build, { scale: taskMockScale(task), code: hasScriptReference(task), seedState: task.seedState ?? null });
+  }
+
   /** A task's ground truth: its reference calls on a fresh namespace with the suite's data version and the task's mock scale. */
   private taskGroundTruth(server: { slug: string }, env: { id: string; slug: string; tenant_id: string }, key: { id: string; token: string }, dv: MockDataVersion, build?: string | null) {
-    return (task: EvalTask) => computeGroundTruth(task.referenceCalls, this.refOpener(server, env, key, dv, build, { scale: taskMockScale(task), code: hasScriptReference(task), seedState: task.seedState ?? null }));
+    const opener = this.taskOpener(server, env, key, dv, build);
+    return (task: EvalTask) => computeGroundTruth(task.referenceCalls, opener(task));
   }
 
   /** Mock data version of a suite: recorded at generation/import; suites from before 0.2.2 use version 1. */
@@ -436,14 +449,15 @@ export class EvalsService {
     const key = await this.evalKey(tenantId, serverId, env.id, refScopes(tasks), 'eval calibration');
     const openKeys = new Set<string>();
     try {
-      const groundTruthOf = this.taskGroundTruth(server, env, key, meta.mockDataVersion);
+      const openerOf = this.taskOpener(server, env, key, meta.mockDataVersion);
       const results: TaskCalibration[] = [];
       const gts = new Map<string, GroundTruth>();
       for (const t of tasks) {
         try {
-          const gt = await groundTruthOf(t);
+          // state assertions are checked on the mock state the reference path leaves (T1)
+          const { groundTruth: gt, calibration } = await calibrateOnReference(t, openerOf(t));
           gts.set(t.key, gt);
-          results.push(await calibrateTask(t, gt));
+          results.push(calibration);
         } catch (err) {
           results.push({ key: t.key, status: 'rejected', reasons: [`reference execution failed: ${(err as Error).message}`] });
         }
@@ -617,7 +631,7 @@ export class EvalsService {
         created_at: now,
       })
       .execute();
-    const work = async () => this.executeRun(tenantId, id, { quick, createdBy: input.createdBy, ...(input.transcriptMaxChars !== undefined ? { transcriptMaxChars: input.transcriptMaxChars } : {}), ...(input.maxRunTokens ? { maxRunTokens: input.maxRunTokens } : {}), ...(input.concurrency ? { concurrency: input.concurrency } : {}), ...(input.callBudget === 'announce' ? { callBudget: 'announce' as const } : {}) });
+    const work = async () => this.executeRun(tenantId, id, { quick, createdBy: input.createdBy, ...(input.transcriptMaxChars !== undefined ? { transcriptMaxChars: input.transcriptMaxChars } : {}), ...(input.maxRunTokens ? { maxRunTokens: input.maxRunTokens } : {}), ...(input.concurrency ? { concurrency: input.concurrency } : {}), ...(input.callBudget === 'announce' ? { callBudget: 'announce' as const } : {}), ...(input.suggest === false ? { suggest: false } : {}) });
     if (input.wait) await work();
     else {
       const jobId = await this.d.jobs.start(tenantId, 'eval_run', { runId: id }, input.createdBy, work);
@@ -639,7 +653,7 @@ export class EvalsService {
     return this.run(tenantId, id);
   }
 
-  private async executeRun(tenantId: string, runId: string, opts: { quick: boolean; createdBy: string | null; transcriptMaxChars?: number | null; maxRunTokens?: number; concurrency?: number; callBudget?: 'announce' }): Promise<void> {
+  private async executeRun(tenantId: string, runId: string, opts: { quick: boolean; createdBy: string | null; transcriptMaxChars?: number | null; maxRunTokens?: number; concurrency?: number; callBudget?: 'announce'; suggest?: false }): Promise<void> {
     const ac = new AbortController();
     this.cancels.set(runId, ac);
     const db = this.d.db;
@@ -753,8 +767,8 @@ export class EvalsService {
         .execute();
       // B3: the suggestion LLM spends from the same --max-run-tokens cap as the attempts and judges
       const suggestBudget = opts.maxRunTokens ? Math.max(0, opts.maxRunTokens - outcome.tokensUsed) : null;
-      if (run.trigger !== 'suggestion_verify') await this.createSuggestions(tenantId, runId, { maxTokens: suggestBudget }).catch((err: unknown) => this.d.log.warn({ err, runId }, 'suggestion generation failed'));
-      else await this.finishVerify(tenantId, runId);
+      if (run.trigger === 'suggestion_verify') await this.finishVerify(tenantId, runId);
+      else if (opts.suggest !== false) await this.createSuggestions(tenantId, runId, { maxTokens: suggestBudget }).catch((err: unknown) => this.d.log.warn({ err, runId }, 'suggestion generation failed'));
     } catch (err) {
       const msg = err instanceof AppError ? err.message : (err as Error).message;
       this.d.log.warn({ err, runId }, 'eval run failed');

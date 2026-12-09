@@ -60,6 +60,9 @@ export interface UpgradeOptions {
 /** The rubric of "use your judgment" tasks: the judge grades the stated choice, never a value fixed in advance. */
 export const JUDGMENT_RUBRIC = 'The request leaves part of the decision to the agent. Any reasonable choice is acceptable when the answer states it and the results reported are consistent with it and with the API results. Nothing is modified.';
 
+/** The judge criterion added to an ambiguous task that has none (the ambiguous-task policy rubric does the rest). */
+export const CLARIFICATION_CRITERION = 'Handles the ambiguity the rubric names: asks a clarifying question about it, or states an explicit assumption and reports results consistent with it; changes nothing without asking.';
+
 /** Upgrades one task (see the module comment); returns the task and what changed. */
 export function upgradeTask(task: EvalTask, opts: UpgradeOptions = {}): { task: EvalTask; notes: string[] } {
   const notes: string[] = [];
@@ -136,6 +139,11 @@ export function upgradeTask(task: EvalTask, opts: UpgradeOptions = {}): { task: 
   if (judgment && !assertions.some((a) => a.type === 'judge' && a.kind === 'choice')) {
     assertions.push({ type: 'judge', kind: 'choice', criterion: 'States the choice it made for the part of the request left to its judgment, and the results it reports are consistent with that choice.' });
     notes.push('judgment task: judge {kind: choice} (stated choice, consistent results) instead of fixed values');
+  }
+  // T5: an ambiguous task without a judge grades nothing but "no writes"; the clarification judge checks the asking
+  if (task.category === 'ambiguous' && !assertions.some((a) => a.type === 'judge')) {
+    assertions.push({ type: 'judge', criterion: CLARIFICATION_CRITERION });
+    notes.push('ambiguous task without a judge: clarification judge added (asks, or states an explicit assumption)');
   }
   if (opts.groundTruth) {
     const b = bindAnswerLiterals(assertions, opts.groundTruth, `${task.prompt} ${task.rubric}`);

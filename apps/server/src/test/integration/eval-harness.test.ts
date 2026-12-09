@@ -172,6 +172,39 @@ describe('eval harness (calibration, redaction, run cap)', () => {
     expect(cu).toMatchObject({ calls: 0, skipped: 1, budgetTokens: 8000 - (ar!.inputTokens + ar!.cacheReadTokens + ar!.outputTokens) });
   }, 120_000);
 
+  it('T1: the calibration gate checks state assertions on the mock state the reference left; an unknown resource is rejected', async () => {
+    const ev = s.services.evals;
+    const srv = (await s.services.servers.bySlug(DEFAULT_TENANT_ID, 'petstore'))!;
+    const env = (await s.services.servers.environments(srv.id)).find((e) => e.slug === 'dev')!;
+    const add = { tool: 'add_pet', arguments: { name: 'State-Rex', photoUrls: [] } };
+    const state = (resource: string, expect: 'exists' | { count: number } = 'exists') => ({ type: 'state' as const, resource, where: { name: 'State-Rex' }, expect });
+    const ok = task({ key: 'state_ok', prompt: 'Add a pet named State-Rex', referenceCalls: [add], assertions: [{ type: 'called', tool: 'add_pet' }, state('pet')] });
+    // the probe's mistake (Stripe "customers" for the mock resource "customer"): it used to match 0 items, and calibration never ran it
+    const unknown = task({ key: 'state_unknown', prompt: 'Add a pet named State-Rex', referenceCalls: [add], assertions: [{ type: 'called', tool: 'add_pet' }, state('pets', { count: 0 })] });
+    const wrong = task({ key: 'state_wrong', prompt: 'Add a pet named State-Rex', referenceCalls: [add], assertions: [{ type: 'called', tool: 'add_pet' }, state('pet', { count: 2 })] });
+    const suite = await ev.saveSuite(DEFAULT_TENANT_ID, srv.id, null, [ok, unknown, wrong], { mockDataVersion: 2 }, null, true);
+    const cal = await ev.calibrateSuite(DEFAULT_TENANT_ID, srv.id, suite.id, { disableRejected: true, environmentId: env.id });
+    const by = Object.fromEntries(cal.tasks.map((t) => [t.key, t]));
+    expect(by.state_ok).toMatchObject({ status: 'passed', reasons: [] });
+    expect(by.state_unknown).toMatchObject({ status: 'rejected' });
+    expect(by.state_unknown!.reasons.join(' ')).toContain('state pets: unknown mock resource "pets" (did you mean "pet"?)');
+    expect(by.state_wrong!.reasons.join(' ')).toContain('fails its own state assertion: 1 matching pet (expected 2)');
+  }, 120_000);
+
+  it('T6: fix suggestions run only when asked for (the CLI without --suggest spends no suggestion tokens)', async () => {
+    const ev = s.services.evals;
+    const srv = (await s.services.servers.bySlug(DEFAULT_TENANT_ID, 'petstore'))!;
+    const env = (await s.services.servers.environments(srv.id)).find((e) => e.slug === 'dev')!;
+    // the B3 task: the stub agent fails it with bad arguments, an actionable cause the suggester would ask the LLM about
+    const t = task({ key: 'pet7', prompt: 'Find pet 1 (use pet_id=1)', referenceCalls: [{ tool: 'get_pet_by_id', arguments: { pet_id: 1 } }], assertions: [{ type: 'called', tool: 'get_pet_by_id', args: { pet_id: 7 } }] });
+    const suite = await ev.saveSuite(DEFAULT_TENANT_ID, srv.id, null, [t], { mockDataVersion: 2 }, null, true);
+    const off = await ev.createRun(DEFAULT_TENANT_ID, { serverId: srv.id, suiteId: suite.id, environmentId: env.id, modes: ['tool'], repeats: 1, trigger: 'cli', createdBy: null, wait: true, suggest: false });
+    expect(off.status).toBe('succeeded');
+    expect((await ev.taskResults(DEFAULT_TENANT_ID, off.id))[0]!.passed).toBe(false);
+    expect(ev.score(await ev.run(DEFAULT_TENANT_ID, off.id))!.suggestUsage).toBeUndefined();
+    expect(await s.services.dbs.main.db.selectFrom('suggestions').select('id').where('run_id', '=', off.id).execute()).toEqual([]);
+  }, 120_000);
+
   it('0.3.3: suite and task limits are stored, honored per attempt and kept with the results', async () => {
     const ev = s.services.evals;
     const srv = (await s.services.servers.bySlug(DEFAULT_TENANT_ID, 'petstore'))!;
