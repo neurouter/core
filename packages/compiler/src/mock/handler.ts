@@ -286,7 +286,10 @@ export async function handleMockRequest(model: MockModel, store: MockStateStore 
   if (model.kind === 'graphql') {
     if (rawPath.replace(/\/$/, '') !== model.endpointPath.replace(/\/$/, '')) return problem(404, 'Not Found', `No GraphQL endpoint at ${rawPath}`);
     const body = isObj(req.body) ? req.body : { query: firstQuery(query, 'query'), variables: undefined };
-    return { status: 200, headers: JSON_HEADERS, body: await handleGraphqlMock(model, body as { query?: string; variables?: Obj }) };
+    // the dataset of the namespace's seed and data version, as the REST mock's collections (P2)
+    const ns = toMockNs(namespace);
+    const nsSeed = (await asStateStore(store).seedOf?.(ns)) ?? DEFAULT_SEED;
+    return { status: 200, headers: JSON_HEADERS, body: await handleGraphqlMock(model, body as { query?: string; variables?: Obj }, { nsSeed, dv: mockDataVersionOf(ns.name) }) };
   }
 
   let matchedPath = false;

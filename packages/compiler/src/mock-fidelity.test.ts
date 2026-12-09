@@ -244,34 +244,120 @@ describe('stateless lists: field selection and distinct ids (N-5)', () => {
   });
 });
 
-describe('GraphQL mock: a root list honours its filter (N-5)', () => {
+describe('GraphQL mock: a stable dataset; filters narrow it (P2, N-5)', () => {
   const SDL = `
-    type Query { teams(filter: TeamFilter, first: Int, after: String): TeamConnection! }
-    input StringComparator { eq: String, eqIgnoreCase: String, in: [String!] }
+    type Query { teams(filter: TeamFilter, first: Int, after: String, orderBy: String): TeamConnection!, team(id: String!): Team!, issues(first: Int, filter: IssueFilter): IssueConnection! }
+    input StringComparator { eq: String, eqIgnoreCase: String, in: [String!], neq: String, contains: String }
+    input NumberComparator { eq: Float, gt: Float, lte: Float }
     input NameFilter { name: StringComparator }
-    input TeamFilter { key: StringComparator, name: StringComparator, state: NameFilter, and: [TeamFilter!] }
+    input TeamFilter { id: StringComparator, key: StringComparator, name: StringComparator, state: NameFilter, and: [TeamFilter!], or: [TeamFilter!] }
+    input IssueFilter { priority: NumberComparator, team: TeamFilter }
     type State { id: ID!, name: String! }
-    type Team { id: ID!, key: String!, name: String!, state: State }
+    type Team { id: ID!, key: String!, name: String!, state: State, createdAt: String! }
+    type Issue { id: ID!, title: String!, priority: Float!, team: Team! }
     type TeamEdge { node: Team!, cursor: String! }
+    type IssueEdge { node: Issue!, cursor: String! }
     type PageInfo { hasNextPage: Boolean!, hasPreviousPage: Boolean!, endCursor: String, startCursor: String }
     type TeamConnection { nodes: [Team!]!, edges: [TeamEdge!]!, pageInfo: PageInfo! }
+    type IssueConnection { nodes: [Issue!]!, edges: [IssueEdge!]!, pageInfo: PageInfo! }
   `;
-  const run = async (query: string) => {
+  type Team = { id: string; key: string; name: string; state: { name: string }; createdAt: string };
+  const gql = async (query: string, store = new MockStore()) => {
     const r = await compileText(SDL);
-    const res = await handleMockRequest(r.mockModel!, new MockStore(), 'ns', { method: 'POST', path: '/graphql', body: { query } });
-    return (res.body as { data: { teams: { nodes: Obj[]; pageInfo: Obj } } }).data.teams;
+    return (await handleMockRequest(r.mockModel!, store, 'ns', { method: 'POST', path: '/graphql', body: { query } })).body as { data: Record<string, any>; errors?: Array<{ message: string }> };
   };
+  const teams = async (args: string, fields = 'id key name state { name } createdAt') => ((await gql(`{ teams(${args}) { nodes { ${fields} } pageInfo { hasNextPage } } }`)).data.teams as { nodes: Team[]; pageInfo: { hasNextPage: boolean } });
 
-  it('a filter on the key answers that one team', async () => {
-    const t = await run('{ teams(filter: {key: {eq: "ENG"}}) { nodes { key name } pageInfo { hasNextPage } } }');
-    expect(t.nodes).toHaveLength(1);
-    expect(t.nodes[0]!.key).toBe('ENG');
-    expect(t.pageInfo.hasNextPage).toBe(false);
+  it('a list holds the same items whatever the page size or the fields selected', async () => {
+    const all = await teams('first: 12');
+    expect(all.nodes).toHaveLength(12);
+    expect(all.pageInfo.hasNextPage).toBe(false);
+    expect(new Set(all.nodes.map((t) => t.id)).size).toBe(12);
+    const three = await teams('first: 3', 'name id');
+    expect(three.nodes).toEqual(all.nodes.slice(0, 3).map((t) => ({ name: t.name, id: t.id })));
+    expect((await teams('first: 3, after: "2"')).nodes).toEqual(all.nodes.slice(3, 6));
   });
 
-  it('a filter on another field (also nested, also under `and`) gives every item that value', async () => {
-    const t = await run('{ teams(filter: {and: [{name: {eqIgnoreCase: "Platform"}}, {state: {name: {eq: "Active"}}}]}) { nodes { name state { name } } } }');
-    expect(t.nodes.length).toBeGreaterThan(1);
-    for (const n of t.nodes) expect(n).toMatchObject({ name: 'Platform', state: { name: 'Active' } });
+  it('a fetch by id returns the listed object; an unknown id is not found', async () => {
+    const all = await teams('first: 12');
+    const t = all.nodes[7]!;
+    expect((await gql(`{ team(id: "${t.id}") { id key name state { name } createdAt } }`)).data.team).toEqual(t);
+    const missing = await gql('{ team(id: "nope") { id } }');
+    expect(missing.errors?.[0]?.message).toMatch(/not found/i);
+  });
+
+  it('a filter narrows the list to the items that match; it never stamps its values on other items', async () => {
+    const all = (await teams('first: 12')).nodes;
+    const byKey = await teams(`filter: {key: {eq: "${all[4]!.key}"}}`);
+    expect(byKey.nodes.map((t) => t.id)).toContain(all[4]!.id);
+    for (const n of byKey.nodes) expect(n.key.toLowerCase()).toBe(all[4]!.key.toLowerCase());
+    expect((await teams('filter: {name: {eq: "No Such Team Name"}}')).nodes).toEqual([]);
+    // nested, under `and`, `or`, `in` and `neq`
+    const s = all[2]!.state.name;
+    const nested = await teams(`first: 12, filter: {and: [{state: {name: {eqIgnoreCase: "${s.toUpperCase()}"}}}, {name: {neq: "No Such Team Name"}}]}`);
+    expect(nested.nodes.map((t) => t.id)).toEqual(all.filter((t) => t.state.name === s).map((t) => t.id));
+    const either = await teams(`first: 12, filter: {or: [{key: {eq: "${all[0]!.key}"}}, {key: {in: ["${all[9]!.key}"]}}]}`);
+    expect(either.nodes.map((t) => t.id)).toEqual(expect.arrayContaining([all[0]!.id, all[9]!.id]));
+    expect(either.nodes.length).toBeLessThan(12);
+  });
+
+  it('a nested object is one of its type\'s entities, fetchable by its id; a relation filter follows it', async () => {
+    const issues = (await gql('{ issues(first: 12) { nodes { id priority team { id name } } } }')).data.issues.nodes as Array<{ id: string; priority: number; team: { id: string; name: string } }>;
+    const team = issues[0]!.team;
+    expect((await gql(`{ team(id: "${team.id}") { id name } }`)).data.team).toEqual(team);
+    const ofTeam = (await gql(`{ issues(first: 12, filter: {team: {id: {eq: "${team.id}"}}}) { nodes { id team { id } } } }`)).data.issues.nodes as Array<{ id: string; team: { id: string } }>;
+    expect(ofTeam.map((i) => i.id)).toEqual(issues.filter((i) => i.team.id === team.id).map((i) => i.id));
+    const high = (await gql('{ issues(first: 12, filter: {priority: {gt: 500}}) { nodes { priority } } }')).data.issues.nodes as Array<{ priority: number }>;
+    expect(high.length).toBe(issues.filter((i) => i.priority > 500).length);
+  });
+
+  it('orderBy sorts the list (a date field newest first)', async () => {
+    const sorted = (await teams('first: 12, orderBy: "createdAt"')).nodes.map((t) => t.createdAt);
+    expect(sorted).toEqual([...sorted].sort().reverse());
+  });
+
+  it('another namespace seed holds another dataset', async () => {
+    const a = (await gql('{ teams(first: 3) { nodes { id } } }', new MockStore({ seed: 1 }))).data.teams.nodes;
+    const b = (await gql('{ teams(first: 3) { nodes { id } } }', new MockStore({ seed: 2 }))).data.teams.nodes;
+    expect(a).not.toEqual(b);
+  });
+});
+
+describe('GraphQL mock: `where`, `orderBy` and skip/take/last (Prisma style, P4b)', () => {
+  const SDL = `
+    type Query { stations(where: StationWhere, orderBy: [StationOrderBy!], skip: Int, take: Int): [Station!]!, station(where: StationWhere!): Station }
+    enum OrderDirection { ASCENDING DESCENDING }
+    input StringFilter { equals: String, in: [String!], contains: String, startsWith: String }
+    input BooleanFilter { equals: Boolean }
+    input StationWhere { shortCode: StringFilter, name: StringFilter, passengerTraffic: BooleanFilter, AND: [StationWhere!], OR: [StationWhere!], NOT: StationWhere }
+    input StationOrderBy { name: OrderDirection, shortCode: OrderDirection }
+    type Station { shortCode: String!, name: String!, passengerTraffic: Boolean! }
+  `;
+  type Station = { shortCode: string; name: string; passengerTraffic: boolean };
+  const stations = async (args: string): Promise<Station[]> => {
+    const r = await compileText(SDL);
+    const q = `{ stations${args ? `(${args})` : ''} { shortCode name passengerTraffic } }`;
+    return ((await handleMockRequest(r.mockModel!, new MockStore(), 'ns', { method: 'POST', path: '/graphql', body: { query: q } })).body as { data: { stations: Station[] } }).data.stations;
+  };
+
+  it('where narrows (equals, a boolean, NOT, OR); orderBy sorts; skip/take page the result', async () => {
+    const all = await stations('');
+    expect(all).toHaveLength(12);
+    const tpe = all[5]!.shortCode;
+    expect(await stations(`where: {shortCode: {equals: "${tpe}"}}, take: 3`)).toEqual(all.filter((s) => s.shortCode === tpe).slice(0, 3));
+    const passenger = await stations('where: {passengerTraffic: {equals: true}}, take: 20');
+    expect(passenger).toEqual(all.filter((s) => s.passengerTraffic));
+    expect(await stations('where: {NOT: {passengerTraffic: {equals: true}}}')).toEqual(all.filter((s) => !s.passengerTraffic));
+    expect((await stations(`where: {OR: [{shortCode: {equals: "${all[0]!.shortCode}"}}, {shortCode: {equals: "${all[1]!.shortCode}"}}]}`)).length).toBeGreaterThanOrEqual(2);
+    const byName = [...all].sort((a, b) => (a.name.toLowerCase() < b.name.toLowerCase() ? -1 : a.name.toLowerCase() > b.name.toLowerCase() ? 1 : 0));
+    expect((await stations('orderBy: [{name: ASCENDING}], take: 12')).map((s) => s.name)).toEqual(byName.map((s) => s.name));
+    expect((await stations('orderBy: [{name: DESCENDING}], skip: 2, take: 3')).map((s) => s.name)).toEqual([...byName].reverse().slice(2, 5).map((s) => s.name));
+  });
+
+  it('a lookup by `where` returns the matching station', async () => {
+    const all = await stations('');
+    const r = await compileText(SDL);
+    const one = (await handleMockRequest(r.mockModel!, new MockStore(), 'ns', { method: 'POST', path: '/graphql', body: { query: `{ station(where: {shortCode: {equals: "${all[3]!.shortCode}"}}) { shortCode name passengerTraffic } }` } })).body as { data: { station: Station } };
+    expect(one.data.station).toEqual(all.find((s) => s.shortCode === all[3]!.shortCode));
   });
 });

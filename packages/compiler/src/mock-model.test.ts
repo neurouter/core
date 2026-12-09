@@ -163,18 +163,24 @@ describe('mock handler', () => {
     expect(issues.items).toHaveLength(3);
   });
 
-  it('mocks GraphQL statelessly with seeded data', async () => {
+  it('mocks GraphQL from a seeded dataset: a fetch by code returns the listed country, the same in every query (P2)', async () => {
     const r = await compileFile(COUNTRIES);
     const doc = (r.tools.find((t) => t.name === 'country')!.binding as { document: string }).document;
-    // the default selection leaves nested lists out; a query that selects one gets five items
+    // the default selection leaves nested lists out; a query that selects one gets three items
     expect(doc).not.toContain('languages');
+    const listed = (await handleMockRequest(r.mockModel!, new MockStore(), 'ns', { method: 'POST', path: '/graphql', body: { query: '{ countries { code name } }' } })).body as { data: { countries: Array<{ code: string; name: string }> } };
+    const third = listed.data.countries[2]!;
     const query = 'query country($code: ID!) { country(code: $code) { code name languages { code name } } }';
-    const req = { method: 'POST', path: '/graphql', body: { query, variables: { code: 'FI' } } };
+    const req = { method: 'POST', path: '/graphql', body: { query, variables: { code: third.code } } };
     const a = await handleMockRequest(r.mockModel!, new MockStore(), 'ns', req);
     const b = await handleMockRequest(r.mockModel!, new MockStore(), 'ns', req);
     expect(a.status).toBe(200);
-    expect((a.body as { data: { country: { languages: unknown[] } } }).data.country.languages).toHaveLength(5);
+    const country = (a.body as { data: { country: { code: string; name: string; languages: unknown[] } } }).data.country;
+    expect(country).toMatchObject(third);
+    expect(country.languages).toHaveLength(3);
     expect(b.body).toEqual(a.body);
+    const missing = await handleMockRequest(r.mockModel!, new MockStore(), 'ns', { method: 'POST', path: '/graphql', body: { query, variables: { code: 'no-such-code' } } });
+    expect((missing.body as { errors: Array<{ message: string }> }).errors[0]!.message).toMatch(/not found/i);
     const bad = await handleMockRequest(r.mockModel!, new MockStore(), 'ns', { method: 'POST', path: '/graphql', body: { query: '{ nope }' } });
     expect((bad.body as { errors: unknown[] }).errors.length).toBeGreaterThan(0);
   });
