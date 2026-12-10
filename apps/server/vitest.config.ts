@@ -10,5 +10,6 @@ export default defineConfig({
     environment: 'node',
     pool: 'threads',
     env: { NODE_ENV: 'test' },
+    setupFiles: ['src/test/setup/compile-in-process.ts'],
   },
 });

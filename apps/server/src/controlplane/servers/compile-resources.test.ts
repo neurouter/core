@@ -4,7 +4,8 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest
 import { COMPILER_VERSION } from '@neurouter/compiler';
 import { createTestContext, importPetstore, PETSTORE, type TestContext } from '../../test/fakes/app-context.js';
 import { serverCompiles } from './compile-cache.js';
-import { compileRunner, defaultCompileWorker, type CompileWorkerLike } from './compile-runner.js';
+import { inProcessCompileWorker } from '../../test/setup/compile-in-process.js';
+import { compileRunner, type CompileWorkerLike } from './compile-runner.js';
 
 /** Marks the server's latest build as made by an older compiler (another version gives another build hash). */
 async function ageLatestBuild(t: TestContext, serverId: string, version = '0.0.1') {
@@ -222,7 +223,7 @@ describe('a compile over the memory cap is an import error, never a dead process
     compileRunner.configure({ maxHeapMb: 64, workerFactory: (_j, limits) => new Worker('const a = []; for (;;) a.push(new Array(1e5).fill({ x: Math.random() }));', { eval: true, resourceLimits: limits }) as unknown as CompileWorkerLike });
   }, 60_000);
   afterAll(async () => {
-    compileRunner.configure({ maxHeapMb: 1024, workerFactory: defaultCompileWorker });
+    compileRunner.configure({ maxHeapMb: 1024, workerFactory: inProcessCompileWorker });
     await t?.close();
   });
 
