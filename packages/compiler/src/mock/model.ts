@@ -54,6 +54,10 @@ export interface MockOperation {
   example?: unknown;
   /** GET ops: the query param that selects the fields an item returns (Finna `field[]`, `fields`) */
   fieldsParam?: string;
+  /** the response wraps the one item in this property (Asana `{data: {...}}`; the resource stores the inner object) */
+  envelope?: string;
+  /** the request body wraps the item in this property (Asana `POST /tasks` `{data: {...}}`) */
+  bodyEnvelope?: string;
 }
 
 export interface MockResource {
@@ -137,6 +141,18 @@ function itemsOf(s: JsonSchema | null): JsonSchema | null {
   if (!isObj(s) || !isObj(s.items)) return null;
   const defs = defsOf(s);
   return withDefs(derefSchema(s.items, defs), defs) as JsonSchema;
+}
+
+/** The property a single-object response or body wraps its object in (`{data: {...}}`, Asana); null when it is not one. */
+const ENVELOPE_KEY = /^(data|result|item|record)$/;
+export function envelopeOf(s: JsonSchema | null | undefined): { key: string; inner: JsonSchema } | null {
+  if (!isObj(s) || s.type === 'array' || !isObj(s.properties)) return null;
+  const keys = Object.keys(s.properties as Obj);
+  if (keys.length !== 1 || !ENVELOPE_KEY.test(keys[0]!)) return null;
+  const defs = defsOf(s);
+  const inner = derefSchema((s.properties as Obj)[keys[0]!] as JsonSchema, defs);
+  if (!isObj(inner) || inner.type === 'array' || !Object.keys(objectProps(withDefs(inner, defs))).length) return null;
+  return { key: keys[0]!, inner: withDefs(inner, defs) as JsonSchema };
 }
 
 function schemaKey(s: JsonSchema | null | undefined): string | null {
@@ -356,7 +372,9 @@ export function buildMockModel(tools: ToolDef[]): OpenApiMockModel {
     // `/pokemon/` lists the items of `/pokemon/{id}/`: a trailing slash names the same collection
     const listT = (byPath.get(collection) ?? byPath.get(`${collection}/`))?.find((t) => (t.binding as HttpBinding).method === 'GET');
     const listOut = unwrapOutput(listT?.outputSchema);
-    const item = unwrapOutput(read?.outputSchema) ?? (isObj(listOut) && listOut.type === 'array' ? itemsOf(listOut) : null);
+    const readOut = unwrapOutput(read?.outputSchema);
+    // an item wrapped in `{data: {...}}` (Asana) is the inner object: its own id field (`gid`), and lists hold it
+    const item = envelopeOf(readOut)?.inner ?? readOut ?? (isObj(listOut) && listOut.type === 'array' ? itemsOf(listOut) : null);
     ensureResource(collection, item, paramName(last));
   }
   // pass 2: collection paths with GET array (unless it lists a known resource's items: a list alias)
@@ -483,7 +501,22 @@ export function buildMockModel(tools: ToolDef[]): OpenApiMockModel {
       if (k && bySchemaName.has(k)) {
         resKey = bySchemaName.get(k)!;
         base.kind = 'list';
+      } else {
+        // a list of a top-level resource's items under another path (Asana `/workspaces/{workspace_gid}/projects`,
+        // `/projects/{project_gid}/tasks`): named after the resource, its items carry the resource's id field. It lists
+        // that resource's items, so the ids it shows can be fetched (P4: it listed generated items with example ids)
+        const target = listAliasOf(segs, out, resources);
+        if (target) {
+          resKey = target.key;
+          base.kind = 'list';
+        }
       }
+    }
+    if (resKey && base.kind !== 'list') {
+      const env = envelopeOf(out);
+      if (env && Object.keys(objectProps(env.inner)).includes(resources[resKey]!.idField)) base.envelope = env.key;
+      const benv = envelopeOf(base.requestSchema);
+      if (benv) base.bodyEnvelope = benv.key;
     }
     if (resKey) {
       const r = resources[resKey]!;
@@ -550,7 +583,7 @@ export function buildMockModel(tools: ToolDef[]): OpenApiMockModel {
     }
     // a GET list without a resource (a search, no item path): paged over generated items (handler `statelessList`)
     if (b.method === 'GET' && !base.resource && base.kind === 'action') {
-      const shape = schemaListKey(out);
+      const shape = schemaListKey(out) || cursorList(out, b.params);
       if (shape) {
         for (const p of b.params) {
           if (p.in !== 'query') continue;
@@ -566,6 +599,24 @@ export function buildMockModel(tools: ToolDef[]): OpenApiMockModel {
           else if (['cursor', 'page_token', 'pagetoken', 'after'].includes(n)) base.paging.cursor = p.name;
         }
         if (shape.key && isObj(out)) base.listWrapper = { arrayProp: shape.key, schema: out };
+        // a query param named like a field of the items filters them, as on a resource's list (P6: a registry's `businessId`,
+        // an object `{value, source}` compared by its value); applied from data version 2
+        const items = listItemsOf(out, shape.key);
+        if (items) {
+          const fields = objectProps(items);
+          const defs = defsOf(items);
+          for (const p of b.params) {
+            if (p.in !== 'query' || base.paging.limit === p.name || base.paging.page === p.name || base.paging.offset === p.name || base.paging.cursor === p.name) continue;
+            const field = p.name in fields ? p.name : Object.keys(fields).find((f) => f.toLowerCase() === p.name.toLowerCase());
+            if (!field) continue;
+            // an exact value (an id or code, an enum, a number, a flag): a search term (`name=…`) may match loosely
+            // upstream, so a free-text field is not narrowed by equality
+            const fs = derefSchema(fields[field]!, defs);
+            const t = scalarTypeOf(fs);
+            const exact = EXACT_FIELD.test(field) || Array.isArray(fs.enum) || (t !== null && t !== 'string');
+            if ((t && exact) || (!t && EXACT_FIELD.test(field) && Object.keys(objectProps(withDefs(fs, defs))).some((k) => MATCH_KEYS.includes(k)))) base.filters[p.name] = field;
+          }
+        }
       }
     }
     // default scope values from examples
@@ -581,6 +632,51 @@ export function buildMockModel(tools: ToolDef[]): OpenApiMockModel {
   // most specific first: more literal segments, then fewer params
   operations.sort((a, b) => specificity(b.pathTemplate) - specificity(a.pathTemplate));
   return { kind: 'openapi', resources, operations };
+}
+
+/** A field holding an exact value (`id`, `business_id`, `businessId`, `country_code`, `AccountSid`). */
+const EXACT_FIELD = /(^|_)(id|code|key|number|sid)$|[a-z0-9](Id|ID|Code|Key|Number|Sid)$/;
+
+/** The sub-fields an object field is compared by when a filter names it (`businessId: {value, source}`). */
+export const MATCH_KEYS = ['value', 'id', 'code', 'key', 'name'];
+
+/** The item schema of a list response (a bare array, or the wrapper's `key` array). */
+function listItemsOf(out: JsonSchema | null, key: string | null): JsonSchema | null {
+  if (!isObj(out)) return null;
+  if (out.type === 'array') return itemsOf(out);
+  if (!key || !isObj(out.properties)) return null;
+  const defs = defsOf(out);
+  const arr = (out.properties as Obj)[key];
+  return isObj(arr) ? itemsOf(withDefs(derefSchema(arr, defs), defs) as JsonSchema) : null;
+}
+
+/**
+ * A response with one array next to other keys (Slack `conversations.members`: `{ok, members: [ids], response_metadata}`)
+ * whose request takes a cursor: a list the cursor pages, even of scalars (P5: it answered one page with a generated
+ * word as its next cursor, and a paging loop never ended).
+ */
+function cursorList(out: JsonSchema | null, params: HttpBinding['params']): { key: string } | null {
+  if (!isObj(out) || !isObj(out.properties)) return null;
+  if (!params.some((p) => p.in === 'query' && ['cursor', 'page_token', 'pagetoken'].includes(p.name.toLowerCase()))) return null;
+  const defs = defsOf(out);
+  const arrays = Object.entries(out.properties as Obj).filter(([, v]) => isObj(v) && derefSchema(v, defs).type === 'array');
+  return arrays.length === 1 ? { key: arrays[0]![0] } : null;
+}
+
+/** The top-level resource a GET list at `segs` lists (see the list alias above), or null. */
+function listAliasOf(segs: string[], out: JsonSchema | null, resources: Record<string, MockResource>): MockResource | null {
+  const last = segs[segs.length - 1];
+  if (!last || isParamSeg(last) || segs.length < 2) return null;
+  const name = singular(last.replace(/[^A-Za-z0-9]/g, '_').toLowerCase());
+  const target = Object.values(resources).find((r) => r.scopeParams.length === 0 && r.name === name);
+  if (!target || !isObj(out)) return null;
+  let items: JsonSchema | null = out.type === 'array' ? itemsOf(out) : null;
+  if (!items && isObj(out.properties)) {
+    const defs = defsOf(out);
+    const arrays = Object.values(out.properties as Obj).map((v) => (isObj(v) ? derefSchema(v, defs) : null)).filter((v): v is Obj => isObj(v) && v.type === 'array');
+    if (arrays.length === 1) items = itemsOf(withDefs(arrays[0]!, defs) as JsonSchema);
+  }
+  return items && target.idField in objectProps(items) ? target : null;
 }
 
 const CREATED_FIELDS = ['created', 'created_at', 'createdAt', 'creation_date'];

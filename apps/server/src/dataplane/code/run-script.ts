@@ -595,26 +595,32 @@ export class ScriptRunner {
     // a direct call that set its page size chose to read one page; one that did not gets the note
     const sized = Boolean((plan.size && args[plan.size.arg] !== undefined) || (plan.names.limit && args[plan.names.limit] !== undefined));
     lists?.seen(name, kwargs.page === true, cursor ?? null, page, sized);
+    // the API repeated its cursor: a .pages() walk ended there (P5); the run says so
+    if (out.draft.truncated?.note) lists?.note(`${name}: ${out.draft.truncated.note}`);
     if (kwargs.page !== true) return { ok: true, value: { ok: true, data } };
     return { ok: true, value: { ok: true, data, items: itemsOf(data, plan.listKey), page } };
   }
 
-  /** Stubs regenerated from the filtered tool list, cached by (build, allowedSetHash, contract). */
-  private surfaceFor(ctx: RunContext, tools: ToolDef[], ns: string): ScriptSurface {
+  /**
+   * The stubs, prelude and type-check declarations of one run: for the functions the script names (`used`, see
+   * `scriptFunctions`), not every callable tool, so the run frame grows with the script, not with the API (P1: 1288
+   * GitHub functions made a 3 MB frame, over the executor's 2 MiB). Cached by (build, allowed set, used set, contract).
+   */
+  private surfaceFor(ctx: RunContext, tools: ToolDef[], ns: string, used: ToolDef[]): ScriptSurface {
     const ops = SCRIPT_OPS.filter((o) => ctx.bundle.server.opsTools[o]);
     const v2 = ctx.contract === 2;
     const report = v2 && reportEnabled(ctx);
     const confirmTokens = v2 && ctx.bundle.environment.writes.confirm === 'none';
-    const k = `${ctx.bundle.build.id}|${sha256Hex(tools.map((t) => t.name).join(','))}|${ops.join(',')}|${v2 ? `2${report ? 'r' : ''}${confirmTokens ? 'c' : ''}` : 1}`;
+    const k = `${ctx.bundle.build.id}|${sha256Hex(tools.map((t) => t.name).join(','))}|${sha256Hex(used.map((t) => t.name).join(','))}|${ops.join(',')}|${v2 ? `2${report ? 'r' : ''}${confirmTokens ? 'c' : ''}` : 1}`;
     const hit = this.stubCache.get(k);
     if (hit) return hit;
     let out: ScriptSurface;
-    if (!v2) out = { stubs: { [ns]: generateStubs(tools, ns, { buildHash: ctx.bundle.build.hash }), ops: generateOpsStub(ops) }, opsFunctions: [...ops] };
+    if (!v2) out = { stubs: { [ns]: generateStubs(used, ns, { buildHash: ctx.bundle.build.hash }), ops: generateOpsStub(ops) }, opsFunctions: [...ops] };
     else {
-      const api = scriptApiFor(tools, ns, ctx.bundle.build.hash, confirmTokens);
+      const api = scriptApiFor(used, ns, ctx.bundle.build.hash, confirmTokens);
       out = {
         stubs: { [ns]: api.stubs, ops: generateOpsStubV2(ops, report), _nr: NR_HOST_STUBS },
-        prelude: scriptPrelude([{ ns, functions: tools.map((t) => t.pyName.split('.').slice(1).join('.')) }], ops, report),
+        prelude: scriptPrelude([{ ns, functions: used.map(fnName) }], ops, report),
         typeStubs: `${scriptCommonTypeStubs(ops, report)}${api.typeStubs}`,
         opsFunctions: [...ops, ...(report ? ['report'] : [])],
       };
@@ -741,7 +747,7 @@ export class ScriptRunner {
       const why = scriptBlockReason(ctx, t);
       if (why) blockedFns.set(t.pyName, why);
     }
-    const surface = this.surfaceFor(ctx, tools, ns);
+    const surface = this.surfaceFor(ctx, tools, ns, scriptFunctions(code, tools));
     const stubs = surface.stubs;
     const capability = `rc_${randomBytes(32).toString('base64url')}`;
     const wrapped = wrapScript(code);
@@ -846,7 +852,7 @@ export class ScriptRunner {
           code: wrapped.code,
           lineOffset: wrapped.lineOffset,
           colOffset: wrapped.colOffset,
-          modules: { [ns]: { functions: tools.map((t) => t.pyName.split('.').slice(1).join('.')), stubs: stubs[ns]! }, ops: { functions: surface.opsFunctions, stubs: stubs.ops! }, ...(v2 ? { _nr: { functions: ['call'], stubs: stubs._nr! } } : {}) },
+          modules: { [ns]: { functions: tools.map(fnName), stubs: stubs[ns]! }, ops: { functions: surface.opsFunctions, stubs: stubs.ops! }, ...(v2 ? { _nr: { functions: ['call'], stubs: stubs._nr! } } : {}) },
           ...(surface.prelude ? { prelude: surface.prelude } : {}),
           ...(surface.typeStubs ? { typeStubs: surface.typeStubs } : {}),
           inputs,
@@ -1024,6 +1030,21 @@ function innerValue(ctx: RunContext, out: { value?: unknown; decision: string; t
   return out.value ?? null;
 }
 
+/** A tool's function name in its namespace (`github.issues_get` → `issues_get`). */
+const fnName = (t: ToolDef): string => t.pyName.split('.').slice(1).join('.');
+
+/**
+ * The tools a script names: a function name as a word anywhere in its text (an attribute `ns.fn`, or inside a string:
+ * `ops.pages("ns.fn")`, `ops.parallel([("ns.fn", …)])`, `getattr(ns, "fn")`). The run's stubs, type check and
+ * namespace bindings cover these; a name the script builds at run time is still callable through `ops.parallel` and
+ * `ops.pages`, and the gateway checks every call against the allowed tools either way. Words in comments only add
+ * stubs, never remove any.
+ */
+export function scriptFunctions(code: string, tools: ToolDef[]): ToolDef[] {
+  const words = new Set(code.match(/[A-Za-z_][A-Za-z0-9_]*/g) ?? []);
+  return tools.filter((t) => words.has(fnName(t)));
+}
+
 const apiCache = new Map<string, ReturnType<typeof scriptApi>>();
 
 /** The contract-2 script API of a set of tools (stubs with docstrings, signatures, type-check declarations), cached. */
@@ -1090,6 +1111,12 @@ export class ListReads {
   private readonly firstPageOnly = new Map<string, number>();
   /** per function: each open walk's next cursor → the items that walk read so far (empty: every walk read to the end) */
   private readonly open = new Map<string, Map<string, number>>();
+  private readonly extra = new Set<string>();
+
+  /** A note a call's result carried (an upstream that repeated its cursor). */
+  note(text: string): void {
+    this.extra.add(text);
+  }
 
   seen(fn: string, paged: boolean, cursor: string | null, page: { count: number; has_more: boolean; next_cursor: string | null } | null, sized = false): void {
     if (!page) return;
@@ -1109,6 +1136,7 @@ export class ListReads {
     const out: string[] = [];
     for (const [fn, n] of this.firstPageOnly) if (!(this.open.get(fn)?.size === 0)) out.push(`${fn}(…) returned its first page only (${n} items; more exist): ${fn}.pages(…) reads all.`);
     for (const [fn, walks] of this.open) if (walks.size) out.push(`${fn} pages stopped after ${Math.max(...walks.values())} items while more exist (max_items, or no .next()).`);
+    out.push(...this.extra);
     return out.slice(0, 3);
   }
 }

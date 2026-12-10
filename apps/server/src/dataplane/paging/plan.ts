@@ -308,6 +308,8 @@ export interface NextSignals {
   total: number | null;
   /** this was the first upstream page (no position argument) */
   first: boolean;
+  /** the upstream answered the cursor it was sent as its next cursor: paging ends here (P5), the list may hold more */
+  repeated?: boolean;
 }
 
 const TOTAL_KEYS = ['total_count', 'totalCount', 'total', 'total_results', 'totalResults', 'count_total', 'totalItems', 'total_items', 'resultCount', 'result_count'];
@@ -450,6 +452,11 @@ export function nextSignals(plan: PagingPlan, specArgs: Record<string, unknown>,
   else if (plan.link) more = false;
   else if (size !== undefined && (plan.page || plan.offset)) more = count >= size;
   else more = false;
+  // a next cursor equal to the one this request sent would return this page again, forever (a mock's placeholder
+  // token, an API bug): paging ends, and the response says so
+  const sent = plan.cursor ? specArgs[plan.cursor.spec] : undefined;
+  const repeated = more && !link && typeof sig.token === 'string' && sig.token !== '' && typeof sent === 'string' && sent === sig.token;
+  if (repeated) return { more: false, next: null, total, first, repeated: true };
 
   let next: NextSignals['next'] = null;
   if (more) {

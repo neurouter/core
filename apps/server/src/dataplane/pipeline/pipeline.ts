@@ -218,6 +218,9 @@ export function graphqlAuthError(errors: ReadonlyArray<{ message?: string; exten
   return null;
 }
 
+
+/** A list whose upstream answered the cursor it was sent as its next one (P5). */
+export const REPEATED_CURSOR_NOTE = 'The API returned the same next-page cursor it was sent, so paging stopped here; the list may hold more items.';
 export class Pipeline {
   constructor(private readonly d: PipelineDeps) {}
 
@@ -940,7 +943,9 @@ export class Pipeline {
       if (marks?.truncated) extra.truncated = marks.truncated;
       // a cut the list fit did not make (no fit: contract 1, a `fields` projection, a value without its list) is marked too
       else if (cut) extra.truncated = clippedView(cut, tool, args, p.plan?.names.fields ?? 'fields', p.handle, { next_cursor: v.page.next_cursor, cursorArg: p.plan?.names.cursor ?? null });
-      const hint = joinHints([...(w ? [whereHint(w, more)] : []), ...(marks?.hints ?? []), ...(p.fieldsNote ? [fieldsHint(p.fieldsNote)] : []), v.hint], BUDGET.hintChars);
+      // the upstream repeated the cursor it was sent: paging ended here, maybe before the end of the list (P5)
+      if (p.signals?.repeated && !extra.truncated) extra.truncated = { omitted_bytes: 0, note: REPEATED_CURSOR_NOTE, next: { tool: tool.name, args } };
+      const hint = joinHints([...(p.signals?.repeated ? [REPEATED_CURSOR_NOTE] : []), ...(w ? [whereHint(w, more)] : []), ...(marks?.hints ?? []), ...(p.fieldsNote ? [fieldsHint(p.fieldsNote)] : []), v.hint], BUDGET.hintChars);
       if (hint) extra.hint = hint;
     } else {
       if (cut) extra.truncated = clippedView(cut, tool, args, p.plan?.names.fields ?? 'fields', p.handle);

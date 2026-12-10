@@ -35,7 +35,7 @@ export const ENVELOPE_SCHEMA: Schema = {
     }),
     truncated: nullable({
       type: 'object',
-      properties: { items_omitted: { type: 'integer', minimum: 0 }, fields: { type: 'array', items: { type: 'string' } }, omitted_bytes: { type: 'integer', minimum: 0 }, next: CALL },
+      properties: { items_omitted: { type: 'integer', minimum: 0 }, fields: { type: 'array', items: { type: 'string' } }, omitted_bytes: { type: 'integer', minimum: 0 }, next: CALL, note: { type: 'string' } },
       required: ['omitted_bytes', 'next'],
       additionalProperties: false,
     }),

@@ -126,7 +126,7 @@ describe('recursive GraphQL input types', () => {
     expect(stubbed).toBeGreaterThan(0);
     const d = out.diagnostics.find((x) => x.code === 'input_schema_trimmed')!;
     expect(d.severity).toBe('info');
-    expect(d.message).toMatch(/^\d+ tool input schema\(s\) leave nested input types open \(any object, the API checks them\): types more than 2 links below an argument's type, or past 64 KB or 1500 subschemas: Query\.e/);
+    expect(d.message).toMatch(/^\d+ tool input schema\(s\) leave nested input types open \(any object, the API checks them\): types more than 2 links below an argument's type, or past 4 KB per tool \(16 KB without descriptions for a wide filter\) or 1500 subschemas: Query\.e/);
     // a stub accepts any object and names the type it stands for
     const e0 = out.tools.find((t) => t.name === 'e0s')!;
     const stubs: Array<Record<string, unknown>> = [];
@@ -140,10 +140,47 @@ describe('recursive GraphQL input types', () => {
     expect(stubs.length).toBeGreaterThan(0);
     const name = stubs[0]![OMITTED_KEY] as string;
     expect(stubs[0]).toMatchObject({ type: 'object', title: name });
-    expect(stubs[0]!.description).toMatch(new RegExp(`^A ${name} object \\(schema omitted: (too large to include|nested too deep to include; the API checks it)\\)$`));
+    // a stub in a brief schema (P3: a filter too wide for the budget) has no description
+    if (stubs[0]!.description !== undefined) expect(stubs[0]!.description).toMatch(new RegExp(`^A ${name} object \\(schema omitted: (too large to include|nested too deep to include; the API checks it)\\)$`));
     const ajv = new Ajv2020({ strict: false });
     expect(ajv.compile(e0.inputSchema)({ where: { and: [{ name: { equals: 'x' } }] } })).toBe(true);
   }, 20_000);
+
+  it('P3: the tool set of a filter API stays small, and common filters stay checked', () => {
+    // 16 entities like a rail API's (each `where` links to 4 others' filters): 197 KB of tools/list on 0.6.10
+    const out = compileGraphql(buildSchema(filterSdl(16, 4)), { selectionDepth: 2, endpointPath: '/graphql', maxTools: 2000 });
+    const lists = out.tools.filter((t) => /^e\d+s$/.test(t.name));
+    expect(lists).toHaveLength(16);
+    for (const t of lists) expect(size(t.inputSchema)).toBeLessThanOrEqual(GRAPHQL_INPUT_LIMITS.maxBytes);
+    expect(lists.reduce((a, t) => a + size(t.inputSchema), 0)).toBeLessThanOrEqual(16 * 4096);
+    const ajv = new Ajv2020({ strict: false });
+    for (const t of lists) {
+      const check = ajv.compile(t.inputSchema);
+      // the argument's own fields and their operators are checked; linked filters accept any object
+      expect(check({ where: { name: { equals: 'x' }, id: { gt: 3 }, active: { equals: true } }, take: 5 }), t.name).toBe(true);
+      expect(check({ where: { name: { equals: 5 } } }), t.name).toBe(false);
+      expect(check({ where: { id: { gt: 'three' } } }), t.name).toBe(false);
+      expect(check({ where: { nope: 1 } }), t.name).toBe(false);
+      expect(check({ where: { or: [{ name: { contains: 'a' } }], and: [{ active: { equals: false } }] } }), t.name).toBe(true);
+    }
+  });
+
+  it('P3: a filter too wide for the budget keeps every field and its operators, without descriptions', () => {
+    // Linear's IssueFilter: 71 fields, each with its own comparator or relation filter
+    const cmp = Array.from({ length: 30 }, (_, i) => `input Cmp${i} { "Equal to." eq: String, "Not equal to." neq: String, "In." in: [String!], "Contains." contains: String }`);
+    const rel = Array.from({ length: 40 }, (_, i) => `input Rel${i}Filter { "Id." id: Cmp0, "And." and: [Rel${i}Filter!] }`);
+    const fields = [...cmp.map((_, i) => `"The f${i} field of the issue, compared with Cmp${i}." f${i}: Cmp${i}`), ...rel.map((_, i) => `"Issues whose r${i} matches." r${i}: Rel${i}Filter`), '"Compound." and: [IssueFilter!]'];
+    const sdl = [...cmp, ...rel, `input IssueFilter { ${fields.join(', ')} }`, 'type Issue { id: ID! }', 'type Query { "Issues." issues(filter: IssueFilter, first: Int): [Issue!]! }'].join('\n');
+    const t = compileGraphql(buildSchema(sdl), { selectionDepth: 2, endpointPath: '/graphql', maxTools: 10 }).tools.find((x) => x.name === 'issues')!;
+    expect(size(t.inputSchema)).toBeLessThanOrEqual(GRAPHQL_INPUT_LIMITS.hardMaxBytes);
+    const filter = (t.inputSchema.properties as Record<string, Record<string, unknown>>).filter!;
+    expect(filter[OMITTED_KEY]).toBeUndefined();
+    expect(Object.keys(filter.properties as object)).toHaveLength(71);
+    const check = new Ajv2020({ strict: false }).compile(t.inputSchema);
+    expect(check({ filter: { f3: { eq: 'x' }, r5: { id: { eq: 'y' } } } })).toBe(true);
+    expect(check({ filter: { f3: { eq: 3 } } })).toBe(false);
+    expect(check({ filter: { f99: { eq: 'x' } } })).toBe(false);
+  });
 
   it('caps generated selection sets on wide, deep output types and keeps the document valid', () => {
     const fields = Array.from({ length: 12 }, (_, i) => `f${i}: String, o${i}: Node`).join(', ');

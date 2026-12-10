@@ -7,7 +7,7 @@ import { isObj, type Obj } from '../util.js';
 import { generateValue, hashSeed, MOCK_SCALE_PAGE_MAX, mockDataVersionOf, mockScaleOf, seededFaker, type MockDataVersion } from './generate.js';
 import { formBodyToObject, isFormContentType } from './form.js';
 import { handleGraphqlMock } from './graphql.js';
-import { objectProps, type MockModel, type MockOperation, type MockResource, type OpenApiMockModel } from './model.js';
+import { MATCH_KEYS, objectProps, type MockModel, type MockOperation, type MockResource, type OpenApiMockModel } from './model.js';
 import { asStateStore, DEFAULT_SEED, MockLimitError, mockIdOf, newItem, toMockNs, type MockNs, type MockStateStore, type MockStore } from './store.js';
 import { defsOf, derefSchema, withDefs } from '../openapi/schema.js';
 
@@ -97,7 +97,15 @@ function checkBody(schema: JsonSchema | null, body: unknown): string[] {
  * A list response wrapped in an object (`{total_count, items}`, Stripe's `{object, data, has_more, url}`):
  * the envelope's other fields are generated from its schema so required ones are present.
  */
-function listEnvelope(op: MockOperation, nsSeed: number, page: Obj[], total: number, more: boolean, nextCursor: string | null | undefined, dv: MockDataVersion, nextUrl?: string | null): Obj {
+/** The request a list page answers (for page metadata that echoes it: Twilio `page`, `page_size`, `uri`). */
+interface PageRequest {
+  path: string;
+  query: Record<string, string | string[] | undefined>;
+  offset: number;
+  limit: number;
+}
+
+function listEnvelope(op: MockOperation, nsSeed: number, page: Obj[], total: number, more: boolean, nextCursor: string | null | undefined, dv: MockDataVersion, nextUrl?: string | null, req?: PageRequest): Obj {
   const w = op.listWrapper!;
   const props = isObj(w.schema.properties) ? (w.schema.properties as Obj) : {};
   const { [w.arrayProp]: _items, ...rest } = props;
@@ -161,8 +169,48 @@ function listEnvelope(op: MockOperation, nsSeed: number, page: Obj[], total: num
       else delete out[k];
     }
   }
+  if (req && nextUrl !== undefined && dv >= 2) pageMeta(out, props, op, req, page.length, more);
   out[w.arrayProp] = page;
   return out;
+}
+
+/** The first page's number: 0 for an API whose list says `first_page_uri` (Twilio counts pages from 0), else 1. */
+function pageBaseOf(op: MockOperation, dv: MockDataVersion): number {
+  const props = op.listWrapper && isObj(op.listWrapper.schema.properties) ? (op.listWrapper.schema.properties as Obj) : {};
+  return dv >= 2 && 'first_page_uri' in props ? 0 : 1;
+}
+
+const PAGE_SIZE_KEY = /^(page_?size|per_?page|limit)$/i;
+
+/**
+ * Page metadata that describes the request (P8: Twilio's `page`, `page_size`, `uri`, `first_page_uri`,
+ * `next_page_uri`, `previous_page_uri`, `start`, `end` were generated values unrelated to it). Paths are relative,
+ * as the API sends them. `page` counts from 0 when the API has a `first_page_uri` (Twilio), else from 1.
+ */
+function pageMeta(out: Obj, props: Obj, op: MockOperation, req: PageRequest, count: number, more: boolean): void {
+  const p = op.paging;
+  const isInt = (k: string) => isObj(props[k]) && ((props[k] as Obj).type === 'integer' || (props[k] as Obj).type === 'number');
+  const base = pageBaseOf(op, 2);
+  const pageNo = Math.floor(req.offset / req.limit) + base;
+  const qs = (over: Record<string, string | null>): string => {
+    const q = new URLSearchParams();
+    for (const [k, v] of Object.entries(req.query)) if (v !== undefined && !(k in over)) for (const x of Array.isArray(v) ? v : [v]) q.append(k, x);
+    for (const [k, v] of Object.entries(over)) if (v !== null) q.set(k, v);
+    const s = q.toString();
+    return s ? `${req.path}?${s}` : req.path;
+  };
+  const size = p.limit ? { [p.limit]: String(req.limit) } : {};
+  const at = (n: number): Record<string, string | null> => ({ ...size, ...(p.page ? { [p.page]: String(n) } : {}), ...(p.cursor ? { [p.cursor]: null } : {}) });
+  for (const k of Object.keys(props)) {
+    if (k === 'page' && isInt(k)) out[k] = pageNo;
+    else if (PAGE_SIZE_KEY.test(k) && isInt(k)) out[k] = req.limit;
+    else if (k === 'start' && isInt(k)) out[k] = req.offset;
+    else if (k === 'end' && isInt(k)) out[k] = req.offset + Math.max(0, count - 1);
+    else if (k === 'uri') out[k] = qs({});
+    else if (k === 'first_page_uri') out[k] = qs(at(base));
+    else if (k === 'previous_page_uri') out[k] = pageNo > base && p.page ? qs(at(pageNo - 1)) : null;
+    else if (k === 'next_page_uri') out[k] = more ? qs({ ...size, ...(p.page ? { [p.page]: String(pageNo + 1) } : {}), ...(p.cursor ? { [p.cursor]: issueToken(p, req.offset + count) } : {}) }) : null;
+  }
 }
 
 const NEXT_TOKEN = /^(next_?cursor|next_?page_?token|next_?token)$/i;
@@ -215,6 +263,8 @@ function statelessList(op: MockOperation, nsSeed: number, params: Record<string,
   const seed = hashSeed(nsSeed, op.method, op.pathTemplate, seedParams(params), 'items');
   const items = Array.from({ length: STATELESS_LIST_ITEMS }, (_, i) => generateValue(itemSchema, 'item', { faker: seededFaker(hashSeed(seed, i)), defs, depth: 1, index: i + 1, dv }) as Obj);
   uniqueIds(items, itemSchema, seed, defs, dv);
+  // the list's filters narrow it (a query param named like an item field, P6)
+  const kept = applyListQuery(op, items, query);
   const p = op.paging;
   const limit = Math.max(1, Math.min(p.maxLimit ?? 1000, Number(firstQuery(query, p.limit) ?? p.defaultLimit ?? 20) || (p.defaultLimit ?? 20)));
   let offset = 0;
@@ -223,13 +273,18 @@ function statelessList(op: MockOperation, nsSeed: number, params: Record<string,
     const c = readToken(p, firstQuery(query, p.cursor)!);
     if (c === null && (realTokens || p.opaque)) return invalidToken(p);
     offset = c ?? 0;
-  } else if (p.page) offset = (Math.max(1, Number(firstQuery(query, p.page) ?? 1) || 1) - 1) * limit;
-  const page = items.slice(offset, offset + limit);
-  const more = offset + page.length < items.length;
+  } else if (p.page) offset = pageOffset(firstQuery(query, p.page), pageBaseOf(op, dv), limit);
+  const page = kept.slice(offset, offset + limit);
+  const more = offset + page.length < kept.length;
   const headers: Record<string, string> = { ...JSON_HEADERS };
-  if (more && p.page) headers.link = `<?${p.page}=${Math.floor(offset / limit) + 2}&${p.limit ?? 'per_page'}=${limit}>; rel="next"`;
+  if (more && p.page) headers.link = `<?${p.page}=${Math.floor(offset / limit) + 1 + pageBaseOf(op, dv)}&${p.limit ?? 'per_page'}=${limit}>; rel="next"`;
   if (!op.listWrapper) return { status: op.successStatus, headers, body: page };
-  return { status: op.successStatus, headers, body: listEnvelope(op, nsSeed, page, items.length, more, !realTokens ? undefined : more && p.cursor ? issueToken(p, offset + page.length) : null, dv, !realTokens ? undefined : more ? nextQuery(p, offset + page.length, limit) : null) };
+  return { status: op.successStatus, headers, body: listEnvelope(op, nsSeed, page, kept.length, more, !realTokens ? undefined : more && p.cursor ? issueToken(p, offset + page.length) : null, dv, !realTokens ? undefined : more ? nextQuery(p, offset + page.length, limit, pageBaseOf(op, dv)) : null, { path: opPath(op, params), query, offset, limit }) };
+}
+
+/** The request path of an operation (its template with the path params filled in). */
+function opPath(op: MockOperation, params: Record<string, string>): string {
+  return op.pathTemplate.replace(/\{([^}]+)\}/g, (_, k: string) => encodeURIComponent(params[k] ?? ''));
 }
 
 /**
@@ -249,10 +304,16 @@ function uniqueIds(items: Obj[], itemSchema: JsonSchema, seed: number, defs: Obj
 }
 
 /** The query of the next page's URL (`?offset=40&limit=20`, `?page=3&per_page=20`), or null when the list does not page that way. */
-function nextQuery(p: MockOperation['paging'], nextOffset: number, limit: number): string | null {
+/** The offset of a requested page (pages count from `base`; a missing or lower number is the first page). */
+function pageOffset(raw: string | undefined, base: number, limit: number): number {
+  const n = Number(raw ?? base);
+  return (Number.isFinite(n) ? Math.max(base, Math.floor(n)) - base : 0) * limit;
+}
+
+function nextQuery(p: MockOperation['paging'], nextOffset: number, limit: number, base = 1): string | null {
   const size = p.limit ? `&${p.limit}=${limit}` : '';
   if (p.offset) return `?${p.offset}=${nextOffset}${size}`;
-  if (p.page) return `?${p.page}=${Math.floor(nextOffset / limit) + 1}${size}`;
+  if (p.page) return `?${p.page}=${Math.floor(nextOffset / limit) + base}${size}`;
   if (p.cursor) return `?${p.cursor}=${issueToken(p, nextOffset)}${size}`;
   return null;
 }
@@ -286,7 +347,10 @@ export async function handleMockRequest(model: MockModel, store: MockStateStore 
   if (model.kind === 'graphql') {
     if (rawPath.replace(/\/$/, '') !== model.endpointPath.replace(/\/$/, '')) return problem(404, 'Not Found', `No GraphQL endpoint at ${rawPath}`);
     const body = isObj(req.body) ? req.body : { query: firstQuery(query, 'query'), variables: undefined };
-    return { status: 200, headers: JSON_HEADERS, body: await handleGraphqlMock(model, body as { query?: string; variables?: Obj }) };
+    // the dataset of the namespace's seed and data version, as the REST mock's collections (P2)
+    const ns = toMockNs(namespace);
+    const nsSeed = (await asStateStore(store).seedOf?.(ns)) ?? DEFAULT_SEED;
+    return { status: 200, headers: JSON_HEADERS, body: await handleGraphqlMock(model, body as { query?: string; variables?: Obj }, { nsSeed, dv: mockDataVersionOf(ns.name) }) };
   }
 
   let matchedPath = false;
@@ -397,6 +461,8 @@ function comparable(v: unknown): number | string | null {
 /** Equality on a filter value: case-insensitive strings, numbers and booleans compared by value. */
 function sameValue(item: unknown, wanted: string): boolean {
   if (item === null || item === undefined) return wanted === 'null';
+  // an object field named by a filter (`businessId: {value, source}`): its value, id, code, key or name
+  if (isObj(item)) return MATCH_KEYS.some((k) => item[k] !== undefined && item[k] !== null && typeof item[k] !== 'object' && sameValue(item[k], wanted));
   if (typeof item === 'boolean') return String(item) === wanted.toLowerCase();
   if (typeof item === 'number') return Number(wanted) === item;
   return String(item).toLowerCase() === wanted.toLowerCase();
@@ -501,6 +567,9 @@ async function dispatch(model: OpenApiMockModel, store: MockStateStore, ns: Mock
   }
   const scope = Object.fromEntries(resource.scopeParams.map((p) => [p, params[p] ?? '']));
   const canon = canonicalOf(model, resource, scope);
+  // an API that wraps the one object (`{data: {...}}`, Asana): the store holds the inner object (P4)
+  const wrap = (item: Obj): Obj => (op.envelope ? { [op.envelope]: item } : item);
+  if (op.bodyEnvelope && isObj(body) && isObj(body[op.bodyEnvelope])) body = body[op.bodyEnvelope];
 
   switch (op.kind) {
     case 'list': {
@@ -532,14 +601,14 @@ async function dispatch(model: OpenApiMockModel, store: MockStateStore, ns: Mock
         if (c === null && (realTokens || p.opaque)) return invalidToken(p);
         offset = c ?? 0;
       }
-      else if (p.page) offset = (Math.max(1, Number(firstQuery(query, p.page) ?? 1) || 1) - 1) * limit;
+      else if (p.page) offset = pageOffset(firstQuery(query, p.page), pageBaseOf(op, dv), limit);
       const page = items.slice(offset, end ?? offset + limit);
       const more = end !== null ? offset > 0 : offset + page.length < total;
       const headers: Record<string, string> = { ...JSON_HEADERS };
-      if (more && p.page && end === null) headers.link = `<?${p.page}=${Math.floor(offset / limit) + 2}&${p.limit ?? 'per_page'}=${limit}>; rel="next"`;
+      if (more && p.page && end === null) headers.link = `<?${p.page}=${Math.floor(offset / limit) + 1 + pageBaseOf(op, dv)}&${p.limit ?? 'per_page'}=${limit}>; rel="next"`;
       const expand = expandPaths(query, op.listWrapper?.arrayProp ?? null);
       const shown = expand.length ? await Promise.all(page.map((it) => expandItem(it, expand))) : page;
-      if (op.listWrapper) return { status: 200, headers, body: listEnvelope(op, nsSeed, shown, total, more, !realTokens ? undefined : more && p.cursor && end === null ? issueToken(p, offset + page.length) : null, dv, !realTokens ? undefined : more && end === null ? nextQuery(p, offset + page.length, limit) : null) };
+      if (op.listWrapper) return { status: 200, headers, body: listEnvelope(op, nsSeed, shown, total, more, !realTokens ? undefined : more && p.cursor && end === null ? issueToken(p, offset + page.length) : null, dv, !realTokens ? undefined : more && end === null ? nextQuery(p, offset + page.length, limit, pageBaseOf(op, dv)) : null, { path: opPath(op, params), query, offset, limit }) };
       return { status: op.successStatus, headers, body: shown };
     }
     case 'create': {
@@ -552,14 +621,14 @@ async function dispatch(model: OpenApiMockModel, store: MockStateStore, ns: Mock
         return it;
       });
       if (canon) await canon.mirror(item);
-      return { status: op.successStatus === 200 ? 200 : op.successStatus, headers: JSON_HEADERS, body: item };
+      return { status: op.successStatus === 200 ? 200 : op.successStatus, headers: JSON_HEADERS, body: wrap(item) };
     }
     case 'read': {
       const found = await store.get(ns, resource, scope, params[op.idParam!] ?? '');
       const item = found && canon ? ((await canon.unify([found]))[0] ?? null) : found;
       if (!item) return problem(404, 'Not Found', `${resource.name} ${params[op.idParam!]} not found`);
       const expand = expandPaths(query, null);
-      return { status: 200, headers: JSON_HEADERS, body: expand.length ? await expandItem(item, expand) : item };
+      return { status: 200, headers: JSON_HEADERS, body: wrap(expand.length ? await expandItem(item, expand) : item) };
     }
     case 'update':
     case 'replace': {
@@ -574,7 +643,7 @@ async function dispatch(model: OpenApiMockModel, store: MockStateStore, ns: Mock
       // last writer wins; a concurrent delete in between makes it a 404
       if (!(await store.put(ns, resource, scope, id, next))) return problem(404, 'Not Found', `${resource.name} ${id} not found`);
       if (canon) await canon.mirror(next);
-      return { status: op.successStatus === 204 ? 200 : op.successStatus, headers: JSON_HEADERS, body: next };
+      return { status: op.successStatus === 204 ? 200 : op.successStatus, headers: JSON_HEADERS, body: wrap(next) };
     }
     case 'delete': {
       const id = params[op.idParam!] ?? '';

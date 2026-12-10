@@ -493,7 +493,8 @@ export function scriptPrelude(namespaces: Array<{ ns: string; functions: string[
     '    def now(self):\n        return _nr_m_ops.now()',
     '    def days_since(self, iso):\n        return _nr_m_ops.days_since(iso)',
     '    def error(self, e):\n        m = str(e)\n        if m in _nr_errors:\n            return _nr_errors[m]\n        return {"code": "script_error", "message": m, "retry": "after_fix", "next": []}',
-    '    def pages(self, fn, args=None, max_items=500):\n        f = _nr_fns.get(fn)\n        if f is None:\n            raise AttributeError("unknown_tool: ops.pages has no function " + str(fn) + "; pass fn=\\"<ns>.<list function>\\".")\n        return f.pages(args, max_items)',
+    // a run binds the functions its script names; a name built at run time gets its function here (the gateway checks it)
+    '    def pages(self, fn, args=None, max_items=500):\n        f = _nr_fns.get(fn)\n        if f is None and isinstance(fn, str) and "." in fn:\n            f = _nr_fn(fn)\n        if f is None:\n            raise AttributeError("unknown_tool: ops.pages has no function " + str(fn) + "; pass fn=\\"<ns>.<list function>\\".")\n        return f.pages(args, max_items)',
     ...(report ? ['    def report(self, kind, text, **kw):\n        return _nr_m_ops.report(kind=kind, text=text, **kw)'] : []),
     ...OPS_FORWARD_SIGS.filter((o) => forwardedOps.includes(o.name)).map((o) => `    def ${o.name}(self, **kw):\n        return _nr_m_ops.${o.name}(**kw)`),
   ];

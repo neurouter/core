@@ -60,8 +60,10 @@ describe('a schema that declares @defer/@stream (P1-01)', () => {
   ])('the mock answers every generated query (%s)', async (_label, text) => {
     const r = await compileText(text);
     expect(r.ok).toBe(true);
+    // a lookup asks for a station the mock holds (an unknown code is "not found", as on the API)
+    const first = (await handleMockRequest(r.mockModel!, new MockStore(), 'ns', { method: 'POST', path: '/graphql', body: { query: '{ stations(take: 1) { code } }' } })).body as { data: { stations: Array<{ code: string }> } };
     for (const t of r.tools) {
-      const variables = t.name === 'station' ? { code: 'HKI' } : {};
+      const variables = t.name === 'station' ? { code: first.data.stations[0]!.code } : {};
       const res = await handleMockRequest(r.mockModel!, new MockStore(), 'ns', { method: 'POST', path: '/graphql', body: { query: doc(t), variables } });
       expect(res.status).toBe(200);
       const body = res.body as { data?: Record<string, unknown>; errors?: unknown[] };
@@ -94,7 +96,7 @@ describe('mock paging on skip/take (P1-08)', () => {
     expect(await page({ skip: 10, take: 5 })).toHaveLength(GRAPHQL_MOCK_LIST_TOTAL - 10);
     expect(await page({ skip: GRAPHQL_MOCK_LIST_TOTAL, take: 5 })).toHaveLength(0);
     expect(await page({ skip: 5, take: 5 })).not.toEqual(await page({ take: 5 }));
-    expect(await page({})).toHaveLength(5); // no page size: five items, as before
+    expect(await page({})).toHaveLength(GRAPHQL_MOCK_LIST_TOTAL); // no page size: the whole list
   });
 });
 

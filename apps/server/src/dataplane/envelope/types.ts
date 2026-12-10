@@ -41,6 +41,8 @@ export interface Truncated {
   omitted_bytes: number;
   /** the exact call that returns the omitted part */
   next: Call;
+  /** why the rest cannot be read (an upstream that repeats its next-page cursor) */
+  note?: string;
 }
 
 /** contract-v2 §2.3 error codes (the v1 catalog codes, renamed for agents). */
