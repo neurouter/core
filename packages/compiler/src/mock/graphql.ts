@@ -79,6 +79,8 @@ export function withoutIncremental(doc: DocumentNode): DocumentNode {
 
 function scalar(name: string, field: string, f: Faker, index: number): unknown {
   const n = field.toLowerCase();
+  // a priority is a small level (Linear: 0 none, 1 urgent … 4 low), so a filter on one finds items
+  if ((name === 'Int' || name === 'Float') && n === 'priority') return f.number.int({ min: 0, max: 4 });
   switch (name) {
     case 'Int':
       // an integer id is the entity's number, so ids are unique and a fetch by id finds it
@@ -99,6 +101,8 @@ function scalar(name: string, field: string, f: Faker, index: number): unknown {
   if (n === 'capital') return f.location.city();
   if (n === 'currency') return f.finance.currencyCode();
   if (n === 'emoji') return '🏳️';
+  // a title reads like one (it was a single lorem word), so an answer that names it is checkable
+  if (n === 'title' || n === 'subject' || n === 'summary') return `${f.hacker.verb().replace(/^./, (c) => c.toUpperCase())} the ${f.hacker.adjective()} ${f.hacker.noun()}`;
   return f.lorem.word();
 }
 
