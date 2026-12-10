@@ -443,7 +443,7 @@ describe('mock: a cursor list of scalars (Slack conversations.members) issues re
   });
 });
 
-describe('mock: a declared query filter named like an item field narrows a search list (PRH style, P6)', () => {
+describe('mock: a declared query filter named like an item field narrows a search list (business-registry style, P6)', () => {
   const SPEC = JSON.stringify({
     openapi: '3.0.0',
     info: { title: 'Registry', version: '1' },

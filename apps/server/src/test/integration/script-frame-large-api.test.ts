@@ -37,7 +37,7 @@ function largeSpec(resources = 322): string {
 }
 
 /**
- * P1 (phase 2 probe, 0.6.10): run_script sent the stubs of every callable function in one executor frame. On a
+ * P1 (0.6.10): run_script sent the stubs of every callable function in one executor frame. On a
  * 1288-tool API a key that can write got "executor_error: frame too large: 2995017 > 2097152 bytes" for every script,
  * even `return 1`. The frame now carries the stubs of the functions the script names, so its size follows the script.
  * Runs on the embedded executor (a child process behind the socket frame protocol), as in production.

@@ -599,7 +599,7 @@ export function buildMockModel(tools: ToolDef[]): OpenApiMockModel {
           else if (['cursor', 'page_token', 'pagetoken', 'after'].includes(n)) base.paging.cursor = p.name;
         }
         if (shape.key && isObj(out)) base.listWrapper = { arrayProp: shape.key, schema: out };
-        // a query param named like a field of the items filters them, as on a resource's list (P6: PRH `businessId`,
+        // a query param named like a field of the items filters them, as on a resource's list (P6: a registry's `businessId`,
         // an object `{value, source}` compared by its value); applied from data version 2
         const items = listItemsOf(out, shape.key);
         if (items) {
