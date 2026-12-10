@@ -4,6 +4,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { Kysely } from 'kysely';
 import { compile, handleMockRequest, MemoryMockStateStore, MOCK_MAX_ITEMS, type MockNs, type MockResource, type OpenApiMockModel } from '@neurouter/compiler';
 import { m0009_mock_state } from '../../kernel/db/migrations/main/0009_mock_state.js';
+import { m0019_mock_shape } from '../../kernel/db/migrations/main/0019_mock_shape.js';
 import type { MainDB } from '../../kernel/db/schema.js';
 import { newId } from '../../kernel/lib/ids.js';
 import { pgliteKysely } from '../../test/fakes/pglite.js';
@@ -44,6 +45,7 @@ describe.each(['sqlite', 'pglite'] as const)('DbMockStateStore on %s', (dialect)
     } else {
       const pg = await pgliteKysely<MainDB>();
       await m0009_mock_state.up(pg.db, { dialect: 'postgres', embeddingDims: 384 });
+      await m0019_mock_shape.up(pg.db, { dialect: 'postgres', embeddingDims: 384 });
       ({ db, close } = pg);
     }
     model = await petstore();
@@ -51,6 +53,37 @@ describe.each(['sqlite', 'pglite'] as const)('DbMockStateStore on %s', (dialect)
     store = new DbMockStateStore(db, clock);
   }, 60_000);
   afterAll(async () => close?.());
+
+  it('P3-02: a rebuild that changes the item shape reseeds the collection; the same shape keeps the writes', async () => {
+    const n = ns('env', T1, newId());
+    await store.create(n, pet, {}, (id) => ({ id, name: 'Written before the rebuild' }));
+    expect((await store.list(n, pet, {})).some((x) => x.name === 'Written before the rebuild')).toBe(true);
+    // a rebuild with the same item shape (another description, other example values): the writes survive
+    const same: MockResource = { ...pet, itemSchema: { ...(pet.itemSchema as object), description: 'reworded', example: { id: 7 } } };
+    expect((await store.list(n, same, {})).some((x) => x.name === 'Written before the rebuild')).toBe(true);
+    // a compiler upgrade that wraps the items (another shape): the stored items are the old shape, so it reseeds
+    const wrapped: MockResource = { ...pet, idField: 'pet_id', itemSchema: { type: 'object', properties: { data: pet.itemSchema, pet_id: { type: 'string' } } } };
+    const items = await store.list(n, wrapped, {});
+    expect(items).toEqual(await new MemoryMockStateStore().list(n, wrapped, {}));
+    expect(items.every((x) => x.pet_id !== undefined && x.data !== undefined)).toBe(true);
+    expect(await store.get(n, wrapped, {}, String(items[0]!.pet_id))).toEqual(items[0]);
+    expect((await collection(n)).shape).not.toBeNull();
+  });
+
+  it('P3-02: a collection stored before shapes were recorded keeps matching items and reseeds stale ones', async () => {
+    const keep = ns('env', T1, newId());
+    await store.create(keep, pet, {}, (id) => ({ id, name: 'Kept' }));
+    await db.updateTable('mock_collections').set({ shape: null }).where('environment_id', '=', keep.environmentId).execute();
+    expect((await store.list(keep, pet, {})).some((x) => x.name === 'Kept')).toBe(true);
+    expect((await collection(keep)).shape).not.toBeNull();
+    // stored by an older compiler: the items lack the id field the current model names
+    const stale = ns('env', T1, newId());
+    await store.list(stale, pet, {});
+    await db.updateTable('mock_collections').set({ shape: null }).where('environment_id', '=', stale.environmentId).execute();
+    const moved: MockResource = { ...pet, idField: 'pet_id', idType: 'string', itemSchema: { type: 'object', properties: { pet_id: { type: 'string' }, name: { type: 'string' } } } };
+    const items = await store.list(stale, moved, {});
+    expect(items.every((x) => typeof x.pet_id === 'string' && x.id === undefined)).toBe(true);
+  });
 
   it('seeds lazily: exactly the items the memory store holds, with a namespace row', async () => {
     const n = ns('env');

@@ -77,6 +77,8 @@ export function buildProgram(): Command {
     .option('--modes <list>', 'tool,code', 'tool,code')
     .option('--repeats <n>', 'attempts per task', '3')
     .option('--env <slug>', 'environment', 'mock')
+    .option('--live', 'run the agents against --env when its upstream is a real API (required there; reference calls and calibration still run on its mock). Graded by the judge and the audit log only; write tools are refused unless --allow-writes', false)
+    .option('--allow-writes', 'with --live: give the agents write tools (they really change data in that API)', false)
     .option('--min-score <n>', 'exit 1 when the headline is below')
     .option('--out <file>', 'write the JSON report')
     .option('--md <file>', 'write the Markdown report')

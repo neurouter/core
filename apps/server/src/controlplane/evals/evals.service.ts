@@ -119,6 +119,11 @@ export interface CreateRunInput {
   createdBy: string | null;
   /** Run in the background (job) or await completion (CLI). */
   wait?: boolean;
+  /**
+   * Opt-in to run the agents against an environment whose upstream is a real API (P3-03); refused without it.
+   * `writes: false`: the attempt keys have no `tools:write`. Ignored on a mock environment.
+   */
+  live?: { writes: boolean } | null;
   /** Characters kept per transcript item (null = untrimmed, CLI `--transcripts`); default 4,096. */
   transcriptMaxChars?: number | null;
   /** Hard token cap (agent + judge) for the run; it stops gracefully and is marked incomplete. */
@@ -146,6 +151,17 @@ interface SuiteMeta {
 /** API key scopes of a reference session: script references (long-workflow tasks) also need `code:run`. */
 function refScopes(tasks: EvalTask[]): Array<'tools:read' | 'tools:write' | 'code:run'> {
   return tasks.some(hasScriptReference) ? ['tools:read', 'tools:write', 'code:run'] : ['tools:read', 'tools:write'];
+}
+
+/** Whether an environment's upstream is the in-process mock (`baseUrl: "mock:"`), not a real API. */
+export function upstreamIsMock(env: { base_url: string }): boolean {
+  return env.base_url.startsWith('mock:');
+}
+
+/** The live opt-in stored on a run (`eval_runs.live`), or null for a run on the mock. */
+export function runLive(run: Pick<EvalRunRowDb, 'live'>): { writes: boolean } | null {
+  const v = parseJsonColumn<{ writes?: unknown }>(run.live);
+  return v && typeof v === 'object' ? { writes: v.writes === true } : null;
 }
 
 /**
@@ -190,7 +206,9 @@ export function taskFromRow(r: EvalTaskRowDb): EvalTask {
 
 /**
  * Evals (§15): suite generation, runs (tool × code mode against the mock or a dev/qa environment,
- * never prod), scoring, fix suggestions, verify and apply. The runner talks to this server over
+ * never prod), scoring, fix suggestions, verify and apply. Reference calls (ground truth, calibration, generation)
+ * always run on the environment's mock, in a fresh namespace; agents call a real API only on a run's `live` opt-in
+ * (P3-03). The runner talks to this server over
  * MCP like a real client, with one short-lived `purpose = 'eval'` key per attempt.
  */
 export class EvalsService {
@@ -303,7 +321,9 @@ export class EvalsService {
   /**
    * Reference sessions for ground truth and calibration: each opens a fresh `gen:<keyId>:…` mock
    * namespace (the key's own, G13) with the suite's data version, over MCP with tool exposure, so the
-   * reference outcome goes through the same pipeline (shaping, contract) as the agent's calls.
+   * reference outcome goes through the same pipeline (shaping, contract) as the agent's calls. The data plane
+   * routes a session with a bound eval namespace to the environment's mock even when its upstream is a real API
+   * (P3-03): the reference key has `tools:write`, and a replayed write must never reach the API.
    */
   private refOpener(server: { slug: string }, env: { id: string; slug: string; tenant_id: string }, key: { id: string; token: string }, dv: MockDataVersion, build?: string | null, opts: { scale?: MockScale | null; code?: boolean; seedState?: Record<string, unknown> | null } = {}): () => Promise<RefSession> {
     return async () => {
@@ -563,10 +583,39 @@ export class EvalsService {
     };
   }
 
+  /**
+   * A per-attempt MCP session of a live run (P3-03): the environment's real API, no mock namespace and no state
+   * reader; `tools:write` only when the run allows writes, so write tools are refused otherwise (`not_permitted`).
+   * Calls are collected from the audit log by the key, as on the mock.
+   */
+  private async liveAttemptSession(tenantId: string, serverId: string, server: { slug: string }, env: { id: string; slug: string }, mode: 'tool' | 'code', live: { writes: boolean }, buildHeader: string | null, openKeys: Set<string>) {
+    const scopes: Array<'tools:read' | 'tools:write' | 'code:run'> = ['tools:read', ...(live.writes ? (['tools:write'] as const) : []), ...(mode === 'code' ? (['code:run'] as const) : [])];
+    const key = await this.evalKey(tenantId, serverId, env.id, scopes, 'eval attempt (live)');
+    openKeys.add(key.id);
+    this.d.ports.evalArgs?.watch(key.id);
+    const headers: Record<string, string> = { [HEADER_EXPOSURE]: mode === 'code' ? 'code' : 'tools' };
+    if (buildHeader) headers[HEADER_BUILD] = buildHeader;
+    const mcp = await createMcpHttpClient({ url: await this.mcpUrlOf(tenantId, server.slug, env.slug), apiKey: key.token, headers });
+    return {
+      mcp,
+      collectCalls: async () => this.observedCalls(tenantId, key.id),
+      close: async () => {
+        await mcp.close().catch(() => {});
+        this.d.ports.evalArgs?.release(key.id);
+        await this.d.keys.revoke(tenantId, key.id, null);
+        openKeys.delete(key.id);
+      },
+    };
+  }
+
   /* ------------------------------------------------------------------ runs */
 
   async createRun(tenantId: string, input: CreateRunInput): Promise<EvalRunRowDb> {
     const { server, env } = await this.serverAndEnv(tenantId, input.serverId, input.environmentId);
+    // P3-03: agents call a real API only on an explicit opt-in (reference calls never do: they run on the mock)
+    const live = upstreamIsMock(env) ? null : input.live ? { writes: input.live.writes === true } : null;
+    if (!upstreamIsMock(env) && !live)
+      throw AppError.validation(`The ${env.slug} environment calls a real API: pass live: {writes: false} (or {writes: true}) to run the agents against it, or pick the mock environment`, [{ path: ['live'], message: 'required for an environment whose upstream is a real API', code: 'live_upstream_opt_in' }]);
     // G6: a body-supplied suite or build must belong to this server of this tenant (else 404, nothing written)
     if (input.suiteId) await this.suiteOf(tenantId, input.serverId, input.suiteId);
     if (input.buildId) {
@@ -629,6 +678,7 @@ export class EvalsService {
         base_run_id: input.baseRunId ?? null,
         created_by: input.createdBy,
         created_at: now,
+        live: live ? toJsonColumn(live) : null,
       })
       .execute();
     const work = async () => this.executeRun(tenantId, id, { quick, createdBy: input.createdBy, ...(input.transcriptMaxChars !== undefined ? { transcriptMaxChars: input.transcriptMaxChars } : {}), ...(input.maxRunTokens ? { maxRunTokens: input.maxRunTokens } : {}), ...(input.concurrency ? { concurrency: input.concurrency } : {}), ...(input.callBudget === 'announce' ? { callBudget: 'announce' as const } : {}), ...(input.suggest === false ? { suggest: false } : {}) });
@@ -691,10 +741,15 @@ export class EvalsService {
       const usage: Record<string, { inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheWriteTokens: number }> = {};
       const isTemp = (await db.selectFrom('builds').where('tenant_id', '=', tenantId).select('temporary').where('id', '=', run.build_id).executeTakeFirst())?.temporary === 1;
       const pinned = env.build_id;
-      // ground truth: each task's reference calls on a fresh namespace with the attempts' seed and data version
-      refKey = await this.evalKey(tenantId, run.server_id, env.id, refScopes(tasks), `eval ${runId.slice(-6)} ground truth`);
       const buildHeader = isTemp || (pinned && pinned !== run.build_id) ? run.build_id : null;
-      const groundTruthOf = this.taskGroundTruth(server, env, refKey, meta.mockDataVersion, buildHeader);
+      // P3-03: a live run (agents on the real API, opted in) has no ground truth: the reference outcome on the mock
+      // says nothing about the API's data. It is graded by the judge and the audit log.
+      const live = upstreamIsMock(env) ? null : runLive(run);
+      if (!upstreamIsMock(env) && !live) throw new Error(`The ${env.slug} environment calls a real API and the run did not opt in (live)`);
+      // ground truth: each task's reference calls on a fresh mock namespace with the attempts' seed and data version
+      // (the data plane routes reference sessions to the environment's mock, whatever its upstream)
+      if (!live) refKey = await this.evalKey(tenantId, run.server_id, env.id, refScopes(tasks), `eval ${runId.slice(-6)} ground truth`);
+      const groundTruthOf = refKey ? this.taskGroundTruth(server, env, refKey, meta.mockDataVersion, buildHeader) : undefined;
       const outcome = await runSuiteDetailed({
         llm,
         tasks,
@@ -705,12 +760,16 @@ export class EvalsService {
         settings: { effort, fallbacks: fallbacks === 'default', ...(opts.transcriptMaxChars !== undefined ? { transcriptMaxChars: opts.transcriptMaxChars } : {}) },
         signal: ac.signal,
         hasResult: (k) => existing.has(k),
-        groundTruth: groundTruthOf,
+        ...(groundTruthOf ? { groundTruth: groundTruthOf } : {}),
+        ...(live ? { grading: 'live' as const } : {}),
         ...(opts.maxRunTokens ? { maxRunTokens: opts.maxRunTokens } : {}),
         ...(opts.concurrency ? { concurrency: opts.concurrency } : {}),
         ...(opts.callBudget ? { callBudget: opts.callBudget } : {}),
         ...(meta.limits ? { limits: meta.limits } : {}),
-        openSession: async (ctx) => this.attemptSession(tenantId, run.server_id, server, env, ctx.mode, () => attemptNamespace(runId, ctx.key, meta.mockDataVersion, taskMockScale(ctx.task)), buildHeader, openKeys, ctx.task.seedState ?? null),
+        openSession: async (ctx) =>
+          live
+            ? this.liveAttemptSession(tenantId, run.server_id, server, env, ctx.mode, live, buildHeader, openKeys)
+            : this.attemptSession(tenantId, run.server_id, server, env, ctx.mode, () => attemptNamespace(runId, ctx.key, meta.mockDataVersion, taskMockScale(ctx.task)), buildHeader, openKeys, ctx.task.seedState ?? null),
         onResult: async (r) => {
           const u = (usage[r.model] ??= { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 });
           u.inputTokens += r.inputTokens;
@@ -939,7 +998,7 @@ export class EvalsService {
     const affected = affectedIds.map((x) => keyById.get(x) ?? x);
     const passing = [...new Set(results.filter((r) => r.passed).map((r) => r.taskKey))].filter((k) => !affected.includes(k));
     const keys = selectVerifyTasks(affected, passing, 0.2, 7);
-    const vr = await this.createRun(tenantId, { serverId: sg.server_id, suiteId: run.suite_id, environmentId: run.environment_id, models: parseJsonColumn<string[]>(run.models), modes: parseJsonColumn(run.modes), repeats: run.repeats, buildId: temp.build.id, taskKeys: keys, trigger: 'suggestion_verify', baseRunId: run.id, createdBy });
+    const vr = await this.createRun(tenantId, { serverId: sg.server_id, suiteId: run.suite_id, environmentId: run.environment_id, models: parseJsonColumn<string[]>(run.models), modes: parseJsonColumn(run.modes), repeats: run.repeats, buildId: temp.build.id, taskKeys: keys, live: runLive(run), trigger: 'suggestion_verify', baseRunId: run.id, createdBy });
     await this.d.db.updateTable('suggestions').where('tenant_id', '=', tenantId).set({ status: 'verifying', verify_run_id: vr.id, updated_at: this.d.clock.now() }).where('id', '=', id).execute();
     return this.suggestion(tenantId, id);
   }

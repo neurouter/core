@@ -13,6 +13,7 @@ import type { MainDB } from '../../kernel/db/schema.js';
 import { pgliteKysely } from '../../test/fakes/pglite.js';
 import { AUDIT_MIGRATIONS, MAIN_MIGRATIONS, MIGRATION_TABLES } from '../../kernel/db/migrations/index.js';
 import { m0009_mock_state } from '../../kernel/db/migrations/main/0009_mock_state.js';
+import { m0019_mock_shape } from '../../kernel/db/migrations/main/0019_mock_shape.js';
 
 const DIMS = 384;
 const PET: MockResource = { key: '/pet', name: 'pet', idField: 'id', idType: 'integer', scopeParams: [], defaultScope: {}, itemSchema: { type: 'object', properties: { id: { type: 'integer' }, name: { type: 'string' } } } };
@@ -52,7 +53,7 @@ describe('migration 0009_mock_state', () => {
 
     // a later release opens the same file and migrates to latest
     dbs = createDatabases({ databaseUrl: url });
-    expect(await migrateAll(dbs, { embeddingDims: DIMS })).toEqual({ main: ['0008_tenant_scope', '0009_mock_state', '0010_eval_origin', '0011_eval_cache_tokens', '0012_task_state', '0013_eval_limits', '0014_tenancy', '0016_login_providers', '0017_customers', '0018_build_storage'], audit: [] });
+    expect(await migrateAll(dbs, { embeddingDims: DIMS })).toEqual({ main: ['0008_tenant_scope', '0009_mock_state', '0010_eval_origin', '0011_eval_cache_tokens', '0012_task_state', '0013_eval_limits', '0014_tenancy', '0016_login_providers', '0017_customers', '0018_build_storage', '0019_mock_shape', '0020_eval_live'], audit: [] });
     expect(await dbs.main.db.selectFrom('users').select(['id', 'email', 'role']).execute()).toEqual([{ id: 'u1', email: 'admin@example.com', role: 'admin' }]);
     const ns = { tenantId: '00000000-0000-7000-8000-0000000000a1', environmentId: '00000000-0000-7000-8000-0000000000e1', name: 'env' };
     const store = new DbMockStateStore(dbs.main.db, () => now);
@@ -77,6 +78,7 @@ describe('migration 0009_mock_state', () => {
       await m0009_mock_state.down(pg.db, ctx);
       expect(await tables()).toEqual(['users']);
       await m0009_mock_state.up(pg.db, ctx);
+      await m0019_mock_shape.up(pg.db, ctx);
       const store = new DbMockStateStore(pg.db, () => 1);
       expect(await store.list({ tenantId: '00000000-0000-7000-8000-000000000001', environmentId: '00000000-0000-7000-8000-000000000002', name: 'env' }, PET, {})).toHaveLength(20);
     } finally {

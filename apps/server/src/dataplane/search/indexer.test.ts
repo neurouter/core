@@ -3,7 +3,7 @@ import { MemoryCoordination } from '../../kernel/coordination/memory.js';
 import { createTestContext, importPetstore, type TestContext } from '../../test/fakes/app-context.js';
 import { FakeEmbedder } from '../../test/fakes/fake-embedder.js';
 import { SearchIndexer } from './indexer.js';
-import type { VectorIndex } from './vector-index.js';
+import { createVectorIndex, type VectorIndex } from './vector-index.js';
 
 describe('SearchIndexer.yieldTo (R-04)', () => {
   let t: TestContext;
@@ -43,5 +43,27 @@ describe('SearchIndexer.yieldTo (R-04)', () => {
     // asked before every document
     expect(waits).toBe(19);
     indexer.close();
+  });
+});
+
+describe('SqliteVectorIndex.covered', () => {
+  let t: TestContext;
+  beforeAll(async () => {
+    t = await createTestContext();
+    await importPetstore(t);
+  }, 60_000);
+  afterAll(async () => t?.close());
+
+  it('counts the allowed tools that have a vector for the model', async () => {
+    const db = t.s.services.dbs.main.db;
+    const vectors = createVectorIndex(db, 'sqlite');
+    const tools = await db.selectFrom('tools').select(['id', 'tenant_id', 'seq']).where('hidden', '=', 0).orderBy('seq').limit(3).execute();
+    expect(tools).toHaveLength(3);
+    const v = new Float32Array([1, 0, 0]);
+    await vectors.upsert(tools.slice(0, 2).map((x) => ({ tenantId: x.tenant_id, toolId: x.id, toolSeq: Number(x.seq), modelId: 'm-test', textHash: 'h', vector: v })), Date.now());
+    const ids = tools.map((x) => x.id);
+    expect(await vectors.covered!(ids, 'm-test')).toBe(2);
+    expect(await vectors.covered!(ids, 'other-model')).toBe(0);
+    expect(await vectors.covered!([], 'm-test')).toBe(0);
   });
 });

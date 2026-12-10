@@ -74,6 +74,8 @@ interface RequestCtx {
   traceparent: string | null;
   legacyClient: { name: string | null; version: string | null; protocolVersion: string | null; capabilities?: Record<string, unknown> | null } | null;
   mockNamespace?: string;
+  /** Eval session routed to the environment's mock whatever its upstream (P3-03). */
+  mockUpstream?: boolean;
   exposureOverride?: 'tools' | 'code';
   /** eval reference session (`X-Neurouter-Reference: 1`, eval keys only): full objects */
   fullObjects?: boolean;
@@ -167,6 +169,7 @@ async function runContext(d: McpRouteDeps, rc: RequestCtx, c: ServerContext, ser
     userAgent: rc.userAgent,
     requestId: newId(),
     ...(rc.mockNamespace ? { mockNamespace: rc.mockNamespace } : {}),
+    ...(rc.mockUpstream ? { mockUpstream: true } : {}),
     ...(rc.exposureOverride ? { exposureOverride: rc.exposureOverride } : {}),
     ...(rc.fullObjects ? { fullObjects: true } : {}),
     contract,
@@ -427,6 +430,8 @@ export async function mcpRoutes(app: FastifyInstance, d: McpRouteDeps): Promise<
         traceparent: header(req, 'traceparent') ?? null,
         legacyClient: legacyClients.get(auth.credentialKey, sessionId),
         ...(mockNs !== 'env' ? { mockNamespace: mockNs } : {}),
+        // P3-03: an eval session with its own mock namespace, or a reference session, never reaches a real API
+        ...(mockNs !== 'env' || (isEval && header(req, HEADER_REFERENCE) === '1') ? { mockUpstream: true } : {}),
         ...(exp === 'tools' || exp === 'code' ? { exposureOverride: exp } : {}),
         ...(isEval && header(req, HEADER_REFERENCE) === '1' ? { fullObjects: true } : {}),
         ...(header(req, HEADER_CONTRACT) ? { contractHeader: header(req, HEADER_CONTRACT)!.slice(0, 20) } : {}),

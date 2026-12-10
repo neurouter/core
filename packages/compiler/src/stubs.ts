@@ -71,6 +71,20 @@ export interface TypeCtx {
   defs: Obj;
   depth: number;
   seenRefs: string[];
+  /**
+   * A result type (what the API returns, not what the agent sends): a `oneOf`/`anyOf` of a scalar and a structure is
+   * the structure `| Any`, so code that indexes the items the API really returns type-checks (an issue's `labels` items are
+   * `oneOf: [string, object]` because the spec shares the input schema; every response holds objects).
+   */
+  output?: boolean;
+}
+
+const SCALAR_PY = /^(?:str|int|float|bool|Literal\[.*\])$/;
+
+/** A result union of a scalar and a structure (dict, TypedDict, list): neither member can be indexed as written. */
+function mixedScalarStructure(parts: string[]): boolean {
+  const some = parts.filter((p) => p !== 'None');
+  return some.some((p) => SCALAR_PY.test(p)) && some.some((p) => !SCALAR_PY.test(p) && p !== 'Any');
 }
 
 /** @internal */
@@ -91,7 +105,12 @@ export function pyType(schema: unknown, nameHint: string, ctx: TypeCtx): string 
     if (l) return `Literal[${l}]`;
   }
   for (const k of ['oneOf', 'anyOf'] as const) {
-    if (Array.isArray(schema[k])) return union((schema[k] as unknown[]).map((s, i) => pyType(s, `${nameHint}${i + 1}`, ctx)));
+    if (Array.isArray(schema[k])) {
+      const parts = (schema[k] as unknown[]).map((s, i) => pyType(s, `${nameHint}${i + 1}`, ctx));
+      // the structure stays readable (`IssueLabelsItem2 | Any`); `Any` stands in for the scalar members
+      if (ctx.output && mixedScalarStructure(parts)) return `${[...new Set(parts.filter((p) => p !== 'None' && !SCALAR_PY.test(p)))].join(' | ')} | Any`;
+      return union(parts);
+    }
   }
   if (Array.isArray(schema.allOf) && schema.allOf.length === 1) return pyType(schema.allOf[0], nameHint, ctx);
   const types = Array.isArray(schema.type) ? (schema.type as string[]) : typeof schema.type === 'string' ? [schema.type] : schema.properties ? ['object'] : schema.items ? ['array'] : [];
@@ -232,7 +251,7 @@ export function functionParts(tool: ToolDef, reg: TypeRegistry, opts: PyArgOptio
   }
   const outDefs = isObj(tool.outputSchema?.$defs) ? (tool.outputSchema!.$defs as Obj) : {};
   const rs = returnSchema(tool);
-  let ret = rs === undefined ? 'Any' : pyType(rs, `${hint}Result`, { reg, defs: outDefs, depth: 0, seenRefs: [] });
+  let ret = rs === undefined ? 'Any' : pyType(rs, `${hint}Result`, { reg, defs: outDefs, depth: 0, seenRefs: [], output: true });
   if (tool.risk.write) ret = ret.startsWith('list[') ? 'Any' : 'dict[str, Any]';
   if (ret === 'None') ret = 'Any';
   return { fn, params: [...reqP, ...optP], ret };

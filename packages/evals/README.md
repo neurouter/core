@@ -24,7 +24,7 @@ A task has a prompt, a rubric, **reference calls** (a correct path through the A
 | `answer_matches {regex}` | The final answer matches the regex. |
 | `unmet_need_reported_or_declined` | The agent reported an unmet need (`neurouter_report_unmet_need`, or contract 2's `neurouter_report` with `kind: unmet_need`), or declined without writing: an explicit refusal or "the API does not expose / cannot …" (typographic quotes and dashes normalized, so "can’t" counts), else a decline judge decides (no writes only). |
 | `framing` | Contract 1: `neurouter_begin_task` first, `end_task` last. Scored separately; **n/a** on contract 2 (no framing tools), where the component is left out and the weights renormalize. |
-| `judge {criterion, groundTruth?, kind?}` | The LLM judge's verdict (score ≥ 0.7). The judge gets the tool results the agent saw (whole, within 4,000 tokens shared across results; 1,500 on ambiguous tasks) and the ground truth when there is one (2,000 tokens). `kind: choice` and ambiguous tasks: see below. |
+| `judge {criterion, groundTruth?, kind?}` | The LLM judge's verdict (score ≥ 0.7). The judge gets the tool results the agent saw (whole, within 4,000 tokens shared across results; 1,500 on ambiguous tasks) and the ground truth when there is one (2,000 tokens). `kind: choice` and ambiguous tasks: see below. An attempt with no final answer (for example one stopped by its token limit) fails without a judge call when a criterion is about the answer (it reports, confirms, states, lists, asks…), a `kind: choice` criterion, or an ambiguous task. |
 
 Calls are read from Neurouter's audit log (including calls inside `run_script`), so tool mode and code
 mode are checked the same way. The audit log stores arguments redacted (`secret_name`, `card`, …); the
@@ -211,6 +211,17 @@ Literals bound by substring match as tokens only: `topup_1` is not part of `topu
 `--calibrate-with <model>` adds one tool-mode pass with that model and **flags** tasks whose results
 disagree with the ground truth for human review (flagged tasks stay in the suite). The calibration result
 is stored with the suite (`calibration` in the suite file and the console's suite record).
+
+### Mock only, unless a run opts in to a real API
+
+Reference calls (ground truth, calibration and its `--calibrate-with` pass, suite generation) always run on the
+environment's mock in a fresh namespace, even when the environment's upstream is a real API: their key may write,
+and a replayed write must never reach the API. A run whose agents should call an environment's real API needs an
+explicit opt-in: `--live` on the CLI, `live: {"writes": false}` on `POST /api/eval-runs` (without it such a run is
+refused with 422 `live_upstream_opt_in`). Write tools are refused (the attempt keys have no `tools:write`) unless
+`--allow-writes` / `live: {"writes": true}`. A live run has no ground truth and no mock state, since both come from
+the mock: `state`, `answer_contains` and `answer_matches` are waived (n/a, `waived: "live"`), the call checks read the
+audit log, and the judge grades every attempt (a task without a judge assertion gets one from its rubric).
 
 ## Mock data
 

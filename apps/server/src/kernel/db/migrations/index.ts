@@ -13,13 +13,15 @@ import { m0014_tenancy } from './main/0014_tenancy.js';
 import { m0016_login_providers } from './main/0016_login_providers.js';
 import { m0017_customers } from './main/0017_customers.js';
 import { m0018_build_storage } from './main/0018_build_storage.js';
+import { m0019_mock_shape } from './main/0019_mock_shape.js';
+import { m0020_eval_live } from './main/0020_eval_live.js';
 import { m0006_audit } from './audit/0006_audit.js';
 import { m0007_metrics } from './audit/0007_metrics.js';
 import { m0015_audit_tenant_chains } from './audit/0015_audit_tenant_chains.js';
 import type { DialectMigration } from './types.js';
 
 /** Static migration sets (bundler-safe, explicit order). Numbering is global across both sets (Hub convention). */
-export const MAIN_MIGRATIONS: readonly DialectMigration[] = [m0001_core, m0002_servers, m0003_auth, m0004_ops, m0005_evals, m0008_tenant_scope, m0009_mock_state, m0010_eval_origin, m0011_eval_cache_tokens, m0012_task_state, m0013_eval_limits, m0014_tenancy, m0016_login_providers, m0017_customers, m0018_build_storage];
+export const MAIN_MIGRATIONS: readonly DialectMigration[] = [m0001_core, m0002_servers, m0003_auth, m0004_ops, m0005_evals, m0008_tenant_scope, m0009_mock_state, m0010_eval_origin, m0011_eval_cache_tokens, m0012_task_state, m0013_eval_limits, m0014_tenancy, m0016_login_providers, m0017_customers, m0018_build_storage, m0019_mock_shape, m0020_eval_live];
 
 export const AUDIT_MIGRATIONS: readonly DialectMigration[] = [m0006_audit, m0007_metrics, m0015_audit_tenant_chains];
 

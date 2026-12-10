@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { withNamespace, type CompileResult } from '@neurouter/compiler';
 import type { Diagnostic } from '@neurouter/shared';
-import { unpackResult, type Compiled } from './compile-runner.js';
+import { unpackBuild, unpackResult, unpackResultAsync, type CompiledPack } from './compile-runner.js';
 
 /**
  * What a compile depends on, apart from the compiler version (one process runs one version). The namespace is
@@ -35,6 +35,12 @@ export interface CompileSummary {
   lintScore: number;
 }
 
+/** What `put` keeps of a compile known only by its build pack (N-9). */
+async function metaOfBuild(build: Uint8Array): Promise<{ ok: boolean; format: string | null; summary: CompileSummary }> {
+  const p = await unpackBuild(build);
+  return { ok: p.ok, format: p.format ?? null, summary: { ok: p.ok, diagnostics: p.diagnostics, toolCount: p.toolCount, visibleCount: p.visibleCount, lintScore: p.lint?.score ?? 0 } };
+}
+
 export function summarize(r: CompileResult): CompileSummary {
   return { ok: r.ok, diagnostics: r.diagnostics, toolCount: r.tools.length, visibleCount: r.tools.filter((t) => !t.hidden).length, lintScore: r.lint?.score ?? 0 };
 }
@@ -50,7 +56,7 @@ export function summarize(r: CompileResult): CompileSummary {
  */
 export class CompileCache {
   private readonly entries = new Map<string, { packed: Buffer; build: Buffer; at: number; summary: CompileSummary }>();
-  private readonly inflight = new Map<string, Promise<Compiled>>();
+  private readonly inflight = new Map<string, Promise<CompiledPack>>();
 
   constructor(
     private readonly max = 2,
@@ -59,13 +65,18 @@ export class CompileCache {
     private readonly maxBytes = 64 * 1024 * 1024,
   ) {}
 
-  /** Stores an ok result under its key and, when the compile detected the format, under the detected format's key. */
-  put(input: CompileKeyInput, c: Compiled): void {
-    if (!c.result.ok || c.packed.byteLength + c.build.byteLength > this.maxBytes) return;
+  /**
+   * Stores an ok result under its key and, when the compile detected the format, under the detected format's key.
+   * A compile without its result (a compile process's, N-9) is described from its build pack, never unpacked.
+   */
+  async put(input: CompileKeyInput, c: CompiledPack): Promise<void> {
+    if (c.packed.byteLength + c.build.byteLength > this.maxBytes) return;
+    const meta = c.result ? { ok: c.result.ok, format: c.result.format ?? null, summary: summarize(c.result) } : await metaOfBuild(c.build);
+    if (!meta.ok) return;
     const specHash = sha256(input.bytes);
     const keys = new Set([compileKey(input, specHash)]);
-    if (c.result.format && c.result.format !== input.format) keys.add(compileKey({ ...input, format: c.result.format }, specHash));
-    const summary = summarize(c.result);
+    if (meta.format && meta.format !== input.format) keys.add(compileKey({ ...input, format: meta.format }, specHash));
+    const summary = meta.summary;
     for (const k of keys) {
       this.entries.delete(k);
       this.entries.set(k, { packed: c.packed, build: c.build, at: this.now(), summary });
@@ -106,29 +117,30 @@ export class CompileCache {
    * The result for `input` (under `input.namespace`): the cached one, the compile already running for the same
    * input (Finish waits for it instead of compiling again), or `run()`, kept when ok.
    */
-  async getOrCompile(input: CompileKeyInput, run: () => Promise<Compiled>): Promise<CompileResult> {
+  async getOrCompile(input: CompileKeyInput, run: () => Promise<CompiledPack>): Promise<CompileResult> {
     const hit = this.peek(input);
     if (hit) return hit;
     // a compile another caller started may have run under another namespace
-    return withNamespace((await this.compileOnce(input, run)).result, input.namespace);
+    const c = await this.compileOnce(input, run);
+    return withNamespace(c.result ?? (await unpackResultAsync(c.packed)), input.namespace);
   }
 
   /**
    * What a build stores from the result for `input` (`packBuild`; N-8): the cached compile's, without unpacking the
    * result, else as `getOrCompile` gets it. Its tools may be under another namespace: the build renames them.
    */
-  async getOrCompileBuild(input: CompileKeyInput, run: () => Promise<Compiled>): Promise<Buffer> {
+  async getOrCompileBuild(input: CompileKeyInput, run: () => Promise<CompiledPack>): Promise<Buffer> {
     this.expire();
     return this.entries.get(compileKey(input))?.build ?? (await this.compileOnce(input, run)).build;
   }
 
   /** The compile already running for the same input, or `run()`, kept when ok. */
-  private compileOnce(input: CompileKeyInput, run: () => Promise<Compiled>): Promise<Compiled> {
+  private compileOnce(input: CompileKeyInput, run: () => Promise<CompiledPack>): Promise<CompiledPack> {
     const k = compileKey(input);
     let p = this.inflight.get(k);
     if (!p) {
-      p = run().then((c) => {
-        this.put(input, c);
+      p = run().then(async (c) => {
+        await this.put(input, c);
         return c;
       });
       const mine = p;

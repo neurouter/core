@@ -36,7 +36,7 @@ describe('0018_build_storage (N-8)', () => {
     try {
       const res = await migrator(db).migrateToLatest();
       expect(res.error).toBeUndefined();
-      expect(res.results?.at(-1)).toMatchObject({ migrationName: '0018_build_storage', status: 'Success' });
+      expect(res.results?.find((r) => r.migrationName === '0018_build_storage')).toMatchObject({ status: 'Success' });
       const lz4 = (await sql<{ ok: boolean }>`select exists (select 1 from pg_settings where name = 'default_toast_compression' and 'lz4' = any(enumvals)) as ok`.execute(db)).rows[0]!.ok;
       expect(await storage(db)).toEqual([
         { col: 'builds.mock_model', storage: 'e', compression: '' },

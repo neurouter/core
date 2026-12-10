@@ -86,7 +86,7 @@ describe('schema drift (SQLite)', () => {
   it('is idempotent and tracks main and audit sets separately', async () => {
     dbs = createDatabases({ databaseUrl: 'sqlite::memory:' });
     const first = await migrateAll(dbs, { embeddingDims: TEST_EMBEDDING_DIMS });
-    expect(first.main).toEqual(['0001_core', '0002_servers', '0003_auth', '0004_ops', '0005_evals', '0008_tenant_scope', '0009_mock_state', '0010_eval_origin', '0011_eval_cache_tokens', '0012_task_state', '0013_eval_limits', '0014_tenancy', '0016_login_providers', '0017_customers', '0018_build_storage']);
+    expect(first.main).toEqual(['0001_core', '0002_servers', '0003_auth', '0004_ops', '0005_evals', '0008_tenant_scope', '0009_mock_state', '0010_eval_origin', '0011_eval_cache_tokens', '0012_task_state', '0013_eval_limits', '0014_tenancy', '0016_login_providers', '0017_customers', '0018_build_storage', '0019_mock_shape', '0020_eval_live']);
     expect(first.audit).toEqual(['0006_audit', '0007_metrics', '0015_audit_tenant_chains']);
     expect(await migrateAll(dbs, { embeddingDims: TEST_EMBEDDING_DIMS })).toEqual({ main: [], audit: [] });
     const tables = userTables(sqliteOf(dbs));

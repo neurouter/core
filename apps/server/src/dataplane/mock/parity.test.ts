@@ -5,6 +5,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { Kysely } from 'kysely';
 import { compile, handleMockRequest, MemoryMockStateStore, type MockNs, type MockResponse, type MockStateStore, type OpenApiMockModel } from '@neurouter/compiler';
 import { m0009_mock_state } from '../../kernel/db/migrations/main/0009_mock_state.js';
+import { m0019_mock_shape } from '../../kernel/db/migrations/main/0019_mock_shape.js';
 import type { MainDB } from '../../kernel/db/schema.js';
 import { recordedSession } from '../../test/fakes/mock-session.js';
 import { pgliteKysely } from '../../test/fakes/pglite.js';
@@ -63,6 +64,7 @@ describe('mock store parity (golden ↔ memory ↔ DB, data versions 1 and 2)', 
     dbs.push({ name: 'sqlite', db: sqlite.main.db, close: () => sqlite.close() });
     const pg = await pgliteKysely<MainDB>();
     await m0009_mock_state.up(pg.db, { dialect: 'postgres', embeddingDims: 384 });
+    await m0019_mock_shape.up(pg.db, { dialect: 'postgres', embeddingDims: 384 });
     dbs.push({ name: 'pglite', ...pg });
   }, 60_000);
   afterAll(async () => {

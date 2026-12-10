@@ -59,3 +59,33 @@ describe('ToolSearchService: singular and plural (P1b-10)', () => {
     expect((await list.search('list users', users, 5)).ranked[0]!.name).toBe('get_users');
   });
 });
+
+/**
+ * While a rebuilt tool set is still being embedded in the background, the vector list holds only some of the
+ * allowed tools. Fused with the keyword list, those get two ranks and the rest one, so a partly embedded set ranked
+ * unrelated tools above the one the query names ("read channel history" → admin channel tools before
+ * `conversations_history`). The vector list is used only once every allowed tool is embedded.
+ */
+describe('ToolSearchService: a partly embedded tool set searches by keyword', () => {
+  const tools = new Map([
+    ['c1', 'conversations_history'],
+    ['c2', 'admin_conversations_get_teams'],
+    ['c3', 'admin_usergroups_list_channels'],
+  ]);
+  // the keyword list finds the right tool first; only the two admin tools are embedded yet
+  const kw = keyword(['c1', 'c2', 'c3']);
+  const partial = (n: number) => ({ search: async () => [{ toolId: 'c2', distance: 0.17 }, { toolId: 'c3', distance: 0.19 }], covered: async () => n }) as unknown as VectorIndex;
+
+  it('keyword-only (and the keyword ranking) until the whole allowed set has vectors', async () => {
+    const svc = new ToolSearchService(db, kw, partial(2), new FakeEmbedder());
+    const r = await svc.search('read channel history', tools, 3);
+    expect(r.mode).toBe('keyword');
+    expect(r.ranked[0]!.name).toBe('conversations_history');
+    expect(r.ranked.every((x) => x.similarity === null)).toBe(true);
+  });
+
+  it('hybrid once every allowed tool is embedded', async () => {
+    const svc = new ToolSearchService(db, kw, partial(3), new FakeEmbedder());
+    expect((await svc.search('read channel history', tools, 3)).mode).toBe('hybrid');
+  });
+});

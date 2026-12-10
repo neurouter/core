@@ -65,6 +65,8 @@ interface EvalOpts {
   judgeModel?: string;
   maxJudgeTokens?: string;
   contract?: string;
+  live?: boolean;
+  allowWrites?: boolean;
 }
 
 const positiveInt = (v: string | undefined, flag: string): number | undefined => {
@@ -86,6 +88,7 @@ export async function cmdEval(o: EvalOpts): Promise<void> {
   const maxJudgeTokens = positiveInt(o.maxJudgeTokens, '--max-judge-tokens') ?? 300_000;
   if (o.regrade && !o.suite) throw new Error('--regrade <transcripts.json> needs --suite <suite.json> (the suite the transcripts ran, or its migrated version)');
   if (o.migrateSuite && o.suite) throw new Error('pass either --migrate-suite <old.json> or --suite <file>');
+  if (o.allowWrites && !o.live) throw new Error('--allow-writes needs --live');
   if (o.contract !== undefined && o.contract !== '1' && o.contract !== '2') throw new Error('--contract must be 1 or 2');
   if (o.contract !== undefined && o.config) throw new Error('--contract applies to the server eval creates from --spec; with --config the server\'s exposure.contract decides');
   const contractFlag = o.contract === undefined ? undefined : (Number(o.contract) as 1 | 2);
@@ -214,7 +217,7 @@ export async function cmdEval(o: EvalOpts): Promise<void> {
     // --transcripts writes what the agent saw and said, untrimmed (the console keeps 4,096 chars per item)
     if (o.transcriptMaxChars !== undefined && !(Number(o.transcriptMaxChars) > 0)) throw new Error('--transcript-max-chars must be a positive number');
     const transcriptMaxChars = o.transcriptMaxChars !== undefined ? Math.floor(Number(o.transcriptMaxChars)) : o.transcripts ? null : undefined;
-    const run = await s.evals.createRun(tenant, { serverId, suiteId, environmentId: envRow.id, models: o.models ? o.models.split(',').map((m) => m.trim()) : null, modes, repeats: Number(o.repeats), trigger: 'cli', createdBy: null, wait: true, ...(transcriptMaxChars !== undefined ? { transcriptMaxChars } : {}), ...(maxRunTokens ? { maxRunTokens } : {}), ...(concurrency ? { concurrency } : {}), callBudget, suggest: o.suggest === true });
+    const run = await s.evals.createRun(tenant, { serverId, suiteId, environmentId: envRow.id, models: o.models ? o.models.split(',').map((m) => m.trim()) : null, modes, repeats: Number(o.repeats), trigger: 'cli', createdBy: null, wait: true, ...(transcriptMaxChars !== undefined ? { transcriptMaxChars } : {}), ...(maxRunTokens ? { maxRunTokens } : {}), ...(concurrency ? { concurrency } : {}), callBudget, suggest: o.suggest === true, ...(o.live ? { live: { writes: o.allowWrites === true } } : {}) });
     if (run.status !== 'succeeded') throw new Error(`eval run ${run.status}: ${run.error ?? ''}`);
     // B3: the suggestion step's LLM usage is stored with the score; the report lists it on its own
     const { suggestUsage, ...score } = s.evals.score(run)!;

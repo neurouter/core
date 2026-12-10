@@ -291,7 +291,7 @@ export async function serverRoutes(app: FastifyInstance, c: ApiContext): Promise
       // so the request thread never rebuilds the whole result (Stripe: a 1 s stall on a 2 vCPU instance).
       const key = wizardKey(p.content, body.slug, st.format, st.graphql, st.overlayYaml || undefined);
       const input = compileInput(p.content, body.slug, st.format, st.graphql, st.overlayYaml || undefined);
-      const pack = await unpackBuild(await wizardCompiles.getOrCompileBuild(key, () => compileRunner.compile({ input })));
+      const pack = await unpackBuild(await wizardCompiles.getOrCompileBuild(key, () => compileRunner.compilePacked({ input })));
       wizardCompiles.delete(key);
       assertCompiles(pack);
       const { server } = await c.servers.create({
@@ -534,7 +534,7 @@ export async function serverRoutes(app: FastifyInstance, c: ApiContext): Promise
         const diff: SpecPreview['diff'] = prevTools ? (diffSpecs(prevTools, r.tools, []) as never) : null;
         st = { ...base, name: title || null, slug, environmentHint: environmentHintOf(endpoint, headers, graphql?.endpointPath, r.serverUrl, r.authHint ?? null), probeTools: c.ports.probeTools(r.tools), result: previewFrom(r, slug, c.clock.now() - t0, diff, stages) };
         // Finish (servers.create from this preview) reuses this compile when the slug and the overlay stay the same
-        wizardCompiles.put(wizardKey(bytes, slug ?? 'preview', format, graphql, undefined), compiled);
+        await wizardCompiles.put(wizardKey(bytes, slug ?? 'preview', format, graphql, undefined), compiled);
       } catch (err) {
         c.logger.warn({ err, previewId: id }, 'spec preview failed');
         // R-02: a compile over the memory cap says so (spec_too_large), in words the wizard shows as they are

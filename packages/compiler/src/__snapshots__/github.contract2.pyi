@@ -1,4 +1,4 @@
-# github.pyi  (generated; Neurouter compiler 0.3.9; contract 2)
+# github.pyi  (generated; Neurouter compiler 0.3.10; contract 2)
 # Call as github.<function>(name=value, ...): keyword arguments only; results are plain data (whole values, no cuts).
 # Lists: github.<fn>.pages(..., max_items=500) → all items; github.<fn>.page(...) → Result(.data, .items, .page, .next()).
 # Errors: except NotFound / InvalidArgs / Forbidden / WritesDisabled / ConfirmationRequired / RateLimited / Timeout / UpstreamError, or ToolError for all; ops.error(e) → {code, message, next, fields, retry, …}.
@@ -298,7 +298,7 @@ class Issue(TypedDict):
     number: int
     title: str
     state: str
-    labels: list[str | IssueLabelsItem2]
+    labels: list[IssueLabelsItem2 | Any]
     comments: int
     created_at: str
     updated_at: str
@@ -645,7 +645,7 @@ class Issue2(TypedDict):
     title: str
     body: NotRequired[str | None]
     user: SimpleUser2 | None
-    labels: list[str | IssueLabelsItem2]
+    labels: list[IssueLabelsItem2 | Any]
     assignee: NullableSimpleUser | None
     assignees: NotRequired[list[SimpleUser2] | None]
     milestone: Milestone | None
@@ -752,7 +752,7 @@ class Issue3(TypedDict):
     title: str
     body: NotRequired[str | None]
     user: SimpleUser3 | None
-    labels: list[str | IssueLabelsItem2]
+    labels: list[IssueLabelsItem2 | Any]
     assignee: NullableSimpleUser | None
     assignees: NotRequired[list[SimpleUser2] | None]
     milestone: Milestone | None
@@ -1750,8 +1750,8 @@ def repos_list_commits(*, owner: str, repo: str, sha: str | None = None, path: s
         sha (str): SHA or branch to start listing commits from. Default: the repository’s default branch (usually `master`).
         path (str): Only commits containing this file path will be returned.
         author (str): GitHub login or email address by which to filter by commit author.
-        since (str, date-time): Only show notifications updated after the given time. This is a timestamp in [ISO 8601](https://en.wikipedia.org/wiki/I…
-        until (str, date-time): Only commits before this date will be returned. This is a timestamp in [ISO 8601](https://en.wikipedia.org/wiki/ISO_860…
+        since (str, date-time): Only show notifications updated after the given time. This is a timestamp in ISO 8601 format: `YYYY-MM-DDTHH:MM:SSZ`.
+        until (str, date-time): Only commits before this date will be returned. This is a timestamp in ISO 8601 format: `YYYY-MM-DDTHH:MM:SSZ`.
         per_page (int, default 30): The number of results per page (max 100).
         page (int, default 1): Page number of the results to fetch.
 
@@ -1836,7 +1836,7 @@ def issues_list_comments_for_repo(*, owner: str, repo: str, sort: Literal["creat
         repo (str, required): The name of the repository. The name is not case sensitive.
         sort (Literal["created", "updated"], default "created"): The property to sort the results by. `created` means when the repository was starred. `updated` means when the reposito…
         direction (Literal["asc", "desc"]): Either `asc` or `desc`. Ignored without the `sort` parameter.
-        since (str, date-time): Only show notifications updated after the given time. This is a timestamp in [ISO 8601](https://en.wikipedia.org/wiki/I…
+        since (str, date-time): Only show notifications updated after the given time. This is a timestamp in ISO 8601 format: `YYYY-MM-DDTHH:MM:SSZ`.
         per_page (int, default 30): The number of results per page (max 100).
         page (int, default 1): Page number of the results to fetch.
 
@@ -1973,7 +1973,7 @@ def issues_list_comments(*, owner: str, repo: str, issue_number: int, since: str
         owner (str, required): The account owner of the repository. The name is not case sensitive.
         repo (str, required): The name of the repository. The name is not case sensitive.
         issue_number (int, required): The number that identifies the issue.
-        since (str, date-time): Only show notifications updated after the given time. This is a timestamp in [ISO 8601](https://en.wikipedia.org/wiki/I…
+        since (str, date-time): Only show notifications updated after the given time. This is a timestamp in ISO 8601 format: `YYYY-MM-DDTHH:MM:SSZ`.
         per_page (int, default 30): The number of results per page (max 100).
         page (int, default 1): Page number of the results to fetch.
 
@@ -2331,7 +2331,7 @@ def pulls_list_review_comments(*, owner: str, repo: str, pull_number: int, sort:
         pull_number (int, required): The number that identifies the pull request.
         sort (Literal["created", "updated"], default "created"): The property to sort the results by. `created` means when the repository was starred. `updated` means when the reposito…
         direction (Literal["asc", "desc"]): The direction to sort results. Ignored without `sort` parameter.
-        since (str, date-time): Only show notifications updated after the given time. This is a timestamp in [ISO 8601](https://en.wikipedia.org/wiki/I…
+        since (str, date-time): Only show notifications updated after the given time. This is a timestamp in ISO 8601 format: `YYYY-MM-DDTHH:MM:SSZ`.
         per_page (int, default 30): The number of results per page (max 100).
         page (int, default 1): Page number of the results to fetch.
 

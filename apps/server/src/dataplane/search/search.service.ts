@@ -58,6 +58,10 @@ export class ToolSearchService {
   private async vectorList(query: string, ids: readonly string[]): Promise<VectorHit[]> {
     if (!this.vectors || !this.embedder || this.embedder.status() !== 'ready') return [];
     try {
+      // a partly embedded tool set (a rebuild or compiler upgrade being indexed in the background) skews the fusion:
+      // the embedded tools get two ranks, the others one, so e.g. admin channel tools outranked
+      // `conversations_history` for "read channel history". Keyword-only until the whole allowed set is embedded.
+      if (this.vectors.covered && (await this.vectors.covered(ids, this.embedder.modelId)) < ids.length) return [];
       const q = await this.embedder.embedQuery(query);
       return await this.vectors.search(q, ids, this.embedder.modelId, LIST_DEPTH);
     } catch (err) {

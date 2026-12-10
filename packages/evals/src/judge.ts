@@ -111,6 +111,10 @@ export function observedResults(rec: Pick<AttemptRecord, 'transcript'>, tokens =
  */
 export async function judgeAttempt(opts: { llm: LlmClient; model: string; task: EvalTask; record: AttemptRecord; groundTruth?: GroundTruth | null; usage?: JudgeUsage; signal?: AbortSignal }): Promise<JudgeResult> {
   const js = opts.task.assertions.filter((a): a is Extract<Assertion, { type: 'judge' }> => a.type === 'judge');
+  // G1: no final answer (an attempt stopped by a limit, `over_budget`) fails every criterion about the answer; the
+  // judge used to pass such attempts "from the calls alone"
+  const noAnswer = noAnswerVerdict(opts.task, opts.record, js);
+  if (noAnswer) return noAnswer;
   const criteria = js.map((a) => (a.kind === 'choice' ? `${a.criterion}\n${JUDGE_CHOICE_RUBRIC}` : a.criterion));
   const ambiguous = isAmbiguousJudged(opts.task);
   if (ambiguous) criteria.push(JUDGE_AMBIGUOUS_RUBRIC);
@@ -139,6 +143,26 @@ export async function judgeAttempt(opts: { llm: LlmClient; model: string; task: 
   if (opts.usage) addJudgeUsage(opts.usage, res.usage, content.length);
   const j = normalizeJudge(parseJsonText(textOf(res)));
   return ambiguous ? applyAmbiguousPolicy(j, opts.record) : j;
+}
+
+/**
+ * A criterion about what the agent says (reports, confirms, states, asks, lists…): it needs a final answer. A
+ * `kind: choice` criterion ("states the chosen cutoff…") and an ambiguous task (asked or assumed, in the answer) are too.
+ */
+const ANSWER_CRITERION_RE =
+  /\b(report(s|ed|ing)?|stat(e|es|ed|ing)|answer(s|ed)?|confirm(s|ed|ing)?|tell(s)?|told|say(s)?|said|repl(y|ies|ied)|respond(s|ed)?|summar(y|ise|ize|ises|izes|ised|ized)|lists?|listed|mention(s|ed)?|explain(s|ed)?|ask(s|ed)?|clarif(y|ies|ied|ying|ication)|gives?|provides?|names?|identif(y|ies|ied)|declin(e|es|ed)|recommend(s|ed)?|describ(e|es|ed)|shows?|returns? (the|a|an)\b)/i;
+
+export function aboutAnswer(task: Pick<EvalTask, 'category' | 'assertions'>, criterion: Extract<Assertion, { type: 'judge' }>): boolean {
+  return criterion.kind === 'choice' || isAmbiguousJudged(task) || ANSWER_CRITERION_RE.test(criterion.criterion);
+}
+
+/** G1: the verdict for an attempt with no final answer when a criterion is about the answer (else null: judge it). */
+export function noAnswerVerdict(task: Pick<EvalTask, 'category' | 'assertions'>, record: Pick<AttemptRecord, 'finalAnswer' | 'endReason'>, js = task.assertions.filter((a): a is Extract<Assertion, { type: 'judge' }> => a.type === 'judge')): JudgeResult | null {
+  if (record.finalAnswer.trim()) return null;
+  const about = js.filter((a) => aboutAnswer(task, a));
+  if (!about.length) return null;
+  const why = record.endReason === 'end_turn' ? 'the agent ended without a final answer' : `the attempt ended (${record.endReason}) without a final answer`;
+  return { score: 0, verdict: 'fail', reasons: [`no final answer: ${why}`, ...about.map((a) => `fails: ${a.criterion.slice(0, 200)}`)].slice(0, 3), policy: 'no_answer' };
 }
 
 /**

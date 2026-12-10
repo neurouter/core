@@ -27,6 +27,11 @@ export interface VectorHit {
 export interface VectorIndex {
   upsert(rows: readonly VectorRow[], now: number): Promise<void>;
   search(query: Float32Array, allowedIds: readonly string[], modelId: string, limit: number): Promise<VectorHit[]>;
+  /**
+   * How many of `allowedIds` have a vector for this model. Optional (absent: every allowed tool counts as embedded);
+   * the search uses the vector list only when the whole allowed set is embedded.
+   */
+  covered?(allowedIds: readonly string[], modelId: string): Promise<number>;
   /** Existing (tool id → text hash) for one model. */
   hashes(modelId: string): Promise<Map<string, string>>;
   clear(): Promise<void>;
@@ -93,6 +98,14 @@ export class SqliteVectorIndex extends BaseVectorIndex {
       limit ${limit}`.execute(this.db);
     return r.rows.map((row) => ({ toolId: row.tool_id, distance: Number(row.d) }));
   }
+
+  async covered(allowedIds: readonly string[], modelId: string): Promise<number> {
+    if (!allowedIds.length) return 0;
+    const r = await sql<{ n: number }>`
+      select count(*) as n from tool_embeddings e
+      where e.model_id = ${modelId} and e.tool_id in (select value from json_each(${JSON.stringify(allowedIds)}))`.execute(this.db);
+    return Number(r.rows[0]?.n ?? 0);
+  }
 }
 
 export class PgVectorIndex extends BaseVectorIndex {
@@ -109,5 +122,13 @@ export class PgVectorIndex extends BaseVectorIndex {
       order by d asc, e.tool_id asc
       limit ${limit}`.execute(this.db);
     return r.rows.map((row) => ({ toolId: row.tool_id, distance: Number(row.d) }));
+  }
+
+  async covered(allowedIds: readonly string[], modelId: string): Promise<number> {
+    if (!allowedIds.length) return 0;
+    const r = await sql<{ n: number }>`
+      select count(*)::int as n from tool_embeddings e
+      where e.model_id = ${modelId} and e.tool_id = any(${allowedIds}::uuid[])`.execute(this.db);
+    return Number(r.rows[0]?.n ?? 0);
   }
 }

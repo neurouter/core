@@ -41,7 +41,7 @@ import { clippedView, isListTool, listView, untrustedPaths, type ListPaging } fr
 import { CursorError, isNeurouterCursor, type CursorBinding, type CursorCodec, type CursorPayload } from '../paging/cursor.js';
 import { projectFields } from '../paging/fields.js';
 import { joinHints } from '../envelope/hint.js';
-import { checkFields, fitList, listMarks, sizeMaximum, type FieldsCheck, type ListFit } from '../paging/fit.js';
+import { checkFields, fieldsHint, fitList, listMarks, sizeMaximum, type FieldsCheck, type ListFit } from '../paging/fit.js';
 import { applyWhere, listFiltersOn, pageFilter, whereHint, type Where, type WhereResult } from '../paging/where.js';
 import { BUDGET } from '../envelope/types.js';
 import { applyPosition, boundArgs, itemsOf, nextSignals, pagingPlan, splitArgs, type NextSignals, type PagingPlan } from '../paging/plan.js';
@@ -579,6 +579,8 @@ export class Pipeline {
     }
     let upstream: UpstreamResponse;
     const env = ctx.bundle.environment;
+    // P3-03: eval reference and namespaced eval sessions use the environment's mock whatever its upstream
+    const toMock = env.isMock || ctx.mockUpstream === true;
     const specArgs = toSpecArgs(tool, args);
     // contract 2: the page a cursor points at (upstream cursor, page, offset or Link query)
     let extraQuery: Record<string, string | string[]> = {};
@@ -590,7 +592,7 @@ export class Pipeline {
     // GraphQL: contract 2 `fields` narrows the selection set the API computes and sends
     const gqlDocument = tool.binding.type === 'graphql' ? graphqlDocument(tool, own?.fields, () => ctx.bundle.build.mockModel()) : '';
     try {
-      if (env.isMock) {
+      if (toMock) {
         step('routing', 'pass', 'mock');
         upstream = await this.callMock(ctx, tool, specArgs, extraQuery, gqlDocument);
       } else {
@@ -636,11 +638,11 @@ export class Pipeline {
       // network-shaped failures (also from outside the invoker, e.g. a token endpoint) stay transport errors to retry;
       // a token endpoint refusing the client credentials is an auth error; anything else (every exception on the
       // mock path, a bug) is Neurouter's own and never reported as the API being unreachable
-      const failure = classifyCallFailure(err, { mock: env.isMock });
+      const failure = classifyCallFailure(err, { mock: toMock });
       if (failure.kind === 'internal') {
         step('upstream', 'fail', 'internal');
-        this.d.log.warn({ err, tool: tool.name, mock: env.isMock }, 'tool call failed inside Neurouter');
-        return fail(decision, 'tool_error', 'internal_error', `Neurouter failed while calling ${env.isMock ? 'the mock of ' : ''}${tool.name} (an internal error, not the API): ${failure.detail}`, { detail: failure.detail, mock: env.isMock });
+        this.d.log.warn({ err, tool: tool.name, mock: toMock }, 'tool call failed inside Neurouter');
+        return fail(decision, 'tool_error', 'internal_error', `Neurouter failed while calling ${toMock ? 'the mock of ' : ''}${tool.name} (an internal error, not the API): ${failure.detail}`, { detail: failure.detail, mock: toMock });
       }
       if (failure.kind === 'credential_rejected') {
         step('routing', 'fail', 'token_rejected');
@@ -665,7 +667,7 @@ export class Pipeline {
     const st = upstream.status;
     // an error the API reports in a 2xx body (Slack: 200 `{"ok": false, "error": "missing_scope"}`): an error envelope,
     // audited as failed. Not on the mock: its generated bodies are not the API's verdicts.
-    const bodyError = !env.isMock && st >= 200 && st < 300 && tool.binding.type === 'http' && tool.binding.errorBody ? matchErrorBody(tool.binding.errorBody, upstream.body) : null;
+    const bodyError = !toMock && st >= 200 && st < 300 && tool.binding.type === 'http' && tool.binding.errorBody ? matchErrorBody(tool.binding.errorBody, upstream.body) : null;
     if (bodyError) {
       const what = bodyError.code ?? 'an error';
       const desc = `${bodyError.message && bodyError.message !== bodyError.code ? `${what}: ${bodyError.message}` : what}${bodyError.details.length ? ` (${bodyError.details.join('; ')})` : ''}`;
@@ -740,7 +742,7 @@ export class Pipeline {
     let listFit: ListFitNotes | null = null;
     let fieldsNote: (FieldsCheck & { fellBack: boolean }) | null = null;
     // contract 2: where the upstream's next page starts (read from the raw body, before shaping drops keys)
-    const signals = plan?.list ? nextSignals(plan, specArgs, body, upstream.headers, env.isMock ? MOCK_BASE : env.baseUrl, sizeDefault(tool, plan), position?.k === 'p' ? position.b : undefined, position?.k === 'l') : null;
+    const signals = plan?.list ? nextSignals(plan, specArgs, body, upstream.headers, toMock ? MOCK_BASE : env.baseUrl, sizeDefault(tool, plan), position?.k === 'p' ? position.b : undefined, position?.k === 'l') : null;
     try {
       // scripts get whole (shaped) values: no maxItems/maxBytes on inner calls; the script reduces the data
       // and run_script's result-size limit bounds what it returns. Tool-mode results keep both limits.
@@ -1092,12 +1094,3 @@ function lower(h: Record<string, string>): Record<string, string> {
   return Object.fromEntries(Object.entries(h).map(([k, v]) => [k.toLowerCase(), v]));
 }
 
-/**
- * The hint for `fields` that matched nothing: the paths, and the fields there are (when the value has object fields;
- * an array where the schema says object lists its first item's fields; a value without any names none).
- */
-function fieldsHint(n: FieldsCheck & { fellBack: boolean }): string {
-  const names = n.missing.slice(0, 4).join(', ');
-  const avail = n.available.length ? ` Fields: ${n.available.slice(0, 8).join(', ')}.` : '';
-  return n.fellBack ? `fields: none of ${names} exists; showing the default fields.${avail}` : `fields: ${names} not found.${avail}`;
-}
