@@ -1,4 +1,5 @@
-import { gzipSync } from 'node:zlib';
+import { promisify } from 'node:util';
+import { gzip } from 'node:zlib';
 import type { Kysely, Selectable } from 'kysely';
 import { COMPILER_VERSION, detectSpec, specFormatOf, type CompileResult } from '@neurouter/compiler';
 import { DEFAULT_OPS_TOGGLES, type OpsToolToggles, type OverlaySource, type SpecFormat } from '@neurouter/shared';
@@ -11,7 +12,7 @@ import { AppError } from '../../kernel/lib/errors.js';
 import { newId } from '../../kernel/lib/ids.js';
 import { parseJsonColumn, toJsonColumn } from '../../kernel/lib/json.js';
 import { CONFIG_CHANGED, type ExposureConfig } from '../../kernel/runtime-config.js';
-import { compileJobOf, contentHash, type BuildOutcome, type BuildsService } from './builds.service.js';
+import { compileJobOf, contentHash, type BuildOutcome, type BuildsService, type PackedCompile } from './builds.service.js';
 import { compileRunner } from './compile-runner.js';
 
 export type ServerRowDb = Selectable<ServersTable>;
@@ -39,8 +40,10 @@ export interface ServerCreateInput {
   overlay?: { yaml: string; source: OverlaySource; message: string } | null;
   overlayPath?: string | null;
   createdBy: string | null;
-  /** The compile of exactly this server's first build (the wizard's preview), so the spec is not compiled again. */
+  /** The compile of exactly this server's first build, so the spec is not compiled again. */
   compiled?: CompileResult;
+  /** The same as a build pack, renamed for the server's namespace as it is stored (Finish from the wizard's preview, N-8). */
+  packed?: PackedCompile;
   /** Called with the compile before anything is stored (the API's 422 on spec errors). */
   check?: (r: CompileResult) => void;
 }
@@ -83,8 +86,8 @@ export class ServersService {
     const format = detectFormat(input.spec.bytes, input.spec.formatHint);
     const exposure = { mode: 'auto', discovery: 'auto', pinned: [], contract: this.newServerContract, ...(input.exposure ?? {}) };
     // compile once, before anything is stored (off the main thread for a large spec; R-04)
-    const compiled = input.compiled ?? (await compileRunner.compile(compileJobOf({ slug: input.slug, spec_source: toJsonColumn(input.specSource), exposure: toJsonColumn(exposure) }, { bytes: input.spec.bytes, format }, input.overlay?.yaml ?? null))).result;
-    input.check?.(compiled);
+    const compiled = input.packed ? null : (input.compiled ?? (await compileRunner.compile(compileJobOf({ slug: input.slug, spec_source: toJsonColumn(input.specSource), exposure: toJsonColumn(exposure) }, { bytes: input.spec.bytes, format }, input.overlay?.yaml ?? null))).result);
+    if (compiled) input.check?.(compiled);
     const now = this.clock.now();
     const id = newId();
     await this.db
@@ -114,9 +117,9 @@ export class ServersService {
     const rev = await this.insertSpecRevision(input.tenantId, id, input.spec, format, input.createdBy, null);
     let overlayRevId: string | null = null;
     if (input.overlay) overlayRevId = await this.insertOverlayRevision(input.tenantId, id, input.overlay.yaml, input.overlay.source, input.overlay.message, input.createdBy, null);
-    const build = await this.builds.build(id, rev.id, overlayRevId, { overlayYaml: input.overlay?.yaml ?? null, result: compiled });
+    const build = await this.builds.build(id, rev.id, overlayRevId, { overlayYaml: input.overlay?.yaml ?? null, ...(compiled ? { result: compiled } : { packed: input.packed! }) });
     await this.db.updateTable('servers').where('tenant_id', '=', input.tenantId).set({ current_spec_revision_id: rev.id, published_overlay_revision_id: overlayRevId }).where('id', '=', id).execute();
-    await this.db.updateTable('spec_revisions').where('tenant_id', '=', input.tenantId).set({ title: build.result.title, api_version: build.result.apiVersion, operation_count: build.result.operationCount }).where('id', '=', rev.id).execute();
+    await this.db.updateTable('spec_revisions').where('tenant_id', '=', input.tenantId).set({ title: build.info.title, api_version: build.info.apiVersion, operation_count: build.info.operationCount }).where('id', '=', rev.id).execute();
     this.audit.admin({ tenantId: input.tenantId, actorUserId: input.createdBy, action: 'server.create', targetType: 'server', targetId: id, serverId: id, after: { slug: input.slug, name: input.name, managedBy: input.managedBy ?? 'console' } });
     return { server: await this.get(input.tenantId, id), build };
   }
@@ -137,7 +140,7 @@ export class ServersService {
     const id = newId();
     await this.db
       .insertInto('spec_revisions')
-      .values({ id, tenant_id: tenantId, server_id: serverId, rev, format, source_url: spec.sourceUrl, content_type: spec.contentType ?? null, content_hash: contentHash(spec.bytes), content: gzipBytes(spec.bytes), content_bytes: spec.bytes.byteLength, summary: toJsonColumn(summary ?? {}), created_by: createdBy, created_at: this.clock.now() })
+      .values({ id, tenant_id: tenantId, server_id: serverId, rev, format, source_url: spec.sourceUrl, content_type: spec.contentType ?? null, content_hash: contentHash(spec.bytes), content: await gzipBytes(spec.bytes), content_bytes: spec.bytes.byteLength, summary: toJsonColumn(summary ?? {}), created_by: createdBy, created_at: this.clock.now() })
       .execute();
     return { id, rev };
   }
@@ -175,8 +178,8 @@ export class ServersService {
     const prevBuild = s.latest_build_id;
     const build = await this.builds.build(serverId, rev.id, s.published_overlay_revision_id, { overlayYaml: yaml, result });
     const overlayKeys = await this.overlayKeys(s.published_overlay_revision_id);
-    const summary = await this.builds.summaryVs(prevBuild, build.result, overlayKeys);
-    await this.db.updateTable('spec_revisions').where('tenant_id', '=', tenantId).set({ summary: toJsonColumn(summary), title: build.result.title, api_version: build.result.apiVersion, operation_count: build.result.operationCount }).where('id', '=', rev.id).execute();
+    const summary = await this.builds.summaryVs(prevBuild, result, overlayKeys);
+    await this.db.updateTable('spec_revisions').where('tenant_id', '=', tenantId).set({ summary: toJsonColumn(summary), title: build.info.title, api_version: build.info.apiVersion, operation_count: build.info.operationCount }).where('id', '=', rev.id).execute();
     if (build.build.status === 'ok') await this.db.updateTable('servers').where('tenant_id', '=', tenantId).set({ current_spec_revision_id: rev.id, updated_at: this.clock.now() }).where('id', '=', serverId).execute();
     this.audit.admin({ tenantId, actorUserId: createdBy, action: 'spec.reimport', targetType: 'server', targetId: serverId, serverId, after: { rev: rev.rev, build: build.build.id } });
     return { revisionId: rev.id, build, unchanged: false, summary };
@@ -215,6 +218,9 @@ export class ServersService {
   }
 }
 
-function gzipBytes(b: Uint8Array): Buffer {
-  return gzipSync(Buffer.from(b));
+const gzipAsync = promisify(gzip);
+
+/** A spec revision's stored bytes, gzipped on the libuv pool (Stripe's 8 MB spec: ~80 ms of request thread before; N-8). */
+function gzipBytes(b: Uint8Array): Promise<Buffer> {
+  return gzipAsync(Buffer.from(b));
 }

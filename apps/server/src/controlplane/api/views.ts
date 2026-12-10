@@ -20,6 +20,7 @@ import {
 } from '@neurouter/shared';
 import type { BuildsTable, EnvironmentsTable, MainDB, OverlayRevisionsTable, ServersTable, SpecRevisionsTable } from '../../kernel/db/schema.js';
 import { toIso } from '../../kernel/lib/clock.js';
+import { BUILD_COLUMNS_WITHOUT_BLOBS } from '../servers/builds.service.js';
 import { parseJsonColumn, toBool } from '../../kernel/lib/json.js';
 import { environmentRuntime, parseExposure, parseOpsTools, type UpstreamAuthDescriptor } from '../../kernel/runtime-config.js';
 import type { NamedSecrets } from '../../kernel/secrets/named-secrets.js';
@@ -27,7 +28,12 @@ import type { NamedSecrets } from '../../kernel/secrets/named-secrets.js';
 type Srv = Selectable<ServersTable>;
 type Env = Selectable<EnvironmentsTable>;
 type Build = Selectable<BuildsTable>;
+/** A build row without its blobs (`BUILD_COLUMNS_WITHOUT_BLOBS`). */
+type BuildMeta = Omit<Build, 'python_stubs' | 'mock_model'>;
 type SpecRev = Selectable<SpecRevisionsTable>;
+/** A spec revision without its stored spec. */
+type SpecRevMeta = Omit<SpecRev, 'content'>;
+const SPEC_COLUMNS_WITHOUT_CONTENT = ['id', 'tenant_id', 'server_id', 'rev', 'format', 'source_url', 'content_type', 'content_hash', 'content_bytes', 'summary', 'title', 'api_version', 'operation_count', 'created_by', 'created_at'] as const satisfies ReadonlyArray<keyof SpecRevMeta>;
 type OverlayRev = Selectable<OverlayRevisionsTable>;
 
 export const DELETED = '(deleted)';
@@ -62,7 +68,7 @@ export class Views {
     return { id, name: u ? u.name || u.email : DELETED };
   }
 
-  async specRow(r: SpecRev): Promise<SpecRevisionRowApi> {
+  async specRow(r: SpecRevMeta): Promise<SpecRevisionRowApi> {
     return { id: r.id, rev: r.rev, format: r.format, title: r.title, apiVersion: r.api_version, operationCount: r.operation_count, contentHash: r.content_hash, contentBytes: r.content_bytes, sourceUrl: r.source_url, createdAt: toIso(r.created_at), createdBy: await this.userRef(r.created_by) };
   }
 
@@ -82,7 +88,7 @@ export class Views {
     return { id: r.id, rev: r.rev, hash: r.hash, message: r.message, source: r.source, basedOnRev: r.based_on_rev, createdBy: await this.userRef(r.created_by), createdAt: toIso(r.created_at), toolChanges };
   }
 
-  async buildRow(b: Build): Promise<BuildRowApi> {
+  async buildRow(b: BuildMeta): Promise<BuildRowApi> {
     const spec = await this.db.selectFrom('spec_revisions').where('tenant_id', '=', b.tenant_id).select('rev').where('id', '=', b.spec_revision_id).executeTakeFirst();
     const ov = b.overlay_revision_id ? await this.db.selectFrom('overlay_revisions').where('tenant_id', '=', b.tenant_id).select('rev').where('id', '=', b.overlay_revision_id).executeTakeFirst() : null;
     const diags = parseJsonColumn<Diagnostic[]>(b.diagnostics) ?? [];
@@ -105,15 +111,16 @@ export class Views {
     };
   }
 
-  lint(b: Build): LintReport {
+  lint(b: BuildMeta): LintReport {
     const l = parseJsonColumn<LintReport>(b.lint);
     return l && typeof l.score === 'number' ? l : { score: b.lint_score, rules: [], findings: [] };
   }
 
-  async buildById(id: string | null): Promise<Build | null> {
+  /** A build's row without its blobs (a large spec's mock model is megabytes; the server list reads one per server). */
+  async buildById(id: string | null): Promise<BuildMeta | null> {
     if (!id) return null;
     // tenant-scope: child-of-scoped (build ids of tenant-scoped servers and environments)
-    return (await this.db.selectFrom('builds').selectAll().where('id', '=', id).executeTakeFirst()) ?? null;
+    return (await this.db.selectFrom('builds').select(BUILD_COLUMNS_WITHOUT_BLOBS).where('id', '=', id).executeTakeFirst()) ?? null;
   }
 
   async buildTools(buildId: string): Promise<Array<{ id: string; def: ToolDef }>> {
@@ -183,7 +190,7 @@ export class Views {
   async serverDetail(s: Srv): Promise<ServerDetail> {
     const row = await this.serverRow(s);
     const src = parseJsonColumn<{ url?: string; path?: string; upload?: boolean; graphqlEndpoint?: string }>(s.spec_source) ?? {};
-    const spec = s.current_spec_revision_id ? await this.db.selectFrom('spec_revisions').where('tenant_id', '=', s.tenant_id).selectAll().where('id', '=', s.current_spec_revision_id).executeTakeFirst() : null;
+    const spec = s.current_spec_revision_id ? await this.db.selectFrom('spec_revisions').where('tenant_id', '=', s.tenant_id).select(SPEC_COLUMNS_WITHOUT_CONTENT).where('id', '=', s.current_spec_revision_id).executeTakeFirst() : null;
     const ov = s.published_overlay_revision_id ? await this.db.selectFrom('overlay_revisions').where('tenant_id', '=', s.tenant_id).selectAll().where('id', '=', s.published_overlay_revision_id).executeTakeFirst() : null;
     const draft = await this.db.selectFrom('overlay_drafts').where('tenant_id', '=', s.tenant_id).select(['change_count', 'updated_at']).where('server_id', '=', s.id).executeTakeFirst();
     const b = await this.buildById(s.latest_build_id);

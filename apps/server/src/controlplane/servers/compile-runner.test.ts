@@ -1,12 +1,15 @@
+import { spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { Worker } from 'node:worker_threads';
 import { describe, expect, it } from 'vitest';
 import type { CompileResult } from '@neurouter/compiler';
-import { CompileRunner, defaultCompileHeapMb, OFF_THREAD_MIN_BYTES, packResult, unpackResult, type CompileJob, type CompileWorkerLike, type CompileWorkerMessage } from './compile-runner.js';
+import { childCompileWorker, CompileRunner, compileExecArgv, defaultCompileHeapMb, defaultCompileWorker, dutyCycle, OFF_THREAD_MIN_BYTES, packBuild, packResult, unpackBuild, unpackResult, type CompileJob, type CompileWorkerLike, type CompileWorkerMessage } from './compile-runner.js';
 
 const spec = (title: string, pad = 0) => Buffer.from(`openapi: 3.1.0\ninfo: {title: ${title}, version: "1"}\npaths:\n  /a:\n    get: {operationId: listA, description: "${'x'.repeat(pad)}", responses: {"200": {description: ok}}}\n`);
 const job = (bytes: Buffer, fromTitle = true): CompileJob => ({ input: { spec: { bytes }, namespace: 'preview' }, ...(fromTitle ? { namespaceFromTitle: { graphqlEndpointHost: null } } : {}) });
-const fakeResult = (title: string) => ({ ok: true, title, tools: [], baseTools: [{ key: 'x' }], diagnostics: [] }) as unknown as CompileResult;
+const fakeResult = (title: string) => ({ ok: true, title, tools: [], baseTools: [{ key: 'x' }], diagnostics: [], pythonStubs: {}, lint: { score: 0 } }) as unknown as CompileResult;
+const u8 = (b: Buffer) => new Uint8Array(b.buffer, b.byteOffset, b.byteLength);
+/** A real child process running `code`, as the runner sees a compile process. */
+const child = (code: string, execArgv: string[] = []) => childCompileWorker(spawn(process.execPath, [...execArgv, '-e', code], { stdio: ['ignore', 'ignore', 'pipe', 'ipc'] }));
 
 class FakeWorker extends EventEmitter implements CompileWorkerLike {
   terminated = false;
@@ -19,8 +22,7 @@ class FakeWorker extends EventEmitter implements CompileWorkerLike {
     this.emit('message', m);
   }
   done(r: CompileResult) {
-    const packed = packResult(r);
-    this.send({ type: 'done', packed: new Uint8Array(packed.buffer, packed.byteOffset, packed.byteLength) });
+    this.send({ type: 'done', packed: u8(packResult(r)), build: u8(packBuild(r)) });
   }
 }
 
@@ -110,11 +112,11 @@ describe('CompileRunner (P1-22, R-02, R-04)', () => {
     await expect(p2).rejects.toThrow(/exited \(134\)/);
   });
 
-  it('R-02: a worker that runs out of its heap fails the compile with spec_too_large; the process lives on', async () => {
-    // a real worker thread with the runner's resource limits, allocating until V8 stops it
+  it('R-02: a compile process that runs out of its heap fails the compile with spec_too_large; the server lives on', async () => {
+    // a real child process with the runner's heap cap, allocating until V8 stops it
     const runner = new CompileRunner({
       maxHeapMb: 64,
-      workerFactory: (_j, limits) => new Worker('const a = []; for (;;) a.push(new Array(1e5).fill({ x: Math.random() }));', { eval: true, resourceLimits: limits }) as unknown as CompileWorkerLike,
+      workerFactory: (_j, limits) => child('const a = []; for (;;) a.push(new Array(1e5).fill({ x: Math.random() }));', [`--max-old-space-size=${limits.maxOldGenerationSizeMb}`]),
     });
     const err = await runner.compile(job(spec('Huge', OFF_THREAD_MIN_BYTES))).catch((e: unknown) => e);
     expect(err).toMatchObject({ code: 'spec_too_large', status: 422, extensions: { reason: 'compile_memory', maxHeapMb: 64 } });
@@ -122,6 +124,52 @@ describe('CompileRunner (P1-22, R-02, R-04)', () => {
     // the next compile still runs
     const { result } = await runner.compile(job(spec('Small After')));
     expect(result.ok).toBe(true);
+  }, 30_000);
+
+  it('compiles in place when the compile process dies before it starts (a missing entry, a bad flag)', async () => {
+    const runner = new CompileRunner({ workerFactory: () => child('process.exit(3)') });
+    const { result } = await runner.compile(job(spec('Fallback Child', OFF_THREAD_MIN_BYTES)));
+    expect(result.tools[0]!.pyName).toBe('fallback_child.list_a');
+  }, 30_000);
+
+  it('N-6: a compile process runs with the heap cap and without V8 background threads, not with the server\'s inspector or telemetry preload', () => {
+    const prod = ['--max-semi-space-size=16', '--import', './apps/server/dist/instrumentation.js', '--max-old-space-size=3000', '--inspect=9229'];
+    expect(compileExecArgv(1024, prod)).toEqual(['--max-semi-space-size=16', '--max-old-space-size=1024', '--single-threaded']);
+    const dev = ['--require', '/x/tsx/dist/preflight.cjs', '--import', 'file:///x/tsx/dist/loader.mjs', '--conditions=@neurouter/source'];
+    expect(compileExecArgv(512, dev, true)).toEqual([...dev, '--max-old-space-size=512', '--single-threaded']);
+    // the .ts sources outside a dev server (tests) get the TypeScript loader
+    expect(compileExecArgv(512, [], true)).toEqual(['--import', 'tsx', '--conditions=@neurouter/source', '--max-old-space-size=512', '--single-threaded']);
+  });
+
+  it('N-6: a large spec compiles in a child process (not a thread of the server), stages and result as before', async () => {
+    const forked: string[][] = [];
+    const warnings: string[] = [];
+    const runner = new CompileRunner({ maxHeapMb: 512, log: { warn: (_o, m) => warnings.push(m) }, workerFactory: (j, limits) => (forked.push(compileExecArgv(limits.maxOldGenerationSizeMb!, process.execArgv, true)), defaultCompileWorker(j, limits)) });
+    const stages: string[] = [];
+    const { result, packed, build } = await runner.compile(job(spec('Child Pets', OFF_THREAD_MIN_BYTES)), { onStage: (s, st) => stages.push(`${s}:${st}`) });
+    // compiled by the child, not in place after a failed start
+    expect(warnings).toEqual([]);
+    expect(forked).toHaveLength(1);
+    expect(forked[0]!.slice(-2)).toEqual(['--max-old-space-size=512', '--single-threaded']);
+    expect(result.tools[0]!.pyName).toBe('child_pets.list_a');
+    expect(unpackResult(packed).title).toBe('Child Pets');
+    expect(stages).toEqual(['parse:running', 'parse:ok', 'validate:running', 'validate:ok', 'normalize:running', 'normalize:ok', 'generate:running', 'generate:ok']);
+    const pack = await unpackBuild(build);
+    expect(pack).toMatchObject({ ok: true, title: 'Child Pets', toolCount: 1, visibleCount: 1 });
+    expect(JSON.parse(pack.tools[0]!)).toMatchObject({ pyName: 'child_pets.list_a' });
+  }, 60_000);
+
+  it.skipIf(process.platform === 'win32')('N-6: a compile process gets its share of one CPU: paused for the rest of each period, resumed when it ends', async () => {
+    // a busy child that reports the CPU it used over ~1.5 s of wall time
+    const busy = spawn(process.execPath, ['-e', "const t0 = Date.now(); const c0 = process.cpuUsage(); while (Date.now() - t0 < 1500) {} const c = process.cpuUsage(c0); process.send((c.user + c.system) / 1000 / (Date.now() - t0), () => process.exit(0));"], { stdio: ['ignore', 'ignore', 'ignore', 'ipc'] });
+    const stop = dutyCycle(busy, 0.3, 50);
+    const share = await new Promise<number>((resolve) => busy.once('message', (m) => resolve(m as number)));
+    stop();
+    await new Promise((r) => busy.once('close', r));
+    // ~0.3 of the wall time on the CPU (never the whole of it); a loaded machine only gives it less
+    expect(share).toBeLessThan(0.6);
+    // a share of 1 (or more) changes nothing
+    expect(dutyCycle(busy, 1)).toBeTypeOf('function');
   }, 30_000);
 
   it('caps the worker heap at a quarter of the memory, between 512 MB and 2 GB', () => {

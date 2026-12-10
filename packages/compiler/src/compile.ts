@@ -360,12 +360,21 @@ export function finalize(t: ToolDef, namespace: string): ToolDef {
 export function withNamespace(r: CompileResult, namespace: string): CompileResult {
   const from = Object.keys(r.pythonStubs);
   if (from.length === 1 && from[0] === namespace) return r;
-  const rename = (t: ToolDef): ToolDef => ({ ...t, pyName: `${namespace}.${pyIdent(t.name)}`, ...(t.binding.type === 'composite' ? { binding: { ...t.binding, namespace } } : {}) });
-  const header = (pyi: string, old: string) => (pyi.startsWith(`# ${old}.pyi `) ? `# ${namespace}.pyi ${pyi.slice(`# ${old}.pyi `.length)}` : pyi);
   return {
     ...r,
-    tools: r.tools.map(rename),
-    baseTools: r.baseTools.map(rename),
-    pythonStubs: Object.fromEntries(Object.entries(r.pythonStubs).map(([ns, pyi]) => [namespace, header(pyi, ns)])),
+    tools: r.tools.map((t) => toolInNamespace(t, namespace)),
+    baseTools: r.baseTools.map((t) => toolInNamespace(t, namespace)),
+    pythonStubs: stubsInNamespace(r.pythonStubs, namespace),
   };
+}
+
+/** One tool of a result under another namespace (`withNamespace`, a tool at a time). */
+export function toolInNamespace(t: ToolDef, namespace: string): ToolDef {
+  return { ...t, pyName: `${namespace}.${pyIdent(t.name)}`, ...(t.binding.type === 'composite' ? { binding: { ...t.binding, namespace } } : {}) };
+}
+
+/** A result's stubs under another namespace (`withNamespace`). */
+export function stubsInNamespace(stubs: Record<string, string>, namespace: string): Record<string, string> {
+  const header = (pyi: string, old: string) => (pyi.startsWith(`# ${old}.pyi `) ? `# ${namespace}.pyi ${pyi.slice(`# ${old}.pyi `.length)}` : pyi);
+  return Object.fromEntries(Object.entries(stubs).map(([ns, pyi]) => [namespace, header(pyi, ns)]));
 }

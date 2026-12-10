@@ -159,6 +159,8 @@ export interface GenCtx {
   resource?: string;
   /** the description of the object a field belongs to (`businessId: {value}` "Business ID, for example 0116297-6") */
   parentDescription?: string;
+  /** version 2: the length of the array being generated, shared by the parallel arrays of one object */
+  arrayLength?: number;
 }
 
 /** Below this depth objects are generated compactly (required fields only, empty optional lists). */
@@ -405,6 +407,107 @@ function realisticString(name: string, schema: JsonSchema, ctx: GenCtx): string 
   if (n === 'time' || n === 'datetime' || n === 'timestamp' || n.endsWith('_time') || n.endsWith('_datetime')) return recentByIndex(ctx).toISOString().slice(0, 16);
   if (n === 'date' || n.endsWith('_date')) return recentByIndex(ctx).toISOString().slice(0, 10);
   return null;
+}
+
+/**
+ * The UTC offset (seconds) of an IANA time zone at the mock's reference date, or null when `zone` is not one
+ * (`auto`, a typo): a zone's offset and abbreviation are derived from it, never drawn on their own.
+ */
+export function zoneOffsetSeconds(zone: string): number | null {
+  try {
+    const name = new Intl.DateTimeFormat('en-US', { timeZone: zone, timeZoneName: 'longOffset' }).formatToParts(MOCK_REF_DATE).find((p) => p.type === 'timeZoneName')?.value ?? '';
+    const m = /^GMT(?:([+-])(\d{2}):(\d{2}))?$/.exec(name);
+    if (!m) return null;
+    return m[1] ? (m[1] === '-' ? -1 : 1) * (Number(m[2]) * 3600 + Number(m[3]) * 60) : 0;
+  } catch {
+    return null;
+  }
+}
+
+/** A zone's abbreviation at the reference date (`EET`; `GMT+5:30` where there is no common one). */
+function zoneAbbreviation(zone: string): string {
+  const known = TIMEZONES.find(([z]) => z === zone)?.[1];
+  if (known) return known;
+  try {
+    return new Intl.DateTimeFormat('en-US', { timeZone: zone, timeZoneName: 'short' }).formatToParts(MOCK_REF_DATE).find((p) => p.type === 'timeZoneName')?.value ?? zone;
+  } catch {
+    return zone;
+  }
+}
+
+const TIMEZONE_FIELD = /^(timezone|time_zone|tz)$|_timezone$/;
+
+/**
+ * Version 2: an object's time zone fields agree (N-7). When it names an IANA zone (`timezone`, `time_zone`, `tz`),
+ * its `timezone_abbreviation` / `tz_abbreviation` and `utc_offset_seconds` are that zone's, as the API would send them,
+ * instead of three values drawn on their own (`Europe/Berlin`, `CET` and 28800). Fields the object does not have
+ * stay absent; a field of another type is left as it is.
+ */
+export function alignTimezone(o: Obj): void {
+  const field = Object.keys(o).find((k) => TIMEZONE_FIELD.test(snake(k)) && typeof o[k] === 'string');
+  if (!field) return;
+  const zone = o[field] as string;
+  const offset = zoneOffsetSeconds(zone);
+  if (offset === null) return;
+  for (const k of Object.keys(o)) {
+    const n = snake(k);
+    if ((n === 'timezone_abbreviation' || n === 'tz_abbreviation') && typeof o[k] === 'string') o[k] = zoneAbbreviation(zone);
+    else if (/(^|_)utc_offset_seconds$/.test(n) && typeof o[k] === 'number') o[k] = offset;
+  }
+}
+
+const snake = (name: string) => name.replace(/([a-z0-9])([A-Z])/g, '$1_$2').toLowerCase();
+
+/** A request value (query or path: text) as a value of `schema`, when it reads as one and fits it; else undefined. */
+function requestValue(raw: string | string[], schema: JsonSchema, defs: Obj): unknown {
+  const types = typesOf(schema).filter((t) => t !== 'null');
+  const scalar = (v: string, sc: JsonSchema): unknown => {
+    const ts = typesOf(sc).filter((t) => t !== 'null');
+    let out: unknown;
+    if (ts.includes('integer') && /^-?\d+$/.test(v.trim())) out = Number(v);
+    else if (ts.includes('number') && v.trim() !== '' && Number.isFinite(Number(v))) out = Number(v);
+    else if (ts.includes('boolean') && (v === 'true' || v === 'false')) out = v === 'true';
+    else if (!ts.length || ts.includes('string')) out = v;
+    return out !== undefined && exampleFits(sc, out) ? out : undefined;
+  };
+  if (types.includes('array')) {
+    const items = (isObj(schema.items) ? (followRefs(schema.items, defs) ?? {}) : {}) as JsonSchema;
+    const values = (Array.isArray(raw) ? raw : raw.split(',')).map((v) => scalar(v, items));
+    return values.length && values.every((v) => v !== undefined) ? values : undefined;
+  }
+  if (Array.isArray(raw)) return raw.length === 1 ? scalar(raw[0]!, schema) : undefined;
+  return scalar(raw, schema);
+}
+
+function followRefs(schema: unknown, defs: Obj): JsonSchema | null {
+  let s = schema;
+  for (let i = 0; i < 8 && isObj(s) && typeof s.$ref === 'string'; i++) {
+    const m = /^#\/\$defs\/(.+)$/.exec(s.$ref);
+    s = m ? defs[m[1]!] : undefined;
+  }
+  return isObj(s) ? (s as JsonSchema) : null;
+}
+
+/**
+ * Version 2: a generated response echoes the request (N-7). A top-level field named like a request parameter (query
+ * or path) gets the value that was sent, when it reads as the field's type and fits its schema: a forecast for
+ * `latitude=60.17` says `latitude: 60.17`, not a random coordinate. A time zone is echoed only when it is an IANA
+ * zone (`auto` is not), and the object's other time zone fields then follow it (`alignTimezone`).
+ */
+export function echoRequest(body: Obj, schema: JsonSchema | null | undefined, defs: Obj, request: Record<string, string | string[] | undefined>): void {
+  const s = followRefs(schema, defs);
+  const props = s && isObj(s.properties) ? (s.properties as Obj) : null;
+  if (!props) return;
+  for (const [name, raw] of Object.entries(request)) {
+    if (raw === undefined || !(name in body) || !(name in props)) continue;
+    const ps = followRefs(props[name], defs);
+    if (!ps) continue;
+    const v = requestValue(raw, ps, defs);
+    if (v === undefined) continue;
+    if (TIMEZONE_FIELD.test(snake(name)) && (typeof v !== 'string' || zoneOffsetSeconds(v) === null)) continue;
+    body[name] = v;
+  }
+  alignTimezone(body);
 }
 
 const TIMEZONES: Array<[string, string]> = [
@@ -864,12 +967,13 @@ export function generateValue(schema: unknown, name: string, ctx: GenCtx): unkno
     case 'array': {
       const minItems = Math.max(0, Number(schema.minItems ?? 0));
       const maxItems = schema.maxItems !== undefined ? Number(schema.maxItems) : Infinity;
-      const count = ctx.depth > COMPACT_DEPTH ? minItems : Math.min(maxItems, Math.max(minItems, f.number.int({ min: 1, max: 3 })));
+      const { arrayLength, ...itemCtx } = ctx;
+      const count = arrayLength ?? (ctx.depth > COMPACT_DEPTH ? minItems : Math.min(maxItems, Math.max(minItems, f.number.int({ min: 1, max: 3 }))));
       if (ctx.depth > MAX_DEPTH && count === 0) return [];
       const out: unknown[] = [];
       const seen = new Set<string>();
       for (let i = 0; out.length < count && i < count * 4; i++) {
-        const v = generateValue(schema.items, singularName(name), { ...ctx, depth: ctx.depth + 1 });
+        const v = generateValue(schema.items, singularName(name), { ...itemCtx, depth: ctx.depth + 1 });
         const key = JSON.stringify(v);
         if (schema.uniqueItems === true && seen.has(key)) continue;
         seen.add(key);
@@ -884,16 +988,50 @@ export function generateValue(schema: unknown, name: string, ctx: GenCtx): unkno
       const compact = ctx.depth > COMPACT_DEPTH;
       // a nested object is named by its property (`owner` of a repo is a person, not a repo)
       const resource = ctx.depth > 0 && name && name !== 'result' && name !== 'body' ? singularName(name) : ctx.resource;
+      const v2 = (ctx.dv ?? MOCK_DATA_VERSION) !== 1;
+      const propCtx: GenCtx = { ...ctx };
+      delete propCtx.arrayLength;
+      delete propCtx.parentDescription;
+      // version 2: parallel arrays (`hourly: {time: […], temperature_2m: […]}`) get one length (N-7)
+      const arrayLength = v2 && !compact ? parallelArrayLength(schema.properties as Obj, ctx) : undefined;
       for (const [k, v] of Object.entries(schema.properties)) {
         // keep objects compact below the top level: required + a few optional fields
         if (!required.has(k) && (compact || (ctx.depth >= 2 && Object.keys(out).length >= 6))) continue;
-        const { parentDescription: _p, ...base } = ctx;
-        out[k] = ctx.depth > MAX_DEPTH ? minimalValue(isObj(v) ? (v as JsonSchema) : {}, ctx) : generateValue(v, k, { ...base, depth: ctx.depth + 1, ...(resource !== undefined ? { resource } : {}), ...(typeof schema.description === 'string' ? { parentDescription: schema.description } : {}) });
+        out[k] = ctx.depth > MAX_DEPTH ? minimalValue(isObj(v) ? (v as JsonSchema) : {}, ctx) : generateValue(v, k, { ...propCtx, depth: ctx.depth + 1, ...(resource !== undefined ? { resource } : {}), ...(typeof schema.description === 'string' ? { parentDescription: schema.description } : {}), ...(arrayLength !== undefined ? { arrayLength } : {}) });
       }
+      if (v2) alignTimezone(out);
       return out;
     }
   }
   return null;
+}
+
+/** A schema with its local `$ref`s followed (a few hops). */
+function derefLocal(schema: unknown, ctx: GenCtx): JsonSchema | null {
+  return followRefs(schema, ctx.defs);
+}
+
+/**
+ * The one length of an object's parallel arrays: an object of two or more properties that are all arrays of scalars
+ * (a column per measurement, `time` beside `temperature_2m`), whose rows line up by index. Within every array's
+ * `minItems`/`maxItems`; undefined when the object is not one or no length fits them all.
+ */
+function parallelArrayLength(props: Obj, ctx: GenCtx): number | undefined {
+  const arrays = Object.values(props).map((p) => derefLocal(p, ctx));
+  if (arrays.length < 2) return undefined;
+  let lo = 1;
+  let cap = Infinity;
+  for (const a of arrays) {
+    if (!a || !(typesOf(a).includes('array') || (!typesOf(a).length && a.items))) return undefined;
+    const item = derefLocal(a.items, ctx);
+    const t = item ? typesOf(item).filter((x) => x !== 'null') : [];
+    if (!item || item.properties || item.items || (t.length ? t.some((x) => x === 'object' || x === 'array') : item.anyOf || item.oneOf || item.allOf)) return undefined;
+    lo = Math.max(lo, Number(a.minItems ?? 0));
+    if (a.maxItems !== undefined) cap = Math.min(cap, Number(a.maxItems));
+  }
+  // 1-3 rows, as an array alone gets
+  const hi = Math.min(cap, Math.max(lo, 3));
+  return lo > hi ? undefined : ctx.faker.number.int({ min: lo, max: hi });
 }
 
 function singularName(n: string): string {

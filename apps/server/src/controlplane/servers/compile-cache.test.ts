@@ -1,12 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import type { CompileResult } from '@neurouter/compiler';
 import { CompileCache, compileKey } from './compile-cache.js';
-import { packResult, type Compiled } from './compile-runner.js';
+import { packBuild, packResult, unpackBuild, type Compiled } from './compile-runner.js';
 
-const result = (format: string, ok = true, title = 'T'): Compiled => {
-  const r = { ok, format, title, tools: [], baseTools: [], pythonStubs: {}, diagnostics: [], lint: { score: 90 } } as unknown as CompileResult;
-  return { result: r, packed: packResult(r) };
-};
+const compiled = (r: CompileResult): Compiled => ({ result: r, packed: packResult(r), build: packBuild(r) });
+const result = (format: string, ok = true, title = 'T'): Compiled => compiled({ ok, format, title, tools: [], baseTools: [], pythonStubs: {}, diagnostics: [], lint: { score: 90 } } as unknown as CompileResult);
 const input = (over: Partial<Parameters<typeof compileKey>[0]> = {}) => ({ bytes: Buffer.from('openapi: 3.1.0'), namespace: 'pets', ...over });
 
 describe('CompileCache (P1-22: Finish reuses the preview compile)', () => {
@@ -21,9 +19,9 @@ describe('CompileCache (P1-22: Finish reuses the preview compile)', () => {
 
   it('P1-22: a hit is renamed for the namespace asked for; N-2: its summary reads without unpacking', () => {
     const c = new CompileCache();
-    const tool = (name: string, hidden: boolean) => ({ name, pyName: `preview.${name}`, hidden, binding: { type: 'http' } });
+    const tool = (name: string, hidden: boolean) => ({ name, pyName: `preview.${name}`, hidden, binding: { type: 'http' }, risk: { write: false } });
     const r = { ok: true, format: 'openapi-3.1', title: 'T', tools: [tool('list_pets', false), tool('drop_pet', true)], baseTools: [], pythonStubs: { preview: '# preview.pyi  (generated)\n' }, diagnostics: [], lint: { score: 77 } } as unknown as CompileResult;
-    c.put(input({ namespace: 'preview' }), { result: r, packed: packResult(r) });
+    c.put(input({ namespace: 'preview' }), compiled(r));
     const hit = c.peek(input({ namespace: 'my_pets' }))!;
     expect(hit.tools.map((t) => t.pyName)).toEqual(['my_pets.list_pets', 'my_pets.drop_pet']);
     expect(hit.pythonStubs).toEqual({ my_pets: '# my_pets.pyi  (generated)\n' });
@@ -59,17 +57,34 @@ describe('CompileCache (P1-22: Finish reuses the preview compile)', () => {
     const c = new CompileCache(2, 60_000, Date.now, 1000);
     const small = result('openapi-3.1');
     c.put(input({ overlay: 'o-a' }), small);
-    expect(c.bytes).toBe(small.packed.byteLength);
+    expect(c.bytes).toBe(small.packed.byteLength + small.build.byteLength);
     // an entry over the whole budget is not kept
-    const big = { result: small.result, packed: Buffer.alloc(2000) };
+    const big = { result: small.result, packed: Buffer.alloc(1500), build: Buffer.alloc(500) };
     c.put(input({ overlay: 'o-b' }), big);
     expect(c.has(input({ overlay: 'o-b' }))).toBe(false);
     expect(c.has(input({ overlay: 'o-a' }))).toBe(true);
     // two that do not fit together: the older goes
-    const half = { result: small.result, packed: Buffer.alloc(995) };
+    const half = { result: small.result, packed: Buffer.alloc(900), build: Buffer.alloc(95) };
     c.put(input({ overlay: 'o-c' }), half);
     expect(c.has(input({ overlay: 'o-a' }))).toBe(false);
     expect(c.bytes).toBe(995);
+  });
+
+  it('N-8: getOrCompileBuild gives the kept build pack (tools as JSON, under the namespace compiled with) without unpacking the result', async () => {
+    const c = new CompileCache();
+    const r = { ok: true, format: 'openapi-3.1', title: 'Pets', apiVersion: '1', operationCount: 1, tools: [{ name: 'list_pets', pyName: 'preview.list_pets', hidden: false, binding: { type: 'http' }, risk: { write: true } }], baseTools: [], pythonStubs: { preview: '# preview.pyi\n' }, diagnostics: [], lint: { score: 80 }, orphanedOverlayKeys: [], profiles: {}, mockModel: { kind: 'openapi' }, hash: 'h' } as unknown as CompileResult;
+    let runs = 0;
+    const run = async () => (runs++, compiled(r));
+    c.put(input({ namespace: 'preview' }), compiled(r));
+    const pack = await unpackBuild(await c.getOrCompileBuild(input({ namespace: 'my_pets' }), run));
+    expect(runs).toBe(0);
+    expect(pack).toMatchObject({ ok: true, hash: 'h', title: 'Pets', toolCount: 1, visibleCount: 1, writeToolCount: 1, pythonStubs: { preview: '# preview.pyi\n' } });
+    expect(JSON.parse(pack.tools[0]!)).toMatchObject({ name: 'list_pets', pyName: 'preview.list_pets' });
+    expect(pack.mockModelGz).not.toBeNull();
+    // a miss compiles once and keeps it
+    await c.getOrCompileBuild(input({ overlay: 'o-x', namespace: 'x' }), run);
+    expect(runs).toBe(1);
+    expect(c.has(input({ overlay: 'o-x' }))).toBe(true);
   });
 
   it('getOrCompile: a hit, or one shared compile for callers asking at the same time; delete drops it', async () => {

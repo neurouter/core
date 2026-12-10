@@ -421,7 +421,7 @@ export function createServices(input: ServiceInputs) {
 
   /* ---------------------------------------------------------------- control plane */
   // every compile of this process: off the main thread, one at a time, heap-capped (R-02, R-04)
-  compileRunner.configure({ ...(config.env.COMPILE_MAX_HEAP_MB ? { maxHeapMb: config.env.COMPILE_MAX_HEAP_MB } : {}), log: logger });
+  compileRunner.configure({ ...(config.env.COMPILE_MAX_HEAP_MB ? { maxHeapMb: config.env.COMPILE_MAX_HEAP_MB } : {}), cpuShare: config.env.COMPILE_CPU_SHARE, log: logger });
   // embedding a new build's tools waits for the compile queue to drain: the two never hold their peak memory together
   const builds = new BuildsService(db, dbs.main.dialect, clock, coord, { onBuild: () => void compileRunner.idle().then(() => indexer?.kick()) });
   const servers = new ServersService(db, clock, coord, builds, audit, config.env.NEUROUTER_NEW_SERVER_CONTRACT);

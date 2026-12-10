@@ -114,7 +114,7 @@ export async function cmdEval(o: EvalOpts): Promise<void> {
       slug = 'api';
       const created = await s.servers.create({ tenantId: tenant, slug, name: o.spec!.split('/').pop() ?? 'API', spec: { bytes, sourceUrl: /^https?:/.test(o.spec!) ? o.spec! : null }, specSource: { path: o.spec }, createdBy: null, overlay: o.overlay ? { yaml: readFileSync(o.overlay, 'utf8'), source: 'file', message: o.overlay } : null, ...(contractFlag ? { exposure: { contract: contractFlag } } : {}) });
       serverId = created.server.id;
-      if (created.build.build.status !== 'ok') throw new Error(`spec does not compile: ${created.build.result.diagnostics.filter((d) => d.severity === 'error').map((d) => d.message).join('; ')}`);
+      if (created.build.build.status !== 'ok') throw new Error(`spec does not compile: ${created.build.info.diagnostics.filter((d) => d.severity === 'error').map((d) => d.message).join('; ')}`);
     }
     const envRow = (await s.servers.environments(serverId)).find((e) => e.slug === o.env);
     if (!envRow) throw new Error(`unknown environment ${o.env}`);
