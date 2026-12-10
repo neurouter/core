@@ -713,6 +713,7 @@ export interface EvalRunsTable {
   created_at: number;
   started_at: number | null;
   ended_at: number | null;
+  live: string | null;
 }
 
 export interface EvalTaskRunsTable {
@@ -791,6 +792,7 @@ export interface MockCollectionsTable {
   bytes: number;
   created_at: number;
   last_used_at: number;
+  shape: string | null;
 }
 
 export interface MockItemsTable {
@@ -1124,12 +1126,12 @@ export const MAIN_TABLE_COLUMNS = {
   config_state: ['tenant_id', 'path', 'hash', 'applied_at', 'status', 'diagnostics'],
   eval_suites: ['tenant_id', 'id', 'server_id', 'version', 'status', 'generated_from_build_id', 'generator', 'task_count', 'created_by', 'created_at', 'frozen_at'],
   eval_tasks: ['tenant_id', 'id', 'suite_id', 'key', 'category', 'prompt', 'rubric', 'assertions', 'reference_calls', 'seed_state', 'tags', 'enabled', 'source', 'limits'],
-  eval_runs: ['tenant_id', 'id', 'server_id', 'suite_id', 'environment_id', 'build_id', 'overlay_revision_id', 'models', 'modes', 'repeats', 'task_keys', 'status', 'progress', 'score', 'headline', 'recommended_mode', 'confidence', 'usage', 'error', 'trigger', 'base_run_id', 'job_id', 'created_by', 'created_at', 'started_at', 'ended_at'],
+  eval_runs: ['tenant_id', 'id', 'server_id', 'suite_id', 'environment_id', 'build_id', 'overlay_revision_id', 'models', 'modes', 'repeats', 'task_keys', 'status', 'progress', 'score', 'headline', 'recommended_mode', 'confidence', 'usage', 'error', 'trigger', 'base_run_id', 'job_id', 'created_by', 'created_at', 'started_at', 'ended_at', 'live'],
   eval_task_runs: ['tenant_id', 'id', 'run_id', 'task_id', 'model', 'mode', 'attempt', 'passed', 'assertion_results', 'judge', 'failure_cause', 'framing_ok', 'tool_calls', 'scripts', 'input_tokens', 'output_tokens', 'latency_ms', 'served_by_model', 'fallback_used', 'task_id_neurouter', 'transcript', 'created_at', 'cache_read_tokens', 'cache_write_tokens'],
   suggestions: ['tenant_id', 'id', 'run_id', 'server_id', 'cause', 'kind', 'tools', 'affected_task_ids', 'overlay_patch', 'spec_patch', 'rationale', 'predicted_delta', 'status', 'verify_run_id', 'verified_delta', 'created_at', 'updated_at'],
   oauth_client_blocks: ['tenant_id', 'client_id', 'created_by', 'created_at'],
   mock_namespaces: ['tenant_id', 'environment_id', 'namespace', 'seed', 'kind', 'created_at', 'last_used_at', 'expires_at'],
-  mock_collections: ['tenant_id', 'environment_id', 'namespace', 'collection_key', 'seed', 'next_id', 'item_count', 'bytes', 'created_at', 'last_used_at'],
+  mock_collections: ['tenant_id', 'environment_id', 'namespace', 'collection_key', 'seed', 'next_id', 'item_count', 'bytes', 'created_at', 'last_used_at', 'shape'],
   mock_items: ['tenant_id', 'environment_id', 'namespace', 'collection_key', 'item_id', 'ord', 'body', 'bytes', 'updated_at'],
   confirm_nonces: ['id', 'tenant_id', 'expires_at'],
   tenant_slug_aliases: ['slug', 'tenant_id', 'created_at', 'expires_at'],

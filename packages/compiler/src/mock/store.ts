@@ -67,6 +67,41 @@ export function collectionFull(r: MockResource): MockLimitError {
   return new MockLimitError(507, 'mock_collection_full', `The mock ${r.name} collection is full (${MOCK_MAX_ITEMS} items); reset the mock state or delete items`);
 }
 
+/** Schema keywords that make up an item's shape (`mockShapeOf`); values, formats and texts are left out. */
+const SHAPE_KEYS = ['type', 'properties', 'items', 'additionalProperties', 'anyOf', 'oneOf', 'allOf', 'nullable'] as const;
+
+function shapeOfSchema(s: unknown, depth: number): unknown {
+  if (Array.isArray(s)) return s.map((x) => shapeOfSchema(x, depth));
+  if (!isObj(s) || depth > 12) return typeof s === 'boolean' ? s : null;
+  const out: Obj = {};
+  for (const k of SHAPE_KEYS) {
+    const v = s[k];
+    if (v === undefined) continue;
+    if (k === 'properties' && isObj(v)) out[k] = Object.fromEntries(Object.keys(v).sort().map((p) => [p, shapeOfSchema(v[p], depth + 1)]));
+    else if (k === 'type' || k === 'nullable') out[k] = v;
+    else out[k] = shapeOfSchema(v, depth + 1);
+  }
+  return out;
+}
+
+const shapes = new WeakMap<MockResource, string>();
+
+/**
+ * The item shape of a resource: a hash of its id field, id type and the structure of its item schema (property names,
+ * types, nesting), never of example values, formats or descriptions. A persistent store reseeds a collection whose
+ * stored shape differs (a compiler upgrade that changed how items look, P3-02) and keeps it, writes included, while the
+ * shape is the same. Seed values that change without a shape change (a new mock data version) do not reseed: frozen
+ * eval suites name seeded values, and the environment's mock state keeps the writes made in it.
+ */
+export function mockShapeOf(r: MockResource): string {
+  let h = shapes.get(r);
+  if (h === undefined) {
+    h = sha256Hex(JSON.stringify({ id: r.idField, idType: r.idType, item: shapeOfSchema(r.itemSchema, 0) })).slice(0, 16);
+    shapes.set(r, h);
+  }
+  return h;
+}
+
 /** Serialized item and its size; throws when over `MOCK_MAX_ITEM_BYTES`. */
 export function itemJson(r: MockResource, item: Obj): { json: string; bytes: number } {
   const json = JSON.stringify(item);
@@ -158,6 +193,8 @@ export function seedItemsFor(r: MockResource, scope: MockScope, nsSeed: number, 
 export interface Collection {
   items: Obj[];
   nextId: number;
+  /** `mockShapeOf` of the resource the collection was seeded for (a different shape reseeds it). */
+  shape?: string;
 }
 
 interface NsState {
@@ -225,9 +262,10 @@ export class MockStore {
     const s = this.state(namespace);
     const key = `${resource.key}|${scopeKeyOf(resource, scope)}`;
     let c = s.collections.get(key);
-    if (!c) {
+    const shape = mockShapeOf(resource);
+    if (!c || (c.shape !== undefined && c.shape !== shape)) {
       const items = seedItemsFor(resource, scope, s.seed, namespace);
-      c = { items, nextId: Math.max(SEED_ITEMS, items.length) + 1 };
+      c = { items, nextId: Math.max(SEED_ITEMS, items.length) + 1, shape };
       s.collections.set(key, c);
     }
     return c;

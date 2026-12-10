@@ -20,7 +20,7 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Label } from '@/components/ui/label';
 import { Progress } from '@/components/ui/progress';
 import { environmentsQuery } from '@/features/environments/queries';
-import { runsQuery, suitesQuery, useCreateRun } from '@/features/evals/queries';
+import { runStartError, runsQuery, suitesQuery, useCreateRun } from '@/features/evals/queries';
 import { formatScoreDelta } from '@/features/readiness/score';
 import { ScoreBadge } from '@/features/readiness/score-ring';
 import { serversQuery } from '@/features/servers/queries';
@@ -28,7 +28,6 @@ import { availableModels } from '@/features/settings/models';
 import { settingsQuery } from '@/features/settings/queries';
 import { compactDuration } from '@/features/tasks/timeline';
 import { useMe } from '@/hooks/use-me';
-import { ApiError } from '@/lib/api-client';
 import { formatRelative } from '@/lib/format';
 import { notifySuccess } from '@/lib/notify';
 
@@ -154,9 +153,13 @@ function NewRunDialog({ defaultServer, onClose }: { defaultServer?: string | und
   const [modes, setModes] = useState<('tool' | 'code')[]>(['tool', 'code']);
   const [repeats, setRepeats] = useState(3);
   const [error, setError] = useState<string | null>(null);
+  // a real-API environment needs an explicit opt-in (API `live`); both boxes start unticked for every environment
+  const [live, setLive] = useState(false);
+  const [allowWrites, setAllowWrites] = useState(false);
   const create = useCreateRun();
   const envList = envs.data?.items ?? [];
   const envId = env || envList.find((e) => e.isMock)?.id || '';
+  const realApi = envList.find((e) => e.id === envId)?.isMock === false;
   const suiteList = suites.data?.items ?? [];
   const suiteId = suite || suiteList.find((s) => s.status === 'frozen')?.id || suiteList[0]?.id || '';
   const taskCount = suiteList.find((s) => s.id === suiteId)?.taskCount ?? 40;
@@ -195,20 +198,20 @@ function NewRunDialog({ defaultServer, onClose }: { defaultServer?: string | und
             e.preventDefault();
             setError(null);
             create.mutate(
-              { serverId: sid, environmentId: envId, ...(suiteId ? { suiteId } : {}), models, modes, repeats },
+              { serverId: sid, environmentId: envId, ...(suiteId ? { suiteId } : {}), models, modes, repeats, ...(realApi && live ? { live: { writes: allowWrites } } : {}) },
               {
                 onSuccess: (run) => {
                   notifySuccess('Eval run started');
                   void navigate({ to: '/evals/runs/$runId', params: { runId: run.id } });
                 },
-                onError: (err) => setError(err instanceof ApiError ? (err.detail ?? err.title) : 'Could not start the run'),
+                onError: (err) => setError(runStartError(err)),
               },
             );
           }}
         >
           <div className="flex flex-col gap-1.5">
             <Label htmlFor="nr-server">Server</Label>
-            <select id="nr-server" className="h-9 rounded-lg border bg-background px-2 text-sm" value={sid} onChange={(e) => (setServerId(e.target.value), setEnv(''), setSuite(''))}>
+            <select id="nr-server" className="h-9 rounded-lg border bg-background px-2 text-sm" value={sid} onChange={(e) => (setServerId(e.target.value), setEnv(''), setSuite(''), setLive(false), setAllowWrites(false))}>
               {servers.data?.items.map((s) => (
                 <option key={s.id} value={s.id}>
                   {s.name}
@@ -230,7 +233,7 @@ function NewRunDialog({ defaultServer, onClose }: { defaultServer?: string | und
             </div>
             <div className="flex flex-col gap-1.5">
               <Label htmlFor="nr-env">Target environment</Label>
-              <select id="nr-env" className="h-9 rounded-lg border bg-background px-2 text-sm" value={envId} onChange={(e) => setEnv(e.target.value)}>
+              <select id="nr-env" className="h-9 rounded-lg border bg-background px-2 text-sm" value={envId} onChange={(e) => (setEnv(e.target.value), setLive(false), setAllowWrites(false))}>
                 {envList.map((e) => (
                   <option key={e.id} value={e.id} disabled={e.kind === 'prod'}>
                     {e.slug}
@@ -240,6 +243,20 @@ function NewRunDialog({ defaultServer, onClose }: { defaultServer?: string | und
               </select>
             </div>
           </div>
+          {realApi ? (
+            <fieldset aria-label="Real API" className="flex flex-col gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/5 p-3">
+              <label className="inline-flex items-center gap-1.5 text-[13.5px] font-medium">
+                <Checkbox checked={live} onCheckedChange={(v) => (setLive(v === true), v === true ? null : setAllowWrites(false))} /> Run against the real API
+              </label>
+              <p className="text-[12.5px] text-muted-foreground">
+                This environment calls the real API, not the mock. With this on, there is no ground truth: attempts are graded by the judge and the audit log only.
+              </p>
+              <label className="ml-5 inline-flex items-center gap-1.5 text-[13.5px]">
+                <Checkbox checked={allowWrites} disabled={!live} onCheckedChange={(v) => setAllowWrites(v === true)} /> Allow writes
+              </label>
+              <p className="ml-5 text-[12.5px] text-muted-foreground">Off: write tools are refused. On: agents really change data in this API.</p>
+            </fieldset>
+          ) : null}
           <fieldset className="flex flex-col gap-1.5">
             <legend className="mb-1 text-sm font-medium">Models</legend>
             <div className="flex flex-wrap gap-3">

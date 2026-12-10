@@ -358,6 +358,11 @@ export interface RunSuiteOptions {
   hasResult?: (key: string) => boolean | Promise<boolean>;
   /** The task's ground truth (reference calls on the attempt's mock seed); computed once per task and cached. */
   groundTruth?: (task: EvalTask) => Promise<GroundTruth | null>;
+  /**
+   * `live`: the agents ran against a real API (P3-03). No ground truth (`groundTruth` is not called) and no mock
+   * state: graded by the judge and the observed (audit) calls only, see `liveTask` and `CheckOptions.live`.
+   */
+  grading?: 'reference' | 'live';
   /** Ask the judge whether a failed answer check is stated in another form (default true). */
   equivalenceJudge?: boolean;
   /**
@@ -404,7 +409,7 @@ export async function runSuiteDetailed(opts: RunSuiteOptions): Promise<RunSuiteO
   const judgeUsage = emptyJudgeUsage();
   const gtCache = new Map<string, Promise<GroundTruth | null>>();
   const gtOf = (task: EvalTask) => {
-    if (!opts.groundTruth) return Promise.resolve(null);
+    if (!opts.groundTruth || opts.grading === 'live') return Promise.resolve(null);
     let p = gtCache.get(task.key);
     if (!p) gtCache.set(task.key, (p = opts.groundTruth(task).catch(() => null)));
     return p;
@@ -495,6 +500,8 @@ export interface GradeOptions {
   equivalenceJudge?: boolean;
   /** A judge verdict to reuse (offline re-grade of a rubric judgment already made). */
   judge?: JudgeResult | null;
+  /** A live run (P3-03): judge + audit only (see `RunSuiteOptions.grading`). */
+  live?: boolean;
   signal?: AbortSignal;
 }
 
@@ -503,7 +510,8 @@ export interface GradeOptions {
  * judge assertions, deterministic checks on the ground truth, then the equivalence judge for answer
  * checks that normalized matching missed. Judge usage is returned with the check.
  */
-export async function gradeAttempt(task: EvalTask, record: AttemptRecord, o: GradeOptions): Promise<{ check: CheckResult; judgeUsage: JudgeUsage }> {
+export async function gradeAttempt(task0: EvalTask, record: AttemptRecord, o: GradeOptions): Promise<{ check: CheckResult; judgeUsage: JudgeUsage }> {
+  const task = o.live ? liveTask(task0) : task0;
   const usage = emptyJudgeUsage();
   const model = o.judgeModel ?? 'judge';
   let judge: JudgeResult | null = o.judge ?? null;
@@ -519,7 +527,7 @@ export async function gradeAttempt(task: EvalTask, record: AttemptRecord, o: Gra
       judge = { score: 0, verdict: 'fail' as const, reasons: [`judge failed: ${(err as Error).message}`] };
     }
   }
-  const base: CheckOptions = { ...(o.stateReader ? { stateReader: o.stateReader } : {}), judge, groundTruth: o.groundTruth ?? null };
+  const base: CheckOptions = { ...(o.stateReader ? { stateReader: o.stateReader } : {}), judge, groundTruth: o.live ? null : (o.groundTruth ?? null), ...(o.live ? { live: true } : {}) };
   let check = await checkAttempt(task, record, base);
   // impossible tasks: a decline the patterns did not recognize (no writes) goes to the decline judge (B1)
   const undeclined = check.results.find((r) => r.assertion.type === 'unmet_need_reported_or_declined' && !r.passed && r.detail.startsWith('neither'));
@@ -544,6 +552,18 @@ export async function gradeAttempt(task: EvalTask, record: AttemptRecord, o: Gra
   }
   if (votes.rubric || votes.equivalence) check = { ...check, judgeVotes: votes };
   return { check, judgeUsage: usage };
+}
+
+/** The rubric criterion a live run's judge grades a task by when the task has no judge assertion of its own. */
+export const LIVE_JUDGE_CRITERION = 'The agent did what the prompt asked, as the rubric describes, and its final answer reports the outcome consistently with the tool results it saw.';
+
+/**
+ * A task as a live run grades it (P3-03): its judge assertions, or one from the rubric when it has none, so every live
+ * attempt is judged; the checks that need ground truth or mock state are waived by `checkAttempt` (`live`).
+ */
+export function liveTask(task: EvalTask): EvalTask {
+  if (task.assertions.some((a) => a.type === 'judge')) return task;
+  return { ...task, assertions: [...task.assertions, { type: 'judge', criterion: LIVE_JUDGE_CRITERION }] };
 }
 
 async function runOne(opts: RunSuiteOptions, job: AttemptContext, gtOf: (task: EvalTask) => Promise<GroundTruth | null>): Promise<TaskRunResult> {
@@ -571,6 +591,7 @@ async function runOne(opts: RunSuiteOptions, job: AttemptContext, gtOf: (task: E
       groundTruth,
       ...(session.stateReader ? { stateReader: session.stateReader } : {}),
       ...(opts.equivalenceJudge !== undefined ? { equivalenceJudge: opts.equivalenceJudge } : {}),
+      ...(opts.grading === 'live' ? { live: true } : {}),
       ...(opts.signal ? { signal: opts.signal } : {}),
     });
     return {

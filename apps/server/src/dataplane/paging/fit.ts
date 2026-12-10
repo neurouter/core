@@ -205,6 +205,26 @@ export function checkFields(fields: string[], value: unknown, list: boolean): Fi
   return { fields: out, missing, available: first ? Object.keys(first).slice(0, 12) : [] };
 }
 
+/**
+ * `fields` on a whole value (scripts, P3-01): the projection, or the value as it is when none of the paths matches
+ * (the default fields, as tool mode returns them), with the check for the hint. `check` is null when every path matched.
+ */
+export function projectChecked(value: unknown, fields: string[], list: boolean): { value: unknown; check: (FieldsCheck & { fellBack: boolean }) | null } {
+  const c = checkFields(fields, value, list);
+  if (c.missing.length && c.missing.length === c.fields.length) return { value, check: { ...c, fellBack: true } };
+  return { value: projectFields(value, c.fields, list), check: c.missing.length ? { ...c, fellBack: false } : null };
+}
+
+/**
+ * The hint for `fields` that matched nothing: the paths, and the fields there are (when the value has object fields;
+ * an array where the schema says object lists its first item's fields; a value without any names none).
+ */
+export function fieldsHint(n: FieldsCheck & { fellBack: boolean }): string {
+  const names = n.missing.slice(0, 4).join(', ');
+  const avail = n.available.length ? ` Fields: ${n.available.slice(0, 8).join(', ')}.` : '';
+  return n.fellBack ? `fields: none of ${names} exists; showing the default fields.${avail}` : `fields: ${names} not found.${avail}`;
+}
+
 /* ------------------------------------------------------------------------------------------- marks */
 
 export interface ListMarksInput {

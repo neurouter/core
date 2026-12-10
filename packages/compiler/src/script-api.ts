@@ -262,7 +262,7 @@ export function scriptApi(tools: ToolDef[], ns: string, opts: ScriptApiOptions =
     if (!list) continue;
     const li = listItemsSchema(returnSchema(t));
     const outDefs = isObj(t.outputSchema?.$defs) ? (t.outputSchema!.$defs as Obj) : {};
-    itemType.set(t.name, li ? pyType(li.items, `${t.name}Item`, { reg, defs: outDefs, depth: 0, seenRefs: [] }) : 'Any');
+    itemType.set(t.name, li ? pyType(li.items, `${t.name}Item`, { reg, defs: outDefs, depth: 0, seenRefs: [], output: true }) : 'Any');
   }
   const signatures: Record<string, string> = {};
   const docs: Record<string, string> = {};

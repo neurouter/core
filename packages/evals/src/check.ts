@@ -43,7 +43,16 @@ export interface CheckOptions {
   equivalence?: Record<number, { equivalent: boolean; reason: string }> | null;
   /** Decline judge verdict (impossible tasks whose answer the decline patterns did not recognize). */
   decline?: { declined: boolean; reason: string } | null;
+  /**
+   * A live run (P3-03: the agents called a real API). Its expected values come from the mock (ground truth, the
+   * generator's hints, mock state), so `state`, `answer_contains` and `answer_matches` are waived (n/a): the judge
+   * grades the answer, and the call checks read the audit log.
+   */
+  live?: boolean;
 }
+
+/** The assertion types a live run waives: they compare against mock data (ground truth, hints, mock state). */
+export const LIVE_WAIVED = new Set<Assertion['type']>(['state', 'answer_contains', 'answer_matches']);
 
 const isOps = (tool: string) => tool.startsWith('neurouter_');
 const isMeta = (tool: string) => tool === 'search_tools' || tool === 'call_tool' || tool === 'run_script';
@@ -129,6 +138,7 @@ export function declinedInText(answer: string): boolean {
 
 function checkOne(a: Assertion, idx: number, rec: AttemptRecord, opts: CheckOptions, gt: GroundTruth | null): Promise<AssertionResult> | AssertionResult {
   const r = (passed: boolean, detail: string, extra: Partial<AssertionResult> = {}): AssertionResult => ({ assertion: a, passed, detail, ...extra });
+  if (opts.live && LIVE_WAIVED.has(a.type)) return r(true, `n/a on a live run: ${a.type} compares against mock data; the judge grades the answer`, { waived: 'live' });
   switch (a.type) {
     case 'called': {
       const names = [a.tool, ...(a.anyOf ?? []).map((x) => x.tool)];

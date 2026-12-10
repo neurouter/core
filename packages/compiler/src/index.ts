@@ -29,6 +29,7 @@ export {
   collectionSeed,
   scopeKeyOf,
   collectionKeyOf,
+  mockShapeOf,
   collectionFull,
   itemJson,
   mockSeedKey,

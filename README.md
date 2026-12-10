@@ -79,7 +79,11 @@ told its tool-call budget, which is enforced (`--no-announce-budget` turns that 
 (MCP calls, LLM turns, `search_tools` calls, budget hits) before tokens. A task's `seedState` is applied to the mock
 before its reference and its attempts. Per-attempt limits (turns, tool calls, tokens including cached input,
 wall time, enforced during calls) can be overridden per suite or per task (`limits`). Exact values (numbers,
-amounts, ids) are never passed by the equivalence judge. Details, score definitions and the 0.2.1 suite converter
+amounts, ids) are never passed by the equivalence judge. Reference calls (ground truth, calibration, generation)
+always run on the environment's mock, in a fresh namespace, never on its real API. Running the agents against an
+environment whose upstream is a real API needs `--live` (API: `live: {writes}`); write tools are refused unless
+`--allow-writes`, and such a run is graded by the judge and the observed calls only (no ground truth, no mock state).
+An attempt that ends without a final answer fails every judge criterion about the answer. Details, score definitions and the 0.2.1 suite converter
 (`--migrate-suite`) and offline re-grade (`--regrade`): [packages/evals/README.md](packages/evals/README.md).
 
 ## Agent contract

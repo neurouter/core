@@ -61,6 +61,12 @@ export interface RunContext {
   userAgent: string | null;
   /** Mock state namespace name (`MockNs.name`) when not `env`: an accepted eval/gen `X-Neurouter-Mock-State` (G13), or a console preview. */
   mockNamespace?: string;
+  /**
+   * Route API calls to the environment's mock even when its upstream is a real API (P3-03): eval sessions with a bound
+   * eval namespace (reference replay, calibration, generation) and eval reference sessions. Their keys may hold
+   * `tools:write`, and a replayed reference write must never reach the API.
+   */
+  mockUpstream?: boolean;
   /** Exposure override (`X-Neurouter-Exposure: tools|code`), any credential; code falls back to tools when unavailable. */
   exposureOverride?: 'tools' | 'code';
   /** Eval reference session (`X-Neurouter-Reference`, eval keys): results without the overlay `include` projection (B7), and no rate limits (ground truth). */

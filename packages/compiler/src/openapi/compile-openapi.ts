@@ -75,6 +75,11 @@ export function authHintOf(doc: Obj, requirements: Array<Array<Record<string, st
   return null;
 }
 
+/** A Markdown link target: `(url)` or `(url "title")`, one level of parentheses inside the URL. */
+const MD_TARGET = String.raw`\((?:[^()\s]|\([^()\s]*\))*(?:\s+"[^"]*")?\)`;
+const MD_IMAGE = new RegExp(String.raw`!\[[^\]]*\]${MD_TARGET}`, 'g');
+const MD_LINK = new RegExp(String.raw`\[((?:[^[\]]|\[[^[\]]*\])*)\]${MD_TARGET}`, 'g');
+
 export function cleanDescription(summary: unknown, description: unknown, fallback: string): { text: string; fromSpec: boolean } {
   const parts = [summary, description].filter((x): x is string => typeof x === 'string' && x.trim().length > 0).map((x) => x.trim());
   if (parts.length === 2 && parts[1]!.startsWith(parts[0]!)) parts.shift();
@@ -86,6 +91,10 @@ export function cleanDescription(summary: unknown, description: unknown, fallbac
     .replace(/<table[\s>][\s\S]*?<\/table>/gi, '')
     .replace(/<svg[\s>][\s\S]*?<\/svg>/gi, '')
     .replace(/<\/?(?:p|br|hr|div|span|code|pre|b|i|em|strong|a|ul|ol|li|h\d|table|thead|tbody|tr|td|th|details|summary|img|sup|sub|blockquote)(?:\s[^>]*)?\/?>/gi, '')
+    // Markdown links keep their text, images go: `[List repository issues](https://…)` read as the tool's purpose
+    // with the URL in it (a large REST API's descriptions link every related operation)
+    .replace(MD_IMAGE, '')
+    .replace(MD_LINK, '$1')
     .replace(/\r\n/g, '\n')
     .replace(/\n{3,}/g, '\n\n')
     .trim();

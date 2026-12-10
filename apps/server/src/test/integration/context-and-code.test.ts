@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { RunningServer } from '../../server.js';
 import { bootServer, keyFor, mcpClient, REPO_ROOT, resetPg } from '../fakes/server.js';
 
@@ -164,8 +164,8 @@ servers:
     const svc = s.services;
     const srv = (await svc.servers.bySlug(DEFAULT_TENANT_ID, 'ghraw'))!;
     await svc.servers.publishOverlay(DEFAULT_TENANT_ID, srv.id, readFileSync(resolve(REPO_ROOT, 'examples/github/curated.overlay.yaml'), 'utf8').replaceAll('github.', 'ghraw.'), { message: 'curate', source: 'console', createdBy: null, basedOnRev: null });
-    const names = (await c.listTools()).tools.map((t) => t.name);
-    expect(names).toContain('list_issues'); // 41 visible ≤ 40? → curated has pins; full discovery when ≤ 40, else search
+    // on Postgres the config change reaches the runtime cache through LISTEN/NOTIFY, a moment after publish returns
+    await vi.waitFor(async () => expect((await c.listTools()).tools.map((t) => t.name)).toContain('list_issues'), { timeout: 5_000, interval: 50 }); // 41 visible ≤ 40? → curated has pins; full discovery when ≤ 40, else search
     await c.close();
   });
 

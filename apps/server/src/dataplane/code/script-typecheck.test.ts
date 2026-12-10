@@ -30,19 +30,19 @@ const SPEC = JSON.stringify({
 
 let tools: ToolDef[];
 
-function request(body: string): RunRequest {
+function request(body: string, ts: ToolDef[] = tools, ns = 'wx'): RunRequest {
   const w = wrapScript(body);
-  const api = scriptApi(tools, 'wx', {});
-  const fns = tools.map((t) => t.pyName.split('.').slice(1).join('.'));
+  const api = scriptApi(ts, ns, {});
+  const fns = ts.map((t) => t.pyName.split('.').slice(1).join('.'));
   return {
     runId: `run_${Math.random().toString(36).slice(2)}`,
     capability: 'rc_test',
     code: w.code,
     lineOffset: w.lineOffset,
     colOffset: w.colOffset,
-    prelude: scriptPrelude([{ ns: 'wx', functions: fns }], [], false),
+    prelude: scriptPrelude([{ ns, functions: fns }], [], false),
     typeStubs: `${scriptCommonTypeStubs([], false)}${api.typeStubs}`,
-    modules: { wx: { functions: fns, stubs: api.stubs }, ops: { functions: [], stubs: generateOpsStubV2([], false) }, _nr: { functions: ['call'], stubs: NR_HOST_STUBS } },
+    modules: { [ns]: { functions: fns, stubs: api.stubs }, ops: { functions: [], stubs: generateOpsStubV2([], false) }, _nr: { functions: ['call'], stubs: NR_HOST_STUBS } },
     inputs: {},
     limits: { cpuTimeSec: 5, wallTimeSec: 20, maxMemoryMb: 64, maxToolCalls: 20, maxConcurrentCalls: 4, maxResultBytes: 1024 * 1024 },
     osPolicy: { datetime: '2026-11-26T12:00:00.000Z', seed: 1 },
@@ -100,5 +100,48 @@ describe('run_script type check: what the gateway accepts passes (P1-14, P1b-11)
     const mixed = await ex.run(request('args = {"filter": {"name": "x"}, "forecast_days": 2}\nreturn wx.get_forecast(latitude=1, longtitude=2, **args)'), host(calls), sig());
     expect(mixed.status).toBe('type_error');
     expect(calls).toHaveLength(0);
+  }, 30_000);
+});
+
+/**
+ * A response item typed by the spec as `oneOf: [string, object]` (an issue's labels: names on input, objects
+ * in every response) rendered as `str | IssueLabelsItem2`, so `label["name"]` and `label.get("name")` failed the
+ * type check although the data is objects. A result union of a scalar and a structure is `Any` in the stubs.
+ */
+describe('run_script type check: results typed with a scalar-or-object oneOf', () => {
+  let ex: LocalExecutor;
+  let gh: ToolDef[];
+  const sig = () => new AbortController().signal;
+  const label = { type: 'object', properties: { id: { type: 'integer' }, name: { type: 'string' }, color: { type: 'string', nullable: true } } };
+  const ISSUES = JSON.stringify({
+    openapi: '3.0.3',
+    info: { title: 'Issues', version: '1' },
+    servers: [{ url: 'https://issues.example.test' }],
+    paths: {
+      '/repos/{owner}/{repo}/issues/{issue_number}': {
+        get: {
+          operationId: 'issues/get',
+          summary: 'Get an issue',
+          parameters: ['owner', 'repo'].map((name) => ({ name, in: 'path', required: true, schema: { type: 'string' } })).concat([{ name: 'issue_number', in: 'path', required: true, schema: { type: 'integer' } as never }]),
+          responses: { '200': { description: 'ok', content: { 'application/json': { schema: { type: 'object', properties: { number: { type: 'integer' }, title: { type: 'string' }, labels: { type: 'array', items: { oneOf: [{ type: 'string' }, label] } } } } } } } },
+        },
+      },
+    },
+  });
+  beforeAll(async () => {
+    gh = (await compile({ spec: { bytes: new TextEncoder().encode(ISSUES) }, namespace: 'gh' })).tools;
+    ex = await LocalExecutor.create({ poolMax: 1, prewarm: 1 });
+  });
+  afterAll(async () => {
+    await ex.close();
+  });
+
+  it('label["name"] and label.get("name") on the items type-check', async () => {
+    const calls: Array<Record<string, unknown>> = [];
+    const fn = gh[0]!.pyName.split('.').slice(1).join('.');
+    const code = `i = gh.${fn}(owner="o", repo="r", issue_number=1)\nnames = [l["name"] for l in i["labels"]]\ncolors = [l.get("color") for l in i["labels"]]\nreturn [names, colors]`;
+    const r = await ex.run(request(code, gh, 'gh'), host(calls), sig());
+    expect(r.status, JSON.stringify(r.error)).not.toBe('type_error');
+    expect(calls).toHaveLength(1);
   }, 30_000);
 });

@@ -64,6 +64,7 @@ export async function evalsRoutes(app: FastifyInstance, c0: ApiContext): Promise
       startedAt: toIsoOrNull(r.started_at),
       endedAt: toIsoOrNull(r.ended_at),
       usage: parseJsonColumn(r.usage) ?? {},
+      live: parseJsonColumn<{ writes: boolean }>(r.live),
     } as EvalRunRow;
   };
   const apiScore = (r: EvalRunRowDb): ReadinessScore | null => {
@@ -203,7 +204,7 @@ export async function evalsRoutes(app: FastifyInstance, c0: ApiContext): Promise
       const base = await ev.run(tenantOf(req), b.taskSet.slice('failed_in:'.length));
       taskKeys = [...new Set((await ev.taskResults(tenantOf(req), base.id)).filter((r: TaskRunResult) => !r.passed).map((r) => r.taskKey))];
     }
-    const run = await ev.createRun(tenantOf(req), { serverId: b.serverId, suiteId: b.suiteId ?? null, environmentId: b.environmentId ?? null, models: b.models ?? null, modes: b.modes ?? null, repeats: b.preset === 'quick' ? 1 : (b.repeats ?? null), buildId, preset: b.preset ?? null, taskKeys, trigger: 'console', createdBy: userOf(req) });
+    const run = await ev.createRun(tenantOf(req), { serverId: b.serverId, suiteId: b.suiteId ?? null, environmentId: b.environmentId ?? null, models: b.models ?? null, modes: b.modes ?? null, repeats: b.preset === 'quick' ? 1 : (b.repeats ?? null), buildId, preset: b.preset ?? null, taskKeys, live: b.live ?? null, trigger: 'console', createdBy: userOf(req) });
     return reply.status(202).send((await runRow(run)) as never);
   });
 

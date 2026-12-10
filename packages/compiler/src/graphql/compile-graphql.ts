@@ -679,6 +679,17 @@ function mergeTree(into: FieldTree, from: FieldTree): void {
 }
 
 /** Adds a dot path below `t` to `tree`; false when a segment is not a field of the type (or needs arguments). */
+/** The one field of an object type whose value is a single object (not a list, no required arguments), if exactly one. */
+function singleObjectField(t: GraphQLNamedType): string | null {
+  if (!(isObjectType(t) || isInterfaceType(t))) return null;
+  const objs = Object.values(t.getFields()).filter((f) => {
+    const inner = isNonNullType(f.type) ? f.type.ofType : f.type;
+    const named = getNamedType(f.type);
+    return !isListType(inner) && (isObjectType(named) || isInterfaceType(named)) && !f.args.some((a) => isNonNullType(a.type));
+  });
+  return objs.length === 1 ? objs[0]!.name : null;
+}
+
 function addPath(tree: FieldTree, t: GraphQLNamedType, segments: string[]): boolean {
   if (!(isObjectType(t) || isInterfaceType(t))) return false;
   const [head, ...rest] = segments;
@@ -763,6 +774,12 @@ export function documentForFields(schema: GraphQLSchema, binding: GraphqlBinding
     // on a connection read through `edges`, `name` stands for `node.name`; through `nodes`, `node.name` for `name`
     if (!ok && isObjectType(itemType) && itemType.getFields().node && segments[0] !== 'node') ok = addPath(items, itemType, ['node', ...segments]);
     if (!ok && 'nodes' in top && items === top.nodes && segments[0] === 'node' && segments.length > 1) ok = addPath(items, itemType, segments.slice(1));
+    // a payload with a single object field (a mutation's `{lastSyncId, issue, success}`): `identifier` stands for
+    // `issue.identifier`, as the response projection reads it (P3-01)
+    if (!ok && items === top && segments.length) {
+      const inner = singleObjectField(itemType);
+      if (inner && inner !== segments[0]) ok = addPath(items, itemType, [inner, ...segments]);
+    }
     if (ok) added++;
     else unknown.push(path);
   }

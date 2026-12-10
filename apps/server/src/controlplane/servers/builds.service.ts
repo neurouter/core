@@ -14,7 +14,7 @@ import { parseJsonColumn, toJsonColumn } from '../../kernel/lib/json.js';
 import { CONFIG_CHANGED } from '../../kernel/runtime-config.js';
 import { AppError } from '../../kernel/lib/errors.js';
 import { serverCompiles, summarize, type CompileKeyInput, type CompileSummary } from './compile-cache.js';
-import { buildInfo, compileRunner, type BuildInfo, type BuildPack, type CompileJob } from './compile-runner.js';
+import { buildInfo, compileRunner, unpackBuild, type BuildInfo, type BuildPack, type CompileJob } from './compile-runner.js';
 
 export type BuildRow = Selectable<BuildsTable>;
 
@@ -125,6 +125,18 @@ export class BuildsService {
   }
 
   /**
+   * The compile a build stores, as its `BuildPack` (N-9): rebuilds (the compiler-upgrade sweep, a requested rebuild),
+   * publish and re-import build from it, so the request thread never rebuilds the whole result (a large spec's
+   * deserialize stalled the event loop for over a second). The kept compile of the same input when there is one.
+   * `spec`: other bytes than the revision's (a re-import), compiled once and not kept.
+   */
+  async compilePack(serverId: string, overlayYaml: string | null, specRevisionId?: string, spec?: { bytes: Uint8Array; format: SpecFormat }): Promise<PackedCompile> {
+    const job = await this.compileJob(serverId, overlayYaml, specRevisionId, spec);
+    const buf = spec ? (await compileRunner.compilePacked(job)).build : await serverCompiles.getOrCompileBuild(compileKeyOf(job), () => compileRunner.compilePacked(job));
+    return { pack: await unpackBuild(buf), namespace: job.input.namespace };
+  }
+
+  /**
    * The validation of an overlay on the server's current spec (the Overlay page): from the compile of the same
    * input when one is kept (no result is unpacked), else one compile, kept for the publish that follows (N-2).
    */
@@ -174,8 +186,9 @@ export class BuildsService {
    */
   async build(serverId: string, specRevisionId: string, overlayRevisionId: string | null, opts: { temporary?: boolean; overlayYaml?: string | null; pin?: boolean; result?: CompileResult; packed?: PackedCompile } = {}): Promise<BuildOutcome> {
     const yaml = opts.overlayYaml !== undefined ? opts.overlayYaml : await this.overlayYaml(overlayRevisionId);
-    const result = opts.packed ? undefined : (opts.result ?? (await this.compileWith(serverId, yaml, specRevisionId)));
-    const src = opts.packed ? fromPack(opts.packed) : fromResult(result!);
+    // N-9: without a result of exactly this input, the build compiles to a build pack (never a whole result here)
+    const result = opts.packed ? undefined : opts.result;
+    const src = result ? fromResult(result) : fromPack(opts.packed ?? (await this.compilePack(serverId, yaml, specRevisionId)));
     const info = src.info;
     // tenant-scope: tenant-from-row (the server id comes from a tenant-scoped caller; its tenant scopes the build rows)
     const s = await this.db.selectFrom('servers').select(['tenant_id']).where('id', '=', serverId).executeTakeFirstOrThrow();
@@ -299,9 +312,9 @@ export class BuildsService {
   }
 
   /** Spec change summary vs the previous revision's latest build (§14.5 SpecChangeSummary). */
-  async summaryVs(prevBuildId: string | null, next: CompileResult, overlayKeys: string[]) {
+  async summaryVs(prevBuildId: string | null, next: Pick<CompileResult, 'tools'> | PackedCompile, overlayKeys: string[]) {
     const prev = prevBuildId ? await this.tools(prevBuildId) : [];
-    return diffSpecs(prev, next.tools, overlayKeys);
+    return diffSpecs(prev, 'pack' in next ? await packTools(next) : next.tools, overlayKeys);
   }
 }
 
@@ -335,6 +348,17 @@ function fromPack({ pack, namespace }: PackedCompile): BuildSource {
     },
     mockModelGz: async () => (mockModelGz ? Buffer.from(mockModelGz.buffer, mockModelGz.byteOffset, mockModelGz.byteLength) : null),
   };
+}
+
+/** A pack's tools (under its build's namespace), parsed a few at a time so the thread keeps answering in between. */
+export async function packTools(p: PackedCompile): Promise<ToolDef[]> {
+  const src = fromPack(p);
+  const out: ToolDef[] = [];
+  for (let i = 0; i < p.pack.toolCount; i++) {
+    if (i && i % TOOL_ROWS_PER_INSERT === 0) await new Promise<void>((r) => setImmediate(r));
+    out.push(src.tool(i).t);
+  }
+  return out;
 }
 
 export function contentHash(bytes: Uint8Array): string {

@@ -21,20 +21,23 @@ export function projectFields(value: unknown, fields: string[], list: boolean): 
 }
 
 /**
- * A single object in a one-key envelope (Asana `{"data": {…}}`): paths the envelope does not have are read inside
- * it (`name` → `data.name`), so `fields` applies to the object the way it does to list items (P1b-09). Paths that
- * already name the envelope, and values of any other shape, stay as they are.
+ * A single object in a one-key envelope (Asana `{"data": {…}}`), or the single object field of a mutation payload
+ * (`{lastSyncId, issue: {…}, success}`): paths the value itself does not have are read inside that object
+ * (`name` → `data.name`, `identifier` → `issue.identifier`), so `fields` applies to the object the way it does to list
+ * items (P1b-09, P3-01). Paths that name a key of the value, and values with no or several object fields, stay as
+ * they are.
  */
 export function wrappedPaths(value: unknown, fields: string[]): string[] {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return fields;
-  const keys = Object.keys(value);
-  if (keys.length !== 1) return fields;
-  const key = keys[0]!;
-  const inner = (value as Record<string, unknown>)[key];
-  if (!inner || typeof inner !== 'object' || Array.isArray(inner)) return fields;
-  const top = (f: string) => f.split(/[.[]/, 1)[0];
-  return fields.map((f) => (top(f) === key || !(top(f)! in (inner as Record<string, unknown>)) ? f : `${key}.${f}`));
+  if (!isPlainObject(value)) return fields;
+  const objects = Object.keys(value).filter((k) => isPlainObject(value[k]));
+  if (objects.length !== 1) return fields;
+  const key = objects[0]!;
+  const inner = value[key] as Record<string, unknown>;
+  const top = (f: string) => f.split(/[.[]/, 1)[0]!;
+  return fields.map((f) => (top(f) in value || !(top(f) in inner) ? f : `${key}.${f}`));
 }
+
+const isPlainObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
 
 /** Clipped paths (`items[3].body`, `name`) as `fields` arguments (`items.body`, `name`). */
 export function clippedFields(paths: string[]): string[] {

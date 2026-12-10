@@ -5,7 +5,7 @@ import { COMPILER_VERSION } from '@neurouter/compiler';
 import { createTestContext, importPetstore, PETSTORE, type TestContext } from '../../test/fakes/app-context.js';
 import { serverCompiles } from './compile-cache.js';
 import { inProcessCompileWorker } from '../../test/setup/compile-in-process.js';
-import { compileRunner, type CompileWorkerLike } from './compile-runner.js';
+import { compileRunner, resultUnpacks, type CompileWorkerLike } from './compile-runner.js';
 
 /** Marks the server's latest build as made by an older compiler (another version gives another build hash). */
 async function ageLatestBuild(t: TestContext, serverId: string, version = '0.0.1') {
@@ -37,13 +37,13 @@ describe('compile resources: one compile per change, all through the runner (R-0
   afterEach(() => vi.restoreAllMocks());
 
   it('a direct import compiles the spec once (the 422 check and the build share it)', async () => {
-    const spy = vi.spyOn(compileRunner, 'compile');
+    const spy = vi.spyOn(compileRunner, 'compilePacked');
     await importPetstore(t, 'pets-once');
     expect(spy).toHaveBeenCalledTimes(1);
   });
 
   it('an overlay edit and its publish compile once (N-2); opening the overlay of an up-to-date build compiles nothing', async () => {
-    let spy = vi.spyOn(compileRunner, 'compile');
+    let spy = vi.spyOn(compileRunner, 'compilePacked');
     const d = await t.json(t.admin, { url: `/api/servers/${id}/overlay/draft` }, 200);
     expect(spy).not.toHaveBeenCalled();
     expect(d).toMatchObject({ validation: { ok: true }, preview: { toolCount: 19, visibleCount: 19 } });
@@ -59,7 +59,7 @@ describe('compile resources: one compile per change, all through the runner (R-0
     expect(spy).toHaveBeenCalledTimes(1);
     spy.mockRestore();
     serverCompiles.clear();
-    spy = vi.spyOn(compileRunner, 'compile');
+    spy = vi.spyOn(compileRunner, 'compilePacked');
     const after = await t.json(t.admin, { url: `/api/servers/${id}/overlay/draft` }, 200);
     expect(spy).not.toHaveBeenCalled();
     expect(after).toMatchObject({ changeCount: 0, validation: { ok: true }, preview: { toolCount: 19, visibleCount: 18 } });
@@ -81,7 +81,7 @@ describe('compile resources: one compile per change, all through the runner (R-0
     expect(second.build.overlayRev).toBe(1);
     // a new process (nothing kept in memory): the page reads the build, by content, and compiles nothing
     serverCompiles.clear();
-    const spy = vi.spyOn(compileRunner, 'compile');
+    const spy = vi.spyOn(compileRunner, 'compilePacked');
     for (let i = 0; i < 2; i++) {
       const d = await t.json(t.admin, { url: `/api/servers/${s.id}/overlay/draft` }, 200);
       expect(d).toMatchObject({ basedOnRev: 2, changeCount: 0, validation: { ok: true }, preview: { toolCount: 19, visibleCount: 18 } });
@@ -94,7 +94,7 @@ describe('compile resources: one compile per change, all through the runner (R-0
     const { previewId } = await t.json(t.admin, { method: 'POST', url: '/api/spec-previews', payload: { source: { content } } }, 202);
     await t.s.services.jobs.idle();
     expect(await t.json(t.admin, { url: `/api/spec-previews/${previewId}` }, 200)).toMatchObject({ status: 'ready', suggestedSlug: 'slug-pets' });
-    const spy = vi.spyOn(compileRunner, 'compile');
+    const spy = vi.spyOn(compileRunner, 'compilePacked');
     // the wizard's Name step: a slug change compiles nothing
     await t.json(t.admin, { method: 'PATCH', url: `/api/spec-previews/${previewId}`, payload: { slug: 'my-pets' } }, 200);
     const created = await t.json(t.admin, { method: 'POST', url: '/api/servers', payload: { previewId, slug: 'my-pets', name: 'My Pets' } }, 201);
@@ -112,7 +112,7 @@ describe('compile resources: one compile per change, all through the runner (R-0
 
   it('a re-import with a changed spec compiles once, with the published overlay', async () => {
     const content = (await readFile(PETSTORE, 'utf8')).replace(/title: [^\n]+/, 'title: Petstore v2');
-    const spy = vi.spyOn(compileRunner, 'compile');
+    const spy = vi.spyOn(compileRunner, 'compilePacked');
     const acc = await t.json(t.admin, { method: 'POST', url: `/api/servers/${id}/specs`, payload: { source: { content } } }, 202);
     const job = await waitJob(t, acc.jobId);
     expect(job.status).toBe('succeeded');
@@ -212,6 +212,38 @@ describe('compiler upgrades (R-05): rebuild action, unchanged re-import, startup
     expect(spy).toHaveBeenCalledTimes(1);
     spy.mockRestore();
   });
+});
+
+describe('N-9: every build path builds from the compile process\'s build pack, never a whole result on this thread', () => {
+  let t: TestContext;
+  // over the off-thread threshold, so it compiles in a compile process (the in-process worker under tests)
+  const big = (title: string) => `openapi: 3.1.0\ninfo: {title: ${title}, version: "1", description: "${'x'.repeat(600 * 1024)}"}\npaths:\n  /pets:\n    get: {operationId: listPets, responses: {"200": {description: ok}}}\n  /pets/{id}:\n    delete: {operationId: deletePet, parameters: [{name: id, in: path, required: true, schema: {type: string}}], responses: {"204": {description: gone}}}\n`;
+  beforeAll(async () => {
+    t = await createTestContext();
+  }, 60_000);
+  afterAll(async () => t?.close());
+
+  it('direct import, rebuild (the compiler-upgrade sweep), overlay publish and re-import unpack no result', async () => {
+    const before = resultUnpacks.count;
+    const created = await t.json(t.admin, { method: 'POST', url: '/api/servers', payload: { slug: 'big-pets', name: 'Big Pets', source: { content: big('Big Pets') } } }, 202);
+    await t.s.services.jobs.idle();
+    const sid = created.server.id as string;
+    const tenantId = (await t.s.services.dbs.main.db.selectFrom('servers').select('tenant_id').where('id', '=', sid).executeTakeFirstOrThrow()).tenant_id;
+    expect((await latestBuild(t, sid)).tool_count).toBe(2);
+    // the compiler-upgrade sweep and a requested rebuild go through BuildsService.rebuild
+    await ageLatestBuild(t, sid);
+    serverCompiles.clear();
+    const rb = await t.s.services.builds.rebuild(sid);
+    expect(rb).toMatchObject({ created: true, build: { status: 'ok', compiler_version: COMPILER_VERSION } });
+    // an overlay publish (with nothing kept: a new process) and a re-import with a changed spec
+    serverCompiles.clear();
+    const pub = await t.s.services.servers.publishOverlay(tenantId, sid, 'overlay: 1\ntools:\n  "operationId:deletePet": { hidden: true }\n', { message: 'hide delete', source: 'console', createdBy: null, basedOnRev: null });
+    expect(pub.build.info.visibleCount).toBe(1);
+    const re = await t.s.services.servers.reimport(tenantId, sid, { bytes: Buffer.from(big('Big Pets v2')), sourceUrl: null }, null);
+    expect(re.build?.info.title).toBe('Big Pets v2');
+    expect(re.summary).toMatchObject({ added: [], removed: [] });
+    expect(resultUnpacks.count - before).toBe(0);
+  }, 60_000);
 });
 
 describe('a compile over the memory cap is an import error, never a dead process (R-02)', () => {

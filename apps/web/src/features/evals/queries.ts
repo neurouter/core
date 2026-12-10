@@ -1,6 +1,6 @@
 import { keepPreviousData, queryOptions, useMutation, useQueryClient } from '@tanstack/react-query';
 import { api, type EvalRunCreate } from '@/contract';
-import { apiFetch } from '@/lib/api-client';
+import { ApiError, apiFetch } from '@/lib/api-client';
 
 export const evalKeys = {
   runs: (f: object) => ['evals', 'runs', f] as const,
@@ -33,6 +33,17 @@ export const suggestionSearchQuery = (f: { serverId?: string; toolName?: string;
 export const compareQuery = (base: string, head: string) => queryOptions({ queryKey: evalKeys.compare(base, head), queryFn: ({ signal }) => apiFetch(api.evals.compare, { query: { base, head }, signal }) });
 export const suitesQuery = (serverId: string) => queryOptions({ queryKey: evalKeys.suites(serverId), queryFn: ({ signal }) => apiFetch(api.evals.suites, { params: { id: serverId }, signal }) });
 export const taskRunQuery = (runId: string, taskRunId: string) => queryOptions({ queryKey: evalKeys.taskRun(runId, taskRunId), queryFn: ({ signal }) => apiFetch(api.evals.taskRun, { params: { id: runId, taskRunId }, signal }) });
+
+/**
+ * The message the console shows when a run cannot start. A real-API environment without the opt-in (422
+ * `live_upstream_opt_in`) gets a sentence about the dialog's checkbox instead of the API's `live` wording.
+ */
+export function runStartError(err: unknown): string {
+  if (!(err instanceof ApiError)) return 'Could not start the run';
+  if (err.fieldErrors.some((f) => f.code === 'live_upstream_opt_in'))
+    return 'This environment calls the real API. Tick "Run against the real API" to run the agents against it, or pick the mock environment.';
+  return err.detail ?? err.title;
+}
 
 export function useCreateRun() {
   const qc = useQueryClient();

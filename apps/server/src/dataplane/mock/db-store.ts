@@ -1,5 +1,5 @@
 import { sql, type Kysely } from 'kysely';
-import { collectionFull, collectionKeyOf, collectionSeed, DEFAULT_SEED, itemJson, MOCK_MAX_ITEMS, mockDataVersionOf, mockScaleOf, SEED_ITEMS, seedItemsFor, type MockNs, type MockResource, type MockScope, type MockStateStore } from '@neurouter/compiler';
+import { collectionFull, collectionKeyOf, collectionSeed, DEFAULT_SEED, itemJson, MOCK_MAX_ITEMS, mockDataVersionOf, mockScaleOf, mockShapeOf, SEED_ITEMS, seedItemsFor, type MockNs, type MockResource, type MockScope, type MockStateStore } from '@neurouter/compiler';
 import type { MainDB } from '../../kernel/db/schema.js';
 import { parseJsonColumn } from '../../kernel/lib/json.js';
 
@@ -48,16 +48,18 @@ export class DbMockStateStore implements MockStateStore {
     const lookup = (k: string) =>
       this.db
         .selectFrom('mock_collections')
-        .select('last_used_at')
+        .select(['last_used_at', 'shape'])
         .where('tenant_id', '=', ns.tenantId)
         .where('environment_id', '=', ns.environmentId)
         .where('namespace', '=', ns.name)
         .where('collection_key', '=', k)
         .executeTakeFirst();
     const now = this.clock();
+    const shape = mockShapeOf(r);
     const row = await lookup(key);
     if (row) {
-      if (now - row.last_used_at > TOUCH_MS) await this.touch(ns, key, now);
+      if (row.shape !== shape) await this.reshape(ns, r, scope, key, row.shape, shape);
+      else if (now - row.last_used_at > TOUCH_MS) await this.touch(ns, key, now);
       return key;
     }
     // a collection stored before scope values matched case-insensitively keeps its (exact-case) key
@@ -65,7 +67,8 @@ export class DbMockStateStore implements MockStateStore {
     if (legacy !== key) {
       const old = await lookup(legacy);
       if (old) {
-        if (now - old.last_used_at > TOUCH_MS) await this.touch(ns, legacy, now);
+        if (old.shape !== shape) await this.reshape(ns, r, scope, legacy, old.shape, shape);
+        else if (now - old.last_used_at > TOUCH_MS) await this.touch(ns, legacy, now);
         return legacy;
       }
     }
@@ -93,6 +96,7 @@ export class DbMockStateStore implements MockStateStore {
           bytes: items.reduce((n, x) => n + x.bytes, 0),
           created_at: now,
           last_used_at: now,
+          shape,
         })
         .onConflict((oc) => oc.columns(['tenant_id', 'environment_id', 'namespace', 'collection_key']).doNothing())
         .returning('collection_key')
@@ -104,6 +108,67 @@ export class DbMockStateStore implements MockStateStore {
         .execute();
     });
     return key;
+  }
+
+  /**
+   * A collection seeded for another item shape (P3-02: a compiler upgrade changed how the resource's items look) is
+   * reseeded for the current one; the writes made in it are dropped, because they have the old shape too. A collection
+   * stored before shapes were recorded (`stored` null) is checked once against its items: it is reseeded only when its
+   * items no longer carry the resource's id field, and otherwise keeps its items and records the shape.
+   */
+  private async reshape(ns: MockNs, r: MockResource, scope: MockScope, key: string, stored: string | null, shape: string): Promise<void> {
+    if (stored === null && !(await this.staleItems(ns, r, key))) {
+      await this.db.updateTable('mock_collections').set({ shape }).where('tenant_id', '=', ns.tenantId).where('environment_id', '=', ns.environmentId).where('namespace', '=', ns.name).where('collection_key', '=', key).where('shape', 'is', null).execute();
+      return;
+    }
+    await this.db.transaction().execute(async (trx) => {
+      const now = this.clock();
+      const nsRow = await trx.selectFrom('mock_namespaces').select('seed').where('tenant_id', '=', ns.tenantId).where('environment_id', '=', ns.environmentId).where('namespace', '=', ns.name).executeTakeFirst();
+      const nsSeed = nsRow ? Number(nsRow.seed) : this.seed;
+      const items = seedItemsFor(r, scope, nsSeed, ns.name).map((it) => ({ it, ...itemJson(r, it) }));
+      // only the instance whose update changed the row reseeds (the update takes the row / writer lock first)
+      const changed = await trx
+        .updateTable('mock_collections')
+        .set({
+          shape,
+          seed: collectionSeed(r, nsSeed, mockDataVersionOf(ns.name), mockScaleOf(ns.name), scope),
+          next_id: Math.max(SEED_ITEMS, items.length) + 1,
+          item_count: items.length,
+          bytes: items.reduce((n, x) => n + x.bytes, 0),
+          last_used_at: now,
+        })
+        .where('tenant_id', '=', ns.tenantId)
+        .where('environment_id', '=', ns.environmentId)
+        .where('namespace', '=', ns.name)
+        .where('collection_key', '=', key)
+        .where((eb) => (stored === null ? eb('shape', 'is', null) : eb('shape', '=', stored)))
+        .executeTakeFirst();
+      if (Number(changed.numUpdatedRows) === 0) return;
+      await trx.deleteFrom('mock_items').where('tenant_id', '=', ns.tenantId).where('environment_id', '=', ns.environmentId).where('namespace', '=', ns.name).where('collection_key', '=', key).execute();
+      if (!items.length) return;
+      await trx
+        .insertInto('mock_items')
+        .values(items.map((x, i) => ({ tenant_id: ns.tenantId, environment_id: ns.environmentId, namespace: ns.name, collection_key: key, item_id: String(x.it[r.idField]), ord: i + 1, body: x.json, bytes: x.bytes, updated_at: now })))
+        .execute();
+    });
+  }
+
+  /** Items stored for another shape: the first item lacks the resource's id field, or its id is not the stored one. */
+  private async staleItems(ns: MockNs, r: MockResource, key: string): Promise<boolean> {
+    const first = await this.db
+      .selectFrom('mock_items')
+      .select(['item_id', 'body'])
+      .where('tenant_id', '=', ns.tenantId)
+      .where('environment_id', '=', ns.environmentId)
+      .where('namespace', '=', ns.name)
+      .where('collection_key', '=', key)
+      .orderBy('ord')
+      .limit(1)
+      .executeTakeFirst();
+    if (!first) return false;
+    const body = parseJsonColumn<Obj>(first.body);
+    const id = body?.[r.idField];
+    return id === undefined || id === null || String(id) !== first.item_id;
   }
 
   /** Marks the collection and its namespace used (env GC) and slides an eval/gen namespace's expiry. */

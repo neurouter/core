@@ -146,8 +146,11 @@ describe('P1b-09: `fields` reads inside a one-key envelope (Asana `{data: {…}}
     expect(c.missing).toEqual([]);
     expect(projectFields(user, c.fields, false)).toEqual({ data: { gid: '1', name: 'Ada' } });
     expect(projectFields(user, ['name'], false)).toEqual({ data: { name: 'Ada' } });
-    // paths that name the envelope, and objects with more keys, are unchanged
+    // paths that name the envelope are unchanged
     expect(projectFields(user, ['data.email'], false)).toEqual({ data: { email: 'ada@example.com' } });
-    expect(projectFields({ id: 1, data: { name: 'x' } }, ['name'], false)).toEqual({});
+    // P3-01: a payload with one object field next to scalars reads inside it too; with two object fields nothing is guessed
+    expect(projectFields({ id: 1, data: { name: 'x' } }, ['name'], false)).toEqual({ data: { name: 'x' } });
+    expect(projectFields({ id: 1, data: { name: 'x' } }, ['id', 'name'], false)).toEqual({ id: 1, data: { name: 'x' } });
+    expect(projectFields({ a: { name: 'x' }, b: { name: 'y' } }, ['name'], false)).toEqual({});
   });
 });

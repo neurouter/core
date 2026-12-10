@@ -129,6 +129,15 @@ export type SuiteFile = z.infer<typeof SuiteFile>;
 export const TokenUsage = z.object({ inputTokens: z.number().int(), outputTokens: z.number().int(), cacheReadTokens: z.number().int().optional(), cacheWriteTokens: z.number().int().optional() });
 export type TokenUsage = z.infer<typeof TokenUsage>;
 
+/**
+ * The explicit opt-in to run eval agents against an environment whose upstream is a real API (P3-03). Without it,
+ * a run on such an environment is refused (422 `live_upstream_opt_in`). `writes: false` (default): write tools are
+ * refused (the attempt keys have no `tools:write`). A live run is graded by the judge and the audit log only: no
+ * ground truth, no mock state. Reference calls (ground truth, calibration, generation) always run on the mock.
+ */
+export const EvalLive = z.object({ writes: z.boolean().default(false) });
+export type EvalLive = z.infer<typeof EvalLive>;
+
 export const EvalRunRow = z.object({
   id: Id,
   server: SlugRef,
@@ -154,6 +163,8 @@ export const EvalRunRow = z.object({
   endedAt: IsoDateTime.nullable(),
   /** Tokens per model. */
   usage: z.record(z.string(), TokenUsage),
+  /** Set when the run's agents called the environment's real API (`EvalRunCreate.live`); null on the mock. */
+  live: EvalLive.nullable().optional(),
 });
 export type EvalRunRow = z.infer<typeof EvalRunRow>;
 
@@ -211,8 +222,13 @@ export type EvalRunDetail = z.infer<typeof EvalRunDetail>;
 export const EvalRunCreate = z.object({
   serverId: Id,
   suiteId: Id.optional(),
-  /** Default: the server's mock (or a dev) environment. Prod refused (422). */
+  /**
+   * Default: the server's mock (or a dev) environment. Prod refused (422). An environment whose upstream is a real
+   * API needs `live` (else 422 `live_upstream_opt_in`).
+   */
   environmentId: Id.optional(),
+  /** Opt-in to run the agents against the environment's real API (ignored on a mock environment). */
+  live: EvalLive.optional(),
   models: z.array(z.string().min(1)).min(1).max(4).optional(),
   modes: z.array(CallMode).min(1).optional(),
   repeats: z.number().int().min(1).max(5).optional(),
@@ -348,7 +364,7 @@ export const evalEndpoints = {
   }),
   createRun: endpoint({
     method: 'POST', path: '/api/eval-runs', kind: 'json', status: 202, access: ['evals:run'],
-    summary: 'Start an eval run (412 llm_key_missing; 422 prod environment; 409 job_running)', body: EvalRunCreate, response: EvalRunRow,
+    summary: 'Start an eval run (412 llm_key_missing; 422 prod environment, or a real-API environment without live; 409 job_running)', body: EvalRunCreate, response: EvalRunRow,
   }),
   compare: endpoint({
     method: 'GET', path: '/api/eval-runs/compare', kind: 'json', access: ['evals:read'],

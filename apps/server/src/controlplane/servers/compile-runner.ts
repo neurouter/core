@@ -74,11 +74,17 @@ export interface CompileWorkerLike {
   terminate(): Promise<number>;
 }
 
-/** A finished compile: the result, the same result packed, and what a build stores from it (what the caches keep). */
-export interface Compiled {
-  result: CompileResult;
+/** A finished compile as the caches keep it: the result packed, and what a build stores from it (`packBuild`). */
+export interface CompiledPack {
   packed: Buffer;
   build: Buffer;
+  /** the result itself when this thread compiled it (a small spec): it costs nothing to keep */
+  result?: CompileResult;
+}
+
+/** A finished compile: the result, the same result packed, and what a build stores from it (what the caches keep). */
+export interface Compiled extends CompiledPack {
+  result: CompileResult;
 }
 
 const MB = 1024 * 1024;
@@ -101,7 +107,14 @@ export function packResult(r: CompileResult): Buffer {
   return gzipSync(serialize({ ...r, baseTools: [] }), { level: 1 });
 }
 
+/**
+ * Full results rebuilt on this thread (`unpackResult`, `unpackResultAsync`): what an import preview, an overlay
+ * validation or a diff needs. A build never needs one (N-9: it builds from the `BuildPack`), and tests check that.
+ */
+export const resultUnpacks = { count: 0 };
+
 export function unpackResult(b: Uint8Array): CompileResult {
+  resultUnpacks.count++;
   return deserialize(gunzipSync(b)) as CompileResult;
 }
 
@@ -109,7 +122,9 @@ const gunzipAsync = promisify(gunzip);
 
 /** `unpackResult` with the gunzip on the libuv pool (R-04: only the deserialize runs on the request thread). */
 export async function unpackResultAsync(b: Uint8Array): Promise<CompileResult> {
-  return deserialize(await gunzipAsync(b)) as CompileResult;
+  const raw = await gunzipAsync(b);
+  resultUnpacks.count++;
+  return deserialize(raw) as CompileResult;
 }
 
 /**
@@ -121,6 +136,8 @@ export async function unpackResultAsync(b: Uint8Array): Promise<CompileResult> {
  */
 export interface BuildPack {
   ok: boolean;
+  /** the format the compile detected (or was told) */
+  format?: string | null;
   hash: string;
   title: string;
   apiVersion: string | null;
@@ -147,6 +164,7 @@ export function buildInfo(r: CompileResult): BuildInfo {
   const visible = r.tools.filter((t) => !t.hidden);
   return {
     ok: r.ok,
+    format: r.format ?? null,
     hash: r.hash,
     title: r.title,
     apiVersion: r.apiVersion,
@@ -339,7 +357,17 @@ export class CompileRunner {
     while (this.active || this.waiting) await this.tail.catch(() => undefined);
   }
 
+  /** A compile and its result (unpacked on this thread when a compile process made it). */
   async compile(job: CompileJob, opts: { onStage?: OnStage } = {}): Promise<Compiled> {
+    const c = await this.compilePacked(job, opts);
+    return c.result ? (c as Compiled) : { ...c, result: await unpackResultAsync(c.packed) };
+  }
+
+  /**
+   * A compile as its packs, without rebuilding the result on this thread (N-9): what a build needs (rebuilds, the
+   * compiler-upgrade sweep, publish, re-import). A small spec compiles in place and keeps its result.
+   */
+  async compilePacked(job: CompileJob, opts: { onStage?: OnStage } = {}): Promise<CompiledPack> {
     if (job.input.spec.bytes.byteLength < OFF_THREAD_MIN_BYTES) return compiledInPlace(job, opts.onStage);
     if (this.waiting >= this.maxQueued) throw new AppError('service_unavailable', 'Too many large specs are compiling on this server; retry in a minute', { headers: { 'retry-after': '60' }, extensions: { reason: 'compile_queue_full' } });
     this.waiting++;
@@ -356,8 +384,8 @@ export class CompileRunner {
     return run;
   }
 
-  /** Compile one job in a compile process; packed result unpacked here (the only full copy on this thread). */
-  private async onWorker(job: CompileJob, onStage?: OnStage): Promise<Compiled> {
+  /** Compile one job in a compile process; its packs come back as they are (never unpacked here). */
+  private async onWorker(job: CompileJob, onStage?: OnStage): Promise<CompiledPack> {
     const limits: ResourceLimits = { maxOldGenerationSizeMb: this.maxHeapMb };
     let w: CompileWorkerLike;
     try {
@@ -394,7 +422,7 @@ export class CompileRunner {
       w.on('exit', (code) => settle(() => reject(new Error(`the compile worker exited (${code}) before it finished`))));
     });
     if (!done) return compiledInPlace(job, onStage);
-    return { result: await unpackResultAsync(done.packed), ...done };
+    return done;
   }
 }
 

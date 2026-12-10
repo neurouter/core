@@ -181,8 +181,8 @@ export interface JudgeResult {
   path?: 'asked' | 'assumed' | 'neither';
   /** Ambiguous tasks: the stated assumption contradicts the prompt, or the results reported are inconsistent with it. */
   contradicts?: boolean;
-  /** The verdict was set by the ambiguous-task policy (`assumed_read_only`: explicit assumption, no writes), not the judge's own. */
-  policy?: 'assumed_read_only';
+  /** The verdict was set by the ambiguous-task policy (`assumed_read_only`: explicit assumption, no writes), or by the empty-answer rule (`no_answer`, G1), not the judge's own. */
+  policy?: 'assumed_read_only' | 'no_answer';
 }
 
 /** Every judge call behind a verdict (borderline verdicts are voted: up to 3 calls, majority). */

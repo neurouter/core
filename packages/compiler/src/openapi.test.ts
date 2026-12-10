@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import type { HttpBinding } from '@neurouter/shared';
 import { detectSpec, specFormatOf } from './compile.js';
+import { cleanDescription } from './openapi/compile-openapi.js';
 import { compileFile, compileText, GITHUB_FULL, GITHUB_OVERLAY, GITHUB_SUBSET, NOTES_SPEC, PETSTORE, spec31 } from './test/fixtures.js';
 
 describe('OpenAPI pipeline', () => {
@@ -152,4 +153,16 @@ describe('OpenAPI pipeline', () => {
     expect(r.tools.length).toBeGreaterThan(800);
     expect(r.lint.score).toBeGreaterThan(0);
   }, 30_000);
+});
+
+describe('cleanDescription: Markdown links in purposes', () => {
+  it('keeps the link text and drops the URL and images', () => {
+    expect(cleanDescription('[List repository issues](https://docs.example.com/rest/issues#list-repository-issues)', undefined, 'x').text).toBe('List repository issues');
+    expect(cleanDescription(undefined, 'The API returns a [`301 Moved Permanently` status](https://docs.example.com/x_(y)) if the issue was transferred.', 'x').text).toBe(
+      'The API returns a `301 Moved Permanently` status if the issue was transferred.',
+    );
+    expect(cleanDescription(undefined, 'See [the guide](https://e.com/g "Guide") ![logo](https://e.com/l.png)and more.', 'x').text).toBe('See the guide and more.');
+    // GitHub admonitions and bracketed text without a target stay as written
+    expect(cleanDescription(undefined, '> [!NOTE]\n> Read [docs] first.', 'x').text).toBe('> [!NOTE]\n> Read [docs] first.');
+  });
 });

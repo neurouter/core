@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { Client } from '@modelcontextprotocol/client';
 import { HEADER_MOCK_STATE } from '@neurouter/shared';
+import type { OpenApiMockModel } from '@neurouter/compiler';
 import { newId } from '../../kernel/lib/ids.js';
 import type { RunningServer } from '../../server.js';
 import { consoleOn, type TestContext } from '../fakes/app-context.js';
@@ -126,7 +127,9 @@ describe.each([['sqlite', ''], ...(PG ? [['postgres', PG]] : [])])('mock state s
       expect(await isolated(k.token, `eval:${runId}:task-1`, 2, a)).toBe(true);
       expect(await isolated(k.token, `eval:${runId}:task-2`, 2, b)).toBe(true);
       // the eval namespace is readable through the shared store from the other instance
-      const pet = (await a.services.mockStore.get({ tenantId, environmentId: envId, name: `eval:${runId}:task-1` }, { key: '/pet', name: 'pet', idField: 'id', idType: 'integer', scopeParams: [], defaultScope: {}, itemSchema: {} }, {}, '2'));
+      // the build's own pet resource: a resource of another item shape would reseed the collection (P3-02)
+      const model = (await a.services.runtime.getByEnvironmentId(tenantId, envId))!.build.mockModel() as OpenApiMockModel;
+      const pet = await a.services.mockStore.get({ tenantId, environmentId: envId, name: `eval:${runId}:task-1` }, model.resources['/pet']!, {}, '2');
       expect(pet).toBeNull();
     });
 
