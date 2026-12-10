@@ -1286,13 +1286,19 @@ export function contractFixtures(db: MockDb, opts: { demo?: boolean; me?: Me } =
       return page(runRows(sp.get('serverId')).filter((r) => !statuses.length || statuses.includes(r.status)), ctx);
     },
     'evals.createRun': async (ctx) => {
-      const b = await body<{ serverId: string; environmentId?: string; models?: string[]; modes?: ('tool' | 'code')[]; repeats?: number; preset?: 'quick' }>(ctx);
+      const b = await body<{ serverId: string; environmentId?: string; models?: string[]; modes?: ('tool' | 'code')[]; repeats?: number; preset?: 'quick'; live?: { writes?: boolean } }>(ctx);
       const s = db.servers.find((x) => x.seed.id === b.serverId);
       if (!s) return problem(422, 'validation_failed', 'Validation failed', 'Unknown server.');
       if (!Object.values(db.settings.keys).some((k) => k.configured)) return problem(412, 'llm_key_missing', 'Model provider key missing', 'Add an OpenAI, Anthropic or Gemini API key in Settings › Models to run evals.');
       if (db.runs.some((r) => r.row.server.id === s.seed.id && (tickRun(db, r), r.row.status === 'running'))) return problem(409, 'job_running', 'A run is already in progress', 'One eval run per server at a time. Wait for it to finish or cancel it.');
       const env = s.envs.find((e) => e.id === b.environmentId) ?? s.envs.find((e) => e.isMock)!;
       if (env.kind === 'prod') return problem(422, 'validation_failed', 'Evals never run against prod', 'Pick the mock, dev or qa environment.');
+      // as the server: agents call a real API only on the run's explicit opt-in (reference calls always use the mock)
+      if (!env.isMock && !b.live)
+        return problem(422, 'validation_failed', 'Validation failed', `The ${env.slug} environment calls a real API: pass live: {writes: false} (or {writes: true}) to run the agents against it, or pick the mock environment`, {
+          errors: [{ path: ['live'], message: 'required for an environment whose upstream is a real API', code: 'live_upstream_opt_in' }],
+        });
+      const live = env.isMock || !b.live ? null : { writes: b.live.writes === true };
       const quick = b.preset === 'quick';
       const models = quick ? [db.settings.evalModel] : b.models?.length ? b.models : [db.settings.evalModel];
       const modes = quick ? (['tool', 'code'] as const) : b.modes?.length ? b.modes : (['tool', 'code'] as const);
@@ -1307,7 +1313,7 @@ export function contractFixtures(db: MockDb, opts: { demo?: boolean; me?: Me } =
           id: `run_${number}`, server: sref(s), suite: { id: `suite_${s.seed.slug}_${quick ? 'quick' : '2'}`, version: quick ? 1 : 2 }, environment: { id: env.id, slug: env.slug, name: env.name },
           build: { id: `bld_${s.seed.slug}_${s.versions[0]?.rev ?? 1}`, hash: 'h' }, overlayRev: s.versions[0]?.rev ?? 1, temporaryBuild: false, models, modes: [...modes], repeats, status: 'running',
           progress: { done: 0, total: taskCount * models.length * modes.length * repeats }, headline: null, recommendedMode: null, confidence: null, trigger: 'console', baseRunId: prevRun?.id ?? null, error: null,
-          createdAt: iso(Date.now()), startedAt: iso(Date.now()), endedAt: null, usage: {},
+          createdAt: iso(Date.now()), startedAt: iso(Date.now()), endedAt: null, usage: {}, live,
         },
         matrix, breakdown: (quick ? ACME_BASELINE_BREAKDOWN : ACME_BREAKDOWN).map((x) => ({ ...x })) as ReadinessComponent[], startedMs: Date.now(), durationMs: quick ? 9_000 : 15_000, finalScore: quick ? 52 : s.seed.id === 'srv_acme_orders' ? 89 : 77,
         recommendation: 'Use both modes: code mode is +18 pts and −62% tokens on multi-step tasks; tool mode is better for single lookups.',
