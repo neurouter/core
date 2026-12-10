@@ -27,7 +27,9 @@ describe('new eval run: real API opt-in', () => {
     const before = db.runs.length;
     const { user, router } = await renderRoute('/evals?new=1&server=srv_acme_orders', { db });
     const dialog = await screen.findByRole('dialog');
-    await user.selectOptions(await within(dialog).findByLabelText('Target environment'), dev.id);
+    // the environments load after the dialog opens: wait for the option, not just the select
+    await within(dialog).findByRole('option', { name: dev.slug });
+    await user.selectOptions(within(dialog).getByLabelText('Target environment'), dev.id);
 
     const group = within(dialog).getByRole('group', { name: 'Real API' });
     const live = within(group).getByRole('checkbox', { name: 'Run against the real API' });
@@ -58,7 +60,9 @@ describe('new eval run: real API opt-in', () => {
     const dev = acme(db).envs.find((e) => e.slug === 'dev')!;
     const { user, router } = await renderRoute('/evals?new=1&server=srv_acme_orders', { db });
     const dialog = await screen.findByRole('dialog');
-    await user.selectOptions(await within(dialog).findByLabelText('Target environment'), dev.id);
+    // the environments load after the dialog opens: wait for the option, not just the select
+    await within(dialog).findByRole('option', { name: dev.slug });
+    await user.selectOptions(within(dialog).getByLabelText('Target environment'), dev.id);
     await user.click(within(dialog).getByRole('checkbox', { name: 'Run against the real API' }));
     await user.click(within(dialog).getByRole('button', { name: 'Start run' }));
     await waitFor(() => expect(router.state.location.pathname).toMatch(/\/evals\/runs\//));
