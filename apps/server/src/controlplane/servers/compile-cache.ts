@@ -43,12 +43,13 @@ export function summarize(r: CompileResult): CompileSummary {
  * The last successful compiles (P1-22, N-2): the import wizard's preview compiles the spec once, and creating
  * the server from that preview reuses the result instead of compiling it again (a large spec such as Stripe's
  * takes 20 s or more per compile), whatever slug the server gets; an overlay draft is compiled once to
- * validate it, and its publish reuses that compile. Entries are packed results (R-02: Stripe about 7 MB, where
- * the result object holds ~280 MB of heap), at most `max` of them and `maxBytes` in all, for `ttlMs`. A miss
- * (another replica, a restart) only costs the compile it saves.
+ * validate it, and its publish reuses that compile. Entries are packed results (R-02: Stripe about 12 MB, where
+ * the result object holds ~280 MB of heap) with their build packs (N-8, `packBuild`: Stripe about 6 MB), at most
+ * `max` of them and `maxBytes` in all, for `ttlMs`. A miss (another replica, a restart) only costs the compile it
+ * saves.
  */
 export class CompileCache {
-  private readonly entries = new Map<string, { packed: Buffer; at: number; summary: CompileSummary }>();
+  private readonly entries = new Map<string, { packed: Buffer; build: Buffer; at: number; summary: CompileSummary }>();
   private readonly inflight = new Map<string, Promise<Compiled>>();
 
   constructor(
@@ -60,18 +61,17 @@ export class CompileCache {
 
   /** Stores an ok result under its key and, when the compile detected the format, under the detected format's key. */
   put(input: CompileKeyInput, c: Compiled): void {
-    if (!c.result.ok || c.packed.byteLength > this.maxBytes) return;
+    if (!c.result.ok || c.packed.byteLength + c.build.byteLength > this.maxBytes) return;
     const specHash = sha256(input.bytes);
     const keys = new Set([compileKey(input, specHash)]);
     if (c.result.format && c.result.format !== input.format) keys.add(compileKey({ ...input, format: c.result.format }, specHash));
     const summary = summarize(c.result);
     for (const k of keys) {
       this.entries.delete(k);
-      this.entries.set(k, { packed: c.packed, at: this.now(), summary });
+      this.entries.set(k, { packed: c.packed, build: c.build, at: this.now(), summary });
     }
-    // two keys can share one entry: count distinct buffers against `max` and `maxBytes`
-    const distinct = () => [...new Set([...this.entries.values()].map((e) => e.packed))];
-    while (distinct().length > this.max || distinct().reduce((n, b) => n + b.byteLength, 0) > this.maxBytes) this.entries.delete(this.entries.keys().next().value!);
+    // two keys can share one entry: count distinct entries against `max` and `maxBytes`
+    while (this.distinct().length > this.max || this.bytes > this.maxBytes) this.entries.delete(this.entries.keys().next().value!);
   }
 
   /** Whether a result is cached (left in the cache). */
@@ -109,6 +109,21 @@ export class CompileCache {
   async getOrCompile(input: CompileKeyInput, run: () => Promise<Compiled>): Promise<CompileResult> {
     const hit = this.peek(input);
     if (hit) return hit;
+    // a compile another caller started may have run under another namespace
+    return withNamespace((await this.compileOnce(input, run)).result, input.namespace);
+  }
+
+  /**
+   * What a build stores from the result for `input` (`packBuild`; N-8): the cached compile's, without unpacking the
+   * result, else as `getOrCompile` gets it. Its tools may be under another namespace: the build renames them.
+   */
+  async getOrCompileBuild(input: CompileKeyInput, run: () => Promise<Compiled>): Promise<Buffer> {
+    this.expire();
+    return this.entries.get(compileKey(input))?.build ?? (await this.compileOnce(input, run)).build;
+  }
+
+  /** The compile already running for the same input, or `run()`, kept when ok. */
+  private compileOnce(input: CompileKeyInput, run: () => Promise<Compiled>): Promise<Compiled> {
     const k = compileKey(input);
     let p = this.inflight.get(k);
     if (!p) {
@@ -120,8 +135,7 @@ export class CompileCache {
       this.inflight.set(k, mine);
       void mine.catch(() => undefined).finally(() => this.inflight.get(k) === mine && this.inflight.delete(k));
     }
-    // a compile another caller started may have run under another namespace
-    return withNamespace((await p).result, input.namespace);
+    return p;
   }
 
   /** Drops the entry of `input` (and every key that shares it). */
@@ -141,7 +155,11 @@ export class CompileCache {
 
   /** Bytes held (distinct entries). */
   get bytes(): number {
-    return [...new Set([...this.entries.values()].map((e) => e.packed))].reduce((n, b) => n + b.byteLength, 0);
+    return this.distinct().reduce((n, e) => n + e.packed.byteLength + e.build.byteLength, 0);
+  }
+
+  private distinct() {
+    return [...new Map([...this.entries.values()].map((e) => [e.packed, e])).values()];
   }
 
   private expire(): void {

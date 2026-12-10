@@ -4,7 +4,7 @@
  */
 import type { JsonSchema } from '@neurouter/shared';
 import { isObj, type Obj } from '../util.js';
-import { generateValue, hashSeed, MOCK_SCALE_PAGE_MAX, mockDataVersionOf, mockScaleOf, seededFaker, type MockDataVersion } from './generate.js';
+import { echoRequest, generateValue, hashSeed, MOCK_SCALE_PAGE_MAX, mockDataVersionOf, mockScaleOf, seededFaker, type MockDataVersion } from './generate.js';
 import { formBodyToObject, isFormContentType } from './form.js';
 import { handleGraphqlMock } from './graphql.js';
 import { MATCH_KEYS, objectProps, type MockModel, type MockOperation, type MockResource, type OpenApiMockModel } from './model.js';
@@ -563,7 +563,10 @@ async function dispatch(model: OpenApiMockModel, store: MockStateStore, ns: Mock
     const defs = isObj(op.responseSchema.$defs) ? (op.responseSchema.$defs as Obj) : {};
     // data version 1 stays frozen (suites calibrated on it): its unresourced lists keep answering one generated page
     if (dv >= 2 && op.method === 'GET' && !resource && pagedOp(op)) return statelessList(op, nsSeed, params, query, dv, realTokens);
-    return { status: op.successStatus, headers: JSON_HEADERS, body: generateValue(op.responseSchema, 'result', { faker, defs, depth: 0, index: 1, dv }) };
+    const generated = generateValue(op.responseSchema, 'result', { faker, defs, depth: 0, index: 1, dv });
+    // version 2: fields named like a request parameter say what was asked (`latitude`, `timezone`; N-7)
+    if (dv >= 2 && isObj(generated)) echoRequest(generated, op.responseSchema, defs, { ...query, ...params });
+    return { status: op.successStatus, headers: JSON_HEADERS, body: generated };
   }
   const scope = Object.fromEntries(resource.scopeParams.map((p) => [p, params[p] ?? '']));
   const canon = canonicalOf(model, resource, scope);

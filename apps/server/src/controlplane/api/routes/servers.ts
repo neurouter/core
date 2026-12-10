@@ -21,7 +21,7 @@ import { tenantCodeMode, type ApiContext } from '../context.js';
 import { route } from '../routes.js';
 import { SPEC_ROUTE_BODY_LIMIT } from '../../servers/fetch-spec.js';
 import { wizardCompiles, type CompileKeyInput } from '../../servers/compile-cache.js';
-import { compileRunner, OFF_THREAD_MIN_BYTES } from '../../servers/compile-runner.js';
+import { compileRunner, OFF_THREAD_MIN_BYTES, unpackBuild } from '../../servers/compile-runner.js';
 import { assertCompiles } from '../../servers/builds.service.js';
 import { previewTitle, slugify } from '../../servers/preview-naming.js';
 
@@ -287,11 +287,13 @@ export async function serverRoutes(app: FastifyInstance, c: ApiContext): Promise
       const st = parseJsonColumn<PreviewState>(p.state)!;
       if (st.result.status === 'compiling') throw previewCompiling();
       // P1-22: the preview's compile when its input is unchanged (the overlay; the slug only names the namespace,
-      // and the cache renames the result for it), else compile once here. The build takes this result.
+      // and the build renames the tools for it), else compile once here. N-8: the build takes it as its build pack,
+      // so the request thread never rebuilds the whole result (Stripe: a 1 s stall on a 2 vCPU instance).
       const key = wizardKey(p.content, body.slug, st.format, st.graphql, st.overlayYaml || undefined);
-      const r = await wizardCompiles.getOrCompile(key, () => compileRunner.compile({ input: compileInput(p.content!, body.slug, st.format, st.graphql, st.overlayYaml || undefined) }));
+      const input = compileInput(p.content, body.slug, st.format, st.graphql, st.overlayYaml || undefined);
+      const pack = await unpackBuild(await wizardCompiles.getOrCompileBuild(key, () => compileRunner.compile({ input })));
       wizardCompiles.delete(key);
-      assertCompiles(r);
+      assertCompiles(pack);
       const { server } = await c.servers.create({
         tenantId: tenantOf(req),
         slug: body.slug,
@@ -301,7 +303,7 @@ export async function serverRoutes(app: FastifyInstance, c: ApiContext): Promise
         specSource: st.graphqlEndpoint ? endpointSpecSource(st.graphqlEndpoint, st.graphql) : { ...(p.source_url ? { url: p.source_url } : { upload: true }), ...(st.format ? { format: st.format } : {}), ...(st.graphql ? { graphql: st.graphql } : {}) },
         overlay: st.overlayYaml.trim() ? { yaml: st.overlayYaml, source: 'console', message: 'Initial overlay from the import wizard' } : null,
         createdBy: u.id,
-        compiled: r,
+        packed: { pack, namespace: input.namespace },
       });
       await createEnvironments(req, server.id, body.environments);
       await db.deleteFrom('spec_previews').where('id', '=', p.id).where('tenant_id', '=', tenantOf(req)).execute();

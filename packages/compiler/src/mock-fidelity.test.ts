@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { sampleRegex, seededFaker } from './mock/generate.js';
+import { sampleRegex, seededFaker, zoneOffsetSeconds } from './mock/generate.js';
 import { handleMockRequest } from './mock/handler.js';
 import { MockStore } from './mock/store.js';
 import { compileText } from './test/fixtures.js';
@@ -120,6 +120,49 @@ paths:
                   station_latitude: { type: number, minimum: 60, maximum: 61 }
 `;
 
+/** A forecast API: the response repeats the location and time zone asked for, with an hourly table of parallel arrays. */
+const FORECAST = `
+openapi: 3.0.3
+info: { title: Forecast, version: '1' }
+servers: [{ url: https://api.example.test }]
+paths:
+  /v1/forecast:
+    get:
+      operationId: getForecast
+      parameters:
+        - { name: latitude, in: query, required: true, schema: { type: number } }
+        - { name: longitude, in: query, required: true, schema: { type: number } }
+        - { name: hourly, in: query, schema: { type: array, items: { type: string } } }
+        - { name: forecast_days, in: query, schema: { type: integer } }
+        - { name: timezone, in: query, schema: { type: string } }
+      responses:
+        '200':
+          description: ok
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  latitude: { type: number }
+                  longitude: { type: number }
+                  generationtime_ms: { type: number }
+                  utc_offset_seconds: { type: integer }
+                  timezone: { type: string }
+                  timezone_abbreviation: { type: string }
+                  hourly:
+                    type: object
+                    properties:
+                      time: { type: array, items: { type: string } }
+                      temperature_2m: { type: array, items: { type: number } }
+                      relative_humidity_2m: { type: array, items: { type: number } }
+                      precipitation_probability: { type: array, items: { type: integer } }
+                  hourly_units:
+                    type: object
+                    properties:
+                      time: { type: string }
+                      temperature_2m: { type: string }
+`;
+
 /** A record search with a field selection and string ids without a pattern. */
 const SEARCH = `
 openapi: 3.0.3
@@ -219,6 +262,47 @@ describe('generated values stay in range and in the obvious format (Open-Meteo)'
       for (const v of [...h.precipitation_probability!, ...h.relative_humidity_2m!]) expect(v as number).toBeLessThanOrEqual(100);
       for (const v of h.temperature_2m!) expect(Math.abs(v as number)).toBeLessThanOrEqual(60);
     }
+  });
+});
+
+describe('a generated response agrees with itself and with the request (N-7)', () => {
+  const ASKED = '/v1/forecast?latitude=60.17&longitude=24.94&hourly=temperature_2m&forecast_days=1&timezone=Europe/Helsinki';
+
+  it('echoes the location and time zone asked for; the abbreviation and offset are that zone\'s', async () => {
+    const r = await compileText(FORECAST);
+    for (let seed = 1; seed <= 6; seed++) {
+      const b = (await get(r, new MockStore({ seed }), ASKED)).body as Obj;
+      expect(b).toMatchObject({ latitude: 60.17, longitude: 24.94, timezone: 'Europe/Helsinki', timezone_abbreviation: 'EET', utc_offset_seconds: 7200 });
+    }
+  });
+
+  it('a generated time zone, abbreviation and offset agree; a value that is no zone is not echoed', async () => {
+    const r = await compileText(FORECAST);
+    for (let seed = 1; seed <= 8; seed++) {
+      for (const path of ['/v1/forecast?latitude=1&longitude=2', '/v1/forecast?latitude=1&longitude=2&timezone=auto']) {
+        const b = (await get(r, new MockStore({ seed }), path)).body as Obj;
+        expect(b.timezone).not.toBe('auto');
+        expect(b.utc_offset_seconds, `${b.timezone} ${seed}`).toBe(zoneOffsetSeconds(b.timezone as string));
+        expect(b.timezone_abbreviation).toMatch(/^[A-Z]{3,4}$/);
+      }
+    }
+    expect(zoneOffsetSeconds('Asia/Kolkata')).toBe(19800);
+    expect(zoneOffsetSeconds('auto')).toBeNull();
+  });
+
+  it('the parallel arrays of one object have one length', async () => {
+    const r = await compileText(FORECAST);
+    for (let seed = 1; seed <= 12; seed++) {
+      const h = ((await get(r, new MockStore({ seed }), ASKED)).body as Obj).hourly as Record<string, unknown[]>;
+      const lengths = new Set(Object.values(h).map((a) => a.length));
+      expect(lengths.size, JSON.stringify(h)).toBe(1);
+    }
+  });
+
+  it('mock data version 1 stays as it was (suites frozen on it)', async () => {
+    const r = await compileText(FORECAST);
+    const v1 = (await handleMockRequest(r.mockModel!, new MockStore({ seed: 3 }), 'eval:run:dv1:1', { method: 'GET', path: ASKED })).body as Obj;
+    expect(v1.latitude).not.toBe(60.17);
   });
 });
 

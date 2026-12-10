@@ -1,5 +1,5 @@
 export { COMPILER_VERSION } from './version.js';
-export { compile, detectSpec, specFormatOf, buildHash, finalize, agentDefinition, withNamespace, type CompileHooks, type CompileResult, type CompileStage, type DetectedSpec } from './compile.js';
+export { compile, detectSpec, specFormatOf, buildHash, finalize, agentDefinition, withNamespace, toolInNamespace, stubsInNamespace, type CompileHooks, type CompileResult, type CompileStage, type DetectedSpec } from './compile.js';
 export { compileOpenApi, cleanDescription, authHintOf, type AuthHint, type OpenApiCompileOutput } from './openapi/compile-openapi.js';
 export { matchErrorBody, parseErrorWhen, parseBodyPath, statusOfErrorCode, errorRuleProblem, detectErrorBody, type BodyError, type ErrorWhen } from './error-body.js';
 export { SchemaResolver, schemaDepth, countFields, defsOf, derefSchema, defRefName, withDefs, pruneDefs, INPUT_SCHEMA_LIMITS, OUTPUT_SCHEMA_LIMITS, OMITTED_KEY, type SchemaLimits, type ConvertResult } from './openapi/schema.js';

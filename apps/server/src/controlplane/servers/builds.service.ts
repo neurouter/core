@@ -1,7 +1,7 @@
 import { promisify } from 'node:util';
 import { gunzipSync, gzip, gzipSync } from 'node:zlib';
 import type { Kysely, Selectable } from 'kysely';
-import { buildHash, COMPILER_VERSION, diffSpecs, type CompileResult } from '@neurouter/compiler';
+import { buildHash, COMPILER_VERSION, diffSpecs, stubsInNamespace, toolInNamespace, type CompileResult } from '@neurouter/compiler';
 import type { Diagnostic, SpecFormat, ToolDef } from '@neurouter/shared';
 import type { CoordinationStore } from '../../kernel/coordination/types.js';
 import type { BuildsTable, MainDB } from '../../kernel/db/schema.js';
@@ -14,15 +14,27 @@ import { parseJsonColumn, toJsonColumn } from '../../kernel/lib/json.js';
 import { CONFIG_CHANGED } from '../../kernel/runtime-config.js';
 import { AppError } from '../../kernel/lib/errors.js';
 import { serverCompiles, summarize, type CompileKeyInput, type CompileSummary } from './compile-cache.js';
-import { compileRunner, type CompileJob } from './compile-runner.js';
+import { buildInfo, compileRunner, type BuildInfo, type BuildPack, type CompileJob } from './compile-runner.js';
 
 export type BuildRow = Selectable<BuildsTable>;
 
 export interface BuildOutcome {
   build: BuildRow;
-  result: CompileResult;
+  /** the compile, when the build was made from one (not from a `BuildPack`) */
+  result?: CompileResult;
+  /** what the build records of its compile (title, counts, diagnostics, …) */
+  info: BuildInfo;
   created: boolean;
 }
+
+/** A compile kept as a `BuildPack` (N-8), and the namespace its build is for (the server's slug). */
+export interface PackedCompile {
+  pack: BuildPack;
+  namespace: string;
+}
+
+/** Tools inserted per statement; the request thread yields between statements. */
+const TOOL_ROWS_PER_INSERT = 25;
 
 /** Text indexed for search beyond name/title/description: Python signature, params, example titles (§9.4). */
 export function searchText(t: ToolDef): string {
@@ -73,7 +85,7 @@ export function compileKeyOf(job: CompileJob): CompileKeyInput {
  * 422 spec_invalid / spec_unsupported when the compile has errors (before anything is stored). `specOnly`: ignore
  * errors the overlay causes (a re-import keeps the published overlay; its problems show on the build).
  */
-export function assertCompiles(r: CompileResult, opts: { specOnly?: boolean } = {}): void {
+export function assertCompiles(r: Pick<CompileResult, 'diagnostics'>, opts: { specOnly?: boolean } = {}): void {
   const errors = r.diagnostics.filter((d) => d.severity === 'error' && !(opts.specOnly && (d.overlayPath || d.code.startsWith('overlay'))));
   if (!errors.length) return;
   const unsupported = errors.find((d) => d.code === 'spec_unsupported');
@@ -156,21 +168,24 @@ export class BuildsService {
   /**
    * Creates (or reuses by hash) the build for spec rev × overlay rev. Temporary builds are never pinned.
    * `result`: the compile of exactly this input when the caller already has it (the wizard's preview, the check
-   * before a publish or re-import), so the spec is compiled once.
+   * before a publish or re-import), so the spec is compiled once. `packed`: the same as a `BuildPack` (Finish from
+   * the wizard's preview, N-8): its tools are parsed and renamed for `packed.namespace` one insert at a time, so no
+   * whole result is ever rebuilt on the request thread.
    */
-  async build(serverId: string, specRevisionId: string, overlayRevisionId: string | null, opts: { temporary?: boolean; overlayYaml?: string | null; pin?: boolean; result?: CompileResult } = {}): Promise<BuildOutcome> {
+  async build(serverId: string, specRevisionId: string, overlayRevisionId: string | null, opts: { temporary?: boolean; overlayYaml?: string | null; pin?: boolean; result?: CompileResult; packed?: PackedCompile } = {}): Promise<BuildOutcome> {
     const yaml = opts.overlayYaml !== undefined ? opts.overlayYaml : await this.overlayYaml(overlayRevisionId);
-    const result = opts.result ?? (await this.compileWith(serverId, yaml, specRevisionId));
+    const result = opts.packed ? undefined : (opts.result ?? (await this.compileWith(serverId, yaml, specRevisionId)));
+    const src = opts.packed ? fromPack(opts.packed) : fromResult(result!);
+    const info = src.info;
     // tenant-scope: tenant-from-row (the server id comes from a tenant-scoped caller; its tenant scopes the build rows)
     const s = await this.db.selectFrom('servers').select(['tenant_id']).where('id', '=', serverId).executeTakeFirstOrThrow();
-    const existing = await this.db.selectFrom('builds').selectAll().where('tenant_id', '=', s.tenant_id).where('server_id', '=', serverId).where('hash', '=', result.hash).executeTakeFirst();
+    const existing = await this.db.selectFrom('builds').selectAll().where('tenant_id', '=', s.tenant_id).where('server_id', '=', serverId).where('hash', '=', info.hash).executeTakeFirst();
     if (existing) {
       if (!opts.temporary && existing.status === 'ok' && opts.pin !== false) await this.afterBuild(serverId, existing.id, existing.temporary === 1 ? 'promote' : 'pin');
-      return { build: existing, result, created: false };
+      return { build: existing, ...(result ? { result } : {}), info, created: false };
     }
     const id = newId();
-    const status = result.ok ? 'ok' : 'error';
-    const visible = result.tools.filter((t) => !t.hidden);
+    const status = info.ok ? 'ok' : 'error';
     const row = {
       id,
       tenant_id: s.tenant_id,
@@ -179,53 +194,61 @@ export class BuildsService {
       overlay_revision_id: overlayRevisionId,
       temporary: opts.temporary ? (1 as const) : (0 as const),
       compiler_version: COMPILER_VERSION,
-      hash: result.hash,
+      hash: info.hash,
       status: status as 'ok' | 'error',
-      diagnostics: toJsonColumn(result.diagnostics),
-      tool_count: result.tools.length,
-      visible_count: visible.length,
-      write_tool_count: visible.filter((t) => t.risk.write).length,
-      hidden_count: result.tools.length - visible.length,
-      lint: toJsonColumn(result.lint),
-      lint_score: result.lint.score,
-      orphaned_overlay_keys: toJsonColumn(result.orphanedOverlayKeys),
-      profiles: toJsonColumn(result.profiles),
-      python_stubs: await gzOff(result.pythonStubs),
-      mock_model: result.mockModel ? await gzOff(result.mockModel) : null,
+      diagnostics: toJsonColumn(info.diagnostics),
+      tool_count: info.toolCount,
+      visible_count: info.visibleCount,
+      write_tool_count: info.writeToolCount,
+      hidden_count: info.toolCount - info.visibleCount,
+      lint: toJsonColumn(info.lint),
+      lint_score: info.lint.score,
+      orphaned_overlay_keys: toJsonColumn(info.orphanedOverlayKeys),
+      profiles: toJsonColumn(info.profiles),
+      python_stubs: await gzOff(info.pythonStubs),
+      mock_model: await src.mockModelGz(),
       created_at: this.clock.now(),
     };
     await this.db.transaction().execute(async (trx) => {
       await trx.insertInto('builds').values(row).execute();
       if (status === 'ok') {
-        const rows = result.tools.map((t) => ({
-          id: newId(),
-          tenant_id: s.tenant_id,
-          build_id: id,
-          server_id: serverId,
-          key: t.key,
-          name: t.name,
-          py_name: t.pyName,
-          title: t.title,
-          description: t.description,
-          kind: t.kind,
-          write: t.risk.write ? (1 as const) : (0 as const),
-          hidden: t.hidden ? (1 as const) : (0 as const),
-          pinned: t.pinned ? (1 as const) : (0 as const),
-          deprecated: t.deprecated ? (1 as const) : (0 as const),
-          tags: toJsonColumn(t.tags),
-          def: toJsonColumn(t),
-          def_hash: t.defHash,
-          search_text: searchText(t),
-        }));
-        for (let i = 0; i < rows.length; i += 25) await trx.insertInto('tools').values(rows.slice(i, i + 25)).execute();
+        // a statement at a time: a large spec's tools (Stripe: 27 MB of JSON) are never all built at once (N-8)
+        for (let i = 0; i < info.toolCount; i += TOOL_ROWS_PER_INSERT) {
+          const rows = [];
+          for (let j = i; j < Math.min(info.toolCount, i + TOOL_ROWS_PER_INSERT); j++) {
+            const { t, def } = src.tool(j);
+            rows.push({
+              id: newId(),
+              tenant_id: s.tenant_id,
+              build_id: id,
+              server_id: serverId,
+              key: t.key,
+              name: t.name,
+              py_name: t.pyName,
+              title: t.title,
+              description: t.description,
+              kind: t.kind,
+              write: t.risk.write ? (1 as const) : (0 as const),
+              hidden: t.hidden ? (1 as const) : (0 as const),
+              pinned: t.pinned ? (1 as const) : (0 as const),
+              deprecated: t.deprecated ? (1 as const) : (0 as const),
+              tags: toJsonColumn(t.tags),
+              def,
+              def_hash: t.defHash,
+              search_text: searchText(t),
+            });
+          }
+          await trx.insertInto('tools').values(rows).execute();
+        }
         await indexBuildTools(trx, this.dialect, id);
       }
     });
-    // tenant-scope: child-of-scoped (build just written for a tenant-scoped server)
-    const build = await this.db.selectFrom('builds').selectAll().where('id', '=', id).executeTakeFirstOrThrow();
+    // tenant-scope: child-of-scoped (build just written for a tenant-scoped server); its large columns are the ones just written
+    const stored = await this.db.selectFrom('builds').select(BUILD_COLUMNS_WITHOUT_BLOBS).where('id', '=', id).executeTakeFirstOrThrow();
+    const build: BuildRow = { ...stored, python_stubs: row.python_stubs, mock_model: row.mock_model };
     if (status === 'ok' && !opts.temporary && opts.pin !== false) await this.afterBuild(serverId, id, 'pin');
     if (status === 'ok') this.opts.onBuild?.(id);
-    return { build, result, created: true };
+    return { build, ...(result ? { result } : {}), info, created: true };
   }
 
   /**
@@ -280,6 +303,38 @@ export class BuildsService {
     const prev = prevBuildId ? await this.tools(prevBuildId) : [];
     return diffSpecs(prev, next.tools, overlayKeys);
   }
+}
+
+/** `builds` columns but the stored blobs (stubs, mock model: megabytes for a large spec). */
+export const BUILD_COLUMNS_WITHOUT_BLOBS = ['id', 'tenant_id', 'server_id', 'spec_revision_id', 'overlay_revision_id', 'temporary', 'compiler_version', 'hash', 'status', 'diagnostics', 'tool_count', 'visible_count', 'write_tool_count', 'hidden_count', 'lint', 'lint_score', 'orphaned_overlay_keys', 'profiles', 'created_at'] as const satisfies ReadonlyArray<Exclude<keyof BuildRow, 'python_stubs' | 'mock_model'>>;
+
+/** What `build` stores, from a compile result or from a `BuildPack`. */
+interface BuildSource {
+  info: BuildInfo;
+  /** tool `i` and its `tools.def` JSON */
+  tool(i: number): { t: ToolDef; def: string };
+  mockModelGz(): Promise<Buffer | null>;
+}
+
+function fromResult(r: CompileResult): BuildSource {
+  return { info: buildInfo(r), tool: (i) => ({ t: r.tools[i]!, def: toJsonColumn(r.tools[i]) }), mockModelGz: async () => (r.mockModel ? gzOff(r.mockModel) : null) };
+}
+
+/** A pack's tools renamed for `namespace` when it was compiled under another one (as `withNamespace` would). */
+function fromPack({ pack, namespace }: PackedCompile): BuildSource {
+  const from = Object.keys(pack.pythonStubs);
+  const rename = !(from.length === 1 && from[0] === namespace);
+  const { tools, mockModelGz, ...info } = pack;
+  return {
+    info: rename ? { ...info, pythonStubs: stubsInNamespace(info.pythonStubs, namespace) } : info,
+    tool: (i) => {
+      const t = JSON.parse(tools[i]!) as ToolDef;
+      if (!rename) return { t, def: tools[i]! };
+      const renamed = toolInNamespace(t, namespace);
+      return { t: renamed, def: toJsonColumn(renamed) };
+    },
+    mockModelGz: async () => (mockModelGz ? Buffer.from(mockModelGz.buffer, mockModelGz.byteOffset, mockModelGz.byteLength) : null),
+  };
 }
 
 export function contentHash(bytes: Uint8Array): string {

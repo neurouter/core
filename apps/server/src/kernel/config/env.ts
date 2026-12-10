@@ -172,6 +172,13 @@ export const EnvFields = z
      * container running out of memory. Default: a quarter of the container's memory, between 512 and 2048.
      */
     COMPILE_MAX_HEAP_MB: z.coerce.number().int().min(128).max(16384).optional(),
+    /**
+     * Share of one CPU a spec compile process may use (N-6), 0.1 to 1. A compile runs without V8 background threads
+     * (one CPU at most) and is paused for the rest of each 100 ms. Default 0.75: on a 2 vCPU instance a large compile
+     * then keeps the instance under ~40% CPU, where the deployment keeps routing requests to it; compiles take longer
+     * (GitHub's spec, 2 vCPU: about 1.6× as long as on a worker thread). 1 = no pause.
+     */
+    COMPILE_CPU_SHARE: z.coerce.number().min(0.1).max(1).default(0.75),
 
     EMBEDDINGS_ENABLED: zBool.default(true),
     EMBEDDINGS_MODEL: z.string().default('onnx-community/granite-embedding-small-english-r2-ONNX'),

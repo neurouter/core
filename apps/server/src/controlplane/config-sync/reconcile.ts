@@ -199,7 +199,7 @@ export class ConfigSync {
           });
           server = created.server;
           out.servers.created.push(s.slug);
-          for (const d of created.build.result.diagnostics.filter((x) => x.severity === 'error')) out.diagnostics.push({ ...d, message: `${s.slug}: ${d.message}` });
+          for (const d of created.build.info.diagnostics.filter((x) => x.severity === 'error')) out.diagnostics.push({ ...d, message: `${s.slug}: ${d.message}` });
         } else {
           await this.d.db
             .updateTable('servers').where('tenant_id', '=', tenantId)
