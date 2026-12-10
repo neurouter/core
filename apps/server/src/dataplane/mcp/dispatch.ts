@@ -477,7 +477,9 @@ export class Dispatcher {
     const api = format === 'python' && apiTools.length ? scriptApiFor(apiTools, ns, ctx.bundle.build.hash, ctx.bundle.environment.writes.confirm === 'none') : null;
     const tools = shown.map((h) => {
       // the effect sentence (a compiled description starts with the spec summary title)
-      const purpose = (h.tool ? firstSentence(h.description) : '') || (h.description.split('\n').find((l) => l.trim())?.trim().slice(0, 200) ?? h.title);
+      // a fragment that is no sentence (table cells, a bare heading) gives way to the operation summary (P7)
+      const effect = h.tool ? firstSentence(h.description) : '';
+      const purpose = (effect && (/[.!?)]$/.test(effect) || !h.title) ? effect : '') || h.title || effect || (h.description.split('\n').find((l) => l.trim())?.trim().slice(0, 200) ?? '');
       const ex = h.tool ? (toolExample(h.tool) ?? exampleArgs(h.tool)) : null;
       const sig = h.tool && api?.signatures[h.tool.name] ? api.signatures[h.tool.name] : h.pySignature;
       const python = format === 'python' && sig;

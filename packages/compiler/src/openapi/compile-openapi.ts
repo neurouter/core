@@ -81,7 +81,11 @@ export function cleanDescription(summary: unknown, description: unknown, fallbac
   let text = parts.join('\n\n');
   if (!text) return { text: fallback, fromSpec: false };
   text = text
-    .replace(/<\/?(?:p|br|div|span|code|pre|b|i|em|strong|a|ul|ol|li|h\d|table|tr|td|th|details|summary)(?:\s[^>]*)?\/?>/gi, '')
+    // a table (Asana's per-field "Field | Required Scope" list) and an inline icon are reference markup, not prose:
+    // stripped of their tags, their cells read as the tool's purpose ("Field Required Scope", P7)
+    .replace(/<table[\s>][\s\S]*?<\/table>/gi, '')
+    .replace(/<svg[\s>][\s\S]*?<\/svg>/gi, '')
+    .replace(/<\/?(?:p|br|hr|div|span|code|pre|b|i|em|strong|a|ul|ol|li|h\d|table|thead|tbody|tr|td|th|details|summary|img|sup|sub|blockquote)(?:\s[^>]*)?\/?>/gi, '')
     .replace(/\r\n/g, '\n')
     .replace(/\n{3,}/g, '\n\n')
     .trim();

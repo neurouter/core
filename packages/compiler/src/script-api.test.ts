@@ -4,7 +4,7 @@ import { describe, expect, it } from 'vitest';
 import { describeTool } from './describe.js';
 import { pyArgMap } from './stubs.js';
 import { firstSentence, generateOpsStubV2, looseArgType, pyCallText, scriptApi, scriptErrorClass, scriptErrorType, scriptPrelude } from './script-api.js';
-import { compileFile, GITHUB_SUBSET, REPO } from './test/fixtures.js';
+import { compileFile, compileText, GITHUB_SUBSET, REPO } from './test/fixtures.js';
 
 const ACME = path.join(REPO, 'examples/acme-orders/openapi.yaml');
 const GITHUB_AGENT_READY = readFileSync(path.join(REPO, 'examples/github/agent-ready.overlay.yaml'), 'utf8');
@@ -87,5 +87,33 @@ describe('contract-2 script API', () => {
     const t = r.tools.find((x) => x.name === 'create_order')!;
     expect(pyCallText(t, { customerId: 'customer_1', items: [{ sku: 'a', quantity: 1 }] })).toBe('acme.create_order(customer_id="customer_1", items=[{"sku": "a", "quantity": 1}])');
     expect(firstSentence('Cancels an order. Paid orders are refunded.')).toBe('Cancels an order.');
+  });
+});
+
+describe('purposes from descriptions with HTML tables and icons (P7)', () => {
+  const SPEC = JSON.stringify({
+    openapi: '3.0.0',
+    info: { title: 'Tasks', version: '1' },
+    paths: {
+      '/tasks/{task_gid}': {
+        get: {
+          operationId: 'get_task',
+          summary: 'Get a task',
+          description:
+            '<b>Required scope: </b><code>tasks:read</code>\n\n<table>\n  <tr>\n    <th>Field</th>\n    <th>Required Scope</th>\n  </tr>\n  <tr>\n    <td><code>memberships</code></td>\n    <td><code>projects:read</code></td>\n  </tr>\n</table>\n\nReturns the complete task record for a single task.',
+          parameters: [{ name: 'task_gid', in: 'path', required: true, schema: { type: 'string' }, description: '<a href="/x">Task id <svg width="15"><path d="M4 1"></path></svg></a>' }],
+          responses: { '200': { description: 'ok', content: { 'application/json': { schema: { type: 'object', properties: { gid: { type: 'string' } } } } } } },
+        },
+      },
+    },
+  });
+
+  it('a table is dropped, not flattened into the purpose; markup leaves no tags behind', async () => {
+    const r = await compileText(SPEC);
+    const t = r.tools.find((x) => x.name === 'get_task')!;
+    expect(t.description).not.toMatch(/Field|Required Scope|projects:read|<|svg/);
+    expect(firstSentence(t.description)).toBe('Returns the complete task record for a single task.');
+    const p = (t.inputSchema.properties as Record<string, { description?: string }>).task_gid!.description;
+    expect(p).toBe('Task id');
   });
 });
