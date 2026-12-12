@@ -248,6 +248,8 @@ export interface ScriptApi {
   signatures: Record<string, string>;
   /** docstring bodies per tool name (search `detail: "full"`) */
   docs: Record<string, string>;
+  /** the TypedDict declarations of the module by class name (search `detail: "full"` shows the ones a signature uses) */
+  types: Record<string, string>;
 }
 
 /** The contract-2 namespace stubs, signatures and type-check declarations for the given (visible, allowed) tools. */
@@ -287,7 +289,13 @@ export function scriptApi(tools: ToolDef[], ns: string, opts: ScriptApiOptions =
 
   // type-check declarations: each function is an object with __call__/page/pages; TypedDicts come from the module
   const alias = `_nr_t_${ns}`;
-  const names = new Set(reg.classes.map((c) => /^(?:class ([A-Za-z_][A-Za-z0-9_]*)|([A-Za-z_][A-Za-z0-9_]*) = TypedDict)/.exec(c)).map((m) => m?.[1] ?? m?.[2]).filter((x): x is string => Boolean(x)));
+  const types: Record<string, string> = {};
+  for (const c of reg.classes) {
+    const m = /^(?:class ([A-Za-z_][A-Za-z0-9_]*)|([A-Za-z_][A-Za-z0-9_]*) = TypedDict)/.exec(c);
+    const name = m?.[1] ?? m?.[2];
+    if (name) types[name] = c.trimEnd();
+  }
+  const names = new Set(Object.keys(types));
   const q = (s: string) => qualify(s, names, alias);
   // the type check takes what the gateway accepts for an argument (`looseArgType`); the stubs agents read keep the
   // spec's types, and the server's own extra parameters (cursor, limit, fields) keep theirs
@@ -317,7 +325,7 @@ export function scriptApi(tools: ToolDef[], ns: string, opts: ScriptApiOptions =
     `${ns}: _nr_ns_${ns}`,
     '',
   ].join('\n');
-  return { stubs, typeStubs, signatures, docs };
+  return { stubs, typeStubs, signatures, docs, types };
 }
 
 /** The function's parts with extra optional keyword parameters (names it already has are skipped). */
