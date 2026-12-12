@@ -392,7 +392,7 @@ export class ScriptRunner {
   private planOf(ctx: RunContext, planned: PlannedChange[]): unknown[] {
     return planned.map((p) => {
       const t = ctx.contract === 2 ? ctx.bundle.build.tools.find((x) => x.name === p.tool) : undefined;
-      return t ? writePlan(t, p.arguments) : { tool: p.tool, method: p.method, path: p.path, args: p.arguments };
+      return t ? writePlan(t, p.arguments, ctx.bundle.build.tools) : { tool: p.tool, method: p.method, path: p.path, args: p.arguments };
     });
   }
 
@@ -583,7 +583,7 @@ export class ScriptRunner {
         return refuse(await errorInfoFor(ctx, { code: 'invalid_args', message: '', text, name: t.name, tool: t, args, issues: [{ path: '/cursor', keyword: 'cursor', params: {}, message: problem }], next: [...keep, { tool: t.name, args }] }));
       }
     }
-    const out = await invoke(t, args, { planned, pace, ...(position ? { position } : {}), ...(signal ? { signal } : {}) });
+    const out = await invoke(t, args, { planned, pace, ...(position ? { position } : {}), ...(signal ? { signal } : {}), ...(sa.fields ? { selection: sa.fields } : {}) });
     if (!out.ok) {
       if (out.decision.startsWith('denied_')) onBlocked();
       if (out.draft.error) return refuse(await errorInfoFor(ctx, out.draft.error), planOf(out.draft.data));
@@ -762,7 +762,7 @@ export class ScriptRunner {
         if (!w.ok) innerFailed = true;
         return w;
       }
-      const key = ReadReplay.key(t.name, args, opts.position);
+      const key = ReadReplay.key(t.name, opts.selection ? { ...args, '\u0000fields': opts.selection } : args, opts.position);
       const hit = o.replay?.use.take(key);
       if (hit) {
         replayed++;
@@ -827,7 +827,7 @@ export class ScriptRunner {
           const argsIn = sa.args;
           // a page.next_cursor is for fn.page() / Result.next(); here only an upstream token is passed on
           if (sa.cursor !== undefined && !isNeurouterCursor(sa.cursor) && plan.cursor) argsIn[plan.cursor.arg] = sa.cursor;
-          const out = await invoke(t, argsIn, { planned, pace, ...(signal ? { signal } : {}) });
+          const out = await invoke(t, argsIn, { planned, pace, ...(signal ? { signal } : {}), ...(sa.fields ? { selection: sa.fields } : {}) });
           if (!out.ok) {
             blocked += out.decision.startsWith('denied_') ? 1 : 0;
             if (v2 && out.draft.error) return raise(await errorInfoFor(ctx, out.draft.error), planOf(out.draft.data));
@@ -1034,7 +1034,7 @@ function scriptFields(value: unknown, fields: string[], list: boolean, fn: strin
 }
 
 function innerValue(ctx: RunContext, out: { value?: unknown; decision: string; tool?: ToolDef }, args: Record<string, unknown>): unknown {
-  if (ctx.dryRun && out.decision === 'dry_run' && out.tool?.risk.write) return { plan: writePlan(out.tool, args) };
+  if (ctx.dryRun && out.decision === 'dry_run' && out.tool?.risk.write) return { plan: writePlan(out.tool, args, ctx.bundle.build.tools) };
   return out.value ?? null;
 }
 

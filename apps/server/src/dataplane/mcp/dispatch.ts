@@ -26,6 +26,7 @@ import { adaptiveCount, coverage, matchCount, matchLabel, parseSearchArgs, scope
 import { pagingPlan } from '../paging/plan.js';
 import type { ErrorEvents } from '../pipeline/errors.js';
 import { listFiltersOn } from '../paging/where.js';
+import { LIST_BUDGET_FLOOR } from '../paging/fit.js';
 
 export interface DispatchDeps {
   pipeline: Pipeline;
@@ -421,7 +422,8 @@ export class Dispatcher {
       const rendered = this.renderHits(ctx, hits.slice(0, shownN), format, full);
       // the group's other keys (counts, match, more) and each hit's similarity count against the budget too
       const overhead = 160 + q.length + 22 * rendered.length;
-      const fit = fitSearchHits(rendered, Math.max(1000, budget - overhead), full);
+      // one tool asked for in full (not in a batch) gets the one-tool budget (P3b-03)
+      const fit = fitSearchHits(rendered, Math.max(1000, budget - overhead), full, batch ? undefined : SEARCH_ONE_TOOL_CHARS - overhead);
       const shown = fit.tools.length;
       const match: MatchLabel = matchLabel(q, hits, { mode: res.mode, floor, ignore });
       // B11 (0.5.1): a weak answer counts only the hits over the same floor as the weak flag (a nonsense query matched
@@ -450,11 +452,17 @@ export class Dispatcher {
     // a group over its share of the character budget: the dropped detail of one hit is one exact call away
     const cut = outs.find((o) => o.fit.cut);
     let truncated: Draft['truncated'] = null;
-    if (cut) {
+    if (cut?.fit.single) {
+      // one tool in full, cut to the one-tool budget: no other call shows more of it, so nothing points back here
+      const { compact, nested, lost } = cut.fit.single;
+      const name = cut.fit.tools[0]!.name;
+      const left = [...(compact ? ['parameter descriptions'] : []), ...(nested ? [`fields nested below level ${nested}`] : []), ...(cut.fit.fields.some((f) => f.endsWith('doc (shortened)')) ? ['the whole docstring'] : []), ...lost.filter((k) => k !== 'input_schema' && k !== 'types')];
+      urgent.push(lost.includes('input_schema') || lost.includes('types') ? `${name} is too large to show in full (${Math.max(budget, SEARCH_ONE_TOOL_CHARS)} chars); its signature lists the arguments.` : `${name} fit to ${Math.max(budget, SEARCH_ONE_TOOL_CHARS)} chars${left.length ? ` without ${left.join(', ')}` : ''}; ${nested ? 'every top-level' : 'every'} parameter is shown.`);
+    } else if (cut) {
       const f = cut.fit;
       const next = { tool: SEARCH_TOOLS, args: { query: f.cut!.name, limit: 1, ...(full ? { detail: 'full' } : {}) } };
       truncated = { ...(f.omitted ? { items_omitted: f.omitted } : {}), ...(f.fields.length ? { fields: f.fields } : {}), omitted_bytes: Math.max(0, f.fullChars - JSON.stringify({ tools: f.tools, total_matches: null }).length), next };
-      urgent.push(`Cut to ${budget} chars: ${f.detailed < f.tools.length ? `full detail for the top ${f.detailed} only` : 'shorter docs'}${f.omitted ? `, ${f.omitted} more hits omitted` : ''}. Use a narrower query or a smaller limit; truncated.next shows one tool in full.`);
+      urgent.push(`Cut to ${budget} chars: ${f.detailed < f.tools.length ? `full detail for the top ${f.detailed} only` : 'shorter docs or schemas'}${f.omitted ? `, ${f.omitted} more hits omitted` : ''}. Use a narrower query or a smaller limit; truncated.next shows one tool in full.`);
     }
     const count = outs.reduce((n, o) => n + (o.group.shown as number), 0);
     const capped = outs.some((o) => o.total >= SEARCH_DEPTH);
@@ -486,6 +494,9 @@ export class Dispatcher {
       const signature = python ? pySignatureLine(sig!, h.pyName ?? `${ns}.${h.name}`) : `${h.name}(${h.args ?? ''})`;
       const example = ex ? (python && h.tool ? (h.tool.kind === 'composite' ? pyCall(h.pyName ?? h.tool.pyName, ex, h.tool) : pyCallText(h.tool, ex, ns)) : `${h.name}(${JSON.stringify(ex)})`) : undefined;
       const doc = full && python && h.tool ? api?.docs[h.tool.name] : undefined;
+      // the TypedDicts the signature names (a form or JSON body's fields; P3b-03: `body: CreateMessageRequest` alone
+      // said nothing about the fields to send)
+      const types = full && python && api ? usedTypes(sig!, api.types) : undefined;
       const returns = full && h.tool?.outputSchema ? topKeys(h.tool.outputSchema) : undefined;
       return {
         name: h.name,
@@ -497,6 +508,7 @@ export class Dispatcher {
         ...(full && h.inputSchema ? { input_schema: h.inputSchema } : {}),
         ...(returns ? { returns } : {}),
         ...(doc ? { doc } : {}),
+        ...(types ? { types } : {}),
       };
     });
     return tools;
@@ -589,58 +601,170 @@ export function callToolRepair(args: Record<string, unknown>): Array<{ tool: str
 /** A batch answer over this many characters leaves out the data of its largest items (~16k tokens). */
 const BATCH_CHARS = 64 * 1024;
 
-/** `def list_orders(*, status: … = None) -> ListOrdersResult` → `acme.list_orders(*, status: … = None) -> ListOrdersResult`. */
-/** Hits that keep their full detail (`doc`, `input_schema`, `returns`) and example when a search result is cut. */
+/** Hits that keep their full detail (`doc`, `input_schema`, `types`, `returns`) and example when a search result is cut. */
 const SEARCH_TOP_HITS = 3;
 /** A top hit's docstring is cut to this many characters when the result is still over its budget. */
 const SEARCH_DOC_SHORT = 600;
+/**
+ * P3b-03: the budget of a search that shows one tool in full (`limit: 1`, `detail: "full"`, the `truncated.next` of a
+ * cut search): a tool result's least budget (`LIST_BUDGET_FLOOR`, ~6k tokens), so a large form or JSON body
+ * still shows every parameter. Before, such a tool lost its whole schema to the 8,192-char search budget, and the
+ * "show it in full" call was the same call.
+ */
+export const SEARCH_ONE_TOOL_CHARS = LIST_BUDGET_FLOOR;
+/** Parameter descriptions are cut to this many characters in a compact input schema (then dropped). */
+const SCHEMA_DESC_SHORT = 80;
+/** Enums longer than this are cut in a compact input schema (with a last `"…"` value). */
+const SCHEMA_ENUM_MAX = 24;
+/** The TypedDicts a code-mode hit shows (the ones its signature uses, then the ones those use). */
+const SEARCH_TYPES_MAX = 12;
 
-type SearchHitOut = { name: string; example?: string; doc?: string; input_schema?: unknown; returns?: unknown } & Record<string, unknown>;
+type SearchHitOut = { name: string; example?: string; doc?: string; input_schema?: unknown; types?: string; returns?: unknown } & Record<string, unknown>;
+
+/** Keywords a compact input schema keeps: names, types, required, enums and structure (no prose, no examples). */
+const SCHEMA_KEEP = new Set(['type', 'properties', 'required', 'items', 'enum', 'const', 'anyOf', 'oneOf', 'allOf', '$ref', '$defs', 'additionalProperties', 'format', 'nullable', 'default', 'description']);
+
+/**
+ * An input schema without what a call does not need: every parameter keeps its name, type, required flag and enum;
+ * descriptions are cut to `desc` characters (0 drops them), examples, titles, patterns and lengths go. Objects nested
+ * deeper than `depth` levels of properties are collapsed to `{type: "object", description: "N fields: …"}`.
+ */
+export function compactSchema(schema: unknown, desc: number, depth = Infinity): unknown {
+  const walk = (x: unknown, level: number): unknown => {
+    if (Array.isArray(x)) return x.map((y) => walk(y, level));
+    if (!x || typeof x !== 'object') return x;
+    const o = x as Record<string, unknown>;
+    if (level > depth && o.properties && typeof o.properties === 'object') {
+      const names = Object.keys(o.properties);
+      return { type: 'object', description: `${names.length} fields: ${names.slice(0, 6).join(', ')}${names.length > 6 ? ', …' : ''}` };
+    }
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(o)) {
+      if (!SCHEMA_KEEP.has(k)) continue;
+      if (k === 'description') {
+        if (desc > 0 && typeof v === 'string' && v.trim()) out[k] = v.length <= desc ? v : `${v.slice(0, desc - 1)}…`;
+      } else if (k === 'properties' || k === '$defs') {
+        out[k] = v && typeof v === 'object' ? Object.fromEntries(Object.entries(v as Record<string, unknown>).map(([n, p]) => [n, walk(p, k === 'properties' ? level + 1 : level)])) : v;
+      } else if (k === 'enum' && Array.isArray(v) && v.length > SCHEMA_ENUM_MAX) {
+        out[k] = [...v.slice(0, SCHEMA_ENUM_MAX), '…'];
+      } else if (k === 'default' && typeof v === 'string' && v.length > 40) {
+        continue;
+      } else out[k] = k === 'enum' || k === 'const' || k === 'required' || k === 'default' ? v : walk(v, level);
+    }
+    return out;
+  };
+  return walk(schema, 0);
+}
+
+export interface SearchFit<T> {
+  tools: T[];
+  omitted: number;
+  fields: string[];
+  detailed: number;
+  fullChars: number;
+  /** the best-ranked hit that lost detail (or the first dropped one): the subject of the "show one tool in full" next call */
+  cut: { name: string } | null;
+  /** a single hit in full was cut: whether its schema lost descriptions, and the keys it lost (no other call shows more) */
+  single: { compact: boolean; nested: number | null; lost: string[] } | null;
+}
 
 /**
  * H5: fits contract-2 search hits into `budget` characters (the JSON of `{tools, total_matches}`), degrading in order:
- * hits after the top 3 lose their full detail, then their examples; the top hits' docstrings are shortened; then
- * hits are dropped from the end (at least one stays, losing its detail if it alone is over). `cut` is the first hit
- * that lost detail (or the first dropped one), the subject of the "show one tool in full" next call.
+ * hits after the top 3 lose their full detail, then their examples; the top hits' docstrings are shortened and their
+ * input schemas compacted (descriptions shortened, then dropped, then deep nesting collapsed: every top-level
+ * parameter stays with its type and required flag); then hits are dropped from
+ * the end. At least one stays; it loses its example, result keys, docstring, types and schema in that order while it
+ * alone is over. A single hit asked for in full (`oneTool`, P3b-03) is fit into the larger of `budget` and `oneTool`
+ * the same way, and `single` says what it lost (there is no bigger view to point at).
  */
-export function fitSearchHits<T extends SearchHitOut>(input: T[], budget: number, full: boolean): { tools: T[]; omitted: number; fields: string[]; detailed: number; fullChars: number; cut: { name: string } | null } {
+export function fitSearchHits<T extends SearchHitOut>(input: T[], budget0: number, full: boolean, oneTool?: number): SearchFit<T> {
   const size = (ts: T[]) => JSON.stringify({ tools: ts, total_matches: null }).length;
   const fullChars = size(input);
-  if (fullChars <= budget) return { tools: input, omitted: 0, fields: [], detailed: input.length, fullChars, cut: null };
+  const one = full && input.length === 1 && oneTool !== undefined;
+  const budget = one ? Math.max(budget0, oneTool) : budget0;
+  if (fullChars <= budget) return { tools: input, omitted: 0, fields: [], detailed: input.length, fullChars, cut: null, single: null };
   const tools = input.map((t) => ({ ...t }));
   const fields: string[] = [];
-  let cut: { name: string } | null = null;
+  const lost: string[] = [];
+  let compact = false;
+  let nested: number | null = null;
+  // the best-ranked hit that lost detail (or was dropped): the subject of the "show one tool in full" next call
+  let cutAt = Infinity;
+  const mark = (i: number) => {
+    cutAt = Math.min(cutAt, i);
+  };
   const range = (from: number, to: number) => (to - from > 1 ? `tools[${from}-${to - 1}]` : `tools[${from}]`);
   const strip = (from: number, keys: Array<keyof SearchHitOut>, label: string) => {
     let hit = false;
-    for (const t of tools.slice(from)) for (const k of keys) if (t[k] !== undefined) {
-      delete t[k];
-      hit = true;
-      cut ??= { name: t.name };
-    }
+    tools.slice(from).forEach((t, j) => {
+      for (const k of keys) if (t[k] !== undefined) {
+        delete t[k];
+        hit = true;
+        if (from === 0) lost.push(k as string);
+        mark(from + j);
+      }
+    });
     if (hit) fields.push(`${range(from, tools.length)}.${label}`);
   };
-  if (full) strip(SEARCH_TOP_HITS, ['doc', 'input_schema', 'returns'], 'doc');
+  if (full) strip(SEARCH_TOP_HITS, ['doc', 'input_schema', 'types', 'returns'], 'doc');
   if (size(tools) > budget) strip(SEARCH_TOP_HITS, ['example'], 'example');
   if (size(tools) > budget) {
     let hit = false;
-    for (const t of tools.slice(0, SEARCH_TOP_HITS)) if (typeof t.doc === 'string' && t.doc.length > SEARCH_DOC_SHORT) {
+    tools.slice(0, SEARCH_TOP_HITS).forEach((t, j) => {
+      if (typeof t.doc !== 'string' || t.doc.length <= SEARCH_DOC_SHORT) return;
       t.doc = `${t.doc.slice(0, SEARCH_DOC_SHORT)}…`;
       hit = true;
-      cut ??= { name: t.name };
-    }
+      mark(j);
+    });
     if (hit) fields.push(`${range(0, Math.min(SEARCH_TOP_HITS, tools.length))}.doc (shortened)`);
+  }
+  // the top hits' input schemas: shorter descriptions, then none; every parameter's name, type and required flag stay
+  // (a huge body, P3b-03: nested objects collapse level by level, the top-level parameters stay)
+  for (const [desc, depth] of [[SCHEMA_DESC_SHORT, Infinity], [0, Infinity], [0, 4], [0, 3], [0, 2], [0, 1]] as const) {
+    if (size(tools) <= budget) break;
+    let hit = false;
+    tools.slice(0, SEARCH_TOP_HITS).forEach((t, j) => {
+      if (t.input_schema === undefined) return;
+      const c = compactSchema(t.input_schema, desc, depth);
+      if (JSON.stringify(c).length >= JSON.stringify(t.input_schema).length) return;
+      t.input_schema = c;
+      hit = true;
+      compact = true;
+      mark(j);
+    });
+    if (hit) {
+      if (depth !== Infinity) nested = depth;
+      fields.push(`${range(0, Math.min(SEARCH_TOP_HITS, tools.length))}.input_schema (${desc ? 'descriptions shortened' : depth === Infinity ? 'no descriptions' : `fields below level ${depth} collapsed`})`);
+    }
   }
   let omitted = 0;
   while (tools.length > 1 && size(tools) > budget) {
-    const dropped = tools.pop()!;
+    tools.pop();
     omitted++;
-    if (!cut) cut = { name: dropped.name };
+    mark(tools.length);
   }
-  if (size(tools) > budget) strip(0, ['doc', 'input_schema', 'returns', 'example'], 'detail');
-  if (!cut && omitted) cut = { name: input[tools.length]!.name };
-  const detailed = full ? tools.filter((t) => t.doc !== undefined || t.input_schema !== undefined).length : tools.length;
-  return { tools, omitted, fields, detailed, fullChars, cut };
+  // one hit left and still over: the least useful detail first, the parameters last
+  for (const keys of [['example', 'returns'], ['doc'], ['types'], ['input_schema']] as Array<Array<keyof SearchHitOut>>) {
+    if (size(tools) <= budget) break;
+    strip(0, keys, keys.join('/'));
+  }
+  const cut = cutAt === Infinity ? null : { name: input[cutAt]!.name };
+  const detailed = full ? tools.filter((t) => t.doc !== undefined || t.input_schema !== undefined || t.types !== undefined).length : tools.length;
+  return { tools, omitted, fields, detailed, fullChars, cut, single: one && cut ? { compact, nested, lost } : null };
+}
+
+/** The TypedDict declarations a signature uses, then the ones those use (breadth first, at most `SEARCH_TYPES_MAX`). */
+export function usedTypes(sig: string, types: Record<string, string>): string | undefined {
+  const names = (text: string) => (text.match(/[A-Za-z_][A-Za-z0-9_]*/g) ?? []).filter((w) => Object.hasOwn(types, w));
+  const seen = new Set<string>();
+  const queue = names(sig.split('->')[0]!);
+  while (queue.length && seen.size < SEARCH_TYPES_MAX) {
+    const n = queue.shift()!;
+    if (seen.has(n)) continue;
+    seen.add(n);
+    queue.push(...names(types[n]!.split('\n').slice(1).join('\n')));
+  }
+  return seen.size ? [...seen].map((n) => types[n]).join('\n') : undefined;
 }
 
 function pySignatureLine(sig: string, pyName: string): string {

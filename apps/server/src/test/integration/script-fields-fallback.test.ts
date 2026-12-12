@@ -15,14 +15,26 @@ type Env = Record<string, any>;
 const TYPES = `type Query {
   "One issue."
   issue(id: ID!): Issue
+  "All teams."
+  teams(first: Int, after: String): TeamConnection!
 }
 type Mutation {
   "Create an issue."
   issueCreate(input: IssueCreateInput!): IssuePayload!
+  "Update an issue."
+  issueUpdate(id: String!, input: IssueUpdateInput!): IssuePayload!
 }
 input IssueCreateInput { title: String! priority: Int }
+input IssueUpdateInput { priority: Int }
 type IssuePayload { lastSyncId: Float! issue: Issue success: Boolean! }
-type Issue { id: ID! identifier: String! title: String! priority: Int! }
+type Issue { id: ID! identifier: String! title: String! priority: Int! assignee: User creator: User state: WorkflowState team: Team }
+type User { id: ID! name: String! email: String! }
+type WorkflowState { id: ID! name: String! type: String! color: String! description: String position: Float! }
+type Team { id: ID! key: String! name: String! description: String color: String icon: String timezone: String private: Boolean! cyclesEnabled: Boolean! issueCount: Int! organization: Organization }
+type Organization { id: ID! name: String! urlKey: String! }
+type TeamConnection { edges: [TeamEdge!]! nodes: [Team!]! pageInfo: PageInfo! }
+type TeamEdge { node: Team! cursor: String! }
+type PageInfo { hasNextPage: Boolean! endCursor: String }
 `;
 
 /**
@@ -41,6 +53,8 @@ describe('run_script fields: fallback and mutation payloads', () => {
     const schema = buildSchema(TYPES);
     const rootValue = {
       issue: ({ id }: { id: string }) => ({ id: 'u-19', identifier: id, title: 'Seed issue', priority: 2 }),
+      teams: () => ({ nodes: [{ id: 't-1', key: 'ENG', name: 'Engineering', description: 'd', color: '#fff', icon: null, timezone: 'UTC', private: false, cyclesEnabled: true, issueCount: 3, organization: { id: 'o-1', name: 'Org', urlKey: 'org' } }], pageInfo: { hasNextPage: false, endCursor: null } }),
+      issueUpdate: ({ id, input }: { id: string; input: { priority?: number } }) => ({ lastSyncId: 874, success: true, issue: { id: 'u-19', identifier: id, title: 'Seed issue', priority: input.priority ?? 2, state: { id: 's-2', name: 'In Progress', type: 'started', color: '#0f0', description: null, position: 2 }, team: { id: 't-1', key: 'ENG', name: 'Engineering', private: false, cyclesEnabled: true, issueCount: 3 } } }),
       issueCreate: ({ input }: { input: { title: string; priority?: number } }) => ({ lastSyncId: 873, success: true, issue: { id: 'u-67', identifier: 'ENG-67', title: input.title, priority: input.priority ?? 0 } }),
     };
     api = createServer((req, res) => {
@@ -114,5 +128,31 @@ describe('run_script fields: fallback and mutation payloads', () => {
     expect(tool.ok, JSON.stringify(tool.error)).toBe(true);
     expect(tool.data).toEqual({ success: true, issue: { identifier: 'ENG-67' } });
     expect(queries[0]).toMatch(/issue \{\s+identifier\s+\}/);
+  });
+
+  it('P3b-02: script fields narrow the selection of a connection (nodes) the API computes', async () => {
+    queries.length = 0;
+    const r = await run('return tracker.teams(first=100, fields=["id", "key", "name"])');
+    expect(r.ok, JSON.stringify(r.error)).toBe(true);
+    expect(JSON.stringify(r.data)).toContain('"key":"ENG"');
+    expect(JSON.stringify(r.data)).not.toContain('Engineering","description');
+    // the query sent upstream selects only the requested fields of each node (and the page info)
+    const q = queries.at(-1)!;
+    expect(q).toMatch(/nodes \{\s+id\s+key\s+name\s+\}/);
+    expect(q).not.toMatch(/cyclesEnabled|issueCount|timezone/);
+    expect(q).toContain('pageInfo');
+  });
+
+  it('P3b-01: dotted fields resolve under a mutation payload in scripts (selected upstream and projected)', async () => {
+    queries.length = 0;
+    const r = await run('return tracker.issue_update(id="ENG-19", input={"priority": 3}, fields=["identifier", "state.name", "team.key"])');
+    expect(r.ok, JSON.stringify(r.error)).toBe(true);
+    expect(r.data).toEqual({ issue: { identifier: 'ENG-19', state: { name: 'In Progress' }, team: { key: 'ENG' } } });
+    expect(r.hint ?? '').not.toContain('not found');
+    expect(queries.at(-1)).toMatch(/state \{\s+name\s+\}/);
+    // tool mode: the same
+    const tool = await call('issue_update', { id: 'ENG-19', input: { priority: 3 }, fields: ['identifier', 'state.name'] });
+    expect(tool.ok, JSON.stringify(tool.error)).toBe(true);
+    expect(tool.data).toEqual({ issue: { identifier: 'ENG-19', state: { name: 'In Progress' } } });
   });
 });

@@ -92,6 +92,11 @@ export interface InvokeOptions {
   position?: CursorPayload;
   /** Inner script calls: wait for a rate-limit token within this budget instead of failing at once (0.3.3, R1). */
   pace?: PaceBudget | null;
+  /**
+   * Scripts: the call's `fields`. On a GraphQL tool they narrow the selection set the API computes, as tool-mode
+   * `fields` do (P3b-01/02); the script projects the value itself.
+   */
+  selection?: string[];
 }
 
 export interface ToolOutcome {
@@ -484,7 +489,7 @@ export class Pipeline {
     // 8a contract 2: `dry_run: true` returns the plan; outside prod a destructive tool's plan carries the confirmed call
     if (own?.dryRun && tool.risk.write) {
       step('dry_run', 'pass', 'dry_run argument');
-      const p = await this.labelled(ctx, tool, agentArgs, writePlan(tool, agentArgs));
+      const p = await this.labelled(ctx, tool, agentArgs, writePlan(tool, agentArgs, ctx.bundle.build.tools));
       const value = { plan: p, ...(tokenGate && confirmName ? { next: { tool: tool.name, args: { ...bound, [confirmName]: this.d.confirms!.mint(binding) } } } : {}) };
       record('dry_run', 'ok', { output: value });
       return { ok: true, unknown: false, decision: 'dry_run', status: 'ok', value, result: v1Result(compactJson(value), value, { ...metaBase(), [META_DRY_RUN]: true }), auditId, tool, draft: okDraft(value, { flags: ['dry_run'], write: true, meta: metaBase() }) };
@@ -504,7 +509,7 @@ export class Pipeline {
     // 9a contract 2 (D5), outside prod: a destructive call needs a confirm token from its own plan; script runs
     // need the call in the plan approved with a token (run_script answers the token round itself)
     const confirmationRequired = async (problem: ConfirmProblem | 'script' | null): Promise<ToolOutcome> => {
-      const p = problem === 'script' ? writePlan(tool!, agentArgs) : await this.labelled(ctx, tool!, agentArgs, writePlan(tool!, agentArgs));
+      const p = problem === 'script' ? writePlan(tool!, agentArgs, ctx.bundle.build.tools) : await this.labelled(ctx, tool!, agentArgs, writePlan(tool!, agentArgs, ctx.bundle.build.tools));
       const why = problem === 'expired' ? 'The confirm token expired (5 minutes). ' : problem === 'used' ? 'The confirm token was already used. ' : problem === 'mismatch' || problem === 'malformed' ? 'The confirm token is for another call. ' : '';
       const script = problem === 'script';
       const token = script ? null : this.d.confirms!.mint(binding);
@@ -552,7 +557,7 @@ export class Pipeline {
               meta: { [META_PLANNED_CHANGES]: [change] },
               audit: { output: { planned: [change] } },
               spec: { text: `${tool.name} needs your user's approval in ${where} and this client cannot ask; nothing changed. Show data.plan to the user.`, ...(ctx.contract === 2 && ctx.bundle.server.opsTools.end_task ? { next: [{ tool: 'neurouter_report', args: { kind: 'blocked', text: `needs approval for ${tool.name} in ${where}` } }] } : {}) },
-              data: { plan: ctx.contract === 2 ? await this.labelled(ctx, tool, agentArgs, writePlan(tool, agentArgs)) : { tool: change.tool, method: change.method, path: change.path, args: change.arguments } },
+              data: { plan: ctx.contract === 2 ? await this.labelled(ctx, tool, agentArgs, writePlan(tool, agentArgs, ctx.bundle.build.tools)) : { tool: change.tool, method: change.method, path: change.path, args: change.arguments } },
             });
           }
           return fail('denied_confirmation', 'blocked', 'confirmation_unsupported', `This client cannot ask the user to confirm writes in ${where}; ${tool.name} was not called.`, {}, { spec: { text: `This client cannot ask the user to confirm writes in ${where}; ${tool.name} was not called. Nothing changed.` } });
@@ -590,7 +595,7 @@ export class Pipeline {
     // `limits.upstreamConcurrency` caps in-flight upstream calls of the environment.
     const upstreamOpts = { retry: tool.risk.write ? null : { ...UPSTREAM_RETRY, ...(opts.pace ? { deadline: opts.pace.deadline } : {}) }, maxConcurrent: lim.upstreamConcurrency ?? null };
     // GraphQL: contract 2 `fields` narrows the selection set the API computes and sends
-    const gqlDocument = tool.binding.type === 'graphql' ? graphqlDocument(tool, own?.fields, () => ctx.bundle.build.mockModel()) : '';
+    const gqlDocument = tool.binding.type === 'graphql' ? graphqlDocument(tool, own?.fields ?? opts.selection, () => ctx.bundle.build.mockModel()) : '';
     try {
       if (toMock) {
         step('routing', 'pass', 'mock');
@@ -1009,7 +1014,7 @@ export class Pipeline {
 
   /** Contract 2: the prod approval prompt also says what the write does and whether it can be undone. */
   confirmMessageV2(ctx: RunContext, tool: ToolDef, args: Record<string, unknown>): string {
-    const p = writePlan(tool, args);
+    const p = writePlan(tool, args, ctx.bundle.build.tools);
     return `${this.confirmMessage(ctx, tool, args)}\nEffect: ${p.effect}${p.target ? ` (${p.target})` : ''}\n${p.reversible ? 'Can be undone.' : 'Irreversible.'}`;
   }
 

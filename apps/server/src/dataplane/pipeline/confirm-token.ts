@@ -5,6 +5,7 @@ import { newId } from '../../kernel/lib/ids.js';
 import type { Keyring } from '../../kernel/secrets/keyring.js';
 import { nounOf, pathId } from '../envelope/relations.js';
 import { CursorCodec, CursorError } from '../paging/cursor.js';
+import { writeReversible } from './reversible.js';
 
 /** Confirm tokens last 5 minutes (contract-v2 §4.6). */
 export const CONFIRM_TOKEN_TTL_MS = 5 * 60_000;
@@ -80,8 +81,11 @@ export interface WritePlan {
   before?: Record<string, unknown>;
 }
 
-/** `cancel_order(order_id=order_1)` → target `order order_1`, effect from the description (the paragraph after the title, else its first sentence). */
-export function writePlan(t: ToolDef, args: Record<string, unknown>): WritePlan {
+/**
+ * `cancel_order(order_id=order_1)` → target `order order_1`, effect from the description (the paragraph after the title,
+ * else its first sentence). `tools` (the build's) tell whether a create can be undone (`writeReversible`).
+ */
+export function writePlan(t: ToolDef, args: Record<string, unknown>, tools: readonly ToolDef[]): WritePlan {
   const method = t.binding.type === 'http' ? t.binding.method : t.binding.type === 'graphql' ? 'POST' : 'SCRIPT';
   const path = t.binding.type === 'http' ? t.binding.pathTemplate : t.binding.type === 'graphql' ? `graphql:${t.binding.operationType}` : t.name;
   const id = pathId(t, args);
@@ -89,7 +93,7 @@ export function writePlan(t: ToolDef, args: Record<string, unknown>): WritePlan 
 
   const text = (paras.length > 1 ? paras[1] : paras[0]) ?? t.title ?? t.name;
   const sentence = /^(.{10,200}?[.!?])(\s|$)/.exec(text)?.[1] ?? text.slice(0, 200);
-  return { tool: t.name, ...(id ? { target: `${nounOf(t)} ${String(id.value).slice(0, 60)}` } : {}), method, path, args, reversible: !t.risk.destructive, effect: text.length <= 200 ? text : sentence };
+  return { tool: t.name, ...(id ? { target: `${nounOf(t)} ${String(id.value).slice(0, 60)}` } : {}), method, path, args, reversible: writeReversible(t, tools), effect: text.length <= 200 ? text : sentence };
 }
 
 const LABEL_KEYS = ['name', 'title', 'display_name', 'displayName', 'login', 'email', 'number', 'customerId', 'customer_id', 'status', 'state'];
