@@ -50,8 +50,8 @@ export interface RunContext {
   mode: 'tool' | 'code';
   scriptRunId?: string;
   dryRun?: boolean;
-  /** Execute run bound to an approved plan (prod code mode, §9.7): `${tool}|${argsHash}` pairs. */
-  approvedPlan?: Set<string>;
+  /** Execute run bound to an approved plan (prod code mode, §9.7): `${tool}|${argsHash}` → calls left (each call uses one). */
+  approvedPlan?: Map<string, number>;
   traceparent: string | null;
   /** Gateway span of the MCP request (audit `span_id`); inner script calls share it. */
   spanId?: string | null;

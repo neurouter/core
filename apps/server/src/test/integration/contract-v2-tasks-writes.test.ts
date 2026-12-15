@@ -190,6 +190,36 @@ describe('contract 2: tasks, report, confirm tokens (acme, mock)', () => {
       expect((await env(c, 'run_script', { code: 'return len(acme.list_orders(limit=2)["items"])' })).data).toBe(2);
     });
 
+    // a script whose execute pass repeats an approved call (e.g. a list that grew after the dry run) gets that call
+    // as many times as the dry run planned it, no more
+    const repeatScript = (order: string) => `o = acme.cancel_order(order_id="${order}", reason="other")\nif "plan" in o:\n    return "planned"\ntry:\n    acme.cancel_order(order_id="${order}", reason="other")\n    return "repeated"\nexcept Exception as e:\n    return [ops.error(e)["code"], str(e), o["status"]]`;
+
+    it('run_script: a confirmed destructive call runs at most as many times as the plan has it', async () => {
+      const c = mcp();
+      await c.initialize();
+      const dry = await env(c, 'run_script', { code: repeatScript('order_15'), mode: 'dry_run' });
+      expect(dry.data.next.args).toMatchObject({ mode: 'execute', confirm: expect.stringMatching(/^ct_/) });
+      const run = await env(c, 'run_script', dry.data.next.args);
+      expect(run.ok, JSON.stringify(run.error)).toBe(true);
+      expect(run.data[0]).toBe('confirmation_required');
+      expect(run.data[1]).toMatch(/exceeds its approved count/);
+      expect(run.data[2]).toMatch(/cancelled|refunded/); // the planned call itself ran
+    });
+
+    it('prod: an approved script write runs at most as many times as the approved plan has it', async () => {
+      const prodKey = await keyFor(s, 'acme', 'prod', [...ALL]);
+      const asked: string[] = [];
+      const client = await mcpClient(s, 'acme', 'prod', prodKey, { elicitation: true, era: 'modern', headers: V2, onElicit: (m) => (asked.push(m), { approve: true }) });
+      const r = assertEnvelope(await client.callTool({ name: 'run_script', arguments: { code: repeatScript('order_16') } }), 'prod_repeat');
+      expect(r.ok, JSON.stringify(r.error)).toBe(true);
+      expect(asked).toHaveLength(1);
+      expect(asked[0]).toMatch(/makes 1 change/);
+      expect(r.data[0]).toBe('confirmation_declined');
+      expect(r.data[1]).toMatch(/exceeds its approved count/);
+      expect(r.data[2]).toMatch(/cancelled|refunded/);
+      await client.close();
+    });
+
     it('prod keeps human elicitation: a confirm token is never accepted, the prompt names effect and reversibility', async () => {
       const prodKey = await keyFor(s, 'acme', 'prod', [...ALL]);
       const asked: string[] = [];
