@@ -1,5 +1,5 @@
 import type { Kysely } from 'kysely';
-import { DEFAULT_CODE_LIMITS_CAP } from '@neurouter/shared';
+import { DEFAULT_CODE_LIMITS_CAP, type IdentityMapping } from '@neurouter/shared';
 import type { CoordinationStore } from '../coordination/types.js';
 import type { MainDB } from '../db/schema.js';
 import type { Clock } from '../lib/clock.js';
@@ -54,6 +54,8 @@ export interface SettingValues {
   nativeSearchClients: string[];
   /** Ids of users who have signed in at least once with a local link (first-start banner). */
   firstAdminSignedIn: boolean;
+  /** IdP claims and groups mapping of the organization (null = built-in defaults); `/api/settings/identity`, neurouter.yaml `identity`. */
+  identityMapping: IdentityMapping | null;
 }
 
 export type SettingKey = keyof SettingValues;
@@ -93,6 +95,7 @@ export const SETTING_DEFAULTS: SettingValues = {
   retentionDays: null,
   nativeSearchClients: [],
   firstAdminSignedIn: false,
+  identityMapping: null,
 };
 
 /**

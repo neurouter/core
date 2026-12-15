@@ -146,6 +146,12 @@ Neurouter uses the `email` claim only when `xms_edov` is `true`. Otherwise the s
 - **Identity:** the account is identified by `{tid}:{oid}`, the immutable object id within its tenant, not the
   per-app `sub` and not the email.
 
+## Groups and claims for policies
+
+Each sign-in also keeps the groups and allow-listed claims of its verified ID token, which policies can name. The
+`OIDC_*` provider and Microsoft yield groups by default; Google and GitHub yield none. See
+[groups-and-claims.md](groups-and-claims.md).
+
 ## How users are matched
 
 1. **Identity:** a sign-in is first matched by the provider identity (provider + subject, in `user_identities`).

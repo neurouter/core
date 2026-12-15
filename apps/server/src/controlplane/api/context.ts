@@ -9,6 +9,7 @@ import type { Clock } from '../../kernel/lib/clock.js';
 import type { RuntimeConfigSource } from '../../kernel/runtime-config.js';
 import type { NamedSecrets } from '../../kernel/secrets/named-secrets.js';
 import type { SettingsService } from '../../kernel/settings/settings.service.js';
+import type { IdentityService } from '../../kernel/identity/service.js';
 import type { CommittedAuditRow } from '../../kernel/audit/writer.js';
 import type { LocalLinkService } from '../auth/local-link.js';
 import type { LoginService } from '../auth/login.js';
@@ -50,6 +51,8 @@ export interface ApiContext {
   features: () => Promise<Record<string, unknown>>;
   version: string;
   settings: SettingsService;
+  /** IdP claims and groups mapping (`/api/settings/identity`, `/api/me/identity`). */
+  identity: IdentityService;
   audit: AuditRecorder;
   auditStore: AuditStore;
   jobs: JobsService;

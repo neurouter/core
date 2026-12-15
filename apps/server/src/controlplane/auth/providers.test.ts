@@ -39,7 +39,7 @@ describe('sign-in providers (mocked endpoints)', () => {
   describe('Google', () => {
     it('accepts a verified email; the token request carries the PKCE verifier', async () => {
       const id = await signIn(new GoogleProvider(opts()), { claims: { sub: 'g-1', email: 'Ann@Acme.dev', email_verified: true, name: 'Ann' } });
-      expect(id).toEqual({ subject: 'g-1', issuer: 'https://accounts.google.com', email: 'ann@acme.dev', emailUnverifiedReason: null, name: 'Ann' });
+      expect(id).toEqual({ subject: 'g-1', issuer: 'https://accounts.google.com', email: 'ann@acme.dev', emailUnverifiedReason: null, name: 'Ann', claims: expect.objectContaining({ iss: 'https://accounts.google.com', sub: 'g-1', email_verified: true }) });
       expect(idp.tokenRequests.at(-1)).toMatchObject({ code_verifier: verifier, redirect_uri: REDIRECT, grant_type: 'authorization_code' });
     });
 
@@ -68,7 +68,7 @@ describe('sign-in providers (mocked endpoints)', () => {
 
     it('accepts the email only with xms_edov=true; subject is tid:oid', async () => {
       const id = await signIn(new MicrosoftProvider(opts()), { claims: { ...ms, email: 'mia@contoso.example', xms_edov: true } });
-      expect(id).toEqual({ subject: `${TID}:aaaaaaaa-0000-0000-0000-000000000001`, issuer: `https://login.microsoftonline.com/${TID}/v2.0`, email: 'mia@contoso.example', emailUnverifiedReason: null, name: 'Mia' });
+      expect(id).toEqual({ subject: `${TID}:aaaaaaaa-0000-0000-0000-000000000001`, issuer: `https://login.microsoftonline.com/${TID}/v2.0`, email: 'mia@contoso.example', emailUnverifiedReason: null, name: 'Mia', claims: expect.objectContaining({ tid: TID, xms_edov: true }) });
     });
 
     it('treats the email as unverified without xms_edov, or with xms_edov=false (nOAuth)', async () => {

@@ -2,6 +2,7 @@ import { isClientBlocked } from '../../kernel/tenancy/client-blocks.js';
 import type { Kysely } from 'kysely';
 import { OAUTH_SCOPE_MAP, Scope, type OAuthScope } from '@neurouter/shared';
 import type { CoordinationStore } from '../../kernel/coordination/types.js';
+import type { IdentityService } from '../../kernel/identity/service.js';
 import type { MainDB } from '../../kernel/db/schema.js';
 import type { Clock } from '../../kernel/lib/clock.js';
 import { hmacSha256, sha256, timingSafeEqualBuf } from '../../kernel/lib/crypto.js';
@@ -35,7 +36,8 @@ export interface AuthTarget {
 }
 
 export type AuthOutcome =
-  | { ok: true; principal: Principal; credentialKey: string }
+  /** `verifiedClaims`: an external token's payload, for the claims mapping only (dropped before the outcome is cached). */
+  | { ok: true; principal: Principal; credentialKey: string; verifiedClaims?: Record<string, unknown> }
   | { ok: false; error: 'missing_token' | 'invalid_token' | 'insufficient_scope'; reason: string };
 
 /**
@@ -51,7 +53,7 @@ export class McpAuthenticator {
   constructor(
     private readonly db: Kysely<MainDB>,
     private readonly clock: Clock,
-    private readonly opts: { pepper: string; cacheTtlMs?: number; external?: ExternalJwtVerifier | null; resourceBase?: { publicUrl: string; aliases?: readonly string[] } },
+    private readonly opts: { pepper: string; cacheTtlMs?: number; external?: ExternalJwtVerifier | null; resourceBase?: { publicUrl: string; aliases?: readonly string[] }; identity?: Pick<IdentityService, 'forUser' | 'forExternal'> | null },
     coord?: CoordinationStore,
   ) {
     coord?.subscribe(AUTH_REVOKED_CHANNEL, () => this.cache.clear());
@@ -77,6 +79,7 @@ export class McpAuthenticator {
       else if (token.startsWith('nrk_at_')) outcome = await this.oauthToken(token, target, now);
       else if (this.opts.external && token.split('.').length === 3) outcome = await this.opts.external.verify(token, target.resourceUri);
       else outcome = { ok: false, error: 'invalid_token', reason: 'unknown token format' };
+      if (outcome.ok) outcome = await this.withIdentity(outcome, target.tenantId);
       if (this.cache.size > 10_000) this.cache.clear();
       this.cache.set(key, { at: now, outcome });
     }
@@ -130,6 +133,22 @@ export class McpAuthenticator {
     if (client?.status === 'blocked') return { ok: false, error: 'invalid_token', reason: 'client blocked' };
     if (await isClientBlocked(this.db, row.tenant_id, row.client_id)) return { ok: false, error: 'invalid_token', reason: 'client blocked in this organization' };
     return { ok: true, credentialKey: row.family_id, principal: { type: 'user', userId: row.user_id, oauthTokenId: row.id, oauthClientId: row.client_id, scopes, familyId: row.family_id, name: row.customer_id ? row.uname : row.email, ...(row.customer_id ? { customer: true } : {}) } };
+  }
+
+  /**
+   * IdP groups and claims of the endpoint's organization (Cedar design §5.5), fixed at authentication like the
+   * rest of the principal: `user` from the user's latest sign-in snapshot (customers: none), `external` from its
+   * verified token, `api_key` from its owner's snapshot (as `owner`; the key itself has none). Cached with the
+   * outcome (30 s), so a mapping or sign-in change applies within that time.
+   */
+  private async withIdentity(o: Extract<AuthOutcome, { ok: true }>, tenantId: string): Promise<AuthOutcome> {
+    const { verifiedClaims, ...out } = o;
+    const id = this.opts.identity;
+    if (!id) return out;
+    const p = out.principal;
+    if (p.type === 'external') return { ...out, principal: { ...p, ...(await id.forExternal(tenantId, p.issuer, verifiedClaims ?? {})) } };
+    if (p.type === 'user') return p.customer ? out : { ...out, principal: { ...p, ...(await id.forUser(tenantId, p.userId)) } };
+    return { ...out, principal: { ...p, owner: await id.forUser(tenantId, p.userId) } };
   }
 
   /** `last_used_at` updated asynchronously, at most once a minute per credential. */

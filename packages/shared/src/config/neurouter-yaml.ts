@@ -6,6 +6,7 @@ import { LimitsInput } from './limits.js';
 import { LoginExchangeConfig } from './login-exchange.js';
 import { Policy } from './policy.js';
 import { SecretRefString } from './secret-ref.js';
+import { IdentityMapping } from './identity.js';
 
 /**
  * `neurouter.yaml` (backend §6.2): the GitOps source for servers, environments and instance
@@ -226,6 +227,8 @@ export const NeurouterYaml = z
     instance: z.strictObject({ name: z.string().min(1).max(100).optional(), publicUrl: HttpUrl.optional() }).optional(),
     auth: z.strictObject({ oidc: YamlOidc.optional(), externalAs: YamlExternalAs.optional() }).optional(),
     settings: YamlSettings.optional(),
+    /** IdP claims and groups mapping of the organization (Cedar design §5.5); see docs/sign-in.md. */
+    identity: IdentityMapping.optional(),
     servers: z.array(YamlServer).default([]),
   })
   .superRefine((f, ctx) => {

@@ -856,6 +856,14 @@ export interface InvitesTable {
   revoked_at: number | null;
 }
 
+export interface UserClaimsTable {
+  user_id: string;
+  provider: string;
+  issuer: string;
+  claims: string;
+  captured_at: number;
+}
+
 export interface AuditLogTable {
   seq: number;
   id: string;
@@ -1066,6 +1074,7 @@ export interface MainDB {
   user_identities: UserIdentitiesTable;
   memberships: MembershipsTable;
   invites: InvitesTable;
+  user_claims: UserClaimsTable;
 }
 
 export interface AuditDB {
@@ -1138,6 +1147,7 @@ export const MAIN_TABLE_COLUMNS = {
   user_identities: ['id', 'user_id', 'provider', 'subject', 'email', 'email_verified', 'created_at', 'last_login_at'],
   memberships: ['tenant_id', 'user_id', 'role', 'role_source', 'status', 'invited_by', 'created_at', 'updated_at'],
   invites: ['id', 'tenant_id', 'email', 'role', 'token_hash', 'invited_by', 'created_at', 'expires_at', 'accepted_at', 'accepted_by', 'revoked_at'],
+  user_claims: ['user_id', 'provider', 'issuer', 'claims', 'captured_at'],
 } as const satisfies { [T in keyof MainDB]: readonly (keyof MainDB[T])[] };
 
 export const AUDIT_TABLE_COLUMNS = {

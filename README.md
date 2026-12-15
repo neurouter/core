@@ -253,6 +253,6 @@ Local dev uses SQLite (no Docker). Production uses Postgres with pgvector.
   route template (`/servers/:id/tools`) and the browser, never names, slugs, ids or query strings.
 - Cloud Run demo: `deploy/cloudrun/setup.sh` and `deploy/cloudrun/deploy.sh` (reviewed and run by a human).
 
-Console sign-in (Google, GitHub, Microsoft, any OIDC provider, one-time links): [docs/sign-in.md](docs/sign-in.md).
+Console sign-in (Google, GitHub, Microsoft, any OIDC provider, one-time links): [docs/sign-in.md](docs/sign-in.md). IdP groups and claims for policies: [docs/groups-and-claims.md](docs/groups-and-claims.md).
 
 See [SECURITY.md](SECURITY.md) for the code-mode threat model.

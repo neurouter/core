@@ -15,6 +15,8 @@ export interface ProviderIdentity {
   email: string | null;
   emailUnverifiedReason: string | null;
   name: string | null;
+  /** The verified ID token's claims (Google, Microsoft), for the IdP groups mapping; GitHub has no ID token (none). */
+  claims?: Record<string, unknown>;
 }
 
 export interface SocialProvider {
@@ -107,7 +109,7 @@ abstract class IdTokenProvider implements SocialProvider {
     // an ID token issued to several audiences must name us as the authorized party (OIDC Core §3.1.3.7)
     if (Array.isArray(claims.aud) && claims.aud.length > 1 && claims.azp !== this.o.clientId) throw new ProviderError('id_token azp mismatch');
     this.checkIssuer(claims);
-    return this.identity(claims);
+    return { ...this.identity(claims), claims: { ...claims } };
   }
 
   protected abstract checkIssuer(claims: JWTPayload): void;

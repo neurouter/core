@@ -77,6 +77,8 @@ export class ExternalJwtVerifier {
     return {
       ok: true,
       credentialKey: `ext:${this.config.issuer}|${sub}`,
+      // signature, issuer, audience and lifetime are verified above: the only claims the groups mapping may read
+      verifiedClaims: payload as Record<string, unknown>,
       principal: { type: 'external', subject: sub, issuer: this.config.issuer, scopes, bearer: token, name: sub, ...({ audiences: aud } as object) } as never,
     };
   }
