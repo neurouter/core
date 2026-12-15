@@ -190,6 +190,61 @@ describe('contract 2: tasks, report, confirm tokens (acme, mock)', () => {
       expect((await env(c, 'run_script', { code: 'return len(acme.list_orders(limit=2)["items"])' })).data).toBe(2);
     });
 
+    it('a long script without dry_run still gets its confirm token (compact next[0]); repeating with it runs the script', async () => {
+      const c = mcp();
+      await c.initialize();
+      const code = `note = "${'cancel the order below, '.repeat(12)}"\nreturn acme.cancel_order(order_id="order_17", reason="other").get("status")`;
+      const need = await env(c, 'run_script', { code });
+      expect(need.error).toMatchObject({ code: 'confirmation_required', next: [{ tool: 'run_script', args: { confirm: expect.stringMatching(/^ct_/) } }] });
+      expect(Object.keys(need.error.next[0].args)).toEqual(['confirm']);
+      expect(need.error.message).toMatch(/same arguments plus confirm/);
+      expect(JSON.stringify(need.error).length).toBeLessThanOrEqual(600);
+      const run = await env(c, 'run_script', { code, confirm: need.error.next[0].args.confirm });
+      expect(run.ok, JSON.stringify(run.error)).toBe(true);
+      expect(run.data).toMatch(/cancelled|refunded/);
+    });
+
+    it('a destructive call with large arguments still gets its confirm token; repeating with it runs the call', async () => {
+      const c = mcp();
+      await c.initialize();
+      const args = { order_id: 'order_18', reason: 'other', fields: ['id', 'status', ...Array.from({ length: 30 }, (_, i) => `customer.address.line_${i}`)] };
+      const need = await env(c, 'cancel_order', args);
+      expect(Object.keys(need.error.next[0].args)).toEqual(['confirm']);
+      expect(need.error).toMatchObject({ code: 'confirmation_required', next: [{ tool: 'cancel_order', args: { confirm: expect.stringMatching(/^ct_/) } }] });
+      const run = await env(c, 'cancel_order', { ...args, confirm: need.error.next[0].args.confirm });
+      expect(run.ok, JSON.stringify(run.error)).toBe(true);
+    });
+
+    // a script whose execute pass repeats an approved call (e.g. a list that grew after the dry run) gets that call
+    // as many times as the dry run planned it, no more
+    const repeatScript = (order: string) => `o = acme.cancel_order(order_id="${order}", reason="other")\nif "plan" in o:\n    return "planned"\ntry:\n    acme.cancel_order(order_id="${order}", reason="other")\n    return "repeated"\nexcept Exception as e:\n    return [ops.error(e)["code"], str(e), o["status"]]`;
+
+    it('run_script: a confirmed destructive call runs at most as many times as the plan has it', async () => {
+      const c = mcp();
+      await c.initialize();
+      const dry = await env(c, 'run_script', { code: repeatScript('order_15'), mode: 'dry_run' });
+      expect(dry.data.next.args).toMatchObject({ mode: 'execute', confirm: expect.stringMatching(/^ct_/) });
+      const run = await env(c, 'run_script', dry.data.next.args);
+      expect(run.ok, JSON.stringify(run.error)).toBe(true);
+      expect(run.data[0]).toBe('confirmation_required');
+      expect(run.data[1]).toMatch(/exceeds its approved count/);
+      expect(run.data[2]).toMatch(/cancelled|refunded/); // the planned call itself ran
+    });
+
+    it('prod: an approved script write runs at most as many times as the approved plan has it', async () => {
+      const prodKey = await keyFor(s, 'acme', 'prod', [...ALL]);
+      const asked: string[] = [];
+      const client = await mcpClient(s, 'acme', 'prod', prodKey, { elicitation: true, era: 'modern', headers: V2, onElicit: (m) => (asked.push(m), { approve: true }) });
+      const r = assertEnvelope(await client.callTool({ name: 'run_script', arguments: { code: repeatScript('order_16') } }), 'prod_repeat');
+      expect(r.ok, JSON.stringify(r.error)).toBe(true);
+      expect(asked).toHaveLength(1);
+      expect(asked[0]).toMatch(/makes 1 change/);
+      expect(r.data[0]).toBe('confirmation_declined');
+      expect(r.data[1]).toMatch(/exceeds its approved count/);
+      expect(r.data[2]).toMatch(/cancelled|refunded/);
+      await client.close();
+    });
+
     it('prod keeps human elicitation: a confirm token is never accepted, the prompt names effect and reversibility', async () => {
       const prodKey = await keyFor(s, 'acme', 'prod', [...ALL]);
       const asked: string[] = [];

@@ -508,19 +508,20 @@ export class Pipeline {
 
     // 9a contract 2 (D5), outside prod: a destructive call needs a confirm token from its own plan; script runs
     // need the call in the plan approved with a token (run_script answers the token round itself)
-    const confirmationRequired = async (problem: ConfirmProblem | 'script' | null): Promise<ToolOutcome> => {
-      const p = problem === 'script' ? writePlan(tool!, agentArgs, ctx.bundle.build.tools) : await this.labelled(ctx, tool!, agentArgs, writePlan(tool!, agentArgs, ctx.bundle.build.tools));
-      const why = problem === 'expired' ? 'The confirm token expired (5 minutes). ' : problem === 'used' ? 'The confirm token was already used. ' : problem === 'mismatch' || problem === 'malformed' ? 'The confirm token is for another call. ' : '';
-      const script = problem === 'script';
+    const confirmationRequired = async (problem: ConfirmProblem | 'script' | 'script_count' | null): Promise<ToolOutcome> => {
+      const script = problem === 'script' || problem === 'script_count';
+      const p = script ? writePlan(tool!, agentArgs, ctx.bundle.build.tools) : await this.labelled(ctx, tool!, agentArgs, writePlan(tool!, agentArgs, ctx.bundle.build.tools));
+      const why = problem === 'expired' ? 'The confirm token expired (5 minutes). ' : problem === 'used' ? 'The confirm token was already used. ' : problem === 'mismatch' || problem === 'malformed' ? 'The confirm token is for another call. ' : problem === 'script_count' ? 'This call exceeds its approved count in the confirmed plan. ' : '';
       const token = script ? null : this.d.confirms!.mint(binding);
-      step('confirm', 'fail', script ? 'not in the confirmed plan' : problem ? `token ${problem}` : 'confirm token required');
+      step('confirm', 'fail', problem === 'script_count' ? 'exceeds the approved count' : script ? 'not in the confirmed plan' : problem ? `token ${problem}` : 'confirm token required');
       record('dry_run', 'ok', { output: { plan: p }, decisionReason: 'confirmation_required' });
       const text = `${why}${tool!.name} is destructive${p.reversible ? '' : ' and irreversible'}; nothing changed yet. ${script ? 'Dry-run the script, then run it with the confirm token.' : 'Repeat with the confirm token to execute.'}`;
       const next = script ? [] : [{ tool: tool!.name, args: { ...bound, [confirmName ?? 'confirm']: token } }];
       return { ok: false, unknown: false, decision: 'dry_run', status: 'blocked', result: errorResult(text, null, 'confirmation_declined'), error: { code: 'confirmation_declined', message: text, errorId: null }, auditId, tool: tool!, draft: errorDraft({ code: 'confirmation_required', message: text, text, tool, name, args: rawArgs, next }, { data: { plan: p }, flags: ['dry_run'], write: true, meta: metaBase() }) };
     };
     if (tokenGate && ctx.via === 'script' && !ctx.dryRun) {
-      if (!ctx.approvedPlan?.has(`${tool.name}|${argsHash}`)) return confirmationRequired('script');
+      const taken = takeApproved(ctx.approvedPlan, `${tool.name}|${argsHash}`);
+      if (taken !== 'ok') return confirmationRequired(taken === 'exceeded' ? 'script_count' : 'script');
       step('confirm', 'pass', 'confirmed plan');
     } else if (tokenGate && ctx.via !== 'script' && !ctx.dryRun) {
       if (!own?.confirm) return confirmationRequired(null);
@@ -533,9 +534,10 @@ export class Pipeline {
     let decision: AuditDecision = 'allowed';
     if (wouldConfirm) {
       if (ctx.via === 'script' && ctx.approvedPlan) {
-        if (!ctx.approvedPlan.has(`${tool.name}|${argsHash}`)) {
-          step('confirm', 'fail', 'not in approved plan');
-          return fail('denied_confirmation', 'blocked', 'confirmation_declined', `This write is not in the approved plan; ${tool.name} was not called.`, {});
+        const taken = takeApproved(ctx.approvedPlan, `${tool.name}|${argsHash}`);
+        if (taken !== 'ok') {
+          step('confirm', 'fail', taken === 'exceeded' ? 'exceeds the approved count' : 'not in approved plan');
+          return fail('denied_confirmation', 'blocked', 'confirmation_declined', taken === 'exceeded' ? `This write exceeds its approved count in the plan; ${tool.name} was not called.` : `This write is not in the approved plan; ${tool.name} was not called.`, {});
         }
         decision = 'confirmed';
         step('confirm', 'pass', 'approved plan');
@@ -1099,3 +1101,14 @@ function lower(h: Record<string, string>): Record<string, string> {
   return Object.fromEntries(Object.entries(h).map(([k, v]) => [k.toLowerCase(), v]));
 }
 
+/**
+ * A script call against its run's approved plan: each planned `${tool}|${argsHash}` call may run as many times as the
+ * dry run planned it; a matching call uses one (synchronously, so concurrent calls cannot share one).
+ */
+function takeApproved(plan: Map<string, number> | undefined, key: string): 'ok' | 'unplanned' | 'exceeded' {
+  const left = plan?.get(key);
+  if (left === undefined) return 'unplanned';
+  if (left <= 0) return 'exceeded';
+  plan!.set(key, left - 1);
+  return 'ok';
+}

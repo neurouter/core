@@ -328,8 +328,7 @@ export class ScriptRunner {
             const r = await this.finishRejected(ctx, code, 'execute', 'confirm_declined', message, out.status === 'unsupported' ? 'confirmation_unsupported' : 'confirmation_declined');
             return { result: r, draft: errorDraft({ code: out.status === 'unsupported' ? 'confirmation_unsupported' : 'confirmation_declined', message: `${message} Nothing changed.`, name: callAs.name, args: callAs.args, next: [] }) };
           }
-          const plan = new Set(dry.planned.map((p) => `${p.tool}|${p.argsHash}`));
-          const run = await this.runOnce(executor, { ...ctx, approvedPlan: plan }, code, 'execute', inputs, callAs, signal);
+          const run = await this.runOnce(executor, { ...ctx, approvedPlan: approvedCounts(dry.planned) }, code, 'execute', inputs, callAs, signal);
           return { result: run.result, draft: run.draft };
         }
       }
@@ -372,8 +371,7 @@ export class ScriptRunner {
     const problem = token ? await this.d.confirms.spend(token, binding) : 'missing';
     if (!problem) {
       // the plan was re-checked by this call's dry run just now; the confirmed run reuses that dry run's reads
-      const plan = new Set(destructive.map((p) => `${p.tool}|${p.argsHash}`));
-      const run = await this.runOnce(executor, { ...ctx, approvedPlan: plan }, code, 'execute', inputs, callAs, signal, { replay });
+      const run = await this.runOnce(executor, { ...ctx, approvedPlan: approvedCounts(destructive) }, code, 'execute', inputs, callAs, signal, { replay });
       return { result: run.result, draft: run.draft };
     }
     const why = problem === 'expired' ? 'The confirm token expired (5 minutes). ' : problem === 'used' ? 'The confirm token was already used. ' : problem === 'missing' ? '' : 'The confirm token is for another script or plan. ';
@@ -928,6 +926,19 @@ function stableJson(v: unknown): string {
   if (Array.isArray(v)) return `[${v.map(stableJson).join(',')}]`;
   if (v && typeof v === 'object') return `{${Object.keys(v as Record<string, unknown>).sort().map((k) => `${JSON.stringify(k)}:${stableJson((v as Record<string, unknown>)[k])}`).join(',')}}`;
   return JSON.stringify(v) ?? 'null';
+}
+
+/**
+ * The approved plan of an execute run: how many times each `${tool}|${argsHash}` call was planned by the dry run. Each
+ * matching call in the run uses one; a call beyond its count is refused like one outside the plan.
+ */
+function approvedCounts(planned: PlannedChange[]): Map<string, number> {
+  const counts = new Map<string, number>();
+  for (const p of planned) {
+    const k = `${p.tool}|${p.argsHash}`;
+    counts.set(k, (counts.get(k) ?? 0) + 1);
+  }
+  return counts;
 }
 
 /** Call arguments without a confirm token (single use; next calls carry a fresh one). */

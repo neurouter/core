@@ -136,6 +136,19 @@ describe('error builder (contract-v2 §2.3)', () => {
   });
 });
 
+describe('fitError: a next call over the budget', () => {
+  const err = (args: Record<string, unknown>): ErrorInfo => ({ code: 'confirmation_required', message: 'm'.repeat(150), retry: 'after_fix', next: [{ tool: 'run_script', args }] });
+
+  it('is dropped, unless it carries a confirm token: then it keeps only the token and the message says how to use it', () => {
+    expect(fitError(err({ code: 'x'.repeat(700) })).next).toEqual([]);
+    const token = `ct_${'a'.repeat(120)}.${'b'.repeat(43)}`;
+    const fit = fitError(err({ code: 'x'.repeat(700), inputs: { n: 1 }, confirm: token }));
+    expect(fit.next).toEqual([{ tool: 'run_script', args: { confirm: token } }]);
+    expect(fit.message).toBe('Nothing changed yet. Repeat this run_script call with the same arguments plus confirm from next[0].');
+    expect(JSON.stringify(fit).length).toBeLessThanOrEqual(BUDGET.errorChars);
+  });
+});
+
 describe('list pages (contract-v2 §2.1)', () => {
   it('lists are arrays or list wrappers; an entity with one array field is not', () => {
     expect(isListTool(listOrders, {})).toBe(true);
