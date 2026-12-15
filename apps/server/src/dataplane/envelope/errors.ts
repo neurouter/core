@@ -472,6 +472,21 @@ export function buildError(spec: ErrorSpec, ec: ErrorContext): ErrorInfo {
 
 const size = (v: unknown): number => (JSON.stringify(v) ?? '').length;
 
+/**
+ * A next call too large for the error budget is dropped, unless it carries a confirm token (`ct_…`): that is the only
+ * copy of the token, so the call keeps just the token and the message says to repeat the call with it.
+ */
+function compactNext(x: ErrorInfo): void {
+  const n = x.next[0]!;
+  const token = Object.entries(n.args).find(([, v]) => typeof v === 'string' && v.startsWith('ct_'));
+  if (!token) {
+    x.next = [];
+    return;
+  }
+  x.next = [{ tool: n.tool, args: { [token[0]]: token[1] } }];
+  x.message = clip(`Nothing changed yet. Repeat this ${n.tool} call with the same arguments plus ${token[0]} from next[0].`, BUDGET.messageChars);
+}
+
 /** Shrinks an error until its JSON fits the 150-token budget (characters ÷ 4 ≤ 600). */
 export function fitError(e: ErrorInfo): ErrorInfo {
   const out: ErrorInfo = structuredClone(e);
@@ -487,7 +502,7 @@ export function fitError(e: ErrorInfo): ErrorInfo {
     (x) => x.upstream && (x.upstream.detail = clip(x.upstream.detail, 40)),
     (x) => delete x.closest,
     (x) => x.fields && x.fields.length > 2 && (x.fields = x.fields.slice(0, 2)),
-    (x) => x.next[0] && size(x.next[0]) > 200 && (x.next = []),
+    (x) => x.next[0] && size(x.next[0]) > 200 && compactNext(x),
     (x) => delete x.fields,
   ];
   for (const step of steps) {

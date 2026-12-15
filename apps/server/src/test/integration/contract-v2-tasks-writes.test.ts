@@ -190,6 +190,31 @@ describe('contract 2: tasks, report, confirm tokens (acme, mock)', () => {
       expect((await env(c, 'run_script', { code: 'return len(acme.list_orders(limit=2)["items"])' })).data).toBe(2);
     });
 
+    it('a long script without dry_run still gets its confirm token (compact next[0]); repeating with it runs the script', async () => {
+      const c = mcp();
+      await c.initialize();
+      const code = `note = "${'cancel the order below, '.repeat(12)}"\nreturn acme.cancel_order(order_id="order_17", reason="other").get("status")`;
+      const need = await env(c, 'run_script', { code });
+      expect(need.error).toMatchObject({ code: 'confirmation_required', next: [{ tool: 'run_script', args: { confirm: expect.stringMatching(/^ct_/) } }] });
+      expect(Object.keys(need.error.next[0].args)).toEqual(['confirm']);
+      expect(need.error.message).toMatch(/same arguments plus confirm/);
+      expect(JSON.stringify(need.error).length).toBeLessThanOrEqual(600);
+      const run = await env(c, 'run_script', { code, confirm: need.error.next[0].args.confirm });
+      expect(run.ok, JSON.stringify(run.error)).toBe(true);
+      expect(run.data).toMatch(/cancelled|refunded/);
+    });
+
+    it('a destructive call with large arguments still gets its confirm token; repeating with it runs the call', async () => {
+      const c = mcp();
+      await c.initialize();
+      const args = { order_id: 'order_18', reason: 'other', fields: ['id', 'status', ...Array.from({ length: 30 }, (_, i) => `customer.address.line_${i}`)] };
+      const need = await env(c, 'cancel_order', args);
+      expect(Object.keys(need.error.next[0].args)).toEqual(['confirm']);
+      expect(need.error).toMatchObject({ code: 'confirmation_required', next: [{ tool: 'cancel_order', args: { confirm: expect.stringMatching(/^ct_/) } }] });
+      const run = await env(c, 'cancel_order', { ...args, confirm: need.error.next[0].args.confirm });
+      expect(run.ok, JSON.stringify(run.error)).toBe(true);
+    });
+
     // a script whose execute pass repeats an approved call (e.g. a list that grew after the dry run) gets that call
     // as many times as the dry run planned it, no more
     const repeatScript = (order: string) => `o = acme.cancel_order(order_id="${order}", reason="other")\nif "plan" in o:\n    return "planned"\ntry:\n    acme.cancel_order(order_id="${order}", reason="other")\n    return "repeated"\nexcept Exception as e:\n    return [ops.error(e)["code"], str(e), o["status"]]`;
