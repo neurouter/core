@@ -28,6 +28,7 @@ import { ConfirmTokens } from './dataplane/pipeline/confirm-token.js';
 import { NamedSecrets } from './kernel/secrets/named-secrets.js';
 import { SETTING_DEFAULTS, SettingsService } from './kernel/settings/settings.service.js';
 import { IdentityService } from './kernel/identity/service.js';
+import { ApprovalsService, type ApprovalView } from './kernel/approvals/service.js';
 import { EnvRefGate } from './kernel/secrets/env-refs.js';
 import { SingleTenantResolver, type TenantRef, type TenantResolver } from './kernel/tenancy/index.js';
 import { DEFAULT_MODEL_KEYS, DEFAULT_QUOTAS, DEFAULT_SECRET_REFS, DEFAULT_USAGE, type NeurouterExtensions, type TenantEntitlements } from './extensions.js';
@@ -44,6 +45,7 @@ import { ErrorEvents } from './dataplane/pipeline/errors.js';
 import { Pipeline } from './dataplane/pipeline/pipeline.js';
 import { PolicyEvaluator, policyFixes } from './dataplane/pipeline/cedar.js';
 import { publishedNativeSets } from './dataplane/pipeline/policy-layers.js';
+import { hasApprovalRules } from './kernel/policy/native.js';
 import { RateLimiter } from './dataplane/rate-limit/limiter.js';
 import { LeaseRateLimitStore, MemoryRateLimitStore, PgBucketExecutor } from './dataplane/rate-limit/stores.js';
 import { ResultPages } from './dataplane/shaping/result-pages.js';
@@ -354,7 +356,7 @@ export function createServices(input: ServiceInputs) {
   const confirms = new ConfirmTokens(db, keyring, now);
   const cursors = CursorCodec.fromKeyring(keyring, now);
   const pe = config.env;
-  const policies: PolicyEvaluator = new PolicyEvaluator({ mode: pe.NEUROUTER_POLICY_ENGINE, metrics, log: logger, native: publishedNativeSets(() => policies, (id) => runtime.policyLayersOf(id), logger), fixes: policyFixes(pe.NEUROUTER_POLICY_ENGINE, { composites: pe.NEUROUTER_POLICY_COMPOSITES, replayCheck: pe.NEUROUTER_POLICY_REPLAY_CHECK, persistHistory: pe.NEUROUTER_POLICY_PERSIST_HISTORY, emptyLists: pe.NEUROUTER_POLICY_EMPTY_LISTS }) });
+  const policies: PolicyEvaluator = new PolicyEvaluator({ mode: pe.NEUROUTER_POLICY_ENGINE, metrics, log: logger, native: publishedNativeSets(() => policies, (id) => runtime.policyLayersOf(id), logger), approvalRules: (id) => { const l = runtime.policyLayersOf(id); return l !== undefined && hasApprovalRules(l); }, fixes: policyFixes(pe.NEUROUTER_POLICY_ENGINE, { composites: pe.NEUROUTER_POLICY_COMPOSITES, replayCheck: pe.NEUROUTER_POLICY_REPLAY_CHECK, persistHistory: pe.NEUROUTER_POLICY_PERSIST_HISTORY, emptyLists: pe.NEUROUTER_POLICY_EMPTY_LISTS }) });
   tracker.persistHistory = policies.fixes.persistHistory;
   const pipeline = new Pipeline({
     policies,
@@ -412,7 +414,14 @@ export function createServices(input: ServiceInputs) {
     else logger.error({ err: r.error, mode }, 'code-mode executor failed to start; code mode is unavailable');
     await executorHealth.check();
   };
-  const scripts = new ScriptRunner({ db, executor: () => executor, pipeline, ops, tracker, audit, pages, metrics, now, log: logger, healthy: () => executorHealth.healthy, confirms, cursors, redactor: () => redactionRules!.redactor(), ...(ext.quotas ? { quotas: ext.quotas, tenantRef: (id: string) => tenancy.byId(id) } : {}) });
+  const approvalsExt = ext.approvals;
+  const approvals = new ApprovalsService({
+    db, audit, now, publicUrl: config.publicUrl, log: logger,
+    ...(approvalsExt?.maxQuorum ? { maxQuorum: approvalsExt.maxQuorum } : {}),
+    ...(approvalsExt?.stepUp ? { stepUp: true } : {}),
+    ...(approvalsExt?.deliver ? { deliver: (a: ApprovalView, link: string) => approvalsExt.deliver!({ id: a.id, tenantId: a.tenantId, environmentId: a.environmentId, writes: a.writeCount, requirements: a.requirements.map((r) => ({ policy: r.policy, approver: r.approver, quorum: r.quorum })), expiresAt: a.expiresAt }, link) } : {}),
+  });
+  const scripts = new ScriptRunner({ db, executor: () => executor, pipeline, ops, tracker, audit, pages, metrics, now, log: logger, healthy: () => executorHealth.healthy, confirms, cursors, approvals, keyring, redactor: () => redactionRules!.redactor(), ...(ext.quotas ? { quotas: ext.quotas, tenantRef: (id: string) => tenancy.byId(id) } : {}) });
   const argValidator = new ArgValidator();
   const dispatcher = new Dispatcher({
     pipeline,
@@ -547,7 +556,7 @@ export function createServices(input: ServiceInputs) {
     extensions: ext, tenancy, quotas, usage, secretRefs, modelKeys, envRefs, entitlementsOf, codeModeFor,
     settings, identity, keyring, metrics, auditStore, audit, sinkDispatcher, redactionRules: redactionRules!, envelope, secretProvider, namedSecrets, jobs, postCommit,
     outboundFetch, upstreamFetchFor, embedder, vectorIndex, indexer: indexer!, search,
-    runtime, bus, limiter, authenticator, tracker, errors, pages, mock, mockStore, mockNamespaces, credentials, http, pipeline, ops, scripts, dispatcher, policies,
+    runtime, bus, limiter, authenticator, tracker, errors, pages, mock, mockStore, mockNamespaces, credentials, http, pipeline, ops, scripts, approvals, dispatcher, policies,
     executor: () => executor, executorHealth, startExecutor,
     builds, servers, policySets, compilerUpgrade, fetchSpec, introspectGraphql, configSync, apiKeys, users, invites,
     oauthClients, oauthTokens, authorization, consoleSessions, upstreamOAuth, customers,

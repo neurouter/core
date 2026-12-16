@@ -291,6 +291,8 @@ export function buildApiContext(s: Services, opts: { oidcProvider?: OidcProvider
     instanceId: config.instanceId,
     postCommit: s.postCommit,
     evals: s.evals,
+    approvals: s.approvals,
+    ...(s.extensions.approvals ? { approvalsExt: s.extensions.approvals } : {}),
   };
 }
 

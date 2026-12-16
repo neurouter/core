@@ -61,7 +61,26 @@ export interface RunRequest {
   osPolicy: RunOsPolicy;
   /** Type-check against the stubs before running (default true). */
   typeCheck?: boolean;
+  /**
+   * Resume a run from a snapshot (`RunResult.checkpoint` of an earlier run of the same script): the executor loads it
+   * in a fresh worker instead of feeding the prelude and the code, and answers the paused call first. The rest of the
+   * request (modules, inputs, limits, osPolicy) must be the earlier run's. Monty does not authenticate snapshots: the
+   * server only sends bytes it sealed itself.
+   */
+  resume?: { snapshot: Uint8Array };
+  /** Largest checkpoint the executor returns (default `MAX_SNAPSHOT_BYTES`); a larger one is reported, not sent. */
+  maxSnapshotBytes?: number;
 }
+
+/** Largest snapshot a checkpoint may hold (batch approvals: 8 MiB). */
+export const MAX_SNAPSHOT_BYTES = 8 * 1024 * 1024;
+
+/**
+ * A snapshot of the run taken when the host asked for one (`HostCallResult.checkpoint`): the worker paused at the
+ * call being answered (a tool call, or the `ops.parallel` that made it), before it saw the answer. `tooLarge`:
+ * the dump was over the limit and is not included.
+ */
+export type RunCheckpoint = { snapshot: Uint8Array; bytes: number; atCall: number; dumpMs: number } | { tooLarge: true; bytes: number; atCall: number; dumpMs: number } | { failed: string; atCall: number };
 
 export interface ToolCallError {
   code: string;
@@ -77,7 +96,11 @@ export interface ToolCallError {
 /** Exception types a host error may raise as (built-in Python exceptions only). */
 export const HOST_ERROR_TYPES = ['LookupError', 'ValueError', 'PermissionError', 'TimeoutError', 'AttributeError', 'RuntimeError'] as const;
 
-export type HostCallResult = { ok: true; value: unknown } | { ok: false; error: ToolCallError };
+/**
+ * `checkpoint`: dump the run before answering this call (the first one asking wins; later ones are ignored). The
+ * dump captures the run paused at this call, so a resumed run makes the call again, for real.
+ */
+export type HostCallResult = ({ ok: true; value: unknown } | { ok: false; error: ToolCallError }) & { checkpoint?: true };
 
 export interface HostBridge {
   /** `fn` is `"<ns>.<fn>"`; kwargs are plain JSON values. Must not throw (return `{ ok: false }`). */
@@ -111,6 +134,17 @@ export interface RunResult {
   stats: RunStats;
   /** Captured `print()` output (≤ 16 KiB). */
   stdout: string;
+  /** The checkpoint the host asked for, if it asked. */
+  checkpoint?: RunCheckpoint;
+}
+
+/** What the executor runs (version pins of a sealed snapshot). */
+export interface ExecutorIdentity {
+  executorVersion: string;
+  montyVersion: string;
+  montyBinarySha256: string;
+  /** Can take checkpoints and resume from them. */
+  snapshots: boolean;
 }
 
 export interface ExecutorHealth {
@@ -124,6 +158,8 @@ export interface ExecutorHealth {
 export interface Executor {
   readonly kind: 'socket' | 'local';
   health(): Promise<ExecutorHealth>;
+  /** The executor's versions (null: not known yet, or not reachable). */
+  identity?(): Promise<ExecutorIdentity | null>;
   run(req: RunRequest, host: HostBridge, signal: AbortSignal): Promise<RunResult>;
   close(): Promise<void>;
 }

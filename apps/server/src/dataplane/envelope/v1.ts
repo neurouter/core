@@ -45,6 +45,11 @@ export function errorResult(message: string, errorId: string | null, code: Error
   return { content: [{ type: 'text', text: `${message}${suffix}` }], isError: true, structuredContent: { error: { code, message, ...(errorId ? { error_id: errorId } : {}) } }, _meta: meta };
 }
 
+/** Adds fields to a result's structured content (v1; contract 2 renders from the draft). */
+export function withStructured(r: McpToolResult, extra: Record<string, unknown>): McpToolResult {
+  return { ...r, structuredContent: { ...(r.structuredContent ?? {}), ...extra } };
+}
+
 /** Appends a text block (v1 one-time tips). */
 export function withExtraText(r: McpToolResult, text: string, meta: Record<string, unknown>): McpToolResult {
   return { ...r, content: [...r.content, { type: 'text', text }], _meta: meta };

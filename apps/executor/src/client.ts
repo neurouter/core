@@ -1,7 +1,8 @@
 import net from 'node:net';
-import { callResultParts, encodeFrame, FrameDecoder, MAX_CALL_RESULT_BYTES, MAX_FRAME_BYTES, parseFrame, ToServerFrame, type CallFrame, type HelloAckFrame } from './frames.js';
+import { createHash } from 'node:crypto';
+import { callResultParts, encodeFrame, FrameDecoder, MAX_CALL_RESULT_BYTES, MAX_FRAME_BYTES, parseFrame, SnapshotJoin, snapshotParts, ToServerFrame, type CallFrame, type HelloAckFrame } from './frames.js';
 import { silentLogger } from './logger.js';
-import { PROTOCOL_VERSION, type ExecLogger, type Executor, type ExecutorHealth, type HostBridge, type RunRequest, type RunResult } from './types.js';
+import { PROTOCOL_VERSION, type ExecLogger, type Executor, type ExecutorHealth, type ExecutorIdentity, type HostBridge, type RunCheckpoint, type RunRequest, type RunResult } from './types.js';
 
 export type ExecutorAddress = { socketPath: string } | { host: string; port: number };
 
@@ -22,6 +23,8 @@ interface PendingRun {
   allowed: Set<string>;
   resolve: (r: RunResult) => void;
   t0: number;
+  /** a checkpoint's `snapshot_part` frames, before `done` */
+  snapshot?: SnapshotJoin;
 }
 
 /** Parses `unix:///path.sock` or `tcp://host:port` (`NEUROUTER_EXECUTOR_URL`). */
@@ -210,12 +213,24 @@ export class SocketExecutor implements Executor {
       case 'call':
         void this.onCall(frame);
         return;
+      case 'snapshot_part': {
+        const run = this.runs.get(frame.runId);
+        if (!run) return;
+        run.snapshot ??= new SnapshotJoin();
+        if (!run.snapshot.push(frame)) return this.protocolError(sock, new Error('snapshot_part out of order or over the limit'));
+        return;
+      }
       case 'done': {
         const run = this.runs.get(frame.runId);
         if (!run) return;
         this.runs.delete(frame.runId);
-        const { type: _t, runId: _r, ...result } = frame;
-        run.resolve(result as RunResult);
+        const { type: _t, runId: _r, checkpoint: cp, ...result } = frame;
+        let checkpoint: RunCheckpoint | undefined;
+        if (cp && 'sha256' in cp) {
+          const bytes = run.snapshot?.bytes(cp) ?? null;
+          checkpoint = bytes ? { snapshot: bytes, bytes: cp.bytes, atCall: cp.atCall, dumpMs: cp.dumpMs } : { failed: 'the snapshot did not arrive whole (size or sha256 mismatch)', atCall: cp.atCall };
+        } else if (cp) checkpoint = cp as RunCheckpoint;
+        run.resolve({ ...(result as RunResult), ...(checkpoint ? { checkpoint } : {}) });
         return;
       }
     }
@@ -262,6 +277,16 @@ export class SocketExecutor implements Executor {
     return { ok: true, montyVersion: this.ack?.montyVersion ?? 'unknown', poolSize: this.ack?.poolMax ?? 0, busy: this.runs.size };
   }
 
+  async identity(): Promise<ExecutorIdentity | null> {
+    try {
+      await this.connect(1000);
+    } catch {
+      return null;
+    }
+    const a = this.ack;
+    return a ? { executorVersion: a.executorVersion, montyVersion: a.montyVersion, montyBinarySha256: a.montyBinarySha256, snapshots: a.features?.includes('snapshots') ?? false } : null;
+  }
+
   async run(req: RunRequest, host: HostBridge, signal: AbortSignal): Promise<RunResult> {
     const t0 = Date.now();
     const crashed = (type: string, message: string): RunResult => ({ status: 'crashed', valueBytes: 0, error: { type, message }, stats: { wallMs: Date.now() - t0, suspensions: 0, toolCalls: 0 }, stdout: '' });
@@ -272,6 +297,7 @@ export class SocketExecutor implements Executor {
       return crashed('executor_unavailable', err instanceof Error ? err.message : String(err));
     }
     if (this.runs.has(req.runId)) return crashed('executor_error', `duplicate runId ${req.runId}`);
+    if (req.resume && !this.ack?.features?.includes('snapshots')) return crashed('executor_no_snapshots', 'this executor cannot resume from a snapshot; upgrade it');
     const allowed = new Set<string>();
     for (const [ns, spec] of Object.entries(req.modules)) for (const fn of spec.functions) allowed.add(`${ns}.${fn}`);
     return new Promise<RunResult>((resolve) => {
@@ -297,7 +323,12 @@ export class SocketExecutor implements Executor {
       });
       signal.addEventListener('abort', onAbort, { once: true });
       try {
-        if (!this.write({ type: 'run', ...req })) throw new Error('not connected');
+        const { resume, ...rest } = req;
+        if (resume) {
+          for (const part of snapshotParts(req.runId, resume.snapshot)) if (!this.write(part)) throw new Error('not connected');
+        }
+        const frame = { type: 'run', ...rest, ...(resume ? { resume: { bytes: resume.snapshot.byteLength, sha256: createHash('sha256').update(resume.snapshot).digest('hex') } } : {}) };
+        if (!this.write(frame)) throw new Error('not connected');
       } catch (err) {
         this.runs.delete(req.runId);
         signal.removeEventListener('abort', onAbort);

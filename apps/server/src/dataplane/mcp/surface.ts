@@ -1,3 +1,4 @@
+import { APPROVAL_STATUS_DEFINITION } from '../approvals/batch.js';
 import {
   CALL_TOOL,
   opsMcpName,
@@ -264,7 +265,7 @@ export function effectiveMode(ctx: RunContext, executorHealthy: boolean): 'tools
  * every tool with `_meta.defer_loading` on non-pinned ones (A6). Contract 2 lists only the report ops tools
  * and gives every entry the envelope `outputSchema` (contract-v2 §2.5, §4.1).
  */
-export function buildSurface(ctx: RunContext, opts: { executorHealthy: boolean; usagePinned?: string[]; nativeSearchClients?: string[]; outputSchema?: OutputSchemaMode; typedIssues?: TypedSchemaIssues }): Surface {
+export function buildSurface(ctx: RunContext, opts: { approvals?: boolean; executorHealthy: boolean; usagePinned?: string[]; nativeSearchClients?: string[]; outputSchema?: OutputSchemaMode; typedIssues?: TypedSchemaIssues }): Surface {
   const view: ContractView = { contract: ctx.contract === 2 ? 2 : 1, outputSchema: ctx.outputSchema ?? opts.outputSchema ?? (ctx.contract === 2 ? 'envelope' : 'none'), ...(opts.typedIssues ? { typedIssues: opts.typedIssues } : {}) };
   const v2 = view.contract === 2;
   const mode = effectiveMode(ctx, opts.executorHealthy);
@@ -282,8 +283,11 @@ export function buildSurface(ctx: RunContext, opts: { executorHealthy: boolean; 
   const out: McpToolEntry[] = [];
   const code = mode !== 'tools';
   const search = v2 ? SEARCH_TOOLS_DEFINITION_V2 : SEARCH_TOOLS_DEFINITION;
+  // batch approvals (docs/approvals.md): run_script takes `resume`, and the approval status tool is listed
+  const approvals = opts.approvals === true && mode !== 'tools';
+  const statusTool = approvals ? [meta(APPROVAL_STATUS_DEFINITION as unknown as McpToolEntry)] : [];
   if (mode === 'code') {
-    out.push(meta(search), meta(runScriptEntry(ctx) as unknown as McpToolEntry), ...pinnedOps);
+    out.push(meta(search), meta(runScriptEntry(ctx, approvals) as unknown as McpToolEntry), ...statusTool, ...pinnedOps);
     return { mode, discovery, code, tools: out };
   }
   if (native) {
@@ -302,10 +306,10 @@ export function buildSurface(ctx: RunContext, opts: { executorHealthy: boolean; 
     if (!v2) out.push(opsEntry(READ_RESULT));
   }
   if (mode === 'both') {
-    const rs = runScriptEntry(ctx) as unknown as McpToolEntry;
+    const rs = runScriptEntry(ctx, approvals) as unknown as McpToolEntry;
     // contract 1 with every tool listed: the signatures are the listed input schemas (search_tools is not listed)
     const listedSearch = out.some((e) => e.name === SEARCH_TOOLS);
-    out.push(meta(!v2 && !listedSearch ? { ...rs, description: rs.description.replace('Get function signatures from search_tools.', 'Function arguments are the input schemas of the listed tools.') } : rs));
+    out.push(meta(!v2 && !listedSearch ? { ...rs, description: rs.description.replace('Get function signatures from search_tools.', 'Function arguments are the input schemas of the listed tools.') } : rs), ...statusTool);
   }
   return { mode, discovery, code, tools: out };
 }

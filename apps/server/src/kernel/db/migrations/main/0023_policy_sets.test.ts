@@ -34,7 +34,7 @@ async function runScenario(db: AnyDb, ctx: MigrationContext) {
 
   const r1 = await migrator(db, ctx).migrateToLatest();
   if (r1.error) throw r1.error;
-  expect((r1.results ?? []).map((r) => r.migrationName)).toEqual(['0023_policy_sets']);
+  expect((r1.results ?? []).map((r) => r.migrationName)).toEqual(['0023_policy_sets', '0024_batch_approvals']);
 
   const sets = await db.selectFrom('policy_sets').selectAll().orderBy('environment_id').execute();
   expect(sets).toHaveLength(2);
@@ -58,6 +58,10 @@ async function runScenario(db: AnyDb, ctx: MigrationContext) {
   await expect(db.insertInto('policy_sets').values({ id: newId(), tenant_id: DEFAULT_TENANT_ID, scope: 'org', environment_id: empty, created_at: now, updated_at: now }).execute()).rejects.toThrow();
 
   // down: tables and the builds column are gone; environments.policies still holds the rules
+  // later migrations first (0024_batch_approvals), then 0023
+  const later = await migrator(db, ctx).migrateDown();
+  if (later.error) throw later.error;
+  expect((later.results ?? []).map((r) => r.migrationName)).toEqual(['0024_batch_approvals']);
   const down = await migrator(db, ctx).migrateDown();
   if (down.error) throw down.error;
   expect((down.results ?? []).map((r) => r.migrationName)).toEqual(['0023_policy_sets']);

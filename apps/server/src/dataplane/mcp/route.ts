@@ -246,7 +246,7 @@ export function buildServerFactory(d: McpRouteDeps) {
       contract: negotiateContract(b, rc.legacyClient?.capabilities ?? rc.envelopeCaps, rc.contractHeader),
       outputSchema: outputSchemaSetting(b),
     };
-    const surfaceOpts = { executorHealthy: d.executorHealthy(), usagePinned: d.usagePinned?.(b.environment.id) ?? [], nativeSearchClients: d.nativeSearchClients?.() ?? [], typedIssues: d.dispatcher.typedIssues };
+    const surfaceOpts = { approvals: d.pipeline.policy.approvalSets(b.environment.id, b.environment.policies) !== null, executorHealthy: d.executorHealthy(), usagePinned: d.usagePinned?.(b.environment.id) ?? [], nativeSearchClients: d.nativeSearchClients?.() ?? [], typedIssues: d.dispatcher.typedIssues };
     const provisionalSurface = buildSurface(provisional, surfaceOpts);
     // contract 2 reports the active version in serverInfo._meta (contract-v2 §1); contract 1 keeps the 0.2.x serverInfo
     const server = new Server(
@@ -271,7 +271,7 @@ export function buildServerFactory(d: McpRouteDeps) {
         httpTraceparent: rc.traceparent,
         protocolVersion: base.client.protocolVersion,
       });
-      const ctx: RunContext = { ...base, traceparent: span.traceparent, spanId: span.spanId, trace: span, signIn: { needed: null } };
+      const ctx: RunContext = { ...base, traceparent: span.traceparent, spanId: span.spanId, trace: span, signIn: { needed: null }, approvalLink: { url: null } };
       let error: string | null = null;
       try {
         const surface = buildSurface(ctx, surfaceOpts);
@@ -296,6 +296,13 @@ export function buildServerFactory(d: McpRouteDeps) {
           error = 'sign_in_required';
           const name = b.server.name || b.server.slug;
           throw new UrlElicitationRequiredError([{ mode: 'url', elicitationId: newId(), url: signInLinkFor(needed, who), message: `Sign in to ${name} to continue. Your password goes to ${name} only; the agent never sees it.` }], `Sign in to ${name} to continue`);
+        }
+        // a new batch approval (docs/approvals.md): a client that supports URL elicitation opens the approval page (-32042); its retry
+        // of this call finds the approval (pending: the same answer; approved: the script resumes). Others: the tool result.
+        const approval = ctx.approvalLink?.url;
+        if (approval && supportsUrlElicitation(ctx.client.caps)) {
+          error = 'approval_pending';
+          throw new UrlElicitationRequiredError([{ mode: 'url', elicitationId: newId(), url: approval, message: ctx.approvalLink?.message ?? 'Open the page to review and approve the changes.' }], 'A batch approval is needed');
         }
         return server.projectCallToolResult(out.result as never, undefined);
       } catch (err) {

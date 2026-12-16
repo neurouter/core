@@ -1,10 +1,10 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { chmodSync, existsSync, unlinkSync } from 'node:fs';
 import net from 'node:net';
-import { encodeFrame, FrameDecoder, FrameError, MAX_CALL_RESULT_BYTES, parseFrame, ToExecutorFrame, type RunFrame } from './frames.js';
+import { encodeFrame, FrameDecoder, FrameError, MAX_CALL_RESULT_BYTES, parseFrame, SnapshotJoin, snapshotParts, ToExecutorFrame, type RunFrame } from './frames.js';
 import type { MontyRunner } from './monty-runner.js';
 import { silentLogger } from './logger.js';
-import { PROTOCOL_VERSION, type ExecLogger, type HostCallResult, type RunResult } from './types.js';
+import { PROTOCOL_VERSION, type ExecLogger, type HostCallResult, type RunRequest, type RunResult } from './types.js';
 import { EXECUTOR_VERSION } from './version.js';
 
 export interface ExecutorServerOptions {
@@ -73,6 +73,8 @@ export class ExecutorServer {
     this.sockets.add(sock);
     const decoder = new FrameDecoder();
     const runs = new Map<string, RunState>();
+    /** snapshots arriving for a resumed run (`snapshot_part` frames before its `run`) */
+    const incoming = new Map<string, SnapshotJoin>();
     let authed = false;
     const send = (frame: object) => {
       if (sock.destroyed) return;
@@ -114,7 +116,7 @@ export class ExecutorServer {
             montyVersion: this.opts.runner.montyVersion,
             montyBinarySha256: this.opts.runner.binarySha256,
             poolMax: this.opts.runner.poolMax,
-            features: ['call_result_parts'],
+            features: ['call_result_parts', 'snapshots'],
           });
           continue;
         }
@@ -126,16 +128,38 @@ export class ExecutorServer {
             break;
           case 'pong':
             break;
-          case 'run':
+          case 'run': {
             if (runs.has(frame.runId)) return fail(`duplicate runId ${frame.runId}`);
-            this.startRun(frame, runs, send);
+            let snapshot: Buffer | null = null;
+            if (frame.resume) {
+              snapshot = incoming.get(frame.runId)?.bytes(frame.resume) ?? null;
+              incoming.delete(frame.runId);
+              if (!snapshot) {
+                send({ type: 'done', runId: frame.runId, status: 'crashed', valueBytes: 0, error: { type: 'snapshot_invalid', message: 'the snapshot to resume from did not arrive whole (size or sha256 mismatch)' }, stats: { wallMs: 0, suspensions: 0, toolCalls: 0 }, stdout: '' });
+                break;
+              }
+            }
+            this.startRun(frame, runs, send, snapshot);
             break;
+          }
+          case 'snapshot_part': {
+            if (runs.has(frame.runId)) return fail('snapshot_part for a running run');
+            let join = incoming.get(frame.runId);
+            if (!join) {
+              if (incoming.size >= 16) return fail('too many snapshots in flight');
+              join = new SnapshotJoin();
+              incoming.set(frame.runId, join);
+            }
+            if (!join.push(frame)) return fail('snapshot_part out of order or over the limit');
+            break;
+          }
           case 'call_result': {
             const run = runs.get(frame.runId);
             const resolve = run?.pending.get(frame.callId);
             if (!run || !resolve) break; // late answer for a finished/cancelled run
             run.pending.delete(frame.callId);
-            resolve(frame.ok ? { ok: true, value: frame.value } : { ok: false, error: frame.error });
+            const cp = frame.checkpoint ? { checkpoint: true as const } : {};
+            resolve(frame.ok ? { ok: true, value: frame.value, ...cp } : { ok: false, error: frame.error, ...cp });
             break;
           }
           case 'call_result_part': {
@@ -162,16 +186,16 @@ export class ExecutorServer {
             }
             run.parts.set(frame.callId, acc);
             if (!frame.last) break;
-            const joined = ((): { ok?: unknown; value?: unknown; error?: unknown } | null => {
+            const joined = ((): { ok?: unknown; value?: unknown; error?: unknown; checkpoint?: unknown } | null => {
               try {
                 const v: unknown = JSON.parse(acc.chunks.join(''));
-                return v && typeof v === 'object' ? (v as { ok?: unknown; value?: unknown; error?: unknown }) : null;
+                return v && typeof v === 'object' ? (v as { ok?: unknown; value?: unknown; error?: unknown; checkpoint?: unknown }) : null;
               } catch {
                 return null;
               }
             })();
             const err = joined && joined.ok === false && joined.error && typeof joined.error === 'object' ? (joined.error as { code?: unknown; message?: unknown }) : null;
-            if (joined && joined.ok === true) done({ ok: true, value: joined.value });
+            if (joined && joined.ok === true) done({ ok: true, value: joined.value, ...(joined.checkpoint === true ? { checkpoint: true as const } : {}) });
             else if (err) done({ ok: false, error: { code: String(err.code ?? 'tool_error').slice(0, 200), message: String(err.message ?? '').slice(0, 64 * 1024) } });
             else done({ ok: false, error: { code: 'response_too_large', message: 'the tool result could not be joined (malformed parts)' } });
             break;
@@ -191,10 +215,11 @@ export class ExecutorServer {
         for (const resolve of run.pending.values()) resolve({ ok: false, error: { code: 'executor_disconnected', message: 'server disconnected' } });
       }
       runs.clear();
+      incoming.clear();
     });
   }
 
-  private startRun(frame: RunFrame, runs: Map<string, RunState>, send: (f: object) => void): void {
+  private startRun(frame: RunFrame, runs: Map<string, RunState>, send: (f: object) => void, snapshot: Buffer | null = null): void {
     const state: RunState = { capability: frame.capability, ac: new AbortController(), nextCallId: 1, pending: new Map(), parts: new Map() };
     runs.set(frame.runId, state);
     const bridge = {
@@ -211,17 +236,26 @@ export class ExecutorServer {
           }
         }),
     };
-    const { type: _t, ...req } = frame;
+    const { type: _t, resume: _r, ...rest } = frame;
+    const req: RunRequest = { ...rest, ...(snapshot ? { resume: { snapshot } } : {}) };
     const t0 = Date.now();
     void this.opts.runner
       .run(req, bridge, state.ac.signal)
       .then((result: RunResult) => {
         runs.delete(frame.runId);
         this.log.debug({ runId: frame.runId, status: result.status, ms: Date.now() - t0, toolCalls: result.stats.toolCalls }, 'run finished');
+        // a checkpoint's bytes go first, as snapshot_part frames; `done` carries their size and sha256
+        const { checkpoint: cp, ...rest } = result;
+        let checkpoint: object | undefined;
+        if (cp && 'snapshot' in cp) {
+          for (const part of snapshotParts(frame.runId, cp.snapshot)) send(part);
+          checkpoint = { bytes: cp.bytes, sha256: createHash('sha256').update(cp.snapshot).digest('hex'), atCall: cp.atCall, dumpMs: cp.dumpMs };
+        } else if (cp) checkpoint = cp;
+        const out = { type: 'done', runId: frame.runId, ...rest, ...(checkpoint ? { checkpoint } : {}) };
         try {
-          send({ type: 'done', runId: frame.runId, ...result });
+          send(out);
         } catch {
-          send({ type: 'done', runId: frame.runId, ...result, value: undefined, truncated: true, preview: '' });
+          send({ ...out, value: undefined, truncated: true, preview: '' });
         }
       })
       .catch((err: unknown) => {

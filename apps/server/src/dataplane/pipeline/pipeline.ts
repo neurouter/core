@@ -55,9 +55,9 @@ import type { UpstreamAuthDescriptor } from '../../kernel/runtime-config.js';
 import type { ArgValidator } from './arg-validate.js';
 import { principalUserId, traceIdOf, type RunContext } from './context.js';
 import { errorResult, type ErrorEvents } from './errors.js';
-import { POLICY_ERROR_MESSAGE, PolicyEvaluator, policyMarks, type PolicyTrailExtra } from './cedar.js';
+import { NR_APPROVAL_NOT_COVERED, NR_APPROVAL_TOOL_MODE, POLICY_ERROR_MESSAGE, PolicyEvaluator, policyMarks, type PolicyTrailExtra } from './cedar.js';
 import { NR_DEFAULT_ALLOW, NR_POLICY_ERROR } from '@neurouter/shared/policy';
-import { PolicyMarksCache, type PolicyMark } from './policy-marks.js';
+import { approvalPrecheck, PolicyMarksCache, type PolicyMark } from './policy-marks.js';
 import { readBackView, writePlan, type ConfirmProblem, type ConfirmTokens, type WritePlan } from './confirm-token.js';
 
 export interface PolicyStep extends PolicyTrailExtra {
@@ -76,7 +76,8 @@ export type { McpToolResult };
  * policy ids besides the default allow (Cedar).
  */
 export interface PlannedPolicy {
-  decision: 'allow' | 'restricted';
+  /** `approval`: an approval policy matched; the write runs only in an approved batch (docs/approvals.md). */
+  decision: 'allow' | 'restricted' | 'approval';
   reason?: string;
   policies?: string[];
 }
@@ -278,6 +279,21 @@ export class Pipeline {
   }
 
   /** The policy step (engine, fixes, native sets): the script runner and dispatch read it. */
+  /**
+   * Batch approvals' static pre-check of a write a script names (docs/approvals.md): `forbid` (the hard set denies it whatever the
+   * arguments), `approval` (an approval policy may apply) or `permit`. `permit` when the environment has no approval
+   * policies under the cedar engine.
+   */
+  approvalPrecheck(ctx: RunContext, tool: ToolDef): ReturnType<typeof approvalPrecheck> {
+    const sets = this.policies.approvalSets(ctx.environment.id, ctx.bundle.environment.policies);
+    if (!sets || !this.policies.engine) return { outcome: 'permit' };
+    try {
+      return approvalPrecheck(this.policies.engine.host.cedar, sets.full, sets.hard, ctx, tool);
+    } catch {
+      return { outcome: 'forbid', reason: POLICY_ERROR_MESSAGE, policy: NR_POLICY_ERROR };
+    }
+  }
+
   get policy(): PolicyEvaluator {
     return this.policies;
   }
@@ -530,7 +546,30 @@ export class Pipeline {
       trail.push({ step: 'policy', result: 'fail', detail: NR_POLICY_ERROR, errors: ['task history unavailable'] });
       return fail('denied_policy', 'blocked', 'policy_denied', `${POLICY_ERROR_MESSAGE} (policy ${NR_POLICY_ERROR})`, { policy: NR_POLICY_ERROR, message: POLICY_ERROR_MESSAGE }, { audit: { decisionReason: 'policy_error' }, denial: { policy: NR_POLICY_ERROR, message: POLICY_ERROR_MESSAGE } });
     }
-    const { outcome: pol, trail: polTrail } = this.policies.evaluate(ctx.environment.id, rules, { ctx, tool, args, history, now: new Date(this.d.now()) });
+    // a resumed batch: the approval it holds satisfies its own approval policies, and the hard set decides again (docs/approvals.md)
+    const batch = ctx.via === 'script' && !ctx.dryRun ? ctx.batch : undefined;
+    const { outcome: evaluated, trail: polTrail } = this.policies.evaluate(ctx.environment.id, rules, { ctx, tool, args, history, now: new Date(this.d.now()) }, undefined, batch ? { approved: batch.approved } : {});
+    let pol = evaluated;
+    /** An approval policy matched a write that is only being planned: it is planned with the approval it needs. */
+    let needsApproval: Extract<typeof evaluated, { kind: 'approval' }> | null = null;
+    if (pol.kind === 'approval') {
+      const plannedWrite = tool.risk.write && ((ctx.dryRun && ctx.via === 'script') || own?.dryRun === true);
+      if (plannedWrite) {
+        needsApproval = pol;
+        pol = { kind: 'allow', policies: pol.policies };
+      } else {
+        const reason = !tool.risk.write
+          ? `${pol.message} Approval policies apply to writes; a read can't wait for one.`
+          : batch
+            ? `${pol.message} The approval this batch runs under does not cover it; run the script again to ask for one.`
+            : ctx.via === 'script'
+              ? `${pol.message} This run holds no approval for it; run the script again (run_script) to ask for one.`
+              : `${pol.message} Writes that need an approval run as a batch: call it from run_script, which returns an approval link.`;
+        const id = !tool.risk.write ? pol.policy : ctx.via === 'script' ? NR_APPROVAL_NOT_COVERED : NR_APPROVAL_TOOL_MODE;
+        trail.push({ step: 'policy', result: 'fail', detail: id, ...polTrail });
+        return fail('denied_policy', 'blocked', 'policy_denied', `${reason} (policy ${id})`, { policy: id, message: reason }, { denial: { policy: id, message: reason } });
+      }
+    }
     if (pol.kind === 'refuse') {
       trail.push({ step: 'policy', result: 'fail', detail: `refused ${pol.arg}`, ...polTrail });
       return fail('allowed', 'invalid_args', 'invalid_args', `Invalid arguments for ${tool.name}: ${pol.arg} ${pol.reason}.`, { errors: `${pol.arg} ${pol.reason}` }, { spec: { issues: [{ path: `/${pol.arg}`, keyword: 'policy', params: {}, message: pol.reason }] } });
@@ -598,7 +637,7 @@ export class Pipeline {
     // 8a contract 2: `dry_run: true` returns the plan; outside prod a destructive tool's plan carries the confirmed call
     if (own?.dryRun && tool.risk.write) {
       step('dry_run', 'pass', 'dry_run argument');
-      const pp = this.plannedPolicy(ctx, tool, pol.policies);
+      const pp = needsApproval ? approvalPolicy(needsApproval) : this.plannedPolicy(ctx, tool, pol.policies);
       const p = { ...(await this.labelled(ctx, tool, agentArgs, writePlan(tool, agentArgs, ctx.bundle.build.tools))), ...(pp ? { policy: pp } : {}) };
       const value = { plan: p, ...(tokenGate && confirmName ? { next: { tool: tool.name, args: { ...bound, [confirmName]: this.d.confirms!.mint(binding) } } } : {}) };
       record('dry_run', 'ok', { output: value });
@@ -609,7 +648,7 @@ export class Pipeline {
     if (ctx.dryRun && tool.risk.write) {
       step('dry_run', 'pass');
       const planned = this.plannedChange(tool, args, wouldConfirm, argsHash);
-      const pp = this.plannedPolicy(ctx, tool, pol.policies);
+      const pp = needsApproval ? approvalPolicy(needsApproval) : this.plannedPolicy(ctx, tool, pol.policies);
       if (pp) planned.policy = pp;
       opts.planned?.push(planned);
       const value = { dry_run: true, planned: { tool: planned.tool, method: planned.method, path: planned.path, arguments: planned.arguments } };
@@ -631,7 +670,19 @@ export class Pipeline {
       const next = script ? [] : [{ tool: tool!.name, args: { ...bound, [confirmName ?? 'confirm']: token } }];
       return { ok: false, unknown: false, decision: 'dry_run', status: 'blocked', result: errorResult(text, null, 'confirmation_declined'), error: { code: 'confirmation_declined', message: text, errorId: null }, auditId, tool: tool!, draft: errorDraft({ code: 'confirmation_required', message: text, text, tool, name, args: rawArgs, next }, { data: { plan: p }, flags: ['dry_run'], write: true, meta: metaBase() }) };
     };
-    if (tokenGate && ctx.via === 'script' && !ctx.dryRun) {
+    // a resumed batch (docs/approvals.md): every write is one of the approved plan's, in its count; any other is refused (the script
+    // gets a catchable ConfirmationRequired) and the batch is marked deviated. The approval stands in for the
+    // confirmations below (a human approval of the whole plan is at least the client confirmation of prod).
+    if (batch && tool.risk.write) {
+      const taken = takeApproved(ctx.approvedPlan, `${tool.name}|${argsHash}`);
+      if (taken !== 'ok') {
+        const why = taken === 'exceeded' ? `This write exceeds its count in the approved plan; ${tool.name} was not called.` : `This write is not in the approved plan; ${tool.name} was not called.`;
+        batch.deviated ??= { tool: tool.name, reason: why };
+        step('confirm', 'fail', taken === 'exceeded' ? 'exceeds the approved count' : 'not in the approved batch');
+        return fail('denied_confirmation', 'blocked', 'confirmation_declined', `${why} A batch runs only the writes its approval lists.`, {});
+      }
+      step('confirm', 'pass', `batch approval ${batch.approvalId}`);
+    } else if (tokenGate && ctx.via === 'script' && !ctx.dryRun) {
       const taken = takeApproved(ctx.approvedPlan, `${tool.name}|${argsHash}`);
       if (taken !== 'ok') return confirmationRequired(taken === 'exceeded' ? 'script_count' : 'script');
       step('confirm', 'pass', 'confirmed plan');
@@ -644,7 +695,8 @@ export class Pipeline {
 
     // 9 write confirmation on prod (§9.7); contract-2 confirm tokens are never accepted here (D5)
     let decision: AuditDecision = 'allowed';
-    if (wouldConfirm) {
+    if (batch && tool.risk.write) decision = 'confirmed';
+    else if (wouldConfirm) {
       if (ctx.via === 'script' && ctx.approvedPlan) {
         const taken = takeApproved(ctx.approvedPlan, `${tool.name}|${argsHash}`);
         if (taken !== 'ok') {
@@ -1217,6 +1269,11 @@ function lower(h: Record<string, string>): Record<string, string> {
  * A script call against its run's approved plan: each planned `${tool}|${argsHash}` call may run as many times as the
  * dry run planned it; a matching call uses one (synchronously, so concurrent calls cannot share one).
  */
+/** The plan entry of a write an approval policy matched (docs/approvals.md). */
+function approvalPolicy(o: { message: string; policies: string[]; requirements: Array<{ policy: string }> }): PlannedPolicy {
+  return { decision: 'approval', reason: o.message, policies: o.requirements.map((r) => r.policy) };
+}
+
 function takeApproved(plan: Map<string, number> | undefined, key: string): 'ok' | 'unplanned' | 'exceeded' {
   const left = plan?.get(key);
   if (left === undefined) return 'unplanned';

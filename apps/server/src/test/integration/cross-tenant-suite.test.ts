@@ -36,7 +36,7 @@ const PUBLIC = 'http://console.test';
 
 type Kind =
   | 'server' | 'spec' | 'preview' | 'build' | 'tool' | 'overlay' | 'environment' | 'apiKey' | 'grant' | 'task' | 'call' | 'script' | 'needGroup' | 'unmetNeed'
-  | 'issue' | 'suite' | 'evalTask' | 'run' | 'taskRun' | 'suggestion' | 'audit' | 'member' | 'invite' | 'job';
+  | 'issue' | 'approval' | 'suite' | 'evalTask' | 'run' | 'taskRun' | 'suggestion' | 'audit' | 'member' | 'invite' | 'job';
 type Fixture = Record<Kind, string> & { keyToken: string; oauthToken: string };
 
 /** Which fixture id a path's `:param` stands for (by the path prefix it follows). */
@@ -58,6 +58,7 @@ const KIND_BY_PATH: Array<[RegExp, Kind]> = [
   [/^\/api\/inbox\/needs\/reports\/:reportId\b/, 'unmetNeed'],
   [/^\/api\/inbox\/needs\/:groupId\b/, 'needGroup'],
   [/^\/api\/inbox\/issues\/:id\b/, 'issue'],
+  [/^\/api\/approvals\/:id\b/, 'approval'],
   [/^\/api\/eval-suites\/:id\b/, 'suite'],
   [/^\/api\/eval-tasks\/:id\b/, 'evalTask'],
   [/^\/api\/eval-runs\/:id\b/, 'run'],
@@ -98,6 +99,7 @@ const BODIES: Record<string, (f: Fixture) => unknown> = {
   'environments.customerBlock': () => ({ blocked: true }),
   'environments.testDraft': () => ({ baseUrl: 'https://api.example.test', auth: { type: 'none' } }),
   'inbox.mergeNeedGroups': (f) => ({ intoGroupId: f.needGroup }),
+  'approvals.decide': () => ({ decision: 'decline', planHash: 'p' }),
   'evals.createTask': () => ({ key: 'xt-task', category: 'single', prompt: 'p' }),
   'members.update': () => ({ role: 'viewer' }),
   'policies.putEnv': () => ({ shorthand: [] }),
@@ -171,6 +173,11 @@ describe.each([['sqlite', ''], ...(PG ? [['postgres', PG]] : [])])('cross-tenant
     await db().insertInto('unmet_needs').values({ tenant_id: tenantId, id: unmetNeed, group_id: needGroup, server_id: server, environment_id: env, credential_key: 'k', intent: `wants something (${slug})`, created_at: now }).execute();
     const issue = ids();
     await db().insertInto('issues').values({ id: issue, tenant_id: tenantId, server_id: server, environment_id: env, task_id: null, tool_name: 'add_pet', problem: `problem ${slug}`, evidence: null, related_audit_id: null, note: null, created_at: now, updated_at: now }).execute();
+    // a pending batch approval (and its suspended script)
+    const approval = ids();
+    const suspension = ids();
+    await db().insertInto('script_suspensions').values({ id: suspension, tenant_id: tenantId, approval_id: approval, server_id: server, environment_id: env, credential_key: `ck-${slug}`, principal_type: 'api_key', principal_id: 'k', task_id: null, dry_run_id: ids(), resumed_run_id: null, code_hash: 'c', inputs_hash: 'i', plan_hash: 'p', binding: '{}', kek_id: 'k1', sealed: Buffer.from('x'), sealed_bytes: 1, snapshot_bytes: 1, status: 'pending', reason: null, created_at: now, expires_at: now + 3_600_000, updated_at: now }).execute();
+    await db().insertInto('approvals').values({ id: approval, tenant_id: tenantId, suspension_id: suspension, server_id: server, environment_id: env, status: 'pending', assurance: 'human', quorum: 1, self_approve: 0, requirements: '[]', policy_ids: '[]', plan: '[]', plan_hash: 'p', write_count: 0, requested_by: JSON.stringify({ principalType: 'api_key', principalId: 'k', userId: null, name: 'k', credentialKey: `ck-${slug}`, client: null }), decisions: '[]', record_hash: 'r', created_at: now, expires_at: now + 3_600_000, decided_at: null }).execute();
     const suite = ids();
     await db().insertInto('eval_suites').values({ id: suite, tenant_id: tenantId, server_id: server, version: 1, status: 'draft', created_at: now }).execute();
     const evalTask = ids();
@@ -198,7 +205,7 @@ describe.each([['sqlite', ''], ...(PG ? [['postgres', PG]] : [])])('cross-tenant
     const callRow = await t.s.services.dbs.audit.db.selectFrom('audit_log').select('id').where('tenant_id', '=', tenantId).where('kind', '=', 'tool_call').executeTakeFirstOrThrow();
     const auditRow = await t.s.services.dbs.audit.db.selectFrom('audit_log').select('id').where('tenant_id', '=', tenantId).where('kind', '=', 'admin_action').executeTakeFirstOrThrow();
     return {
-      server, spec, preview: preview ?? newId(), build, tool, overlay: overlay ?? newId(), environment: env, apiKey: key.key.id, grant, task, call: callRow.id, script, needGroup, unmetNeed, issue, suite, evalTask, run, taskRun, suggestion,
+      server, spec, preview: preview ?? newId(), build, tool, overlay: overlay ?? newId(), environment: env, apiKey: key.key.id, grant, task, call: callRow.id, script, needGroup, unmetNeed, issue, approval, suite, evalTask, run, taskRun, suggestion,
       audit: auditRow.id, member: owner.id, invite, job: created.jobId, keyToken: key.token, oauthToken,
     };
   }

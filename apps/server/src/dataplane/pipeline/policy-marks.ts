@@ -11,7 +11,7 @@ import { matches, type LegacyOptions } from './legacy-policy.js';
  *
  * - `forbidden`: denied whatever the arguments (the reason is the policy's message);
  * - `restricted`: some calls are denied (by argument values, time of day or the task's earlier calls);
- * - `approval`: reserved for approval policies (not emitted yet).
+ * - `approval`: some calls need an approval (`@approval` policies; batch approvals in code mode).
  *
  * The built-in `no-raw-urls` never marks a tool. Composite tools are marked only when their own calls are checked
  * (`NEUROUTER_POLICY_COMPOSITES`); otherwise policies don't apply to them (their inner calls are checked).
@@ -93,16 +93,50 @@ export function cedarMark(cedar: Cedar, set: CompiledPolicySet, ctx: PolicyCallC
   });
   if (r.type !== 'residuals') return null;
   const res = r.response;
-  const byOrder = (ids: readonly string[]) => ids.filter((id) => id !== NR_NO_RAW_URLS && set.meta[id]?.effect === 'forbid').sort((a, b) => set.meta[a]!.order - set.meta[b]!.order);
+  // plain forbids first: an approval policy (`@approval`) asks for an approval, it never forbids
+  const byOrder = (ids: readonly string[], approval: boolean) => ids.filter((id) => id !== NR_NO_RAW_URLS && set.meta[id]?.effect === 'forbid' && Boolean(set.meta[id]!.approval) === approval).sort((a, b) => set.meta[a]!.order - set.meta[b]!.order);
+  const reason = (id: string) => markReason(set.meta[id]!.name, set.meta[id]!.message);
   if (res.decision === 'deny') {
-    const first = byOrder(res.mustBeDetermining)[0];
-    if (first) return { status: 'forbidden', reason: markReason(set.meta[first]!.name, set.meta[first]!.message) };
+    const first = byOrder(res.mustBeDetermining, false)[0];
+    if (first) return { status: 'forbidden', reason: reason(first) };
   }
-  const maybe = byOrder([...new Set([...res.mayBeDetermining, ...res.nontrivialResiduals, ...res.mustBeDetermining])]);
-  const first = maybe[0];
-  if (!first) return null;
-  const m = set.meta[first]!;
-  return { status: 'restricted', reason: markReason(m.name, m.message) };
+  const all = [...new Set([...res.mayBeDetermining, ...res.nontrivialResiduals, ...res.mustBeDetermining])];
+  const maybe = byOrder(all, false)[0];
+  if (maybe) return { status: 'restricted', reason: reason(maybe) };
+  const approval = byOrder(all, true)[0];
+  return approval ? { status: 'approval', reason: reason(approval) } : null;
+}
+
+/**
+ * The static pre-check of one write a script names (batch approvals, docs/approvals.md): partial evaluation with the arguments,
+ * history and time unknown. `forbid`: the hard set denies it whatever the arguments (fail fast); `approval`: some call
+ * may need an approval (the requirements of the approval policies that may apply); `permit`: neither. A failed
+ * evaluation is `forbid` (fail closed).
+ */
+export function approvalPrecheck(cedar: Cedar, full: CompiledPolicySet, hard: CompiledPolicySet, ctx: PolicyCallContext, tool: ToolDef): { outcome: 'forbid'; reason: string; policy: string } | { outcome: 'approval'; policies: string[] } | { outcome: 'permit' } {
+  const partial = (set: CompiledPolicySet) => {
+    const built = buildRequest(set, { ctx, tool, args: {}, history: [], now: new Date(0) });
+    const context: Record<string, unknown> = { ...built.request.context, derived: unknown('derived'), call: unknown('call'), task: unknown('task'), time: unknown('time') };
+    if (set.needs.full) Object.assign(context, { args: unknown('args'), dry_run: unknown('dry_run') });
+    return cedar.isAuthorizedPartial({
+      principal: set.needs.groups && groupsUnknownReason(ctx.principal) ? null : principalUid(ctx.principal),
+      action: built.request.action,
+      resource: built.request.resource,
+      context: context as never,
+      entities: built.request.entities.filter((e) => e.uid.type !== 'Call') as never,
+      policies: { staticPolicies: set.policies },
+    });
+  };
+  const h = partial(hard);
+  if (h.type !== 'residuals' || h.response.errored.length) return { outcome: 'forbid', reason: 'The policies could not be evaluated.', policy: 'nr:policy-error' };
+  // a forbid that holds whatever the arguments, history and time (it is determining already): the call is forbidden
+  const first = h.response.mustBeDetermining.filter((id) => hard.meta[id]?.effect === 'forbid' && id !== NR_NO_RAW_URLS).sort((a, b) => hard.meta[a]!.order - hard.meta[b]!.order)[0];
+  if (h.response.decision === 'deny' && first) return { outcome: 'forbid', reason: hard.meta[first]!.message, policy: hard.meta[first]!.name };
+  if (h.response.decision === 'deny' && !h.response.nontrivialResiduals.length) return { outcome: 'forbid', reason: 'No policy allows this call for this credential.', policy: 'nr:default-deny' };
+  const f = partial(full);
+  if (f.type !== 'residuals') return { outcome: 'forbid', reason: 'The policies could not be evaluated.', policy: 'nr:policy-error' };
+  const ids = [...new Set([...f.response.mustBeDetermining, ...f.response.mayBeDetermining, ...f.response.nontrivialResiduals])].filter((id) => full.meta[id]?.approval);
+  return ids.length ? { outcome: 'approval', policies: ids.sort((a, b) => full.meta[a]!.order - full.meta[b]!.order) } : { outcome: 'permit' };
 }
 
 /** Principal attributes the marks of a set depend on (none for shorthand-only sets: their rules don't read the principal). */

@@ -36,6 +36,7 @@ const SPEC_KEYS = [
   // §14.9
   'tasks.list', 'tasks.get', 'calls.get', 'scripts.get',
   // §14.10
+  'approvals.get', 'approvals.decide',
   'inbox.summary', 'inbox.needGroups', 'inbox.needGroup', 'inbox.triageNeedGroup', 'inbox.mergeNeedGroups', 'inbox.issues', 'inbox.issue',
   'inbox.triageIssue', 'inbox.exportNeedMarkdown', 'inbox.exportIssueMarkdown',
   // §14.11

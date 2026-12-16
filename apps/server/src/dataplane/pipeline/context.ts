@@ -99,6 +99,18 @@ export interface RunContext {
    * route then asks a client that supports URL elicitation to open the sign-in page (`-32042`).
    */
   signIn?: { needed: string | null };
+  /**
+   * Set by run_script when it asks for a new batch approval: the MCP route then asks a client that supports URL
+   * elicitation to open the approval page (`-32042`); every client also gets the link in the tool result.
+   */
+  approvalLink?: { url: string | null; message?: string };
+  /**
+   * A batch-approval dry run (docs/approvals.md): writes an approval policy matches are planned (with the approval they need)
+   * instead of refused, and each planned write returns a placeholder marked `nr:pending:<tool>`.
+   */
+  batchPlan?: boolean;
+  /** A resumed batch (docs/approvals.md): the approval it runs under. Every write must be in `approvedPlan`. */
+  batch?: BatchRun;
   /** Negotiated agent contract of the session (contract-v2 §1); absent = 1 (console and internal callers). */
   contract?: ContractVersion;
   /** `exposure.outputSchema` in effect for this session. */
@@ -107,6 +119,17 @@ export interface RunContext {
 }
 
 export const RC_KEY = 'neurouter.rc';
+
+/** A resumed, approved batch (`run_script(resume=…)`). */
+export interface BatchRun {
+  approvalId: string;
+  /** The approval policy ids the approval satisfies; an approval policy outside them still refuses the call. */
+  approved: ReadonlySet<string>;
+  /** Each write the run attempted, in order (the result's `done` / `failed`). */
+  writes: Array<{ tool: string; argsHash: string; arguments: Record<string, unknown>; ok: boolean; error?: string }>;
+  /** A write outside the approved plan was refused. */
+  deviated?: { tool: string; reason: string };
+}
 
 export function principalUserId(p: Principal): string | null {
   return p.type === 'external' ? null : p.userId;

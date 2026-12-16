@@ -1,16 +1,20 @@
 import type * as MontyModule from '@pydantic/monty';
-import type { ExternalModule, Monty, MontySession, Snapshot } from '@pydantic/monty';
+import type { ExternalModule, FunctionSnapshot, Monty, MontySession, Snapshot } from '@pydantic/monty';
 import { jsonBytes, toJson, truncateUtf8 } from './convert.js';
+import { EXECUTOR_VERSION } from './version.js';
 import { montyVersion, resolveMontyBinary, verifyMontyBinary } from './monty-info.js';
 import {
   DEFAULT_LIMITS,
   HOST_ERROR_TYPES,
+  MAX_SNAPSHOT_BYTES,
   MAX_STDOUT_BYTES,
   PREVIEW_BYTES,
   type ExecLogger,
   type ExecutorHealth,
   type HostBridge,
   type HostCallResult,
+  type ExecutorIdentity,
+  type RunCheckpoint,
   type RunError,
   type RunRequest,
   type RunResult,
@@ -116,6 +120,10 @@ export class MontyRunner {
     return montyVersion();
   }
 
+  identity(): ExecutorIdentity {
+    return { executorVersion: EXECUTOR_VERSION, montyVersion: montyVersion(), montyBinarySha256: this.binarySha256, snapshots: true };
+  }
+
   health(): ExecutorHealth {
     return { ok: !this.closed, montyVersion: montyVersion(), poolSize: this.poolMax, busy: this.active, ...(this.closed ? { detail: 'closed' } : {}) };
   }
@@ -140,9 +148,34 @@ export class MontyRunner {
     let killed = false;
     let workerPid: number | undefined;
 
+    /** The call the worker is paused at (a host function, or the `ops.parallel` making host calls): what a checkpoint dumps. */
+    let paused: FunctionSnapshot | null = null;
+    let checkpoint: RunCheckpoint | undefined;
+    let checkpointing: Promise<void> | null = null;
+    const maxSnapshot = req.maxSnapshotBytes ?? MAX_SNAPSHOT_BYTES;
     const finish = (status: RunStatus, extra: Partial<RunResult> = {}): RunResult => {
       stats.wallMs = Math.round(performance.now() - t0);
-      return { status, valueBytes: 0, stats, stdout, ...extra };
+      return { status, valueBytes: 0, stats, stdout, ...(checkpoint ? { checkpoint } : {}), ...extra };
+    };
+    /** The host asked for a checkpoint: dump the paused call once, before it is answered. */
+    const takeCheckpoint = (): Promise<void> => {
+      checkpointing ??= (async () => {
+        const at = stats.toolCalls;
+        if (!paused) {
+          checkpoint = { failed: 'no paused call to dump', atCall: at };
+          return;
+        }
+        const d0 = performance.now();
+        try {
+          const bytes = await race(paused.dump());
+          const dumpMs = Math.round((performance.now() - d0) * 100) / 100;
+          checkpoint = bytes.length > maxSnapshot ? { tooLarge: true, bytes: bytes.length, atCall: at, dumpMs } : { snapshot: bytes, bytes: bytes.length, atCall: at, dumpMs };
+        } catch (err) {
+          if (err instanceof Aborted) throw err;
+          checkpoint = { failed: err instanceof Error ? err.message.slice(0, 500) : String(err), atCall: at };
+        }
+      })();
+      return checkpointing;
     };
     if (this.closed) return finish('crashed', { error: { type: 'executor_unavailable', message: 'executor is shutting down' } });
 
@@ -192,6 +225,7 @@ export class MontyRunner {
       }
       try {
         const r = await race(host.call(fn, kwargs));
+        if (r.checkpoint) await takeCheckpoint();
         if (!r.ok && r.error.code === 'limit_exceeded') limitTripped = `limit_exceeded: ${r.error.message}`;
         return r;
       } catch (err) {
@@ -276,29 +310,31 @@ export class MontyRunner {
       const s = session;
       // the pid is not readable while a turn is in flight, so remember it now (cancel/wall kill)
       workerPid = s.workerPid;
-      // feed 1: the prelude binds the namespaces (imports resolve only from externalModules)
-      let snap: Snapshot = await race(s.feedStart(prelude, { os: denyOs }));
-      while (!(snap instanceof M().MontyComplete)) snap = await race(snap.resumeAuto());
-      // feed 2: the wrapped user code
-      const feedUser = (skipTypeCheck: boolean) =>
-        s.feedStart(req.code, {
-          inputs,
-          os: denyOs,
-          ...(skipTypeCheck ? { skipTypeCheck: true } : {}),
-          printCallback: (_stream, text) => {
-            if (stdoutBytes >= MAX_STDOUT_BYTES) return;
-            const chunk = truncateUtf8(text, MAX_STDOUT_BYTES - stdoutBytes);
-            stdout += chunk;
-            stdoutBytes += Buffer.byteLength(chunk, 'utf8');
-          },
-        });
-      try {
-        snap = await race(feedUser(false));
-      } catch (err) {
-        // a type check that failed only on `**mapping` arguments did not run the snippet: run it unchecked, and
-        // the gateway checks those arguments when the call is made (P1b-11)
-        if (!onlyUnpackedMappingErrors(err, req.code)) throw err;
-        snap = await race(feedUser(true));
+      const printCallback = (_stream: 'stdout' | 'stderr', text: string) => {
+        if (stdoutBytes >= MAX_STDOUT_BYTES) return;
+        const chunk = truncateUtf8(text, MAX_STDOUT_BYTES - stdoutBytes);
+        stdout += chunk;
+        stdoutBytes += Buffer.byteLength(chunk, 'utf8');
+      };
+      let snap: Snapshot;
+      if (req.resume) {
+        // a resumed run: the snapshot holds the prelude's bindings and the script paused at a call; the checkout's
+        // limits cap the restored ones, and the feed clock carries on from where the dump left it
+        snap = await race(s.loadSnapshot(req.resume.snapshot, { printCallback, os: denyOs }));
+      } else {
+        // feed 1: the prelude binds the namespaces (imports resolve only from externalModules)
+        snap = await race(s.feedStart(prelude, { os: denyOs }));
+        while (!(snap instanceof M().MontyComplete)) snap = await race(snap.resumeAuto());
+        // feed 2: the wrapped user code
+        const feedUser = (skipTypeCheck: boolean) => s.feedStart(req.code, { inputs, os: denyOs, ...(skipTypeCheck ? { skipTypeCheck: true } : {}), printCallback });
+        try {
+          snap = await race(feedUser(false));
+        } catch (err) {
+          // a type check that failed only on `**mapping` arguments did not run the snippet: run it unchecked, and
+          // the gateway checks those arguments when the call is made (P1b-11)
+          if (!onlyUnpackedMappingErrors(err, req.code)) throw err;
+          snap = await race(feedUser(true));
+        }
       }
       while (!(snap instanceof M().MontyComplete)) {
         stats.suspensions++;
@@ -313,6 +349,7 @@ export class MontyRunner {
           const opsHelper = name.startsWith('ops.') && BUILTIN_OPS.has(name.slice(4)) ? name.slice(4) : null;
           if (bare || opsHelper) {
             const call = snap;
+            paused = call;
             let value: unknown;
             try {
               value = await builtin((bare ?? opsHelper)!, call.args, call.kwargs);
@@ -330,6 +367,7 @@ export class MontyRunner {
               continue;
             }
             const call = snap;
+            paused = call;
             const r = await callHost(name, toJson(call.kwargs) as Record<string, unknown>);
             snap = await race(r.ok ? call.resume(r.value) : call.resumeError(toPyError(r.error)));
             continue;

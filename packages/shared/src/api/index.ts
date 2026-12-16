@@ -12,6 +12,7 @@ export * from './tools.js';
 export * from './keys.js';
 export * from './tasks.js';
 export * from './inbox.js';
+export * from './approvals.js';
 export * from './evals.js';
 export * from './audit.js';
 export * from './settings.js';
