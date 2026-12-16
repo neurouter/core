@@ -45,4 +45,33 @@ describe('policies view', () => {
     expect(await within(env).findByText('Clear')).toBeInTheDocument();
     expect(within(env).getByRole('button', { name: /revert to this/i })).toBeDisabled();
   });
+
+  it('a host policy editor adds an Edit link per layer (with the layer and organization); none without one', async () => {
+    const db = createDb({ speed: 0 });
+    await publish(db, [], 'Clear');
+    const me = meFixture('admin', { features: { policyTools: { editorUrl: '/host/policy-editor', simulate: false, analyze: false, publishGate: true } } });
+    await renderRoute('/servers/srv_acme_orders/policies?env=prod', { db, me });
+    const env = await screen.findByRole('region', { name: 'Environment policies' });
+    const link = await within(env).findByRole('link', { name: /edit/i });
+    const href = new URL(link.getAttribute('href')!, 'http://x');
+    expect(href.pathname).toBe('/host/policy-editor');
+    expect(Object.fromEntries(href.searchParams)).toMatchObject({ scope: 'environment', environmentId: ENV });
+    const org = screen.getByRole('region', { name: 'Organization policies' });
+    expect(new URL((await within(org).findByRole('link', { name: /edit/i })).getAttribute('href')!, 'http://x').searchParams.get('scope')).toBe('org');
+  });
+
+  it('no host editor: no Edit link; a revert held for approval says so and publishes nothing', async () => {
+    const db = createDb({ speed: 0 });
+    await publish(db, [{ name: 'no-refunds', deny: { tools: ['create_refund'] } }], 'Block refunds in prod');
+    const getEnv = contractFixtures(db)['policies.getEnv'] as Resolver;
+    const pending: Resolver = async (ctx) => ({ status: 'pending', pending: { id: 'apr_1', message: 'Waits for a second admin.', url: null }, set: await getEnv(ctx), warnings: [] });
+    const { user } = await renderRoute('/servers/srv_acme_orders/policies?env=prod', { db, fixtures: { 'policies.revertEnv': pending } });
+    const env = await screen.findByRole('region', { name: 'Environment policies' });
+    expect(await within(env).findByText('env:no-refunds')).toBeInTheDocument();
+    expect(within(env).queryByRole('link', { name: /edit/i })).toBeNull();
+    await user.click(within(env).getAllByRole('button', { name: /revert to this/i })[0]!);
+    await user.click(await screen.findByRole('button', { name: 'Revert' }));
+    expect(await screen.findByText('Revert waits for approval')).toBeInTheDocument();
+    expect(within(env).getByText('env:no-refunds')).toBeInTheDocument();
+  });
 });

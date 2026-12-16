@@ -168,6 +168,10 @@ the console and `neurouter.yaml`; no setting gates them.
 | `POST /api/environments/:id/policies/revert`, `POST /api/policies/org/revert` | `policies:write` |
 | `POST /api/policies/validate` | `policies:read` |
 | `GET /api/servers/:id/builds/:buildId/cedar-schema` | `policies:read` |
+| `GET …/policies/draft` (environment or `/api/policies/org/draft`) | `policies:read` |
+| `PUT …/policies/draft`, `DELETE …/policies/draft` | `policies:write` |
+| `POST /api/policies/simulations`, `GET /api/policies/simulations/:id` | `policies:write` (needs a host simulator) |
+| `POST /api/policies/analyze` | `policies:read` (needs a host analyzer) |
 
 A `PUT` body has `shorthand`, `cedar`, `defaultEffect` and a `message`; fields you leave out keep their published
 value. Send `basedOnRev` to get 409 instead of overwriting someone else's publish. `PATCH /api/environments/:id`
@@ -175,6 +179,16 @@ with `policies` still works and publishes a new revision of the environment's se
 
 These are console endpoints: they take a console session, not an API key (an API key is an MCP credential and gets
 401 there).
+
+**Drafts.** Each set has at most one draft: work in progress that is not enforced. A `PUT …/draft` body is like a
+publish body (fields left out keep the draft's value, or the published one); `basedOnRev` records the revision the
+draft started from, and the draft reads `stale: true` once another revision is published. Publishing content equal
+to the draft removes the draft. Drafts of a file-managed set are refused like a publish.
+
+**Publish responses.** A publish or revert answers `{ status: "published", revision, set, warnings }`. With a
+publish gate (below) it may answer `{ status: "pending", pending: { id, message, url }, set, warnings }` instead:
+nothing was published yet. `PATCH /api/environments/:id` with `policies` can't express that and answers 409
+`publish_pending`.
 
 ### neurouter.yaml
 
@@ -232,6 +246,27 @@ cases:
 ```
 
 Add `--org-rules` / `--org-cedar` to test with an organization layer.
+
+## Host policy tools
+
+A hosted build can add tools around policies through `extensions.policies` (each also gated by the organization's
+plan through `entitlements.policies`). Core does the policy work that needs its data (resolving a candidate,
+building the layered sets and Cedar schemas, validation, publishing) and calls the host for the rest. Without a host
+the endpoints answer 404 `feature_unavailable`; a plan that excludes a tool gets 403 `plan_required`.
+`GET /api/me` lists what is available under `features.policyTools`.
+
+| Hook | What core gives it |
+|---|---|
+| `editorUrl` | The console shows **Edit** on each layer, linking to it with `scope`, `environmentId` and `org`. |
+| `simulate`, `simulation` | The candidate layer content (a draft, a revision or given content) and the environments it applies to. The host replays recorded calls and reports what would change. |
+| `analyze` | Per environment (at most 25 for the organization layer): the evaluated policy set before and after, and the build's Cedar schema. |
+| `publishGate` | Each console, API and revert publish, after validation: author, base revision, content before and after, diff and hash. Answering `{ pending }` holds the change; the host publishes it later with `approval: { id, approvedBy }`, which must name someone other than the author. A gate that fails publishes nothing (503 `publish_gate_unavailable`). `neurouter.yaml` publishes are not gated. |
+
+For replay, the server package exports `PolicyReplayer`: it decides a recorded call with the same request builder
+as the gateway, and treats arguments or identity the record doesn't hold as unknowns (Cedar partial evaluation), so
+a call whose answer depends on them comes back `uncertain` rather than guessed. Redacted and truncated arguments are
+unknown; identity is known only from the `principal_attrs` audit snapshot (see
+[groups and claims](groups-and-claims.md#in-the-audit-log)).
 
 ## Turning policies off
 

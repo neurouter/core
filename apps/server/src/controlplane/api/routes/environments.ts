@@ -68,7 +68,9 @@ export async function environmentRoutes(app: FastifyInstance, c: ApiContext): Pr
       // kept for compatibility: the shorthand rules become a new revision of the environment's policy set (validated; 422)
       const e = await envsFor(req).get(req.params.id);
       assertConsoleManaged(c.config, e, 'This environment');
-      await c.policies.publish(tenantOf(req), { scope: 'environment', environmentId: e.id }, { shorthand: policies }, { source: 'api', actorUserId: requireUser(req).id });
+      const out = await c.policies.publish(tenantOf(req), { scope: 'environment', environmentId: e.id }, { shorthand: policies }, { source: 'api', actorUserId: requireUser(req).id });
+      // the host's publish gate held the change: say so rather than report the old rules as the new ones
+      if ('pending' in out) throw new AppError('conflict', `${out.pending.message} (use PUT /api/environments/:id/policies to follow it)`, { extensions: { reason: 'publish_pending', pendingId: out.pending.id, url: out.pending.url } });
     }
     return detail(req, await envsFor(req).update(req.params.id, rest));
   });

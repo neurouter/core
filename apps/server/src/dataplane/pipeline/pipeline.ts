@@ -21,7 +21,7 @@ import {
   type ToolDef,
 } from '@neurouter/shared';
 import type { AuditRecorder } from '../../kernel/audit/recorder.js';
-import type { AuditEventInput } from '../../kernel/audit/types.js';
+import type { AuditEventInput, PrincipalAttrsInput } from '../../kernel/audit/types.js';
 import type { QuotaEnforcer, QuotaOp } from '../../kernel/quotas/quotas.js';
 import type { TenantRef } from '../../kernel/tenancy/types.js';
 import { hashCanonical } from '../../kernel/lib/jcs.js';
@@ -349,6 +349,7 @@ export class Pipeline {
       spanId: ctx.spanId ?? null,
       ip: ctx.ip,
       userAgent: ctx.userAgent,
+      principalAttrs: principalAttrsOf(p),
     };
   }
 
@@ -1294,4 +1295,14 @@ function takeApproved(plan: Map<string, number> | undefined, key: string): 'ok' 
   if (left <= 0) return 'exceeded';
   plan!.set(key, left - 1);
   return 'ok';
+}
+
+/**
+ * The caller's mapped IdP groups and claims for the audit writer (an API key: its owner's). The writer stores only what
+ * the organization chose (`auditPrincipalAttrs`, off by default) in `principal_attrs`.
+ */
+function principalAttrsOf(p: RunContext['principal']): PrincipalAttrsInput | null {
+  const a = p.type === 'api_key' ? p.owner : p.type === 'user' && p.customer ? undefined : p;
+  if (!a || (!a.groups && !a.claims && !a.groupsUnknown)) return null;
+  return { ...(a.groups ? { groups: a.groups } : {}), ...(a.claims ? { claims: a.claims } : {}), ...(a.groupsUnknown ? { groupsUnknown: true } : {}) };
 }

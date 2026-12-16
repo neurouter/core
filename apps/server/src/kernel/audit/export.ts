@@ -55,6 +55,8 @@ export function exportRecord(r: AuditRow): Record<string, unknown> {
     span_id: r.span_id,
     ip: r.ip,
     user_agent: r.user_agent,
+    // opt-in identity snapshot (0025): present only when captured, as in the chain
+    ...(r.principal_attrs !== null && r.principal_attrs !== undefined ? { principal_attrs: parseJsonColumn(r.principal_attrs) } : {}),
     prev_hash: r.prev_hash,
     hash: r.hash,
   };

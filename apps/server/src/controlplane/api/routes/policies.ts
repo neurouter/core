@@ -1,14 +1,14 @@
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { cedarSchema } from '@neurouter/shared/policy';
-import { api, type PolicyRevisionDetail, type PolicyRevisionRow as PolicyRevisionRowApi, type PolicySetView, type PolicyValidation, type ToolDef } from '@neurouter/shared';
+import { api, type PolicyDraftView, type PolicyPublishOutcome, type PolicyRevisionDetail, type PolicyRevisionRow as PolicyRevisionRowApi, type PolicySetView, type PolicySimulation, type PolicyValidation, type ToolDef } from '@neurouter/shared';
 import { toIso } from '../../../kernel/lib/clock.js';
 import { AppError } from '../../../kernel/lib/errors.js';
 import { parseJsonColumn } from '../../../kernel/lib/json.js';
 import { clampLimit, decodeCursor, toPage } from '../../../kernel/lib/pagination.js';
 import { errorCount, type LayerValidation } from '../../../kernel/policy/validate.js';
-import { requireUser, tenantOf } from '../../auth/guards.js';
-import { contentOf, type LayerRef, type PolicyRevisionRow, type PublishOutcome } from '../../policies/policies.service.js';
-import type { ApiContext } from '../context.js';
+import { requireTenant, requireUser, tenantOf } from '../../auth/guards.js';
+import { contentOf, draftContent, type CandidateRef, type LayerRef, type PendingPublish, type PolicyDraftRow, type PolicyRevisionRow, type PolicySetRow, type PublishOutcome } from '../../policies/policies.service.js';
+import { policyToolsFor, type ApiContext } from '../context.js';
 import { route } from '../routes.js';
 import { serverOr404 } from './servers.js';
 
@@ -22,6 +22,7 @@ export async function policyRoutes(app: FastifyInstance, c: ApiContext): Promise
   const db = c.dbs.main.db;
   const p = c.policies;
 
+  const org: LayerRef = { scope: 'org' };
   const envRef = async (req: FastifyRequest, id: string): Promise<LayerRef & { scope: 'environment' }> => {
     const e = await db.selectFrom('environments').select('id').where('tenant_id', '=', tenantOf(req)).where('id', '=', id).executeTakeFirst();
     if (!e) throw AppError.notFound('Environment');
@@ -82,15 +83,49 @@ export async function policyRoutes(app: FastifyInstance, c: ApiContext): Promise
     return b && hit ? { buildId: b.id, buildHash: b.hash, errors: hit.errors.map((x) => x.message) } : null;
   };
 
-  const result = async (tenantId: string, l: LayerRef, out: PublishOutcome) => ({
-    set: await view(tenantId, l),
-    revision: await revisionRow(out.revision),
-    warnings: [
-      ...out.validation.issues.filter((i) => i.severity === 'warning'),
-      ...out.validation.builds.flatMap((b) => b.warnings),
-      ...p.notEnforced(contentOf(out.revision)).map((m) => ({ severity: 'warning' as const, code: 'not_enforced', message: m, policyId: null })),
-    ],
-  });
+  const result = async (tenantId: string, l: LayerRef, out: PublishOutcome | PendingPublish): Promise<PolicyPublishOutcome> => {
+    const warnings = [...out.validation.issues.filter((i) => i.severity === 'warning'), ...out.validation.builds.flatMap((b) => b.warnings)];
+    if ('pending' in out) return { status: 'pending', pending: out.pending, set: await view(tenantId, l), warnings };
+    return {
+      status: 'published',
+      set: await view(tenantId, l),
+      revision: await revisionRow(out.revision),
+      warnings: [...warnings, ...p.notEnforced(contentOf(out.revision)).map((m) => ({ severity: 'warning' as const, code: 'not_enforced', message: m, policyId: null }))],
+    };
+  };
+
+  const draftView = async (l: LayerRef, d: { set: PolicySetRow; draft: PolicyDraftRow } | null): Promise<PolicyDraftView | null> => {
+    if (!d) return null;
+    const content = draftContent(d.draft);
+    const pub = d.set.published_rev ?? 0;
+    return {
+      scope: l.scope,
+      environmentId: l.scope === 'environment' ? l.environmentId : null,
+      defaultEffect: content.defaultEffect,
+      shorthand: content.shorthand as PolicyDraftView['shorthand'],
+      cedar: content.cedar,
+      basedOnRev: d.draft.based_on_rev,
+      stale: (d.draft.based_on_rev ?? 0) !== pub,
+      updatedBy: await c.views.userRef(d.draft.updated_by),
+      updatedAt: toIso(d.draft.updated_at),
+    };
+  };
+
+  /** The layer of a simulation or analysis body (`environmentId` required for an environment). */
+  const layerOf = async (req: FastifyRequest, b: { scope: 'org' | 'environment'; environmentId?: string | undefined }): Promise<LayerRef> => {
+    if (b.scope === 'org') return org;
+    if (!b.environmentId) throw AppError.validation('environmentId is required for an environment layer', [{ path: ['environmentId'], message: 'required', code: 'required' }]);
+    return envRef(req, b.environmentId);
+  };
+
+  /** 404 when the host lacks the tool; 403 (`plan_required`) when the organization's plan does not include it. */
+  const assertTool = async (req: FastifyRequest, tool: 'simulate' | 'analyze', what: string) => {
+    const h = c.policyTools;
+    const has = tool === 'simulate' ? Boolean(h?.simulate && h.simulation) : Boolean(h?.analyze);
+    if (!has) throw new AppError('not_found', `${what} is not available on this server`, { extensions: { reason: 'feature_unavailable' } });
+    const avail = await policyToolsFor(c, requireTenant(req).tenant);
+    if (!avail[tool]) throw new AppError('forbidden', `${what} is not included in this organization's plan`, { extensions: { reason: 'plan_required' } });
+  };
 
   const revisionsPage = async (tenantId: string, l: LayerRef, q: { limit?: number; cursor?: string }) => {
     const set = await p.setOf(tenantId, l);
@@ -127,7 +162,6 @@ export async function policyRoutes(app: FastifyInstance, c: ApiContext): Promise
   });
 
   /* organization */
-  const org: LayerRef = { scope: 'org' };
   route(app, 'policies.getOrg', api.policies.getOrg, async (req) => view(tenantOf(req), org));
   route(app, 'policies.putOrg', api.policies.putOrg, async (req) => {
     const u = requireUser(req);
@@ -140,6 +174,55 @@ export async function policyRoutes(app: FastifyInstance, c: ApiContext): Promise
     const u = requireUser(req);
     const out = await p.revert(tenantOf(req), org, req.body.rev, { actorUserId: u.id, ...(req.body.message ? { message: req.body.message } : {}) });
     return result(tenantOf(req), org, out);
+  });
+
+  /* editor drafts */
+  route(app, 'policies.envDraft', api.policies.envDraft, async (req) => {
+    const l = await envRef(req, req.params.id);
+    return { draft: await draftView(l, await p.draft(tenantOf(req), l)) };
+  });
+  route(app, 'policies.putEnvDraft', api.policies.putEnvDraft, async (req) => {
+    const l = await envRef(req, req.params.id);
+    return { draft: await draftView(l, await p.saveDraft(tenantOf(req), l, req.body, { actorUserId: requireUser(req).id })) };
+  });
+  route(app, 'policies.deleteEnvDraft', api.policies.deleteEnvDraft, async (req) => {
+    requireUser(req);
+    await p.discardDraft(tenantOf(req), await envRef(req, req.params.id));
+  });
+  route(app, 'policies.orgDraft', api.policies.orgDraft, async (req) => ({ draft: await draftView(org, await p.draft(tenantOf(req), org)) }));
+  route(app, 'policies.putOrgDraft', api.policies.putOrgDraft, async (req) => ({ draft: await draftView(org, await p.saveDraft(tenantOf(req), org, req.body, { actorUserId: requireUser(req).id })) }));
+  route(app, 'policies.deleteOrgDraft', api.policies.deleteOrgDraft, async (req) => {
+    requireUser(req);
+    await p.discardDraft(tenantOf(req), org);
+  });
+
+  /* host tools: simulation against the audit log, formal analysis */
+  route(app, 'policies.simulate', api.policies.simulate, async (req, reply) => {
+    await assertTool(req, 'simulate', 'Policy simulation');
+    const tenantId = tenantOf(req);
+    const l = await layerOf(req, req.body);
+    const candidate = await p.candidate(tenantId, l, req.body.candidate as CandidateRef);
+    const targets = await p.replayTargets(tenantId, l, candidate);
+    const tools = (buildId: string) => p.buildTools(tenantId, buildId);
+    const sim: PolicySimulation = await c.policyTools!.simulate!({ tenantId, layer: l, candidate, environmentIds: targets.map((x) => x.environmentId), targets, tools, days: req.body.days ?? 7, rowCap: req.body.rowCap ?? null, requestedBy: requireUser(req).id });
+    reply.status(202);
+    return sim;
+  });
+  route(app, 'policies.simulation', api.policies.simulation, async (req) => {
+    await assertTool(req, 'simulate', 'Policy simulation');
+    const sim = await c.policyTools!.simulation!({ tenantId: tenantOf(req), id: req.params.simulationId });
+    if (!sim) throw AppError.notFound('Policy simulation');
+    return sim;
+  });
+  route(app, 'policies.analyze', api.policies.analyze, async (req) => {
+    await assertTool(req, 'analyze', 'Policy analysis');
+    const tenantId = tenantOf(req);
+    const l = await layerOf(req, req.body);
+    const candidate = await p.candidate(tenantId, l, req.body.candidate as CandidateRef);
+    const targets = await p.analysisTargets(tenantId, l, candidate);
+    const checks = req.body.checks ?? ['equivalent', 'allows_more', 'allows_less', 'never_errors'];
+    if (!targets.length) return { status: 'done' as const, message: 'No environment with a successful build to analyze', engine: null, environments: [] };
+    return c.policyTools!.analyze!({ tenantId, layer: l, checks, targets });
   });
 
   /* dry validation */

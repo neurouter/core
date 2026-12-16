@@ -112,7 +112,7 @@ async function settingsView(c: ApiContext, t: TenantRef): Promise<Settings> {
     retention: { auditDays: await s.get('auditRetentionDays'), taskDays: (await s.get('retentionDays', tid)) ?? c.config.env.NEUROUTER_RETENTION_DAYS },
     telemetry: { otelEnabled: !c.config.env.OTEL_SDK_DISABLED, metricsEnabled: c.config.env.METRICS_ENABLED, otlpEndpoint: process.env.OTEL_EXPORTER_OTLP_ENDPOINT ?? null },
     discovery: { nativeSearchClients: await s.get('nativeSearchClients') },
-    audit: { storeOutputs: await s.get('auditStoreFullOutput', tid), export: await auditExportView(c, tid) },
+    audit: { storeOutputs: await s.get('auditStoreFullOutput', tid), export: await auditExportView(c, tid), principalAttrs: await s.get('auditPrincipalAttrs', tid) },
     fileManaged: fileManagedSettings(c),
     // multi-tenant: these are the organization's own settings; neurouter.yaml applies to the default organization only
     scope: { kind: c.tenancy.multi ? 'organization' : 'instance', instanceConfig: !c.tenancy.multi || (await c.tenancy.defaultTenant())?.id === tid },
@@ -230,6 +230,7 @@ export async function settingsRoutes(app: FastifyInstance, c: ApiContext): Promi
       await s.set('nativeSearchClients', b.discovery.nativeSearchClients, u.id);
     }
     if (b.audit?.storeOutputs !== undefined) await s.set('auditStoreFullOutput', b.audit.storeOutputs, u.id, tid);
+    if (b.audit?.principalAttrs !== undefined) await s.set('auditPrincipalAttrs', { groups: b.audit.principalAttrs.groups, claims: [...new Set(b.audit.principalAttrs.claims)] }, u.id, tid);
     if (b.audit?.export) {
       const x = b.audit.export;
       const cur = await s.get('auditSinks', tid);

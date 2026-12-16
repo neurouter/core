@@ -10,7 +10,7 @@ import { cutWellFormed, toWellFormedJson } from '../lib/well-formed.js';
 import { INSTANCE_SCOPE_ID } from '../tenancy/index.js';
 import { genesisPrev, hashRow, LEGACY_CHAIN_ID } from './chain.js';
 import { paramsText, Redactor } from './redact.js';
-import type { AuditEventInput, AuditStats } from './types.js';
+import type { AuditEventInput, AuditStats, PrincipalAttrsInput, PrincipalAttrsSnapshot } from './types.js';
 
 /** Max bytes of the redacted output preview kept outside the chain (§17.1, A21). */
 export const OUTPUT_PREVIEW_MAX_BYTES = 8192;
@@ -31,6 +31,33 @@ export interface AuditWriteContext {
   storeFullOutput: boolean;
   fullOutputMaxBytes: number;
   installId: string;
+  /** IdP attributes kept on audit rows (`principal_attrs`); nothing by default. */
+  principalAttrs?: { groups: boolean; claims: readonly string[] };
+}
+
+/** Bounds of a `principal_attrs` snapshot (the mapping bounds them already; these cap a misbehaving producer). */
+const PRINCIPAL_ATTRS_MAX_GROUPS = 100;
+const PRINCIPAL_ATTRS_MAX_CLAIMS = 50;
+
+/**
+ * The `principal_attrs` snapshot of an event: the organization's chosen claims (those present) and, when chosen, the
+ * groups. Null when nothing is chosen or the event carries no IdP attributes.
+ */
+export function principalAttrsSnapshot(input: PrincipalAttrsInput | null | undefined, choice: AuditWriteContext['principalAttrs']): PrincipalAttrsSnapshot | null {
+  if (!input || !choice || (!choice.groups && !choice.claims.length)) return null;
+  const names = [...new Set(choice.claims)].slice(0, PRINCIPAL_ATTRS_MAX_CLAIMS);
+  const claims: Record<string, string | string[]> = {};
+  for (const n of names) {
+    const v = input.claims && Object.hasOwn(input.claims, n) ? input.claims[n] : undefined;
+    if (typeof v === 'string') claims[n] = v;
+    else if (Array.isArray(v)) claims[n] = v.filter((x): x is string => typeof x === 'string').slice(0, PRINCIPAL_ATTRS_MAX_GROUPS);
+  }
+  const out: PrincipalAttrsSnapshot = { v: 1, captured: { groups: choice.groups, claims: names }, claims };
+  if (choice.groups) {
+    out.groups = [...new Set((input.groups ?? []).filter((g) => typeof g === 'string'))].slice(0, PRINCIPAL_ATTRS_MAX_GROUPS);
+    if (input.groupsUnknown) out.groupsUnknown = true;
+  }
+  return out;
 }
 
 export const DEFAULT_WRITE_CONTEXT: AuditWriteContext = {
@@ -86,7 +113,7 @@ export interface AuditWriterOptions {
   log: { warn(o: object, m: string): void; error(o: object, m: string): void };
   context: () => Promise<AuditWriteContext>;
   /** Tenant-scoped settings (spec §4.6) that override the instance context for that tenant's rows. */
-  tenantContext?: (tenantId: string) => Promise<Pick<AuditWriteContext, 'searchParamKeys' | 'storeFullOutput'>>;
+  tenantContext?: (tenantId: string) => Promise<Pick<AuditWriteContext, 'searchParamKeys' | 'storeFullOutput' | 'principalAttrs'>>;
   /** Fills derived fields before redaction (e.g. server_id of admin events on tools/grants). */
   enrich?: (events: AuditEventInput[]) => Promise<void>;
   failClosed: () => boolean;
@@ -442,6 +469,8 @@ export class AuditWriter {
     const previewSrc = e.outputPreview !== undefined ? e.outputPreview : e.output;
     const outputPreview = previewSrc === undefined || previewSrc === null ? null : previewOf(wf(ctx.redactor.redact(previewSrc).value));
     const policyTrail = e.policyTrail ? wf(ctx.redactor.redact(e.policyTrail).value) : null;
+    const snapshot = principalAttrsSnapshot(e.principalAttrs, ctx.principalAttrs);
+    const principalAttrs = snapshot === null ? null : wf(ctx.redactor.redact(snapshot).value);
     const s = (v: string | null | undefined, max = 2000) => (v === undefined || v === null ? null : cutWellFormed(v, max));
     const row: Omit<AuditLogTable, 'seq' | 'prev_hash' | 'hash'> = {
       id: e.id,
@@ -495,6 +524,7 @@ export class AuditWriter {
       span_id: s(e.spanId, 32),
       ip: s(e.ip, 100),
       user_agent: s(e.userAgent, 512),
+      principal_attrs: principalAttrs === null ? null : toJsonColumn(principalAttrs),
     };
     // the columns taken as given (ids, enums): well-formed too
     for (const [k, v] of Object.entries(row)) if (typeof v === 'string' && !v.isWellFormed()) (row as Record<string, unknown>)[k] = v.toWellFormed();
@@ -545,7 +575,9 @@ export class AuditWriter {
       // chunk inserts to stay under SQLite's bound-parameter limit (~40 columns per row)
       for (let i = 0; i < committed.length; i += 50) {
         const chunk = committed.slice(i, i + 50);
-        await trx.insertInto('audit_log').values(chunk).execute();
+        // `principal_attrs` (0025) is named only when set: a writer whose organization captures nothing still writes to
+        // an audit database the migration has not reached yet (rolling deploys, migrations run separately)
+        await trx.insertInto('audit_log').values(chunk.map(({ principal_attrs, ...r }) => (principal_attrs === null ? r : { ...r, principal_attrs }))).execute();
         if (this.o.dialect === 'sqlite') {
           for (const r of chunk) {
             await sql`insert into audit_fts(rowid, params_text, tool_name, error_message, decision_reason) values (${r.seq}, ${r.params_text}, ${r.tool_name}, ${r.error_message}, ${r.decision_reason})`.execute(trx);

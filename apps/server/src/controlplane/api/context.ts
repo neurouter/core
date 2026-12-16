@@ -16,7 +16,7 @@ import type { CommittedAuditRow } from '../../kernel/audit/writer.js';
 import type { LocalLinkService } from '../auth/local-link.js';
 import type { LoginService } from '../auth/login.js';
 import type { OidcProvider } from '../auth/oidc.js';
-import type { NoMembershipHook, TenantEntitlements } from '../../extensions.js';
+import type { NoMembershipHook, PolicyExtensions, TenantEntitlements } from '../../extensions.js';
 import type { SessionService } from '../auth/sessions.js';
 import type { ConfigSync } from '../config-sync/reconcile.js';
 import type { ApiKeysService } from '../keys/api-keys.service.js';
@@ -65,6 +65,8 @@ export interface ApiContext {
   builds: BuildsService;
   /** Policy sets, revisions and validation (Cedar design §12, §14). */
   policies: PoliciesService;
+  /** The host's policy tools (`extensions.policies`: editor link, simulation, analysis, publish gate); optional (= none). */
+  policyTools?: PolicyExtensions;
   /** Customers of environments open to customers. */
   customers: Pick<CustomersService, 'list' | 'signOut' | 'setBlocked'>;
   fetchSpec: SpecFetcher;
@@ -113,4 +115,25 @@ export async function tenantCodeMode(c: Pick<ApiContext, 'codeModeFor' | 'settin
 /** The plan's entitlements of an organization (`{}` without the hook). */
 export async function tenantEntitlements(c: Pick<ApiContext, 'entitlements'>, t: TenantRef): Promise<TenantEntitlements> {
   return c.entitlements ? c.entitlements(t) : {};
+}
+
+/** Host policy tools an organization can use: what the host provides, narrowed by the plan (`entitlements.policies`). */
+export interface PolicyToolsAvailable {
+  editorUrl: string | null;
+  simulate: boolean;
+  analyze: boolean;
+  publishGate: boolean;
+}
+
+export async function policyToolsFor(c: Pick<ApiContext, 'policyTools' | 'entitlements'>, t: TenantRef | null): Promise<PolicyToolsAvailable> {
+  const h = c.policyTools;
+  if (!h) return { editorUrl: null, simulate: false, analyze: false, publishGate: false };
+  const plan = t ? ((await tenantEntitlements(c, t).catch(() => ({}) as TenantEntitlements)).policies ?? {}) : {};
+  const editorUrl = h.editorUrl && /^\/(?![/\\])/.test(h.editorUrl) ? h.editorUrl : null;
+  return {
+    editorUrl: editorUrl && plan.editor !== false ? editorUrl : null,
+    simulate: Boolean(h.simulate && h.simulation) && plan.simulate !== false,
+    analyze: Boolean(h.analyze) && plan.analyze !== false,
+    publishGate: Boolean(h.publishGate),
+  };
 }

@@ -2,7 +2,7 @@
  * Mock policy sets (Cedar design §12, §14): an org set and one set per environment, with revisions. Shorthand only:
  * the mock "compiles" a rule to a one-line Cedar comment and validates nothing beyond tool names.
  */
-import type { Policy, PolicyRevisionDetail, PolicySetView, PolicyValidation } from '@neurouter/shared';
+import type { Policy, PolicyDraftView, PolicyRevisionDetail, PolicySetView, PolicyValidation } from '@neurouter/shared';
 import { PEOPLE, iso } from './demo-data';
 import type { MockDb } from './db';
 
@@ -34,6 +34,7 @@ function validation(db: MockDb, c: Content, scope: 'org' | 'env', envId: string 
 
 /** Policy sets per mock db (several fixture sets over one db share them). */
 const STATE = new WeakMap<MockDb, Map<string, MockSet>>();
+const DRAFTS = new WeakMap<MockDb, Map<string, PolicyDraftView>>();
 
 export function policyFixtures(db: MockDb) {
   const sets = STATE.get(db) ?? new Map<string, MockSet>();
@@ -89,6 +90,27 @@ export function policyFixtures(db: MockDb) {
     return envOf(id) ? `env:${id}` : null;
   };
   const notFound = (what: string) => problem(404, 'not_found', 'Not found', `${what} not found`);
+  const unavailable = (what: string) => problem(404, 'not_found', 'Not found', `${what} is not available on this server`);
+  const drafts = DRAFTS.get(db) ?? new Map<string, PolicyDraftView>();
+  DRAFTS.set(db, drafts);
+  const saveDraft = async (ctx: Ctx, key: string): Promise<{ draft: PolicyDraftView }> => {
+    const b = await json<Partial<Content> & { basedOnRev?: number | null }>(ctx);
+    const pub = setOf(key).revisions.at(-1) ?? null;
+    const base = drafts.get(key) ?? { defaultEffect: pub?.defaultEffect ?? 'allow', shorthand: pub?.shorthand ?? [], cedar: pub?.cedar ?? null };
+    const d: PolicyDraftView = {
+      scope: key === 'org' ? 'org' : 'environment',
+      environmentId: key === 'org' ? null : key.slice(4),
+      defaultEffect: key === 'org' ? 'allow' : (b.defaultEffect ?? base.defaultEffect),
+      shorthand: b.shorthand ?? base.shorthand,
+      cedar: b.cedar === undefined ? base.cedar : b.cedar,
+      basedOnRev: b.basedOnRev ?? pub?.rev ?? 0,
+      stale: false,
+      updatedBy: by,
+      updatedAt: iso(Date.now()),
+    };
+    drafts.set(key, d);
+    return { draft: d };
+  };
   const row = ({ shorthand: _s, cedar: _c, validation: _v, ...r }: PolicyRevisionDetail) => r;
   const revisions = (key: string) => ({ items: [...setOf(key).revisions].reverse().map(row), nextCursor: null });
   const revisionOf = (key: string, rev: number) => setOf(key).revisions.find((r) => r.rev === rev) ?? notFound(`Policy revision ${rev}`);
@@ -103,7 +125,7 @@ export function policyFixtures(db: MockDb) {
     s.revisions.push(r);
     const e = key === 'org' ? null : envOf(key.slice(4));
     if (e) e.policies = r.shorthand;
-    return { set: view(key), revision: row(r), warnings: [] };
+    return { status: 'published' as const, set: view(key), revision: row(r), warnings: [] };
   };
   const put = async (ctx: Ctx, key: string) => {
     const s = setOf(key);
@@ -115,7 +137,7 @@ export function policyFixtures(db: MockDb) {
     s.revisions.push(r);
     const e = key === 'org' ? null : envOf(key.slice(4));
     if (e) e.policies = r.shorthand;
-    return { set: view(key), revision: row(r), warnings: [] };
+    return { status: 'published' as const, set: view(key), revision: row(r), warnings: [] };
   };
 
   return {
@@ -148,6 +170,30 @@ export function policyFixtures(db: MockDb) {
       const b = await json<{ scope?: 'org' | 'environment'; environmentId?: string; shorthand?: Policy[] }>(ctx);
       return validation(db, { defaultEffect: 'allow', shorthand: b.shorthand ?? [], cedar: null }, b.scope === 'org' ? 'org' : 'env', b.environmentId ?? null);
     },
+    // editor drafts: kept per set in memory; the demo has no host policy tools (simulation, analysis)
+    'policies.envDraft': (ctx: Ctx) => {
+      const k = keyOf(ctx);
+      return k ? { draft: drafts.get(k) ?? null } : notFound('Environment');
+    },
+    'policies.putEnvDraft': async (ctx: Ctx) => {
+      const k = keyOf(ctx);
+      return k ? saveDraft(ctx, k) : notFound('Environment');
+    },
+    'policies.deleteEnvDraft': (ctx: Ctx) => {
+      const k = keyOf(ctx);
+      if (!k) return notFound('Environment');
+      drafts.delete(k);
+      return new Response(null, { status: 204 });
+    },
+    'policies.orgDraft': () => ({ draft: drafts.get('org') ?? null }),
+    'policies.putOrgDraft': async (ctx: Ctx) => saveDraft(ctx, 'org'),
+    'policies.deleteOrgDraft': () => {
+      drafts.delete('org');
+      return new Response(null, { status: 204 });
+    },
+    'policies.simulate': () => unavailable('Policy simulation'),
+    'policies.simulation': () => unavailable('Policy simulation'),
+    'policies.analyze': () => unavailable('Policy analysis'),
     'policies.cedarSchema': (ctx: Ctx) => {
       const s = db.servers.find((x) => x.seed.id === p(ctx, 'id'));
       const b = s?.envs.map((e) => e.build).find((x) => x?.id === p(ctx, 'buildId'));

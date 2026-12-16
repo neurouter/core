@@ -1024,6 +1024,8 @@ export interface AuditLogTable {
   user_agent: string | null;
   prev_hash: string;
   hash: string;
+  /** Opt-in snapshot of the caller's mapped IdP groups and chosen claims (0025), redacted; chained only when set. */
+  principal_attrs: string | null;
 }
 
 export interface AuditCheckpointsTable {
@@ -1268,7 +1270,7 @@ export const MAIN_TABLE_COLUMNS = {
 } as const satisfies { [T in keyof MainDB]: readonly (keyof MainDB[T])[] };
 
 export const AUDIT_TABLE_COLUMNS = {
-  audit_log: ['seq', 'id', 'tenant_id', 'ts', 'kind', 'request_id', 'user_id', 'api_key_id', 'oauth_client_id', 'principal_type', 'external_subject', 'credential_key', 'client_name', 'client_version', 'protocol_version', 'client_era', 'server_id', 'environment_id', 'environment_kind', 'task_id', 'script_run_id', 'via', 'mode', 'write', 'dry_run', 'confirm', 'tool_id', 'tool_name', 'action', 'target_type', 'target_id', 'decision', 'decision_reason', 'status', 'policy_trail', 'error_id', 'upstream_status', 'params_redacted', 'params_text', 'changes', 'output_size', 'output_hash', 'output_full', 'output_preview', 'latency_ms', 'upstream_latency_ms', 'error_code', 'error_message', 'trace_id', 'span_id', 'ip', 'user_agent', 'prev_hash', 'hash'],
+  audit_log: ['seq', 'id', 'tenant_id', 'ts', 'kind', 'request_id', 'user_id', 'api_key_id', 'oauth_client_id', 'principal_type', 'external_subject', 'credential_key', 'client_name', 'client_version', 'protocol_version', 'client_era', 'server_id', 'environment_id', 'environment_kind', 'task_id', 'script_run_id', 'via', 'mode', 'write', 'dry_run', 'confirm', 'tool_id', 'tool_name', 'action', 'target_type', 'target_id', 'decision', 'decision_reason', 'status', 'policy_trail', 'error_id', 'upstream_status', 'params_redacted', 'params_text', 'changes', 'output_size', 'output_hash', 'output_full', 'output_preview', 'latency_ms', 'upstream_latency_ms', 'error_code', 'error_message', 'trace_id', 'span_id', 'ip', 'user_agent', 'prev_hash', 'hash', 'principal_attrs'],
   audit_checkpoints: ['id', 'seq', 'hash', 'kind', 'mac', 'key_id', 'created_at', 'tenant_id'],
   audit_sink_cursors: ['sink', 'last_seq', 'updated_at', 'last_error'],
   rollup_minute: ['tenant_id', 'bucket', 'server_id', 'environment_id', 'tool_name', 'mode', 'status_class', 'calls', 'errors', 'blocked', 'latency_sum_ms', 'upstream_latency_sum', 'h00', 'h01', 'h02', 'h03', 'h04', 'h05', 'h06', 'h07', 'h08', 'h09', 'h10', 'h11', 'h12', 'h13', 'h14', 'h15', 'h16', 'h17', 'h18', 'h19'],

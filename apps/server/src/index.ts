@@ -9,3 +9,7 @@ export * from './extensions.js';
 export { scoped, GLOBAL_TABLES, isTenantTable, type TenantTable, type GlobalTable } from './kernel/db/tenant-scope.js';
 export { checkPolicyLayer, parsePolicyCases, parsePolicyRules, runPolicyCases, type OfflineLayer, type PolicyCase, type PolicyCaseResult } from './policy-tools.js';
 export { errorCount as policyErrorCount, type LayerValidation } from './kernel/policy/validate.js';
+export { PolicyReplayer, type ReplayAnswer, type ReplayCall, type ReplayDecision, type EngineSet, type PolicyCallContext, type PolicyLayers, type Principal, type PriorCall } from './policy-replay.js';
+export { contentOf as policyContentOf, type PendingPublish, type PoliciesService, type PublishOptions } from './controlplane/policies/policies.service.js';
+export { policyContentHash, type PolicyLayerContent } from './kernel/policy/content.js';
+export type { PrincipalAttrsSnapshot } from './kernel/audit/types.js';

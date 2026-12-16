@@ -83,6 +83,7 @@ const EXEMPT: Record<string, string> = {
   'public.report': 'public page by slug; the tenant comes from the URL (tenant-less path: the legacy tenant)',
   'public.badge': 'public page by slug; the tenant comes from the URL (tenant-less path: the legacy tenant)',
   'policies.orgRevision': 'the :rev segment is a revision number of the caller’s own org policy set (no row id)',
+  'policies.simulation': 'the id belongs to the host’s simulator, which core asks with the caller’s tenant (policy-tools.test.ts); without a host it is 404',
 };
 
 /** Minimal valid bodies, so a request reaches the handler's tenant check instead of failing validation. */

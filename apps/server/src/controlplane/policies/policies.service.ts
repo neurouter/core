@@ -4,18 +4,22 @@ import type { ShorthandPolicy } from '@neurouter/shared/policy';
 import type { AuditRecorder } from '../../kernel/audit/recorder.js';
 import type { Config } from '../../kernel/config/load.js';
 import type { CoordinationStore } from '../../kernel/coordination/types.js';
-import type { MainDB, PolicyRevisionsTable, PolicySetsTable } from '../../kernel/db/schema.js';
+import type { MainDB, PolicyDraftsTable, PolicyRevisionsTable, PolicySetsTable } from '../../kernel/db/schema.js';
 import type { Clock } from '../../kernel/lib/clock.js';
 import { AppError } from '../../kernel/lib/errors.js';
 import { newId } from '../../kernel/lib/ids.js';
 import { parseJsonColumn, toJsonColumn } from '../../kernel/lib/json.js';
 import { layerArtifact, policyContentHash, type PolicyLayerContent } from '../../kernel/policy/content.js';
-import type { PolicyIssue } from '../../kernel/policy/native.js';
-import { errorCount, validateLayer, type BuildTarget, type LayerValidation } from '../../kernel/policy/validate.js';
+import type { PolicyIssue, PolicyLayers } from '../../kernel/policy/native.js';
+import { errorCount, schemaFor, validateLayer, type BuildTarget, type LayerValidation } from '../../kernel/policy/validate.js';
+import { buildLayeredSet } from '../../kernel/policy/native.js';
+import { withPolicyWasm } from '../../kernel/policy/wasm.js';
+import type { PolicyAnalysisTarget, PolicyChange, PolicyExtensions, PolicyReplayTarget, PublishGateDecision } from '../../extensions.js';
 import { CONFIG_CHANGED } from '../../kernel/runtime-config.js';
 
 export type PolicySetRow = Selectable<PolicySetsTable>;
 export type PolicyRevisionRow = Selectable<PolicyRevisionsTable>;
+export type PolicyDraftRow = Selectable<PolicyDraftsTable>;
 export type PolicySource = PolicyRevisionRow['source'];
 
 /** A layer as the API addresses it: the org layer, or one environment's. */
@@ -36,6 +40,11 @@ export interface PublishOptions {
   file?: { path: string; line: number | null };
   /** Called by config-sync and revert: skip the file-managed guard. */
   bypassFileGuard?: boolean;
+  /**
+   * The host publishes a change its publish gate held, once approved (`PolicyExtensions.publishGate`): the gate is not
+   * asked again. `approvedBy` must differ from the author (`actorUserId`); both are recorded in the admin audit event.
+   */
+  approval?: { id: string; approvedBy: string };
 }
 
 export interface PublishOutcome {
@@ -46,13 +55,28 @@ export interface PublishOutcome {
   changed: boolean;
 }
 
+/** The host's publish gate held the change (nothing was written). */
+export interface PendingPublish {
+  pending: { id: string; message: string; url: string | null };
+  set: PolicySetRow | null;
+  validation: LayerValidation & { checkedAt: number };
+}
+
 export interface PoliciesDeps {
   db: Kysely<MainDB>;
   clock: Clock;
   coord: CoordinationStore;
   audit: AuditRecorder;
   config: Config;
+  /** The host's publish gate (`extensions.policies.publishGate`); absent: publishes happen at once. */
+  publishGate?: PolicyExtensions['publishGate'];
 }
+
+/** What a simulation or an analysis compares against the published layers (API `PolicyCandidate`). */
+export type CandidateRef = { kind: 'draft' } | { kind: 'revision'; rev: number } | { kind: 'content'; content: Partial<PolicyLayerContent> };
+
+/** At most this many environments are analyzed for an org-layer change (the first, by server and slug). */
+export const MAX_ANALYSIS_TARGETS = 25;
 
 const EMPTY: PolicyLayerContent = { defaultEffect: 'allow', shorthand: [], cedar: null };
 
@@ -185,7 +209,8 @@ export class PoliciesService {
    * Publishes a new revision of a layer. Omitted fields keep the published value. 422 `policy_invalid` (with the
    * validation) when it does not validate; 409 when `basedOnRev` is stale or the set is file-managed.
    */
-  async publish(tenantId: string, l: LayerRef, input: PublishInput, o: PublishOptions): Promise<PublishOutcome> {
+  async publish(tenantId: string, l: LayerRef, input: PublishInput, o: PublishOptions): Promise<PublishOutcome | PendingPublish> {
+    if (o.approval && (!o.approval.approvedBy || o.approval.approvedBy === o.actorUserId)) throw AppError.forbidden('A policy change must be approved by someone other than its author');
     const env = l.scope === 'environment' ? await this.environmentOf(tenantId, l.environmentId) : null;
     const cur = await this.published(tenantId, l);
     if (!o.bypassFileGuard && !o.file) this.assertConsoleManaged(cur.set, env ?? undefined);
@@ -214,6 +239,44 @@ export class PoliciesService {
       // config-sync with unchanged content: keep the revision, (re)mark the set as file-managed
       await this.d.db.updateTable('policy_sets').set({ managed_by: 'file', config_path: o.file.path, config_line: o.file.line }).where('tenant_id', '=', tenantId).where('id', '=', cur.set!.id).execute();
       return { set: (await this.setOf(tenantId, l))!, revision: cur.revision, validation, changed: false };
+    }
+
+    // the host's publish gate (four-eyes): config-sync and migrations are not gated; an approved change is not asked again
+    const gated = this.d.publishGate && !o.file && !o.approval && (o.source === 'console' || o.source === 'api' || o.source === 'revert');
+    if (gated) {
+      const change: PolicyChange = {
+        tenantId,
+        layer: l,
+        environment: env ? { slug: env.slug, serverId: env.server_id } : null,
+        source: o.source as PolicyChange['source'],
+        authorUserId: o.actorUserId,
+        baseRev: curRev || null,
+        before: cur.content,
+        after: next,
+        hash,
+        message: input.message ?? '',
+        diff: diffOf(cur.content, next),
+      };
+      let decision: PublishGateDecision;
+      try {
+        decision = await this.d.publishGate!(change);
+      } catch (err) {
+        throw new AppError('service_unavailable', 'The policy change could not be checked for approval; nothing was published. Try again shortly.', { cause: err, extensions: { reason: 'publish_gate_unavailable' } });
+      }
+      if (decision !== 'publish') {
+        const pending = { id: String(decision.pending), message: decision.message ?? 'The change waits for approval; it is published once approved.', url: decision.url ?? null };
+        this.d.audit.admin({
+          tenantId,
+          actorUserId: o.actorUserId,
+          action: 'policy.publish_requested',
+          targetType: 'policy_set',
+          targetId: cur.set?.id ?? null,
+          serverId: env?.server_id ?? null,
+          before: cur.revision ? { rev: cur.revision.rev, ...summaryOf(cur.content) } : null,
+          after: { pendingId: pending.id, scope: l.scope, ...(env ? { environment: env.slug } : {}), source: o.source, hash, ...summaryOf(next), diff: change.diff },
+        });
+        return { pending, set: cur.set, validation };
+      }
     }
 
     const now = this.d.clock.now();
@@ -257,6 +320,9 @@ export class PoliciesService {
         .execute();
       // read-only mirror of the published shorthand (one release), for older binaries and readers of the column
       if (l.scope === 'environment') await trx.updateTable('environments').set({ policies: toJsonColumn(next.shorthand), updated_at: now }).where('tenant_id', '=', tenantId).where('id', '=', l.environmentId).execute();
+      // the editor's draft is done once its content is published (an approved four-eyes change included)
+      const draft = await trx.selectFrom('policy_drafts').selectAll().where('tenant_id', '=', tenantId).where('set_id', '=', setId).executeTakeFirst();
+      if (draft && policyContentHash(draftContent(draft)) === hash) await trx.deleteFrom('policy_drafts').where('tenant_id', '=', tenantId).where('set_id', '=', setId).execute();
     });
     const set = (await this.setOf(tenantId, l))!;
     const revision = (await this.d.db.selectFrom('policy_revisions').selectAll().where('tenant_id', '=', tenantId).where('id', '=', revisionId).executeTakeFirstOrThrow());
@@ -268,14 +334,14 @@ export class PoliciesService {
       targetId: set.id,
       serverId: env?.server_id ?? null,
       before: cur.revision ? { rev: cur.revision.rev, ...summaryOf(cur.content) } : null,
-      after: { rev: revision.rev, scope: l.scope, ...(env ? { environment: env.slug } : {}), source: o.source, ...summaryOf(next), diff: diffOf(cur.content, next) },
+      after: { rev: revision.rev, scope: l.scope, ...(env ? { environment: env.slug } : {}), source: o.source, ...(o.approval ? { approvedBy: o.approval.approvedBy, approvalId: o.approval.id } : {}), ...summaryOf(next), diff: diffOf(cur.content, next) },
     });
     await this.d.coord.publish(CONFIG_CHANGED, { tenantId, ...(env ? { serverId: env.server_id, environmentId: env.id } : {}) });
     return { set, revision, validation, changed: true };
   }
 
   /** Publishes a copy of revision `rev` (`source: revert`); it is validated again against today's builds. */
-  async revert(tenantId: string, l: LayerRef, rev: number, o: { actorUserId: string | null; message?: string }): Promise<PublishOutcome> {
+  async revert(tenantId: string, l: LayerRef, rev: number, o: { actorUserId: string | null; message?: string }): Promise<PublishOutcome | PendingPublish> {
     const set = await this.setOf(tenantId, l);
     if (!set) throw AppError.notFound('Policy set');
     const env = l.scope === 'environment' ? await this.environmentOf(tenantId, l.environmentId) : null;
@@ -284,6 +350,155 @@ export class PoliciesService {
     if (!r) throw AppError.notFound(`Policy revision ${rev}`);
     const c = contentOf(r);
     return this.publish(tenantId, l, { ...c, message: o.message ?? `revert to v${rev}`, basedOnRev: set.published_rev }, { source: 'revert', actorUserId: o.actorUserId, bypassFileGuard: true });
+  }
+
+  /* ---------------------------------------------------------------- drafts (editor) */
+
+  async draft(tenantId: string, l: LayerRef): Promise<{ set: PolicySetRow; draft: PolicyDraftRow } | null> {
+    const set = await this.setOf(tenantId, l);
+    if (!set) return null;
+    const draft = await this.d.db.selectFrom('policy_drafts').selectAll().where('tenant_id', '=', tenantId).where('set_id', '=', set.id).executeTakeFirst();
+    return draft ? { set, draft } : null;
+  }
+
+  /**
+   * Saves the editor's draft of a layer (one per set; the set is created when the layer has none yet). Fields left out
+   * keep the draft's value, else the published one. Not validated (a draft may be half-written) and never enforced.
+   */
+  async saveDraft(tenantId: string, l: LayerRef, input: PublishInput, o: { actorUserId: string | null }): Promise<{ set: PolicySetRow; draft: PolicyDraftRow }> {
+    const env = l.scope === 'environment' ? await this.environmentOf(tenantId, l.environmentId) : null;
+    const cur = await this.published(tenantId, l);
+    this.assertConsoleManaged(cur.set, env ?? undefined);
+    const existing = cur.set ? await this.d.db.selectFrom('policy_drafts').selectAll().where('tenant_id', '=', tenantId).where('set_id', '=', cur.set.id).executeTakeFirst() : undefined;
+    const base = existing ? draftContent(existing) : cur.content;
+    const content: PolicyLayerContent = {
+      defaultEffect: l.scope === 'org' ? 'allow' : (input.defaultEffect ?? base.defaultEffect),
+      shorthand: input.shorthand ?? base.shorthand,
+      cedar: input.cedar === undefined ? base.cedar : input.cedar?.trim() ? input.cedar : null,
+    };
+    const basedOnRev = input.basedOnRev !== undefined && input.basedOnRev !== null ? input.basedOnRev : (existing?.based_on_rev ?? cur.set?.published_rev ?? 0);
+    const now = this.d.clock.now();
+    await this.d.db.transaction().execute(async (trx) => {
+      let setId = cur.set?.id;
+      if (!setId) {
+        setId = newId();
+        await trx
+          .insertInto('policy_sets')
+          .values({ id: setId, tenant_id: tenantId, scope: l.scope, environment_id: l.scope === 'environment' ? l.environmentId : null, published_rev: null, default_effect: 'allow', managed_by: 'console', config_path: null, config_line: null, created_at: now, updated_at: now })
+          .execute();
+      }
+      const row = { default_effect: content.defaultEffect, shorthand: toJsonColumn(content.shorthand), cedar_text: content.cedar, based_on_rev: basedOnRev, updated_by: o.actorUserId, updated_at: now };
+      await trx
+        .insertInto('policy_drafts')
+        .values({ set_id: setId, tenant_id: tenantId, ...row })
+        .onConflict((oc) => oc.column('set_id').doUpdateSet(row))
+        .execute();
+    });
+    return (await this.draft(tenantId, l))!;
+  }
+
+  async discardDraft(tenantId: string, l: LayerRef): Promise<void> {
+    const set = await this.setOf(tenantId, l);
+    if (!set) return;
+    await this.d.db.deleteFrom('policy_drafts').where('tenant_id', '=', tenantId).where('set_id', '=', set.id).execute();
+  }
+
+  /* ---------------------------------------------------------------- host tools: candidates, analysis targets */
+
+  /**
+   * The content a simulation or an analysis compares with the published layer: the stored draft, an older revision, or
+   * given content (fields left out: the published value). 404 when the draft or revision does not exist.
+   */
+  async candidate(tenantId: string, l: LayerRef, ref: CandidateRef): Promise<PolicyLayerContent> {
+    const cur = await this.published(tenantId, l);
+    if (ref.kind === 'draft') {
+      const d = await this.draft(tenantId, l);
+      if (!d) throw AppError.notFound('Policy draft');
+      return draftContent(d.draft);
+    }
+    if (ref.kind === 'revision') {
+      const r = cur.set ? await this.revision(tenantId, cur.set.id, ref.rev) : undefined;
+      if (!r) throw AppError.notFound(`Policy revision ${ref.rev}`);
+      return contentOf(r);
+    }
+    const c = ref.content;
+    return {
+      defaultEffect: l.scope === 'org' ? 'allow' : (c.defaultEffect ?? cur.content.defaultEffect),
+      shorthand: c.shorthand ?? cur.content.shorthand,
+      cedar: c.cedar === undefined ? cur.content.cedar : c.cedar?.trim() ? c.cedar : null,
+    };
+  }
+
+  /** Active environments a layer applies to (an environment: itself; the org layer: every active one), by server and slug. */
+  async environmentsOf(tenantId: string, l: LayerRef): Promise<Array<{ id: string; slug: string; serverId: string; serverSlug: string; buildId: string | null }>> {
+    let q = this.d.db
+      .selectFrom('environments as e')
+      .innerJoin('servers as s', 's.id', 'e.server_id')
+      .select(['e.id', 'e.slug', 'e.build_id', 's.id as server_id', 's.slug as server_slug', 's.latest_build_id'])
+      .where('e.tenant_id', '=', tenantId)
+      .where('s.tenant_id', '=', tenantId);
+    q = l.scope === 'org' ? q.where('e.status', '=', 'active').where('s.status', '=', 'active') : q.where('e.id', '=', l.environmentId);
+    const rows = await q.orderBy('s.slug').orderBy('e.slug').execute();
+    return rows.map((r) => ({ id: r.id, slug: r.slug, serverId: r.server_id, serverSlug: r.server_slug, buildId: r.build_id ?? r.latest_build_id }));
+  }
+
+  /**
+   * What a replay of a change needs per environment (feature `policies.simulate`): the layers in force (published org
+   * and environment layers) and the layers with the candidate, as the engine combines them (`PolicyReplayer.layeredSet`),
+   * plus the environment's kind and build.
+   */
+  async replayTargets(tenantId: string, l: LayerRef, candidate: PolicyLayerContent): Promise<PolicyReplayTarget[]> {
+    const envs = await this.environmentsOf(tenantId, l);
+    if (!envs.length) return [];
+    const kinds = new Map((await this.d.db.selectFrom('environments').select(['id', 'kind']).where('tenant_id', '=', tenantId).where('id', 'in', envs.map((e) => e.id)).execute()).map((r) => [r.id, r.kind]));
+    const org = await this.published(tenantId, { scope: 'org' });
+    const out: PolicyReplayTarget[] = [];
+    for (const e of envs) {
+      const envPub = await this.published(tenantId, { scope: 'environment', environmentId: e.id });
+      const layersOf = (orgC: PolicyLayerContent, envC: PolicyLayerContent): PolicyLayers => ({ org: { shorthand: orgC.shorthand, cedar: orgC.cedar }, env: { shorthand: envC.shorthand, cedar: envC.cedar }, defaultEffect: envC.defaultEffect });
+      out.push({
+        environmentId: e.id,
+        slug: e.slug,
+        kind: (kinds.get(e.id) ?? 'dev') as PolicyReplayTarget['kind'],
+        serverId: e.serverId,
+        serverSlug: e.serverSlug,
+        buildId: e.buildId,
+        before: layersOf(org.content, envPub.content),
+        after: l.scope === 'org' ? layersOf(candidate, envPub.content) : layersOf(org.content, candidate),
+      });
+    }
+    return out;
+  }
+
+  /** The tool definitions of a build of the organization (empty when it has none). */
+  async buildTools(tenantId: string, buildId: string): Promise<ToolDef[]> {
+    return this.toolsOf(tenantId, buildId);
+  }
+
+  /**
+   * What a formal analysis of a change needs per environment: the whole evaluated set before and after (built-ins,
+   * org layer, environment layer, default; as the engine builds it) and the Cedar schema of the environment's build.
+   * Environments without a successful build are left out; an org-layer change analyzes at most `MAX_ANALYSIS_TARGETS`.
+   */
+  async analysisTargets(tenantId: string, l: LayerRef, candidate: PolicyLayerContent): Promise<PolicyAnalysisTarget[]> {
+    const envs = (await this.environmentsOf(tenantId, l)).slice(0, MAX_ANALYSIS_TARGETS);
+    const org = await this.published(tenantId, { scope: 'org' });
+    const out: PolicyAnalysisTarget[] = [];
+    for (const e of envs) {
+      if (!e.buildId) continue;
+      const b = await this.d.db.selectFrom('builds').select(['id', 'hash', 'status']).where('tenant_id', '=', tenantId).where('id', '=', e.buildId).executeTakeFirst();
+      if (!b || b.status !== 'ok') continue;
+      const envPub = await this.published(tenantId, { scope: 'environment', environmentId: e.id });
+      const layersOf = (orgC: PolicyLayerContent, envC: PolicyLayerContent) => ({ org: { shorthand: orgC.shorthand, cedar: orgC.cedar }, env: { shorthand: envC.shorthand, cedar: envC.cedar }, defaultEffect: envC.defaultEffect });
+      const beforeLayers = layersOf(org.content, envPub.content);
+      const afterLayers = l.scope === 'org' ? layersOf(candidate, envPub.content) : layersOf(org.content, candidate);
+      const [before, after] = withPolicyWasm((cedar) => [buildLayeredSet(cedar, beforeLayers), buildLayeredSet(cedar, afterLayers)] as const);
+      const zones = [...new Set([...before.needs.zones, ...after.needs.zones])].sort();
+      const derived = [...new Set([...before.derived, ...after.derived].map((d) => d.key))].sort();
+      const tools = await this.toolsOf(tenantId, b.id);
+      out.push({ environmentId: e.id, slug: e.slug, serverSlug: e.serverSlug, buildId: b.id, buildHash: b.hash, schema: schemaFor({ buildId: b.id, tools }, zones, derived), before: { ...before.policies }, after: { ...after.policies } });
+    }
+    return out;
   }
 
   /* ---------------------------------------------------------------- promotion gate (§6) */
@@ -321,6 +536,11 @@ export class PoliciesService {
 
 function flatErrors(v: LayerValidation): PolicyIssue[] {
   return [...v.issues.filter((i) => i.severity === 'error'), ...v.builds.flatMap((b) => b.errors)];
+}
+
+/** The content of a draft row. */
+export function draftContent(r: Pick<PolicyDraftRow, 'default_effect' | 'shorthand' | 'cedar_text'>): PolicyLayerContent {
+  return contentOf(r);
 }
 
 export function contentOf(r: Pick<PolicyRevisionRow, 'default_effect' | 'shorthand' | 'cedar_text'>): PolicyLayerContent {

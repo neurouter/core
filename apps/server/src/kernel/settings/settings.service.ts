@@ -56,6 +56,11 @@ export interface SettingValues {
   firstAdminSignedIn: boolean;
   /** IdP claims and groups mapping of the organization (null = built-in defaults); `/api/settings/identity`, neurouter.yaml `identity`. */
   identityMapping: IdentityMapping | null;
+  /**
+   * Opt-in snapshot of the caller's mapped IdP groups and claims on each tool-call audit row (`principal_attrs`), so a
+   * policy over identity can be replayed later. Off by default (`groups: false`, no claims); redacted like params.
+   */
+  auditPrincipalAttrs: { groups: boolean; claims: string[] };
 }
 
 export type SettingKey = keyof SettingValues;
@@ -96,6 +101,7 @@ export const SETTING_DEFAULTS: SettingValues = {
   nativeSearchClients: [],
   firstAdminSignedIn: false,
   identityMapping: null,
+  auditPrincipalAttrs: { groups: false, claims: [] },
 };
 
 /**

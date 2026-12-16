@@ -215,8 +215,8 @@ export function createServices(input: ServiceInputs) {
     return { redactor: await redactionRules!.redactor(), searchParamKeys: SETTING_DEFAULTS.auditSearchParamKeys, storeFullOutput: SETTING_DEFAULTS.auditStoreFullOutput, fullOutputMaxBytes: maxBytes, installId: installId! };
   };
   const tenantWriteContext = async (tenantId: string) => {
-    const [searchParamKeys, storeFullOutput] = await Promise.all([settings.get('auditSearchParamKeys', tenantId), settings.get('auditStoreFullOutput', tenantId)]);
-    return { searchParamKeys, storeFullOutput };
+    const [searchParamKeys, storeFullOutput, principalAttrs] = await Promise.all([settings.get('auditSearchParamKeys', tenantId), settings.get('auditStoreFullOutput', tenantId), settings.get('auditPrincipalAttrs', tenantId)]);
+    return { searchParamKeys, storeFullOutput, principalAttrs };
   };
   const archive = input.archive !== undefined ? input.archive : createArchiveStore(config.env.AUDIT_ARCHIVE_URL);
   const postCommit: Array<(rows: readonly CommittedAuditRow[]) => void> = [];
@@ -443,7 +443,7 @@ export function createServices(input: ServiceInputs) {
   // every compile of this process: off the main thread, one at a time, heap-capped (R-02, R-04)
   compileRunner.configure({ ...(config.env.COMPILE_MAX_HEAP_MB ? { maxHeapMb: config.env.COMPILE_MAX_HEAP_MB } : {}), cpuShare: config.env.COMPILE_CPU_SHARE, log: logger });
   // embedding a new build's tools waits for the compile queue to drain: the two never hold their peak memory together
-  const policySets = new PoliciesService({ db, clock, coord, audit, config });
+  const policySets = new PoliciesService({ db, clock, coord, audit, config, ...(ext.policies?.publishGate ? { publishGate: ext.policies.publishGate.bind(ext.policies) } : {}) });
   const builds = new BuildsService(db, dbs.main.dialect, clock, coord, {
     onBuild: () => void compileRunner.idle().then(() => indexer?.kick()),
     policyGate: async (serverId, buildId, environmentIds) => {
