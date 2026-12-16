@@ -63,10 +63,10 @@ describe('T5: requests conform to the generated schema', () => {
         skipped++;
         continue;
       }
-      const ex = valid.r.value ?? valid.c;
+      const ex = (valid.r.ok ? valid.r.value : undefined) ?? valid.c;
       for (const [who, principal] of principals) {
         const b = buildRequest(set, input(t, ex, [{ tool: 'x', tags: ['a'], ok: true }], new Date('2026-03-29T00:30:00Z'), callCtx({ principal, server: { id: 's', slug: ns } })), { full: true });
-        const a = cedar.statefulIsAuthorized({ ...(b.request as never), preparsedPolicySetId: 't5', preparsedSchemaName: `t5-${ns}-${tools.length}`, validateRequest: true });
+        const a = cedar.statefulIsAuthorized({ ...b.request, preparsedPolicySetId: 't5', preparsedSchemaName: `t5-${ns}-${tools.length}`, validateRequest: true } as unknown as CedarWasm.StatefulAuthorizationCall);
         checked++;
         const errs = a.type === 'success' ? a.response.diagnostics.errors.map((e) => e.error.message) : a.errors.map((e) => e.message);
         if (errs.length && failures.length < 5) failures.push(`${t.name} (${who}): ${errs.join('; ')}`);
