@@ -50,6 +50,24 @@ describe('PolicyReplayer', () => {
     expect(replayer.decide(s, { ctx: user(['sales']), tool: refund, args: {}, history: [], now: NOW })).toMatchObject({ answer: 'deny', policies: ['env:finance-only'] });
   });
 
+  it('reports only the unknowns the undecided policies read', () => {
+    const r = replayer.decide(bigRefunds, { ctx: callCtx(), tool: refund, args: { amount: 0 }, history: [], now: NOW, unknownArgs: ['amount'], unknownPrincipal: true });
+    expect(r).toMatchObject({ answer: 'uncertain', reasons: ['args'] });
+    const s = set('@id("finance-only")\nforbid (principal, action == Action::"create_refund", resource) unless { principal in Group::"finance" };');
+    expect(replayer.decide(s, { ctx: user([]), tool: refund, args: { amount: 0 }, history: [], now: NOW, unknownArgs: ['amount'], unknownPrincipal: true })).toMatchObject({ answer: 'uncertain', reasons: ['principal'] });
+  });
+
+  it('groups recorded as unknown: decided as the engine did (denied when the answer depends on them)', () => {
+    const s = set('@id("finance-only")\nforbid (principal, action == Action::"create_refund", resource) unless { principal in Group::"finance" };');
+    const unknownGroups = callCtx({ principal: { type: 'user', userId: 'u1', oauthTokenId: 't', oauthClientId: 'c', scopes: [], familyId: 'f', name: 'Ann', groups: [], claims: {}, groupsUnknown: true } });
+    const call = { ctx: unknownGroups, tool: refund, args: {}, history: [], now: NOW };
+    const r = replayer.decide(s, call);
+    expect(r).toMatchObject({ answer: 'deny', policies: ['env:finance-only'] });
+    expect(new CedarEngine().decide('t', s, call).kind).toBe('deny');
+    // a call the group policy doesn't touch is allowed as before
+    expect(replayer.decide(s, { ...call, tool: getFile, args: { owner: 'a', repo: 'b', path: 'x' } }).answer).toBe('allow');
+  });
+
   it('a redacted path argument makes the raw-URL check and shorthand regexes unknown', () => {
     const s = set('', [{ name: 'no-secrets', deny: { tools: ['get_file'], when: { argMatches: { path: '^secrets/' } } } }]);
     const known = replayer.decide(s, { ctx: callCtx(), tool: getFile, args: { owner: 'a', repo: 'b', path: 'secrets/x' }, history: [], now: NOW });

@@ -1,6 +1,6 @@
 import type { ToolDef } from '@neurouter/shared';
 import { CedarHost, type EngineSet } from './dataplane/pipeline/cedar.js';
-import { buildRequest, type CedarRequest, type PolicyCallContext, type PriorCall } from './dataplane/pipeline/cedar-request.js';
+import { buildRequest, groupsUnknownReason, type CedarRequest, type PolicyCallContext, type PriorCall } from './dataplane/pipeline/cedar-request.js';
 import type { Principal } from './dataplane/pipeline/context.js';
 import { buildLayeredSet, type PolicyLayers } from './kernel/policy/native.js';
 
@@ -16,7 +16,8 @@ export type { EngineSet, PolicyCallContext, PolicyLayers, Principal, PriorCall }
  *   argument, the regex results derived from it, the raw-URL check of a path argument and the call's text tags become
  *   unknown.
  * - `unknownPrincipal`: the caller's identity attributes (IdP groups, claims) were not recorded. The principal becomes
- *   unknown, as when the IdP did not send the whole group list.
+ *   unknown. (A caller whose groups were recorded as unknown, `groupsUnknown`, is not: the engine decided such a call
+ *   without the principal and denied what depended on it, and the replay does the same.)
  *
  * The answer is `allow` or `deny` only when it holds whatever the unknown values were; otherwise `uncertain`, with the
  * forbids that might decide. A call with nothing unknown is decided exactly as the engine decides it (pre-parsed set).
@@ -74,7 +75,10 @@ export class PolicyReplayer {
         return { answer: 'error', policies: [], reasons: [], errors: [`${built.refused.arg} ${built.refused.reason}`] };
       }
       const req = built.request;
-      const anyUnknown = unknownArgs.size > 0 || call.unknownPrincipal === true;
+      // the caller's groups were unknown at the time (recorded as such): the engine decided without the principal and
+      // denied whatever depended on it (fail closed); the replay does the same
+      const liveUnknownGroups = !call.unknownPrincipal && Boolean(set.needs.groups) && groupsUnknownReason(call.ctx.principal) !== null;
+      const anyUnknown = unknownArgs.size > 0 || call.unknownPrincipal === true || liveUnknownGroups;
       if (!anyUnknown) return this.exact(set, req);
       const context: Record<string, Json> = { ...req.context };
       const unknownDerived: string[] = [];
@@ -94,7 +98,13 @@ export class PolicyReplayer {
           callUnknown = true;
         }
       }
-      return this.partial(set, req, { ...req, context }, { args: [...unknownArgs], derived: unknownDerived, call: callUnknown, principal: call.unknownPrincipal === true });
+      const d = this.partial(set, req, { ...req, context }, { args: [...unknownArgs], derived: unknownDerived, call: callUnknown, principal: call.unknownPrincipal === true || liveUnknownGroups });
+      if (liveUnknownGroups && d.answer === 'uncertain' && d.reasons.includes('principal')) {
+        const rest = d.reasons.filter((r) => r !== 'principal');
+        // depends on the principal only: the engine denied it; with unknown arguments too, still not knowable
+        return rest.length ? { ...d, reasons: rest } : { answer: 'deny', policies: d.policies, reasons: [], errors: [] };
+      }
+      return d;
     } catch (err) {
       if ((err as Error)?.name === 'RuntimeError') {
         try {
@@ -141,7 +151,20 @@ export class PolicyReplayer {
     const ids = Object.keys(set.policies);
     const dependent = ids.filter(depends);
     const concrete = ids.filter((id) => !depends(id));
-    const reasons = [...(anyContext ? ['args'] : []), ...(unknowns.principal ? ['principal'] : [])];
+    // the unknowns that the undecided policies read (what a reader would have to record to decide them)
+    const reasonsOf = (list: readonly string[]): string[] => {
+      const out = new Set<string>();
+      for (const id of list) {
+        for (const r of reads.get(id) ?? ['*']) {
+          if (r === 'principal' && unknowns.principal) out.add('principal');
+          else if (r === '*') {
+            if (anyContext) out.add('args');
+            if (unknowns.principal) out.add('principal');
+          } else if (r !== 'principal' && (names.has(r) || (r === 'context.*' && anyContext) || (r === 'args.*' && unknowns.args.length > 0) || (r === 'derived.*' && unknowns.derived.length > 0))) out.add('args');
+        }
+      }
+      return [...out].sort();
+    };
     const pick = (list: readonly string[]) => Object.fromEntries(list.map((id) => [id, set.policies[id]!]));
     const isForbid = (id: string) => set.meta[id]?.effect === 'forbid';
 
@@ -179,10 +202,10 @@ export class PolicyReplayer {
     const sureForbids = forbidsOf(set, [...cForbids.ids, ...dSatisfied.filter(isForbid)]);
     if (sureForbids.length) return { answer: 'deny', policies: sureForbids, reasons: [], errors: [] };
     const maybeForbids = forbidsOf(set, dResidual.filter(isForbid));
-    if (maybeForbids.length) return { answer: 'uncertain', policies: maybeForbids, reasons, errors: [] };
+    if (maybeForbids.length) return { answer: 'uncertain', policies: maybeForbids, reasons: reasonsOf(maybeForbids), errors: [] };
     const surePermits = [...cPermits.ids, ...dSatisfied.filter((id) => !isForbid(id))];
     if (surePermits.length) return { answer: 'allow', policies: surePermits, reasons: [], errors: [] };
-    if (dResidual.length) return { answer: 'uncertain', policies: [], reasons, errors: [] };
+    if (dResidual.length) return { answer: 'uncertain', policies: [], reasons: reasonsOf(dResidual), errors: [] };
     return { answer: 'deny', policies: [], reasons: [], errors: [] };
   }
 
