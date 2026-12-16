@@ -32,6 +32,11 @@
       "types": "./dist/api/index.d.ts",
       "default": "./dist/api/index.js"
     },
+    "./policy": {
+      "@neurouter/source": "./src/policy/index.ts",
+      "types": "./dist/policy/index.d.ts",
+      "default": "./dist/policy/index.js"
+    },
     "./mcp": {
       "@neurouter/source": "./src/mcp/index.ts",
       "types": "./dist/mcp/index.d.ts",

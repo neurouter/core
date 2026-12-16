@@ -58,6 +58,10 @@ export class Metrics {
   readonly auditQuarantined: Counter;
   readonly auditFlush: Histogram;
   readonly authFailures: Counter<'method' | 'reason'>;
+  /** Cedar policy evaluations that failed and were denied (fail closed), by kind (`policy`, `failure`, `trap`, `exception`). */
+  readonly policyErrors: Counter<'kind'>;
+  /** `NEUROUTER_POLICY_ENGINE=shadow`: calls where Cedar and the legacy evaluator answered differently. */
+  readonly policyShadowMismatch: Counter<'legacy' | 'cedar'>;
   readonly embeddingStatus: Gauge<'status'>;
   /** Drop the `tool` label (setting `metricsToolLabel`). */
   toolLabel = true;
@@ -90,6 +94,8 @@ export class Metrics {
     this.auditQuarantined = new Counter({ name: 'neurouter_audit_write_failed_total', help: 'Audit events the database rejected, recorded as audit.write_failed instead', registers });
     this.auditFlush = new Histogram({ name: 'neurouter_audit_flush_seconds', help: 'Audit batch flush time', buckets: [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5], registers });
     this.authFailures = new Counter({ name: 'neurouter_auth_failures_total', help: 'Authentication failures', labelNames: ['method', 'reason'], registers });
+    this.policyErrors = new Counter({ name: 'neurouter_policy_errors_total', help: 'Policy evaluations that failed and were denied (fail closed)', labelNames: ['kind'], registers });
+    this.policyShadowMismatch = new Counter({ name: 'neurouter_policy_shadow_mismatch_total', help: 'Shadow mode: calls where the Cedar engine and the legacy evaluator disagreed', labelNames: ['legacy', 'cedar'], registers });
     this.embeddingStatus = new Gauge({ name: 'neurouter_embedding_model_ready', help: '1 when the embedding model is ready', labelNames: ['status'], registers });
     if (opts.perServerLabels === false) for (const m of [this.toolCalls, this.toolCallDuration, this.upstreamDuration, this.circuitOpen, this.scriptRuns, this.tasksTotal, this.unmetNeeds, this.issues]) blankServerLabels(m);
   }

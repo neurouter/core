@@ -42,6 +42,7 @@ import { MockNamespaceBinder } from './dataplane/mock/namespace.js';
 import { ArgValidator } from './dataplane/pipeline/arg-validate.js';
 import { ErrorEvents } from './dataplane/pipeline/errors.js';
 import { Pipeline } from './dataplane/pipeline/pipeline.js';
+import { PolicyEvaluator } from './dataplane/pipeline/cedar.js';
 import { RateLimiter } from './dataplane/rate-limit/limiter.js';
 import { LeaseRateLimitStore, MemoryRateLimitStore, PgBucketExecutor } from './dataplane/rate-limit/stores.js';
 import { ResultPages } from './dataplane/shaping/result-pages.js';
@@ -349,7 +350,9 @@ export function createServices(input: ServiceInputs) {
   const http = new HttpInvoker(upstreamFetchFor, now);
   const confirms = new ConfirmTokens(db, keyring, now);
   const cursors = CursorCodec.fromKeyring(keyring, now);
+  const policies = new PolicyEvaluator({ mode: config.env.NEUROUTER_POLICY_ENGINE, metrics, log: logger });
   const pipeline = new Pipeline({
+    policies,
     audit,
     tracker,
     limiter,

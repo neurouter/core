@@ -1,6 +1,12 @@
 import type { ToolDef } from '@neurouter/shared';
 import type { PolicySpec } from '../../kernel/runtime-config.js';
 
+/*
+ * The legacy policy evaluator (0.6.13), kept verbatim: `NEUROUTER_POLICY_ENGINE=legacy` (the default) decides with it,
+ * `shadow` compares the Cedar engine against it, and the equivalence tests use it as the oracle. Do not fix bugs here;
+ * the Cedar path reproduces them (§16.1) until each fix ships behind its own flag.
+ */
+
 export interface PriorCall {
   tool: string;
   tags: string[];
