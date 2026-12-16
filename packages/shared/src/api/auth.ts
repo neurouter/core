@@ -83,6 +83,12 @@ export const Features = z.object({
   configMode: ConfigMode,
   /** Policies are evaluated (`NEUROUTER_POLICIES=on`, the Cedar engine). Absent from older servers. */
   policies: z.boolean().optional(),
+  /**
+   * Policy tools of the host this organization can use (`extensions.policies`, narrowed by the plan): a policy editor
+   * (`editorUrl`, a same-origin path), simulation against the audit log, formal analysis, and whether publishes may
+   * wait for approval (`publishGate`). Absent from older servers: none.
+   */
+  policyTools: z.object({ editorUrl: z.string().nullable(), simulate: z.boolean(), analyze: z.boolean(), publishGate: z.boolean() }).optional(),
 });
 export type Features = z.infer<typeof Features>;
 

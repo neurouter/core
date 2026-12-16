@@ -179,6 +179,27 @@ describe('IdP claims and groups: capture at sign-in, principals, API', () => {
     expect(p).not.toHaveProperty('groups');
   });
 
+  it('audit principal_attrs: off by default; once an admin opts in, tool calls keep the chosen claims and groups', async () => {
+    await s().identity.setMapping(DEFAULT_TENANT_ID, { issuers: [{ issuer: 'oidc', claims: { department: { claim: 'dept' }, level: { claim: 'level' } } }] }, null);
+    const userId = await oidcSignIn({ sub: 'u-pa', email: 'pa@acme.dev', email_verified: true, iss: ISSUER, groups: ['finance'], dept: 'Payments', level: 'L3' });
+    const token = await accessToken(userId);
+    const callTool = async () => {
+      const r = await t.as(null, { method: 'POST', url: '/mcp/petstore/mock', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json', accept: 'application/json, text/event-stream' }, payload: { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'get_pet_by_id', arguments: { pet_id: 1 } } } });
+      expect(r.statusCode).toBe(200);
+      await s().auditStore.flush();
+      const row = await s().dbs.audit.db.selectFrom('audit_log').select(['principal_attrs']).where('kind', '=', 'tool_call').where('user_id', '=', userId).orderBy('seq', 'desc').executeTakeFirstOrThrow();
+      return row.principal_attrs === null ? null : JSON.parse(row.principal_attrs);
+    };
+    expect((await t.json(t.admin, { url: '/api/settings' }, 200)).audit.principalAttrs).toEqual({ groups: false, claims: [] });
+    expect(await callTool()).toBeNull();
+    const bad = await t.as(t.admin, { method: 'PATCH', url: '/api/settings', payload: { audit: { principalAttrs: { groups: true, claims: ['not a name'] } } } });
+    expect(bad.statusCode).toBe(422);
+    await t.json(t.admin, { method: 'PATCH', url: '/api/settings', payload: { audit: { principalAttrs: { groups: true, claims: ['department', 'department'] } } } }, 200);
+    expect((await t.json(t.admin, { url: '/api/settings' }, 200)).audit.principalAttrs).toEqual({ groups: true, claims: ['department'] });
+    expect(await callTool()).toEqual({ v: 1, captured: { groups: true, claims: ['department'] }, groups: ['oidc:finance'], claims: { department: 'Payments' } });
+    await t.json(t.admin, { method: 'PATCH', url: '/api/settings', payload: { audit: { principalAttrs: { groups: false, claims: [] } } } }, 200);
+  });
+
   it('customers get no groups or claims, even with a snapshot', async () => {
     const userId = await oidcSignIn({ sub: 'u-3', email: 'cy@acme.dev', email_verified: true, iss: ISSUER, groups: ['eng'] });
     await s().dbs.main.db.insertInto('customer_identities').values({ id: newId(), tenant_id: DEFAULT_TENANT_ID, environment_id: target.environmentId, user_id: userId, subject: 'name:cy', label: 'cy', created_at: Date.now(), last_sign_in_at: Date.now() }).execute();

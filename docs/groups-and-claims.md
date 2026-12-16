@@ -149,3 +149,18 @@ Claims are untrusted input, so each value goes through these checks:
 
 An API key has no groups or claims of its own. Its owner's groups and claims, from the owner's latest sign-in,
 are available as `owner`, so a policy can test whether the key's owner is in a group.
+
+## In the audit log
+
+Audit rows don't keep groups or claims unless an admin chooses some, per organization:
+
+```http
+PATCH /api/settings
+{ "audit": { "principalAttrs": { "groups": true, "claims": ["department"] } } }
+```
+
+Tool calls then carry a `principal_attrs` snapshot: the chosen claims the caller has, their groups if chosen, and
+what was chosen (`captured`), so a later reader can tell "no such claim" from "not recorded". An API key's row
+holds its owner's attributes; customers' rows hold none. The snapshot goes through the same redaction as
+arguments, is part of the row's hash chain, and is in exports. Rows written before the setting (or with it off)
+have no snapshot. At most 50 claims and 100 groups are kept.

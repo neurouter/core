@@ -38,6 +38,17 @@ export const AuditExport = z.object({
 });
 export type AuditExport = z.infer<typeof AuditExport>;
 
+/**
+ * What tool-call audit rows keep of the caller's identity (`principal_attrs`): the mapped IdP groups (`groups`) and the
+ * named mapped claims (`claims`), as they were at the call, redacted like params. Lets policies over identity be
+ * replayed against past calls (policy simulation). Off by default.
+ */
+export const AuditPrincipalAttrs = z.object({
+  groups: z.boolean(),
+  claims: z.array(z.string().min(1).max(100).regex(/^[A-Za-z_][A-Za-z0-9_]*$/, 'a mapped claim name (letters, digits, _)')).max(50),
+});
+export type AuditPrincipalAttrs = z.infer<typeof AuditPrincipalAttrs>;
+
 export const Settings = z.object({
   general: z.object({ orgName: z.string(), publicUrl: z.string(), retentionDays: z.number().int() }),
   models: z.object({
@@ -57,7 +68,12 @@ export const Settings = z.object({
   retention: z.object({ auditDays: z.number().int(), taskDays: z.number().int() }),
   telemetry: z.object({ otelEnabled: z.boolean(), metricsEnabled: z.boolean(), otlpEndpoint: z.string().nullable() }),
   discovery: z.object({ nativeSearchClients: z.array(z.string()) }),
-  audit: z.object({ storeOutputs: z.boolean(), export: AuditExport }),
+  audit: z.object({
+    storeOutputs: z.boolean(),
+    export: AuditExport,
+    /** Opt-in `principal_attrs` capture on tool-call audit rows (policy replay). Absent from older servers: nothing captured. */
+    principalAttrs: AuditPrincipalAttrs.optional(),
+  }),
   /** Dotted setting keys set by neurouter.yaml (read-only in the console; 409 config_managed). */
   fileManaged: z.array(z.string()),
   /**
@@ -95,6 +111,7 @@ export const SettingsPatch = z.object({
   audit: z
     .object({
       storeOutputs: z.boolean(),
+      principalAttrs: AuditPrincipalAttrs,
       export: z
         .object({
           webhookUrl: z.url({ protocol: /^https?$/ }).nullable(),

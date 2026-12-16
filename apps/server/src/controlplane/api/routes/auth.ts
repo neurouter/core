@@ -9,7 +9,7 @@ import { tenantSummary, tenantsOf } from './members.js';
 import { anyProviderKey } from '../../evals/model-keys.js';
 import { liveIssue, notEvalOnlyGroup } from '../../traces/origin.js';
 import type { ApiContext } from '../context.js';
-import { embedderView, tenantCodeMode, tenantEntitlements } from '../context.js';
+import { embedderView, policyToolsFor, tenantCodeMode, tenantEntitlements } from '../context.js';
 import { route } from '../routes.js';
 import type { TenantRef } from '../../../kernel/tenancy/types.js';
 import type { LoginFlow, LoginProvider } from '../../auth/login.js';
@@ -62,6 +62,7 @@ export async function buildMe(c: ApiContext, req: FastifyRequest, user: ConsoleU
       events: true,
       configMode: c.config.configMode,
       policies: c.config.env.NEUROUTER_POLICIES === 'on',
+      policyTools: await policyToolsFor(c, t),
     },
     badges: await badges(c, t?.id ?? null),
     instance: { name: (t ? await c.settings.get('orgName', t.id) : null) ?? c.config.env.ORG_NAME, version: c.version, demoReadOnly: c.config.env.NEUROUTER_DEMO_READ_ONLY },

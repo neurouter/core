@@ -129,8 +129,184 @@ export const PolicySetPut = z.object({
 });
 export type PolicySetPut = z.infer<typeof PolicySetPut>;
 
-export const PolicyPublishResult = z.object({ set: PolicySetView, revision: PolicyRevisionRow, warnings: z.array(PolicyIssue) });
+export const PolicyPublishResult = z.object({ status: z.literal('published'), set: PolicySetView, revision: PolicyRevisionRow, warnings: z.array(PolicyIssue) });
 export type PolicyPublishResult = z.infer<typeof PolicyPublishResult>;
+
+/**
+ * The host's publish gate (`extensions.policies.publishGate`, e.g. four-eyes approval) held the change: nothing was
+ * published. `pending.id` names the request on the host; the change is published when it is approved there.
+ */
+export const PolicyPublishPending = z.object({
+  status: z.literal('pending'),
+  pending: z.object({ id: z.string().min(1).max(200), message: z.string(), url: z.string().nullable() }),
+  set: PolicySetView,
+  warnings: z.array(PolicyIssue),
+});
+export type PolicyPublishPending = z.infer<typeof PolicyPublishPending>;
+
+/** A publish or revert: published, or held by the host's publish gate. */
+export const PolicyPublishOutcome = z.union([PolicyPublishResult, PolicyPublishPending]);
+export type PolicyPublishOutcome = z.infer<typeof PolicyPublishOutcome>;
+
+/* ------------------------------------------------------------------ drafts (editor) */
+
+/** The content of a layer being edited (a draft or a candidate): fields left out keep the published value. */
+export const PolicyContentInput = z.object({
+  defaultEffect: DefaultEffect.optional(),
+  shorthand: z.array(Policy).max(500).optional(),
+  cedar: z.string().max(MAX_CEDAR_TEXT_BYTES).nullable().optional(),
+});
+export type PolicyContentInput = z.infer<typeof PolicyContentInput>;
+
+/**
+ * The editor's draft of a layer (one per set; not validated on save, not enforced). Publishing content equal to the
+ * draft removes it.
+ */
+export const PolicyDraftView = z.object({
+  scope: PolicyScope,
+  environmentId: Id.nullable(),
+  defaultEffect: DefaultEffect,
+  shorthand: z.array(Policy),
+  cedar: z.string().nullable(),
+  /** The published revision the draft started from (0 or null: none). */
+  basedOnRev: z.number().int().nullable(),
+  /** Another revision was published since the draft started: rebase before publishing. */
+  stale: z.boolean(),
+  updatedBy: Ref.nullable(),
+  updatedAt: IsoDateTime,
+});
+export type PolicyDraftView = z.infer<typeof PolicyDraftView>;
+
+export const PolicyDraftResult = z.object({ draft: PolicyDraftView.nullable() });
+export type PolicyDraftResult = z.infer<typeof PolicyDraftResult>;
+
+export const PolicyDraftPut = PolicyContentInput.extend({
+  /** The published rev the edit started from (null: the current one). */
+  basedOnRev: z.number().int().min(0).nullable().optional(),
+});
+export type PolicyDraftPut = z.infer<typeof PolicyDraftPut>;
+
+/* ------------------------------------------------------------------ host features: simulation, analysis */
+
+/** What a simulation or an analysis compares against the published layer. */
+export const PolicyCandidate = z.union([
+  z.object({ kind: z.literal('draft') }),
+  z.object({ kind: z.literal('content'), content: PolicyContentInput }),
+  z.object({ kind: z.literal('revision'), rev: z.number().int().min(1) }),
+]);
+export type PolicyCandidate = z.infer<typeof PolicyCandidate>;
+
+/**
+ * "Test against the audit log" (host feature `policies.simulate`): past tool calls of the window that reached the
+ * policy step are rebuilt and decided by the published layers and by the candidate.
+ */
+export const PolicySimulateBody = z.object({
+  scope: PolicyScope,
+  /** Required for `environment`. */
+  environmentId: Id.optional(),
+  candidate: PolicyCandidate,
+  /** The window: the last N days (default 7). */
+  days: z.number().int().min(1).max(90).optional(),
+  /** At most this many calls are replayed; above it, calls are sampled (default chosen by the host). */
+  rowCap: z.number().int().min(10).max(1_000_000).optional(),
+});
+export type PolicySimulateBody = z.infer<typeof PolicySimulateBody>;
+
+/** One replayed call in a result bucket. Ids only: arguments stay in the audit log (open the call there). */
+export const PolicySimulationSample = z.object({
+  auditId: z.string(),
+  ts: IsoDateTime,
+  environmentId: Id.nullable(),
+  toolName: z.string(),
+  principal: z.string(),
+  before: z.enum(['allow', 'deny', 'uncertain', 'error']),
+  after: z.enum(['allow', 'deny', 'uncertain', 'error']),
+  /** The policies that decided (deny: the forbids; uncertain: the forbids that might decide). */
+  policies: z.array(z.string()),
+  /** Why the replay is uncertain (`redacted_args`, `principal_attrs_missing`, …). */
+  reasons: z.array(z.string()),
+});
+export type PolicySimulationSample = z.infer<typeof PolicySimulationSample>;
+
+const SimulationBucket = z.object({
+  count: z.number().int().nonnegative(),
+  byPolicy: z.array(z.object({ policyId: z.string(), count: z.number().int().nonnegative(), samples: z.array(PolicySimulationSample) })),
+});
+
+export const PolicySimulationResult = z.object({
+  window: z.object({ from: IsoDateTime, to: IsoDateTime }),
+  /** Calls in the window that reached the policy step; `replayed` of them were decided (all, or a sample). */
+  calls: z.object({ total: z.number().int().nonnegative(), replayed: z.number().int().nonnegative(), sampleRate: z.number().min(0).max(1), skipped: z.number().int().nonnegative() }),
+  unchanged: z.object({ allow: z.number().int().nonnegative(), deny: z.number().int().nonnegative() }),
+  allowToDeny: SimulationBucket,
+  denyToAllow: SimulationBucket,
+  /** Calls whose answer can't be known from the log (redacted arguments, identity not recorded, …): never guessed. */
+  uncertain: z.object({ count: z.number().int().nonnegative(), byReason: z.array(z.object({ reason: z.string(), count: z.number().int().nonnegative(), samples: z.array(PolicySimulationSample) })) }),
+  notes: z.array(z.string()),
+});
+export type PolicySimulationResult = z.infer<typeof PolicySimulationResult>;
+
+export const PolicySimulation = z.object({
+  id: z.string().min(1).max(200),
+  status: z.enum(['queued', 'running', 'done', 'failed']),
+  scope: PolicyScope,
+  environmentId: Id.nullable(),
+  createdBy: Ref.nullable(),
+  createdAt: IsoDateTime,
+  finishedAt: IsoDateTime.nullable(),
+  progress: z.object({ done: z.number().int().nonnegative(), total: z.number().int().nonnegative() }).nullable(),
+  result: PolicySimulationResult.nullable(),
+  error: z.string().nullable(),
+});
+export type PolicySimulation = z.infer<typeof PolicySimulation>;
+
+/** Formal analysis (host feature `policies.analyze`): properties of the candidate against the published layers. */
+export const PolicyAnalysisCheck = z.enum(['equivalent', 'allows_more', 'allows_less', 'never_errors']);
+export type PolicyAnalysisCheck = z.infer<typeof PolicyAnalysisCheck>;
+
+export const PolicyAnalyzeBody = z.object({
+  scope: PolicyScope,
+  environmentId: Id.optional(),
+  candidate: PolicyCandidate,
+  checks: z.array(PolicyAnalysisCheck).min(1).max(4).optional(),
+});
+export type PolicyAnalyzeBody = z.infer<typeof PolicyAnalyzeBody>;
+
+/** A concrete request the check found (a counterexample): what it allows or denies that the other set doesn't. */
+export const PolicyCounterexample = z.object({
+  principal: z.string(),
+  action: z.string(),
+  resource: z.string(),
+  context: z.unknown(),
+  entities: z.unknown().optional(),
+});
+export type PolicyCounterexample = z.infer<typeof PolicyCounterexample>;
+
+export const PolicyAnalysis = z.object({
+  /** `unavailable`: the host has no analyzer right now (nothing was proven or disproven). */
+  status: z.enum(['done', 'unavailable', 'failed']),
+  message: z.string().nullable(),
+  /** The analyzer (name and versions) when it answered. */
+  engine: z.string().nullable(),
+  environments: z.array(
+    z.object({
+      environmentId: Id,
+      slug: z.string(),
+      serverSlug: z.string(),
+      buildHash: z.string(),
+      checks: z.array(
+        z.object({
+          check: PolicyAnalysisCheck,
+          /** null: not decided (timeout, unsupported features). */
+          holds: z.boolean().nullable(),
+          detail: z.string().nullable(),
+          counterexamples: z.array(PolicyCounterexample).max(10),
+        }),
+      ),
+    }),
+  ),
+});
+export type PolicyAnalysis = z.infer<typeof PolicyAnalysis>;
 
 export const PolicyRevertBody = z.object({ rev: z.number().int().min(1), message: z.string().max(500).optional() });
 export type PolicyRevertBody = z.infer<typeof PolicyRevertBody>;
@@ -152,6 +328,7 @@ export type CedarSchemaView = z.infer<typeof CedarSchemaView>;
 const RevisionParams = z.object({ id: Id, rev: z.coerce.number().int().min(1) });
 const OrgRevisionParams = z.object({ rev: z.coerce.number().int().min(1) });
 const BuildParams = z.object({ id: Id, buildId: Id });
+const SimulationParams = z.object({ simulationId: z.string().min(1).max(200).regex(/^[A-Za-z0-9_-]+$/) });
 
 export const policyEndpoints = {
   getEnv: endpoint({
@@ -160,7 +337,7 @@ export const policyEndpoints = {
   }),
   putEnv: endpoint({
     method: 'PUT', path: '/api/environments/:id/policies', kind: 'json', access: ['policies:write'],
-    summary: 'Publish a new revision of the environment policy set (422 policy_invalid with per-build errors; 409 config_managed / conflict)', params: IdParams, body: PolicySetPut, response: PolicyPublishResult,
+    summary: 'Publish a new revision of the environment policy set (422 policy_invalid with per-build errors; 409 config_managed / conflict)', params: IdParams, body: PolicySetPut, response: PolicyPublishOutcome,
   }),
   envRevisions: endpoint({
     method: 'GET', path: '/api/environments/:id/policies/revisions', kind: 'json', access: ['policies:read'],
@@ -172,7 +349,7 @@ export const policyEndpoints = {
   }),
   revertEnv: endpoint({
     method: 'POST', path: '/api/environments/:id/policies/revert', kind: 'json', access: ['policies:write'],
-    summary: 'Publish a copy of an older revision (422 policy_invalid when it no longer validates; 409 config_managed)', params: IdParams, body: PolicyRevertBody, response: PolicyPublishResult,
+    summary: 'Publish a copy of an older revision (422 policy_invalid when it no longer validates; 409 config_managed)', params: IdParams, body: PolicyRevertBody, response: PolicyPublishOutcome,
   }),
   getOrg: endpoint({
     method: 'GET', path: '/api/policies/org', kind: 'json', access: ['policies:read'],
@@ -180,7 +357,7 @@ export const policyEndpoints = {
   }),
   putOrg: endpoint({
     method: 'PUT', path: '/api/policies/org', kind: 'json', access: ['policies:write'],
-    summary: 'Publish a new revision of the organization policy set (validated against every pinned build; 422 policy_invalid)', body: PolicySetPut, response: PolicyPublishResult,
+    summary: 'Publish a new revision of the organization policy set (validated against every pinned build; 422 policy_invalid)', body: PolicySetPut, response: PolicyPublishOutcome,
   }),
   orgRevisions: endpoint({
     method: 'GET', path: '/api/policies/org/revisions', kind: 'json', access: ['policies:read'],
@@ -192,11 +369,47 @@ export const policyEndpoints = {
   }),
   revertOrg: endpoint({
     method: 'POST', path: '/api/policies/org/revert', kind: 'json', access: ['policies:write'],
-    summary: 'Publish a copy of an older organization revision', body: PolicyRevertBody, response: PolicyPublishResult,
+    summary: 'Publish a copy of an older organization revision', body: PolicyRevertBody, response: PolicyPublishOutcome,
   }),
   validate: endpoint({
     method: 'POST', path: '/api/policies/validate', kind: 'json', access: ['policies:read'],
     summary: 'Dry validation of a layer: compiled Cedar, lint, strict validation per server build, "applies to N tools" (nothing stored)', body: PolicyValidateBody, response: PolicyValidation,
+  }),
+  envDraft: endpoint({
+    method: 'GET', path: '/api/environments/:id/policies/draft', kind: 'json', access: ['policies:read'],
+    summary: 'The editor draft of the environment policy set (null: none)', params: IdParams, response: PolicyDraftResult,
+  }),
+  putEnvDraft: endpoint({
+    method: 'PUT', path: '/api/environments/:id/policies/draft', kind: 'json', access: ['policies:write'],
+    summary: 'Save the editor draft of the environment policy set (not validated, not enforced; 409 config_managed)', params: IdParams, body: PolicyDraftPut, response: PolicyDraftResult,
+  }),
+  deleteEnvDraft: endpoint({
+    method: 'DELETE', path: '/api/environments/:id/policies/draft', kind: 'empty', access: ['policies:write'],
+    summary: 'Discard the editor draft of the environment policy set', params: IdParams,
+  }),
+  orgDraft: endpoint({
+    method: 'GET', path: '/api/policies/org/draft', kind: 'json', access: ['policies:read'],
+    summary: 'The editor draft of the organization policy set (null: none)', response: PolicyDraftResult,
+  }),
+  putOrgDraft: endpoint({
+    method: 'PUT', path: '/api/policies/org/draft', kind: 'json', access: ['policies:write'],
+    summary: 'Save the editor draft of the organization policy set (not validated, not enforced)', body: PolicyDraftPut, response: PolicyDraftResult,
+  }),
+  deleteOrgDraft: endpoint({
+    method: 'DELETE', path: '/api/policies/org/draft', kind: 'empty', access: ['policies:write'],
+    summary: 'Discard the editor draft of the organization policy set',
+  }),
+  simulate: endpoint({
+    method: 'POST', path: '/api/policies/simulations', kind: 'json', status: 202, access: ['policies:write'],
+    summary: 'Start a replay of past tool calls against a candidate (host feature policies.simulate; 404 feature_unavailable without it)', body: PolicySimulateBody, response: PolicySimulation,
+  }),
+  simulation: endpoint({
+    method: 'GET', path: '/api/policies/simulations/:simulationId', kind: 'json', access: ['policies:read'],
+    summary: 'A policy simulation: status, progress and result', params: SimulationParams, response: PolicySimulation,
+  }),
+  analyze: endpoint({
+    method: 'POST', path: '/api/policies/analyze', kind: 'json', access: ['policies:read'],
+    summary: 'Formal analysis of a candidate against the published layers (host feature policies.analyze; 404 feature_unavailable without it)', body: PolicyAnalyzeBody, response: PolicyAnalysis,
   }),
   cedarSchema: endpoint({
     method: 'GET', path: '/api/servers/:id/builds/:buildId/cedar-schema', kind: 'json', access: ['policies:read'],

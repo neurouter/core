@@ -12,7 +12,7 @@ import { auditMacKey, genesisPrev, hashRow, LEGACY_CHAIN_ID } from './chain.js';
 import { m0006_audit } from '../db/migrations/audit/0006_audit.js';
 import { m0007_metrics } from '../db/migrations/audit/0007_metrics.js';
 import { m0015_audit_tenant_chains } from '../db/migrations/audit/0015_audit_tenant_chains.js';
-import { csvCell, csvHeader, csvLine } from './export.js';
+import { csvCell, csvHeader, csvLine, exportRecord } from './export.js';
 import { SqlAuditStore, type SqlAuditStoreOptions } from './store.js';
 import type { AuditEventInput } from './types.js';
 import { DEFAULT_WRITE_CONTEXT } from './writer.js';
@@ -389,6 +389,43 @@ describe('retention + archive', () => {
     expect(r.rows.map((x) => x.seq)).toEqual([5, 6, 7]);
     expect(r.checkpoints.map((c) => c.seq)).toEqual([7]);
     expect(await s.maintainPartitions()).toEqual({ created: [], failed: [] });
+  });
+});
+
+describe('principal_attrs (opt-in IdP snapshot)', () => {
+  const idp = { groups: ['finance', 'eng'], claims: { dept: 'payments', region: ['eu', 'us'], email: 'a@b.test', api_token: 'sk-live-0123456789abcdefghijklmnop' } };
+
+  it('nothing chosen: no column value, the row hashes as before', async () => {
+    const s = store();
+    s.record(ev({ principalAttrs: idp }));
+    await s.flush();
+    const [row] = await dbs.audit.db.selectFrom('audit_log').selectAll().execute();
+    expect(row!.principal_attrs).toBeNull();
+    expect(row!.hash).toBe(hashRow(row!.prev_hash, { ...row!, principal_attrs: undefined } as never));
+    expect((await s.verify('t1', {})).ok).toBe(true);
+  });
+
+  it('chosen claims and groups are kept (what was captured too), redacted, chained and exported', async () => {
+    const s = store({ context: async () => ({ ...DEFAULT_WRITE_CONTEXT, installId: 'test-install', principalAttrs: { groups: true, claims: ['dept', 'region', 'api_token', 'missing'] } }) });
+    s.record(ev({ principalAttrs: idp }));
+    s.record(ev({ principalAttrs: { groups: [], claims: {}, groupsUnknown: true } }));
+    s.record(ev());
+    await s.flush();
+    const rows = await dbs.audit.db.selectFrom('audit_log').selectAll().orderBy('seq').execute();
+    const a = JSON.parse(rows[0]!.principal_attrs!);
+    expect(a).toMatchObject({ v: 1, captured: { groups: true, claims: ['dept', 'region', 'api_token', 'missing'] }, groups: ['finance', 'eng'], claims: { dept: 'payments', region: ['eu', 'us'] } });
+    expect(a.claims).not.toHaveProperty('email');
+    expect(a.claims).not.toHaveProperty('missing');
+    expect(JSON.stringify(a.claims.api_token)).not.toContain('sk-live');
+    expect(JSON.parse(rows[1]!.principal_attrs!)).toMatchObject({ groups: [], groupsUnknown: true, claims: {} });
+    // an event without attributes (e.g. an admin action) has none
+    expect(rows[2]!.principal_attrs).toBeNull();
+    expect((await s.verify('t1', {})).ok).toBe(true);
+    const exported = (await s.query({ tenantId: 't1', from: T0, to: T0 + DAY, limit: 10 })).rows.find((r) => Number(r.seq) === Number(rows[0]!.seq));
+    expect(exportRecord(exported!)).toMatchObject({ principal_attrs: { groups: ['finance', 'eng'] } });
+    // chained: editing it breaks the chain
+    await dbs.audit.db.updateTable('audit_log').set({ principal_attrs: JSON.stringify({ ...a, groups: ['admins'] }) }).where('seq', '=', rows[0]!.seq).execute();
+    expect((await s.verify('t1', {})).brokenAt).toMatchObject({ seq: rows[0]!.seq, reason: 'hash_mismatch' });
   });
 });
 

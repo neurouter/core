@@ -61,7 +61,7 @@ export interface SqlAuditStoreOptions {
   /** Runtime settings for each flush (redaction rules, FTS param keys, full output, session idle, install id). */
   context?: () => Promise<AuditWriteContext>;
   /** Tenant-scoped audit settings (spec §4.6): search param keys, full output. */
-  tenantContext?: (tenantId: string) => Promise<Pick<AuditWriteContext, 'searchParamKeys' | 'storeFullOutput'>>;
+  tenantContext?: (tenantId: string) => Promise<Pick<AuditWriteContext, 'searchParamKeys' | 'storeFullOutput' | 'principalAttrs'>>;
   enrich?: (events: AuditEventInput[]) => Promise<void>;
   /** Setting `auditFailClosed` (default true). Read synchronously; refresh it in `context()`. */
   failClosed?: () => boolean;

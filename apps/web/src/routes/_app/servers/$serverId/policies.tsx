@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { createFileRoute, useNavigate } from '@tanstack/react-router';
 import { useQuery } from '@tanstack/react-query';
 import * as z from 'zod';
-import { CircleCheckIcon, TriangleAlertIcon, Undo2Icon } from 'lucide-react';
+import { CircleCheckIcon, PencilIcon, TriangleAlertIcon, Undo2Icon } from 'lucide-react';
 import type { PolicyIssue, PolicySetView } from '@/contract';
 import { GatedButton } from '@/components/app/gated';
 import { ConfirmDialog } from '@/components/feedback/confirm-dialog';
@@ -12,8 +12,10 @@ import { FileManagedNote, Pill } from '@/components/status/status';
 import { Skeleton } from '@/components/ui/skeleton';
 import { environmentsQuery } from '@/features/environments/queries';
 import { policyRevisionsQuery, policySetQuery, usePolicyRevert, type PolicyLayer } from '@/features/policies/queries';
+import { useMe } from '@/hooks/use-me';
 import { formatRelative, plural } from '@/lib/format';
 import { notifyError, notifySuccess } from '@/lib/notify';
+import { getTenantSlug } from '@/lib/tenant';
 
 const search = z.object({ env: z.string().optional().catch(undefined) });
 
@@ -51,7 +53,15 @@ function PoliciesPage() {
   );
 }
 
+/** The host's policy editor for a layer (`features.policyTools.editorUrl`), with the layer and the tab's organization. */
+export function editorHref(base: string, layer: PolicyLayer, org: string | null): string {
+  const q = new URLSearchParams({ scope: layer.scope, ...(layer.scope === 'environment' ? { environmentId: layer.environmentId } : {}), ...(org ? { org } : {}) });
+  return `${base}${base.includes('?') ? '&' : '?'}${q.toString()}`;
+}
+
 function LayerSection({ title, layer }: { title: string; layer: PolicyLayer }) {
+  const me = useMe();
+  const editorUrl = me.features.policyTools?.editorUrl ?? null;
   const set = useQuery(policySetQuery(layer));
   const revisions = useQuery(policyRevisionsQuery(layer));
   const revert = usePolicyRevert(layer);
@@ -68,6 +78,11 @@ function LayerSection({ title, layer }: { title: string; layer: PolicyLayer }) {
         {v ? <Pill tone={v.defaultEffect === 'deny' ? 'warn' : 'muted'}>default: {v.defaultEffect}</Pill> : null}
         {v?.published ? <Pill tone="brand">v{v.published.rev}</Pill> : null}
         {v ? <ValidationPill set={v} /> : null}
+        {editorUrl && v && !v.fileManaged ? (
+          <GatedButton cap="policies:write" variant="outline" size="xs" render={<a href={editorHref(editorUrl, layer, getTenantSlug())} />} nativeButton={false}>
+            <PencilIcon /> Edit
+          </GatedButton>
+        ) : null}
       </div>
       {!v ? <Skeleton className="h-24" /> : <LayerBody set={v} />}
       <div className="relative overflow-x-auto">
@@ -121,7 +136,8 @@ function LayerSection({ title, layer }: { title: string; layer: PolicyLayer }) {
         onConfirm={() =>
           revert.mutate(revertTo!, {
             onSuccess: (r) => {
-              notifySuccess(`Published v${r.revision.rev} (revert)`, r.warnings.length ? plural(r.warnings.length, 'warning') : undefined);
+              if (r.status === 'pending') notifySuccess('Revert waits for approval', r.pending.message);
+              else notifySuccess(`Published v${r.revision.rev} (revert)`, r.warnings.length ? plural(r.warnings.length, 'warning') : undefined);
               setRevertTo(null);
             },
             onError: (e) => notifyError(e, 'Could not revert'),

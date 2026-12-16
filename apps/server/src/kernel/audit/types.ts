@@ -54,6 +54,30 @@ export interface AuditEventInput {
   spanId?: string | null;
   ip?: string | null;
   userAgent?: string | null;
+  /**
+   * The caller's mapped IdP groups and claims (in memory only). The writer keeps what the organization chose to capture
+   * (`auditPrincipalAttrs`; nothing by default) in `principal_attrs`, redacted like params.
+   */
+  principalAttrs?: PrincipalAttrsInput | null;
+}
+
+/** IdP attributes of the caller as the pipeline knows them (an API key: its owner's). */
+export interface PrincipalAttrsInput {
+  groups?: readonly string[];
+  claims?: Readonly<Record<string, string | readonly string[]>>;
+  groupsUnknown?: boolean;
+}
+
+/**
+ * What `audit_log.principal_attrs` holds: the chosen claims that were present, the groups when chosen, and what was
+ * captured (`captured`), so a replay can tell "absent" from "not recorded".
+ */
+export interface PrincipalAttrsSnapshot {
+  v: 1;
+  captured: { groups: boolean; claims: string[] };
+  groups?: string[];
+  groupsUnknown?: true;
+  claims: Record<string, string | string[]>;
 }
 
 /** Search filters (addendum 4: a time range is always required). Ids are already scope-checked. */

@@ -8,6 +8,7 @@ import { createHash } from 'node:crypto';
  *   genesis_prev = sha256("neurouter-core-audit-genesis:" + install_id + ":" + tenant_id)
  *                  (the legacy instance-wide chain, rows before 0015: sha256("neurouter-core-audit-genesis:" + install_id))
  *   entry_body   = JCS({ seq, id, ts, kind, …, session_id, ip, user_agent })   // nulls explicit
+ *                  (+ OPTIONAL_CHAIN_FIELDS, only when set: older rows hash unchanged)
  *   hash(n)      = hex(sha256(hexToBytes(prev_hash) || 0x1E || utf8(entry_body)))
  *   checkpoint   = { seq, hash, kind, key_id, mac: hex(HMAC-SHA256(auditMacKey, "ckpt|tenant_id|seq|hash|kind")) }
  *                  (legacy chain checkpoints: "ckpt|seq|hash|kind")
@@ -30,12 +31,18 @@ export const CHAIN_FIELDS = [
   'tenant_id', 'environment_id', 'environment_kind', 'task_id', 'script_run_id', 'via', 'mode', 'write',
   'dry_run', 'confirm', 'policy_trail', 'error_id', 'upstream_status', 'principal_type', 'external_subject', 'credential_key',
 ] as const;
+/**
+ * Fields added later that the chain covers only when they are set (non-null): a row without them hashes exactly as
+ * before, so adding one never breaks the verification of older rows. `principal_attrs` (0025): opt-in identity snapshot.
+ */
+export const OPTIONAL_CHAIN_FIELDS = ['principal_attrs'] as const;
+export type OptionalChainField = (typeof OPTIONAL_CHAIN_FIELDS)[number];
 export type ChainField = (typeof CHAIN_FIELDS)[number];
-export type ChainEntry = { [K in ChainField]: unknown };
+export type ChainEntry = { [K in ChainField]: unknown } & { [K in OptionalChainField]?: unknown };
 
 export type CheckpointKind = 'periodic' | 'retention_cut' | 'key_rotation';
 
-const JSON_FIELDS = new Set<ChainField>(['params_redacted', 'changes', 'output_full', 'policy_trail']);
+const JSON_FIELDS = new Set<ChainField | OptionalChainField>(['params_redacted', 'changes', 'output_full', 'policy_trail', 'principal_attrs']);
 const INT_FIELDS = new Set<ChainField>(['seq', 'ts', 'output_size', 'latency_ms', 'upstream_latency_ms', 'write', 'dry_run', 'upstream_status']);
 
 /** `audit_chain_heads` key of the legacy instance-wide chain (the rows written before per-tenant chains). */
@@ -58,6 +65,12 @@ export function chainEntry(row: Record<string, unknown>): ChainEntry {
     if (v !== null && JSON_FIELDS.has(f) && typeof v === 'string') v = JSON.parse(v) as unknown;
     if (v !== null && INT_FIELDS.has(f)) v = Number(v);
     out[f] = v;
+  }
+  for (const f of OPTIONAL_CHAIN_FIELDS) {
+    let v = row[f];
+    if (v === undefined || v === null) continue;
+    if (JSON_FIELDS.has(f) && typeof v === 'string') v = JSON.parse(v) as unknown;
+    (out as Record<string, unknown>)[f] = v;
   }
   return out as ChainEntry;
 }
