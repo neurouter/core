@@ -247,6 +247,8 @@ export interface BuildsTable {
   python_stubs: Buffer | null;
   mock_model: Buffer | null;
   created_at: number;
+  /** The published policy sets re-validated against this build (0022; promotion gate). */
+  policy_check: string | null;
 }
 
 export interface ToolsTable {
@@ -872,6 +874,50 @@ export interface TaskPolicyHistoryTable {
   created_at: number;
 }
 
+/** Policy sets, revisions and drafts (0023; Cedar design §12.3). */
+export interface PolicySetsTable {
+  id: string;
+  tenant_id: string;
+  scope: 'org' | 'environment';
+  environment_id: string | null;
+  published_rev: number | null;
+  default_effect: Generated<'allow' | 'deny'>;
+  managed_by: Generated<'file' | 'console'>;
+  config_path: string | null;
+  config_line: number | null;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface PolicyRevisionsTable {
+  id: string;
+  tenant_id: string;
+  set_id: string;
+  rev: number;
+  source: 'console' | 'api' | 'file' | 'revert' | 'migration';
+  default_effect: Generated<'allow' | 'deny'>;
+  shorthand: Generated<string>;
+  cedar_text: string | null;
+  compiled: Generated<string>;
+  hash: string;
+  validation: string | null;
+  message: Generated<string>;
+  based_on_rev: number | null;
+  created_by: string | null;
+  created_at: number;
+}
+
+export interface PolicyDraftsTable {
+  set_id: string;
+  tenant_id: string;
+  default_effect: Generated<'allow' | 'deny'>;
+  shorthand: Generated<string>;
+  cedar_text: string | null;
+  based_on_rev: number | null;
+  updated_by: string | null;
+  updated_at: number;
+}
+
 export interface AuditLogTable {
   seq: number;
   id: string;
@@ -1084,6 +1130,9 @@ export interface MainDB {
   invites: InvitesTable;
   user_claims: UserClaimsTable;
   task_policy_history: TaskPolicyHistoryTable;
+  policy_sets: PolicySetsTable;
+  policy_revisions: PolicyRevisionsTable;
+  policy_drafts: PolicyDraftsTable;
 }
 
 export interface AuditDB {
@@ -1116,7 +1165,7 @@ export const MAIN_TABLE_COLUMNS = {
   spec_revisions: ['id', 'tenant_id', 'server_id', 'rev', 'format', 'source_url', 'content_type', 'content_hash', 'content', 'content_bytes', 'title', 'api_version', 'operation_count', 'summary', 'created_by', 'created_at'],
   overlay_revisions: ['id', 'tenant_id', 'server_id', 'rev', 'yaml', 'hash', 'message', 'source', 'based_on_rev', 'created_by', 'created_at'],
   overlay_drafts: ['server_id', 'tenant_id', 'yaml', 'based_on_rev', 'change_count', 'changes', 'updated_by', 'updated_at'],
-  builds: ['id', 'tenant_id', 'server_id', 'spec_revision_id', 'overlay_revision_id', 'temporary', 'compiler_version', 'hash', 'status', 'diagnostics', 'tool_count', 'visible_count', 'write_tool_count', 'hidden_count', 'lint', 'lint_score', 'orphaned_overlay_keys', 'profiles', 'python_stubs', 'mock_model', 'created_at'],
+  builds: ['id', 'tenant_id', 'server_id', 'spec_revision_id', 'overlay_revision_id', 'temporary', 'compiler_version', 'hash', 'status', 'diagnostics', 'tool_count', 'visible_count', 'write_tool_count', 'hidden_count', 'lint', 'lint_score', 'orphaned_overlay_keys', 'profiles', 'python_stubs', 'mock_model', 'created_at', 'policy_check'],
   tools: ['seq', 'id', 'tenant_id', 'build_id', 'server_id', 'key', 'name', 'py_name', 'title', 'description', 'kind', 'write', 'hidden', 'pinned', 'deprecated', 'tags', 'def', 'def_hash', 'search_text'],
   tool_embeddings: ['tool_id', 'tenant_id', 'tool_seq', 'model_id', 'dims', 'text_hash', 'embedding', 'updated_at'],
   environments: ['id', 'tenant_id', 'server_id', 'slug', 'name', 'kind', 'base_url', 'build_id', 'auto_promote', 'auth', 'headers', 'writes', 'code_mode', 'limits', 'policies', 'discovery_override', 'allowed_hosts', 'allow_http', 'builtin', 'status', 'health', 'managed_by', 'config_path', 'config_line', 'created_at', 'updated_at'],
@@ -1158,6 +1207,9 @@ export const MAIN_TABLE_COLUMNS = {
   invites: ['id', 'tenant_id', 'email', 'role', 'token_hash', 'invited_by', 'created_at', 'expires_at', 'accepted_at', 'accepted_by', 'revoked_at'],
   user_claims: ['user_id', 'provider', 'issuer', 'claims', 'captured_at'],
   task_policy_history: ['tenant_id', 'task_id', 'tool', 'tags', 'created_at'],
+  policy_sets: ['id', 'tenant_id', 'scope', 'environment_id', 'published_rev', 'default_effect', 'managed_by', 'config_path', 'config_line', 'created_at', 'updated_at'],
+  policy_revisions: ['id', 'tenant_id', 'set_id', 'rev', 'source', 'default_effect', 'shorthand', 'cedar_text', 'compiled', 'hash', 'validation', 'message', 'based_on_rev', 'created_by', 'created_at'],
+  policy_drafts: ['set_id', 'tenant_id', 'default_effect', 'shorthand', 'cedar_text', 'based_on_rev', 'updated_by', 'updated_at'],
 } as const satisfies { [T in keyof MainDB]: readonly (keyof MainDB[T])[] };
 
 export const AUDIT_TABLE_COLUMNS = {

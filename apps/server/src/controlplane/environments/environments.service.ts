@@ -120,7 +120,7 @@ export class EnvironmentsService {
     if (body.allowedHosts !== undefined) set.allowed_hosts = toJsonColumn(body.allowedHosts);
     if (body.allowHttp !== undefined) set.allow_http = body.allowHttp ? 1 : 0;
     if (body.autoPromote !== undefined) set.auto_promote = body.autoPromote ? 1 : 0;
-    if (body.policies !== undefined) set.policies = toJsonColumn(body.policies);
+    // `policies` is published as a policy-set revision by the route (PoliciesService); the column is its mirror
     if (body.status !== undefined) set.status = body.status;
     if (body.discovery !== undefined) set.discovery_override = body.discovery === null ? null : toJsonColumn(body.discovery);
     if (body.kind === 'prod' && e.kind !== 'prod') {

@@ -237,6 +237,12 @@ export const EnvFields = z
     NEUROUTER_POLICY_REPLAY_CHECK: opt(zBool),
     NEUROUTER_POLICY_PERSIST_HISTORY: opt(zBool),
     NEUROUTER_POLICY_EMPTY_LISTS: opt(zBool),
+    /**
+     * `features.cedarAuthoring`: native Cedar policies, the organization policy layer and `defaultEffect: deny` can be
+     * published (API, console, neurouter.yaml). Off: environment shorthand rules only (versioned either way). Native
+     * Cedar and a default deny are enforced only with NEUROUTER_POLICY_ENGINE=cedar.
+     */
+    NEUROUTER_CEDAR_AUTHORING: zBool.default(false),
 
     METRICS_ENABLED: zBool.default(true),
     /** `server`/`environment` labels on Prometheus series (spec §12.1; the cloud turns them off: slugs repeat across tenants). */

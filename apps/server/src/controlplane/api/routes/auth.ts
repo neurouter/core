@@ -61,6 +61,8 @@ export async function buildMe(c: ApiContext, req: FastifyRequest, user: ConsoleU
       externalAs: c.config.externalAs !== null,
       events: true,
       configMode: c.config.configMode,
+      cedarAuthoring: c.config.env.NEUROUTER_CEDAR_AUTHORING,
+      policyEngine: c.config.env.NEUROUTER_POLICY_ENGINE,
     },
     badges: await badges(c, t?.id ?? null),
     instance: { name: (t ? await c.settings.get('orgName', t.id) : null) ?? c.config.env.ORG_NAME, version: c.version, demoReadOnly: c.config.env.NEUROUTER_DEMO_READ_ONLY },

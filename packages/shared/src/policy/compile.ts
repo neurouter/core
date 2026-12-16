@@ -137,7 +137,7 @@ const isRegexValid = (re: string) => {
 };
 
 export interface CompileOptions {
-  /** Id prefix of the layer (`env`; `org` later). */
+  /** Id prefix of the layer (`env`, `org`). */
   scope?: 'env' | 'org';
   /** First `order` value of this layer's rules. */
   orderBase?: number;
@@ -146,6 +146,8 @@ export interface CompileOptions {
    * legacy evaluator, where an empty list is no constraint (so `tools: []` alone denies every tool).
    */
   emptyListsNameNothing?: boolean;
+  /** First index of this layer's `context.derived.re_<n>` keys (layers compiled apart share one `derived` record). */
+  derivedBase?: number;
 }
 
 /** Compiles shorthand rules (plus the built-ins and the default allow) into one Cedar policy set. */
@@ -196,7 +198,7 @@ export function compileShorthand(rules: readonly ShorthandPolicy[], o: CompileOp
           conds.push(`context.call.hasTag(${cedarString(arg)}) && ${like}`);
           callTags.add(arg);
         } else {
-          const key = `re_${derived.length}`;
+          const key = `re_${(o.derivedBase ?? 0) + derived.length}`;
           derived.push({ key, arg, re });
           conds.push(`context.derived.${key}`);
         }

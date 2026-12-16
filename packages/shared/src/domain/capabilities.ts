@@ -9,6 +9,9 @@ export const Capability = z.enum([
   'overlays:write',
   'environments:read',
   'environments:write',
+  // policy sets of environments and the organization (viewer reads; admin and owner publish and revert)
+  'policies:read',
+  'policies:write',
   'writes:enable',
   'tasks:read',
   'inbox:read',

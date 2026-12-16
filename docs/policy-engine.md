@@ -14,6 +14,9 @@ information in dry-run plans, and the principal attributes policies can read.
 | `shadow` | The YAML evaluator | Cedar runs beside it; disagreements are logged and counted (`neurouter_policy_shadow_mismatch_total`). |
 | `cedar` | Cedar | YAML rules compile to Cedar. An evaluation error denies the call (`nr:policy-error`). |
 
+Where policies are stored, the organization and environment layers, native Cedar authoring, revisions and the CLI are
+described in [policies.md](policies.md). Native Cedar and `defaultEffect: deny` are enforced only by `cedar`.
+
 ## Fix flags
 
 Four known problems of the YAML policies are fixed behind their own flags. Each fix is implemented by both

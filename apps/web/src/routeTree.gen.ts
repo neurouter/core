@@ -37,6 +37,7 @@ import { Route as AppInboxNeedsGroupIdRouteImport } from './routes/_app/inbox/ne
 import { Route as AppServersServerIdIndexRouteImport } from './routes/_app/servers/$serverId/index'
 import { Route as AppServersServerIdEnvironmentsRouteImport } from './routes/_app/servers/$serverId/environments'
 import { Route as AppServersServerIdOverlayRouteImport } from './routes/_app/servers/$serverId/overlay'
+import { Route as AppServersServerIdPoliciesRouteImport } from './routes/_app/servers/$serverId/policies'
 import { Route as AppServersServerIdSettingsRouteImport } from './routes/_app/servers/$serverId/settings'
 import { Route as AppServersServerIdSpecRouteImport } from './routes/_app/servers/$serverId/spec'
 import { Route as AppServersServerIdToolsIndexRouteImport } from './routes/_app/servers/$serverId/tools/index'
@@ -183,6 +184,12 @@ const AppServersServerIdOverlayRoute =
     path: '/overlay',
     getParentRoute: () => AppServersServerIdRouteRoute,
   } as any)
+const AppServersServerIdPoliciesRoute =
+  AppServersServerIdPoliciesRouteImport.update({
+    id: '/policies',
+    path: '/policies',
+    getParentRoute: () => AppServersServerIdRouteRoute,
+  } as any)
 const AppServersServerIdSettingsRoute =
   AppServersServerIdSettingsRouteImport.update({
     id: '/settings',
@@ -234,6 +241,7 @@ export interface FileRoutesByFullPath {
   '/inbox/needs/$groupId': typeof AppInboxNeedsGroupIdRoute
   '/servers/$serverId/environments': typeof AppServersServerIdEnvironmentsRoute
   '/servers/$serverId/overlay': typeof AppServersServerIdOverlayRoute
+  '/servers/$serverId/policies': typeof AppServersServerIdPoliciesRoute
   '/servers/$serverId/settings': typeof AppServersServerIdSettingsRoute
   '/servers/$serverId/spec': typeof AppServersServerIdSpecRoute
   '/servers/$serverId/': typeof AppServersServerIdIndexRoute
@@ -266,6 +274,7 @@ export interface FileRoutesByTo {
   '/inbox/needs/$groupId': typeof AppInboxNeedsGroupIdRoute
   '/servers/$serverId/environments': typeof AppServersServerIdEnvironmentsRoute
   '/servers/$serverId/overlay': typeof AppServersServerIdOverlayRoute
+  '/servers/$serverId/policies': typeof AppServersServerIdPoliciesRoute
   '/servers/$serverId/settings': typeof AppServersServerIdSettingsRoute
   '/servers/$serverId/spec': typeof AppServersServerIdSpecRoute
   '/servers/$serverId': typeof AppServersServerIdIndexRoute
@@ -301,6 +310,7 @@ export interface FileRoutesById {
   '/_app/inbox/needs/$groupId': typeof AppInboxNeedsGroupIdRoute
   '/_app/servers/$serverId/environments': typeof AppServersServerIdEnvironmentsRoute
   '/_app/servers/$serverId/overlay': typeof AppServersServerIdOverlayRoute
+  '/_app/servers/$serverId/policies': typeof AppServersServerIdPoliciesRoute
   '/_app/servers/$serverId/settings': typeof AppServersServerIdSettingsRoute
   '/_app/servers/$serverId/spec': typeof AppServersServerIdSpecRoute
   '/_app/servers/$serverId/': typeof AppServersServerIdIndexRoute
@@ -336,6 +346,7 @@ export interface FileRouteTypes {
     | '/inbox/needs/$groupId'
     | '/servers/$serverId/environments'
     | '/servers/$serverId/overlay'
+    | '/servers/$serverId/policies'
     | '/servers/$serverId/settings'
     | '/servers/$serverId/spec'
     | '/servers/$serverId/'
@@ -368,6 +379,7 @@ export interface FileRouteTypes {
     | '/inbox/needs/$groupId'
     | '/servers/$serverId/environments'
     | '/servers/$serverId/overlay'
+    | '/servers/$serverId/policies'
     | '/servers/$serverId/settings'
     | '/servers/$serverId/spec'
     | '/servers/$serverId'
@@ -402,6 +414,7 @@ export interface FileRouteTypes {
     | '/_app/inbox/needs/$groupId'
     | '/_app/servers/$serverId/environments'
     | '/_app/servers/$serverId/overlay'
+    | '/_app/servers/$serverId/policies'
     | '/_app/servers/$serverId/settings'
     | '/_app/servers/$serverId/spec'
     | '/_app/servers/$serverId/'
@@ -615,6 +628,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AppServersServerIdOverlayRouteImport
       parentRoute: typeof AppServersServerIdRouteRoute
     }
+    '/_app/servers/$serverId/policies': {
+      id: '/_app/servers/$serverId/policies'
+      path: '/policies'
+      fullPath: '/servers/$serverId/policies'
+      preLoaderRoute: typeof AppServersServerIdPoliciesRouteImport
+      parentRoute: typeof AppServersServerIdRouteRoute
+    }
     '/_app/servers/$serverId/settings': {
       id: '/_app/servers/$serverId/settings'
       path: '/settings'
@@ -649,6 +669,7 @@ declare module '@tanstack/react-router' {
 interface AppServersServerIdRouteRouteChildren {
   AppServersServerIdEnvironmentsRoute: typeof AppServersServerIdEnvironmentsRoute
   AppServersServerIdOverlayRoute: typeof AppServersServerIdOverlayRoute
+  AppServersServerIdPoliciesRoute: typeof AppServersServerIdPoliciesRoute
   AppServersServerIdSettingsRoute: typeof AppServersServerIdSettingsRoute
   AppServersServerIdSpecRoute: typeof AppServersServerIdSpecRoute
   AppServersServerIdIndexRoute: typeof AppServersServerIdIndexRoute
@@ -660,6 +681,7 @@ const AppServersServerIdRouteRouteChildren: AppServersServerIdRouteRouteChildren
   {
     AppServersServerIdEnvironmentsRoute: AppServersServerIdEnvironmentsRoute,
     AppServersServerIdOverlayRoute: AppServersServerIdOverlayRoute,
+    AppServersServerIdPoliciesRoute: AppServersServerIdPoliciesRoute,
     AppServersServerIdSettingsRoute: AppServersServerIdSettingsRoute,
     AppServersServerIdSpecRoute: AppServersServerIdSpecRoute,
     AppServersServerIdIndexRoute: AppServersServerIdIndexRoute,

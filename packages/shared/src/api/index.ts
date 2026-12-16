@@ -6,6 +6,7 @@ export * from './metrics.js';
 export * from './specs.js';
 export * from './overlays.js';
 export * from './environments.js';
+export * from './policies.js';
 export * from './servers.js';
 export * from './tools.js';
 export * from './keys.js';

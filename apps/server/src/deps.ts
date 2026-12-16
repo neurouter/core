@@ -43,6 +43,7 @@ import { ArgValidator } from './dataplane/pipeline/arg-validate.js';
 import { ErrorEvents } from './dataplane/pipeline/errors.js';
 import { Pipeline } from './dataplane/pipeline/pipeline.js';
 import { PolicyEvaluator, policyFixes } from './dataplane/pipeline/cedar.js';
+import { publishedNativeSets } from './dataplane/pipeline/policy-layers.js';
 import { RateLimiter } from './dataplane/rate-limit/limiter.js';
 import { LeaseRateLimitStore, MemoryRateLimitStore, PgBucketExecutor } from './dataplane/rate-limit/stores.js';
 import { ResultPages } from './dataplane/shaping/result-pages.js';
@@ -61,6 +62,8 @@ import { ToolSearchService } from './dataplane/search/search.service.js';
 import { createVectorIndex } from './dataplane/search/vector-index.js';
 import { recordUsage } from './dataplane/tasks/usage.js';
 import { BuildsService } from './controlplane/servers/builds.service.js';
+import { PoliciesService } from './controlplane/policies/policies.service.js';
+import { unenforcedPolicySets } from './kernel/policy/store.js';
 import { ServersService } from './controlplane/servers/servers.service.js';
 import { createGraphqlIntrospector, createSpecFetcher } from './controlplane/servers/fetch-spec.js';
 import { ConfigSync } from './controlplane/config-sync/reconcile.js';
@@ -351,7 +354,7 @@ export function createServices(input: ServiceInputs) {
   const confirms = new ConfirmTokens(db, keyring, now);
   const cursors = CursorCodec.fromKeyring(keyring, now);
   const pe = config.env;
-  const policies = new PolicyEvaluator({ mode: pe.NEUROUTER_POLICY_ENGINE, metrics, log: logger, fixes: policyFixes(pe.NEUROUTER_POLICY_ENGINE, { composites: pe.NEUROUTER_POLICY_COMPOSITES, replayCheck: pe.NEUROUTER_POLICY_REPLAY_CHECK, persistHistory: pe.NEUROUTER_POLICY_PERSIST_HISTORY, emptyLists: pe.NEUROUTER_POLICY_EMPTY_LISTS }) });
+  const policies: PolicyEvaluator = new PolicyEvaluator({ mode: pe.NEUROUTER_POLICY_ENGINE, metrics, log: logger, native: publishedNativeSets(() => policies, (id) => runtime.policyLayersOf(id), logger), fixes: policyFixes(pe.NEUROUTER_POLICY_ENGINE, { composites: pe.NEUROUTER_POLICY_COMPOSITES, replayCheck: pe.NEUROUTER_POLICY_REPLAY_CHECK, persistHistory: pe.NEUROUTER_POLICY_PERSIST_HISTORY, emptyLists: pe.NEUROUTER_POLICY_EMPTY_LISTS }) });
   tracker.persistHistory = policies.fixes.persistHistory;
   const pipeline = new Pipeline({
     policies,
@@ -431,12 +434,31 @@ export function createServices(input: ServiceInputs) {
   // every compile of this process: off the main thread, one at a time, heap-capped (R-02, R-04)
   compileRunner.configure({ ...(config.env.COMPILE_MAX_HEAP_MB ? { maxHeapMb: config.env.COMPILE_MAX_HEAP_MB } : {}), cpuShare: config.env.COMPILE_CPU_SHARE, log: logger });
   // embedding a new build's tools waits for the compile queue to drain: the two never hold their peak memory together
-  const builds = new BuildsService(db, dbs.main.dialect, clock, coord, { onBuild: () => void compileRunner.idle().then(() => indexer?.kick()) });
+  const policySets = new PoliciesService({ db, clock, coord, audit, config });
+  const builds = new BuildsService(db, dbs.main.dialect, clock, coord, {
+    onBuild: () => void compileRunner.idle().then(() => indexer?.kick()),
+    policyGate: async (serverId, buildId, environmentIds) => {
+      try {
+        // tenant-scope: child-of-scoped (the server of a build just made for a tenant-scoped server)
+        const s = await db.selectFrom('servers').select('tenant_id').where('id', '=', serverId).executeTakeFirstOrThrow();
+        const failed = await policySets.checkBuild(s.tenant_id, serverId, buildId, environmentIds);
+        if (failed.size) {
+          logger.warn({ server: serverId, build: buildId, environments: [...failed.keys()] }, 'published policies fail validation against the new build; those environments keep their build');
+          audit.system(s.tenant_id, 'policy.promotion_blocked', { targetType: 'build', targetId: buildId, changes: { serverId, environments: [...failed].map(([id, errs]) => ({ id, errors: errs.slice(0, 5).map((e) => e.message) })) } });
+        }
+        return new Set(failed.keys());
+      } catch (err) {
+        // the gate never fails a build; runtime evaluation errors still deny (fail closed)
+        logger.warn({ err, server: serverId, build: buildId }, 'policy check of a new build failed; promoting without it');
+        return new Set<string>();
+      }
+    },
+  });
   const servers = new ServersService(db, clock, coord, builds, audit, config.env.NEUROUTER_NEW_SERVER_CONTRACT);
   const compilerUpgrade = new CompilerUpgrade({ db, builds, audit, log: logger });
   const fetchSpec = createSpecFetcher(outboundFetch);
   const introspectGraphql = createGraphqlIntrospector(outboundFetch);
-  const configSync = new ConfigSync({ db, clock, coord, servers, settings, audit, fetchSpec, tenant: async () => (await tenancy.defaultTenant())?.id ?? null });
+  const configSync = new ConfigSync({ db, clock, coord, servers, settings, audit, fetchSpec, policies: policySets, tenant: async () => (await tenancy.defaultTenant())?.id ?? null });
   const apiKeys = new ApiKeysService(db, clock, config.hashPepper, audit, coord);
   const users = new UsersService(db, clock, audit, config, async () => (await tenancy.defaultTenant())?.id ?? null, !tenancy.multi);
   const invites = new InvitesService({ db, clock, audit, users, tenancy, pepper: config.hashPepper, publicUrl: config.publicUrl });
@@ -527,7 +549,7 @@ export function createServices(input: ServiceInputs) {
     outboundFetch, upstreamFetchFor, embedder, vectorIndex, indexer: indexer!, search,
     runtime, bus, limiter, authenticator, tracker, errors, pages, mock, mockStore, mockNamespaces, credentials, http, pipeline, ops, scripts, dispatcher, policies,
     executor: () => executor, executorHealth, startExecutor,
-    builds, servers, compilerUpgrade, fetchSpec, introspectGraphql, configSync, apiKeys, users, invites,
+    builds, servers, policySets, compilerUpgrade, fetchSpec, introspectGraphql, configSync, apiKeys, users, invites,
     oauthClients, oauthTokens, authorization, consoleSessions, upstreamOAuth, customers,
     evals, localUrl,
     shutdown,
@@ -543,7 +565,20 @@ export async function initServices(s: Services): Promise<void> {
   const parts = await s.auditStore.maintainPartitions();
   for (const f of parts.failed) s.logger.warn({ partition: f.name, error: f.error }, 'audit partition could not be created');
   await s.users.ensureBootstrapAdminOnBoot();
+  await warnUnenforcedPolicies(s);
   await s.startExecutor();
+}
+
+/** Boot warning: published native Cedar or `defaultEffect: deny` that the configured engine does not enforce. */
+async function warnUnenforcedPolicies(s: Services): Promise<void> {
+  const mode = s.config.env.NEUROUTER_POLICY_ENGINE;
+  if (mode === 'cedar') return;
+  try {
+    const u = await unenforcedPolicySets(s.dbs.main.db);
+    if (u.native || u.defaultDeny) s.logger.warn({ engine: mode, nativeSets: u.native, defaultDenySets: u.defaultDeny }, 'published policy sets hold native Cedar or defaultEffect: deny, which only NEUROUTER_POLICY_ENGINE=cedar enforces; this engine enforces their shorthand rules only');
+  } catch (err) {
+    s.logger.warn({ err }, 'could not check the policy sets at boot');
+  }
 }
 
 /** Traffic examples (§9.6 step 13): first 3 distinct successful argument shapes per tool, redacted keys dropped. */

@@ -26,7 +26,7 @@ export const Route = createFileRoute('/_app/servers/$serverId')({
   component: ServerLayout,
 });
 
-const TAB_LABEL: Record<string, string> = { tools: 'Tools', overlay: 'Overlay', environments: 'Environments', spec: 'Spec', settings: 'Settings' };
+const TAB_LABEL: Record<string, string> = { tools: 'Tools', overlay: 'Overlay', environments: 'Environments', policies: 'Policies', spec: 'Spec', settings: 'Settings' };
 
 /** Server header (name, spec kind, versions, actions) and the tab bar (spec §5.1). */
 function ServerLayout() {
@@ -85,6 +85,7 @@ function ServerLayout() {
             { label: 'Tools', to: `${base}/tools` },
             { label: 'Overlay', to: `${base}/overlay`, ...(s.draft ? { count: s.draft.changeCount } : {}) },
             { label: 'Environments', to: `${base}/environments` },
+            { label: 'Policies', to: `${base}/policies` },
             { label: 'Spec', to: `${base}/spec` },
             { label: 'Settings', to: `${base}/settings` },
           ]}

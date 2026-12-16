@@ -41,6 +41,7 @@ type Fixture = Record<Kind, string> & { keyToken: string; oauthToken: string };
 
 /** Which fixture id a path's `:param` stands for (by the path prefix it follows). */
 const KIND_BY_PATH: Array<[RegExp, Kind]> = [
+  [/^\/api\/servers\/:id\/builds\/:buildId\b/, 'build'],
   [/^\/api\/servers\/:id\b/, 'server'],
   [/^\/api\/specs\/:id\b/, 'spec'],
   [/^\/api\/spec-previews\/:id\b/, 'preview'],
@@ -67,7 +68,7 @@ const KIND_BY_PATH: Array<[RegExp, Kind]> = [
   [/^\/api\/jobs\/:id\b/, 'job'],
 ];
 /** Params that are not ids of the tenant's rows: fixed values valid in both tenants. */
-const PLAIN_PARAMS: Record<string, (f: Fixture) => string> = { taskRunId: (f) => f.taskRun, toolName: () => 'add_pet', name: () => 'API_TOKEN' };
+const PLAIN_PARAMS: Record<string, (f: Fixture) => string> = { taskRunId: (f) => f.taskRun, toolName: () => 'add_pet', name: () => 'API_TOKEN', rev: () => '1' };
 
 /** Endpoints whose path params don't name a tenant's row, with the reason (reviewed: adding one needs a reason). */
 const EXEMPT: Record<string, string> = {
@@ -80,6 +81,7 @@ const EXEMPT: Record<string, string> = {
   'modelProviders.test': 'the id is a provider name inside the tenant’s own settings',
   'public.report': 'public page by slug; the tenant comes from the URL (tenant-less path: the legacy tenant)',
   'public.badge': 'public page by slug; the tenant comes from the URL (tenant-less path: the legacy tenant)',
+  'policies.orgRevision': 'the :rev segment is a revision number of the caller’s own org policy set (no row id)',
 };
 
 /** Minimal valid bodies, so a request reaches the handler's tenant check instead of failing validation. */
@@ -98,6 +100,8 @@ const BODIES: Record<string, (f: Fixture) => unknown> = {
   'inbox.mergeNeedGroups': (f) => ({ intoGroupId: f.needGroup }),
   'evals.createTask': () => ({ key: 'xt-task', category: 'single', prompt: 'p' }),
   'members.update': () => ({ role: 'viewer' }),
+  'policies.putEnv': () => ({ shorthand: [] }),
+  'policies.revertEnv': () => ({ rev: 1 }),
 };
 
 /** Required query params (valid in both tenants; ids are B's, so they can't widen access either). */

@@ -123,6 +123,7 @@ export const PROBLEM_CODES = {
   spec_too_large: { status: 422, title: 'Spec too large to compile' },
   spec_fetch_failed: { status: 502, title: 'Could not fetch the spec' },
   overlay_invalid: { status: 422, title: 'Invalid overlay' },
+  policy_invalid: { status: 422, title: 'Invalid policies' },
   build_failed: { status: 422, title: 'Build failed' },
   draft_conflict: { status: 409, title: 'Draft changed' },
   llm_key_missing: { status: 412, title: 'Model provider key missing' },

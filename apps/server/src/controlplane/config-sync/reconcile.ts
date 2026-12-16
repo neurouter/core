@@ -2,7 +2,9 @@ import { readFile } from 'node:fs/promises';
 import { dirname, isAbsolute, resolve } from 'node:path';
 import type { Kysely } from 'kysely';
 import { LineCounter, parseDocument, isMap, isSeq, type Node } from 'yaml';
-import { clampCodeLimits, effectiveConfirm, NeurouterYaml, parseSecretRef, type Diagnostic, type YamlEnvironment, type YamlServer, type YamlUpstreamAuth } from '@neurouter/shared';
+import { clampCodeLimits, effectiveConfirm, NeurouterYaml, parseSecretRef, type CedarSource, type Diagnostic, type YamlEnvironment, type YamlServer, type YamlUpstreamAuth } from '@neurouter/shared';
+import { isAppError } from '../../kernel/lib/errors.js';
+import type { PoliciesService } from '../policies/policies.service.js';
 import type { AuditRecorder } from '../../kernel/audit/recorder.js';
 import type { CoordinationStore } from '../../kernel/coordination/types.js';
 import type { MainDB } from '../../kernel/db/schema.js';
@@ -98,6 +100,8 @@ export interface ConfigSyncDeps {
   settings: SettingsService;
   audit: AuditRecorder;
   fetchSpec: SpecFetcher;
+  /** Policy sets: environment `policies`/`cedar`/`defaultEffect` and `org.policies` are published as file revisions. */
+  policies: PoliciesService;
   /** The tenant neurouter.yaml applies to (instance configuration: the deployment's default tenant). */
   tenant: () => Promise<string | null>;
 }
@@ -151,6 +155,32 @@ export class ConfigSync {
         out.diagnostics.push({ severity: 'error', code: 'spec_fetch_failed', message: `servers.${index} (${s.slug}): ${(err as Error).message}`, line, col: 1, pointer: path });
       }
     }
+    // native Cedar files (`cedar: { path }`), read before anything changes; and the Cedar authoring gate
+    const cedarTexts = new Map<string, string>();
+    const readCedar = async (key: string, src: CedarSource | undefined) => {
+      if (!src) return;
+      if ('inline' in src) {
+        cedarTexts.set(key, src.inline);
+        return;
+      }
+      try {
+        cedarTexts.set(key, await readFile(isAbsolute(src.path) ? src.path : resolve(base, src.path), 'utf8'));
+      } catch (err) {
+        out.diagnostics.push({ severity: 'error', code: 'config_unreadable', message: `${key}.cedar: ${(err as Error).message}`, line: parsed.lines.get(`${key}.cedar`) ?? parsed.lines.get(key) ?? 1, col: 1, pointer: path });
+      }
+    };
+    await readCedar('org.policies', cfg.org?.policies?.cedar);
+    for (const [si, s] of cfg.servers.entries()) for (const [ei, e] of (s.environments ?? []).entries()) await readCedar(`servers.${si}.environments.${ei}`, e.cedar);
+    if (!this.d.policies.cedarAuthoring) {
+      const off = (key: string, what: string) => out.diagnostics.push({ severity: 'error', code: 'cedar_authoring_disabled', message: `${key}: ${what} needs Cedar authoring, which is off on this server (NEUROUTER_CEDAR_AUTHORING)`, line: parsed.lines.get(key) ?? 1, col: 1, pointer: path });
+      if (cfg.org?.policies && (cfg.org.policies.rules?.length || cfg.org.policies.cedar)) off('org.policies', 'the organization policy layer');
+      for (const [si, s] of cfg.servers.entries()) {
+        for (const [ei, e] of (s.environments ?? []).entries()) {
+          if (e.cedar) off(`servers.${si}.environments.${ei}.cedar`, 'native Cedar policies');
+          if (e.defaultEffect === 'deny') off(`servers.${si}.environments.${ei}.defaultEffect`, 'defaultEffect: deny');
+        }
+      }
+    }
     if (out.diagnostics.some((d) => d.severity === 'error')) {
       out.ok = false;
       if (!opts.dryRun) await this.saveState(path, parsed.hash, 'error', out.diagnostics);
@@ -168,6 +198,8 @@ export class ConfigSync {
     if (opts.dryRun) return out;
 
     const tenantId = await this.tid();
+    // the org layer first: environments are validated on their own, and the bundle reads both
+    if (cfg.org?.policies) await this.publishLayer(tenantId, { scope: 'org' }, { shorthand: cfg.org.policies.rules ?? [], cedar: cedarTexts.get('org.policies') ?? null }, path, parsed.lines.get('org.policies') ?? null, 'org.policies', out);
     const seenServers = new Set<string>();
     for (const r of resolved) {
       const { s, index } = r;
@@ -219,7 +251,7 @@ export class ConfigSync {
         continue;
       }
       seenServers.add(server.id);
-      const env = await this.reconcileEnvironments(tenantId, server.id, s, index, parsed, path);
+      const env = await this.reconcileEnvironments(tenantId, server.id, s, index, parsed, path, cedarTexts, out);
       out.environments.created += env.created;
       out.environments.updated += env.updated;
       out.environments.removed += env.removed;
@@ -240,7 +272,17 @@ export class ConfigSync {
     return out;
   }
 
-  private async reconcileEnvironments(tenantId: string, serverId: string, s: YamlServer, index: number, parsed: ParsedConfig, path: string): Promise<{ created: number; updated: number; removed: number }> {
+  /** Publishes one layer from the file (a no-op when unchanged); a layer that does not validate keeps its last revision. */
+  private async publishLayer(tenantId: string, l: { scope: 'org' } | { scope: 'environment'; environmentId: string }, c: { shorthand: YamlEnvironment['policies']; cedar: string | null; defaultEffect?: 'allow' | 'deny' }, path: string, line: number | null, key: string, out: ReconcileResult): Promise<void> {
+    try {
+      await this.d.policies.publish(tenantId, l, { shorthand: c.shorthand, cedar: c.cedar, defaultEffect: c.defaultEffect ?? 'allow', message: `from ${path}` }, { source: 'file', actorUserId: null, file: { path, line } });
+    } catch (err) {
+      const detail = isAppError(err) && err.code === 'policy_invalid' ? (err.fieldErrors ?? []).map((f) => f.message).slice(0, 10).join('; ') || err.message : (err as Error).message;
+      out.diagnostics.push({ severity: 'error', code: 'policy_invalid', message: `${key}: the policies were not applied (the last published revision stays): ${detail}`, line: line ?? 1, col: 1, pointer: path });
+    }
+  }
+
+  private async reconcileEnvironments(tenantId: string, serverId: string, s: YamlServer, index: number, parsed: ParsedConfig, path: string, cedarTexts: Map<string, string>, out: ReconcileResult): Promise<{ created: number; updated: number; removed: number }> {
     const res = { created: 0, updated: 0, removed: 0 };
     const now = this.d.clock.now();
     const existing = await this.d.servers.environments(serverId);
@@ -256,7 +298,9 @@ export class ConfigSync {
       }
       const cur = existing.find((x) => x.slug === e.slug);
       seen.add(e.slug);
+      let envId: string;
       if (cur) {
+        envId = cur.id;
         await this.d.db
           .updateTable('environments')
           .set({ ...row, status: 'active', managed_by: 'file', config_path: path, config_line: line, builtin: 0, updated_at: now, ...(buildId ? { build_id: buildId } : {}) })
@@ -265,12 +309,15 @@ export class ConfigSync {
           .execute();
         res.updated++;
       } else {
+        envId = newId();
         await this.d.db
           .insertInto('environments')
-          .values({ id: newId(), tenant_id: tenantId, server_id: serverId, slug: e.slug, ...row, build_id: buildId ?? latest, status: 'active', managed_by: 'file', config_path: path, config_line: line, created_at: now, updated_at: now })
+          .values({ id: envId, tenant_id: tenantId, server_id: serverId, slug: e.slug, ...row, build_id: buildId ?? latest, status: 'active', managed_by: 'file', config_path: path, config_line: line, created_at: now, updated_at: now })
           .execute();
         res.created++;
       }
+      const key = `servers.${index}.environments.${ei}`;
+      await this.publishLayer(tenantId, { scope: 'environment', environmentId: envId }, { shorthand: e.policies, cedar: cedarTexts.get(key) ?? null, defaultEffect: e.defaultEffect ?? 'allow' }, path, line, key, out);
     }
     for (const x of existing) {
       if (seen.has(x.slug) || x.managed_by !== 'file' || x.builtin === 1) continue;
@@ -291,7 +338,6 @@ export class ConfigSync {
       writes: toJsonColumn({ enabled: e.writes.enabled, tools: e.writes.tools ?? null, confirm }),
       code_mode: e.codeMode ? (1 as const) : (0 as const),
       limits: toJsonColumn(e.limits ?? {}),
-      policies: toJsonColumn(e.policies),
       allowed_hosts: toJsonColumn(e.allowedHosts ?? []),
       allow_http: e.allowHttp ? (1 as const) : (0 as const),
       // per-environment contract / outputSchema live in discovery_override (`discovery` there is console-managed)
