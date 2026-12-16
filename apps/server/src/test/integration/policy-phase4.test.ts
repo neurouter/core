@@ -12,14 +12,14 @@ import { rawMcp } from '../fakes/golden.js';
 import { bootServer, keyFor, REPO_ROOT, resetPg } from '../fakes/server.js';
 
 /**
- * Phase-4 policy fixes and additions, through the MCP endpoint:
+ * Phase-4 policy fixes and additions, through the MCP endpoint (all standard behaviour now):
  * - `Action::"scripts/run"`: native Cedar policies refuse a script run before it runs (YAML rules never apply);
  * - dry-run plans carry each planned call's `policy`, the `blocked` calls and a `preflight` of the named functions
- *   (contract 1 and 2, legacy and cedar), and nothing new without policies;
+ *   (contract 1 and 2), and nothing new without policies or with policies off;
  * - S3: a read the execute pass replays from the dry run is checked by the policies again;
  * - the persisted data-flow history: a read on one instance taints the task on another;
- * - `principal.role` / `principal.email_domain` (an API key's owner's).
- * Each case states the flag it needs; the bug-compatible answer (flag off) is asserted beside the fixed one.
+ * - `principal.role` / `principal.email_domain` (an API key's owner's);
+ * - S1: a composite's own call is checked (its tool kill switch), with policies on or off.
  */
 const FIXTURES = resolve(REPO_ROOT, 'apps/server/src/test/fixtures');
 const PG = process.env.NEUROUTER_TEST_PG_URL;
@@ -57,7 +57,7 @@ function useNative(s: RunningServer, text: string): void {
   ev.native = (_env, rules) => {
     let set = cache.get(rules);
     if (!set) {
-      set = withNativeCedar(compiledFor(rules, { emptyLists: ev.fixes.emptyLists }), text, ev.engine!.host.cedar);
+      set = withNativeCedar(compiledFor(rules), text, ev.engine!.host.cedar);
       cache.set(rules, set);
     }
     return set;
@@ -83,11 +83,12 @@ async function auditRows(s: RunningServer, kind: 'tool_call' | 'script_run') {
 
 /* ------------------------------------------------------------------ scripts/run */
 
-describe.each(['cedar', 'shadow', 'legacy'])('Action::"scripts/run" (engine %s)', (engine) => {
+describe.each(['on', 'off'])('Action::"scripts/run" (NEUROUTER_POLICIES=%s)', (policies) => {
   let s: RunningServer;
   let key: string;
+  const on = policies === 'on';
   beforeAll(async () => {
-    s = await bootServer({ NEUROUTER_CONFIG: config('          - { name: no-cancel, deny: { tools: [cancel_order] } }'), NEUROUTER_POLICY_ENGINE: engine });
+    s = await bootServer({ NEUROUTER_CONFIG: config('          - { name: no-cancel, deny: { tools: [cancel_order] } }'), NEUROUTER_POLICIES: policies });
     key = await keyFor(s, 'acme', 'mock', [...ALL]);
     useNative(s, ['@id("no-update-scripts") @message("Scripts may not update orders.") forbid (principal, action == Action::"scripts/run", resource) when { context.named_tools.contains("update_order") };', '@id("no-big-scripts") forbid (principal, action == Action::"scripts/run", resource) when { context.code_bytes > 400 };'].join('\n'));
   }, 60_000);
@@ -95,10 +96,10 @@ describe.each(['cedar', 'shadow', 'legacy'])('Action::"scripts/run" (engine %s)'
     await s?.close();
   });
 
-  it(engine === 'cedar' ? 'refuses a script that names a forbidden tool, before it runs; audited' : 'legacy decides: the script runs (Cedar is only compared)', async () => {
-    const c = await client(s, key, `sr-${engine}-1`);
+  it(on ? 'refuses a script that names a forbidden tool, before it runs; audited' : 'policies off: the script runs', async () => {
+    const c = await client(s, key, `sr-${policies}-1`);
     const out = await c.call('run_script', { code: 'acme.update_order(order_id="order_3", note="x")\nreturn 1' });
-    if (engine !== 'cedar') {
+    if (!on) {
       expect(out.ok, JSON.stringify(out.error)).toBe(true);
       return;
     }
@@ -110,24 +111,22 @@ describe.each(['cedar', 'shadow', 'legacy'])('Action::"scripts/run" (engine %s)'
   });
 
   it('decides on the code size; a script that passes runs, and its inner calls are checked as before', async () => {
-    const c = await client(s, key, `sr-${engine}-2`);
+    const c = await client(s, key, `sr-${policies}-2`);
     const big = await c.call('run_script', { code: `# ${'x'.repeat(420)}\nreturn 1` });
-    expect(big.ok).toBe(engine !== 'cedar');
+    expect(big.ok).toBe(!on);
     const ok = await c.call('run_script', { code: 'try:\n    acme.cancel_order(order_id="order_2", reason="other")\nexcept Exception as e:\n    return str(e)\nreturn "ran"' });
-    expect(ok.ok, JSON.stringify(ok.error)).toBe(true);
-    expect(ok.data).toMatch(/no-cancel/);
+    // on: the inner call is refused by the YAML rule; off: no rule applies, so the destructive cancel asks for a confirm token
+    if (on) {
+      expect(ok.ok, JSON.stringify(ok.error)).toBe(true);
+      expect(ok.data).toMatch(/no-cancel/);
+    } else expect(ok).toMatchObject({ ok: false, error: { code: 'confirmation_required' } });
   });
 
   it('a composite tool is not a script run (its script names update_order too, nothing refuses it here)', async () => {
-    const c = await client(s, key, `sr-${engine}-3`);
+    const c = await client(s, key, `sr-${policies}-3`);
     expect((await c.call('count_orders', { status: 'paid' })).ok).toBe(true);
   });
 
-  if (engine === 'shadow')
-    it('shadow: the disagreement is counted', async () => {
-      const metrics = await (await fetch(`${s.url}/metrics`)).text();
-      expect(metrics).toMatch(/neurouter_policy_shadow_mismatch_total\{legacy="allow",cedar="deny"\} [1-9]/);
-    });
 });
 
 /* ------------------------------------------------------------------ dry-run plan fields */
@@ -145,20 +144,26 @@ const PLAN_CODE = [
   'return len(r["items"])',
 ].join('\n');
 
-describe.each(['legacy', 'cedar'])('dry-run plans show policy outcomes (engine %s)', (engine) => {
+describe('dry-run plans show policy outcomes', () => {
+  const engine = 'cedar';
   let s: RunningServer;
   let bare: RunningServer;
+  let off: RunningServer;
   let key: string;
   let bareKey: string;
+  let offKey: string;
   beforeAll(async () => {
-    s = await bootServer({ NEUROUTER_CONFIG: config(PLAN_POLICIES), NEUROUTER_POLICY_ENGINE: engine });
+    s = await bootServer({ NEUROUTER_CONFIG: config(PLAN_POLICIES) });
     key = await keyFor(s, 'acme', 'mock', [...ALL]);
-    bare = await bootServer({ NEUROUTER_CONFIG: config(''), NEUROUTER_POLICY_ENGINE: engine });
+    bare = await bootServer({ NEUROUTER_CONFIG: config('') });
     bareKey = await keyFor(bare, 'acme', 'mock', [...ALL]);
+    off = await bootServer({ NEUROUTER_CONFIG: config(PLAN_POLICIES), NEUROUTER_POLICIES: 'off' });
+    offKey = await keyFor(off, 'acme', 'mock', [...ALL]);
   }, 60_000);
   afterAll(async () => {
     await s?.close();
     await bare?.close();
+    await off?.close();
   });
 
   it('contract 2: plan[].policy, blocked and preflight', async () => {
@@ -193,48 +198,40 @@ describe.each(['legacy', 'cedar'])('dry-run plans show policy outcomes (engine %
     expect(Object.keys(out.data).sort()).toEqual(['next', 'plan', 'result']);
     expect(out.data.plan.every((p: Env) => !('policy' in p))).toBe(true);
   });
+
+  it('policies off: the rules are not applied and the plan has no policy fields', async () => {
+    const c = await client(off, offKey, 'plan-off');
+    const out = await c.call('run_script', { code: PLAN_CODE, mode: 'dry_run' });
+    expect(out.ok, JSON.stringify(out.error)).toBe(true);
+    expect(Object.keys(out.data).sort()).toEqual(['next', 'plan', 'result']);
+    expect(out.data.plan.map((p: Env) => p.tool).sort()).toEqual(['cancel_order', 'update_order']);
+    expect(out.data.plan.every((p: Env) => !('policy' in p))).toBe(true);
+  });
 });
 
 /* ------------------------------------------------------------------ S3: replayed reads are checked again */
 
-describe.each([
-  ['cedar, default (on)', 'cedar', {}],
-  ['cedar, NEUROUTER_POLICY_REPLAY_CHECK=false (the 0.6.16 gap)', 'cedar', { NEUROUTER_POLICY_REPLAY_CHECK: 'false' }],
-  ['shadow, NEUROUTER_POLICY_REPLAY_CHECK=true', 'shadow', { NEUROUTER_POLICY_REPLAY_CHECK: 'true' }],
-] as const)('S3: a read replayed from the dry run (%s)', (_label, engine, flags) => {
+describe('S3: a read replayed from the dry run', () => {
   let s: RunningServer;
   let key: string;
-  const on = !('NEUROUTER_POLICY_REPLAY_CHECK' in flags) || flags.NEUROUTER_POLICY_REPLAY_CHECK === 'true';
   beforeAll(async () => {
-    s = await bootServer({ NEUROUTER_CONFIG: config(''), NEUROUTER_POLICY_ENGINE: engine, ...flags });
+    s = await bootServer({ NEUROUTER_CONFIG: config('') });
     key = await keyFor(s, 'acme', 'mock', [...ALL]);
-    if (engine === 'cedar') useNative(s, '@id("list-in-dry-runs-only") @message("Listing orders is for dry runs only.") forbid (principal, action == Action::"list_orders", resource) unless { context.dry_run };');
+    useNative(s, '@id("list-in-dry-runs-only") @message("Listing orders is for dry runs only.") forbid (principal, action == Action::"list_orders", resource) unless { context.dry_run };');
   }, 60_000);
   afterAll(async () => {
     await s?.close();
   });
 
-  it(on ? 'is denied when the policies deny it now (the dry run allowed it)' : 'is answered from the dry run without a policy check', async () => {
-    const c = await client(s, key, `s3-${engine}-${on}`);
+  it('is denied when the policies deny it now (the dry run allowed it)', async () => {
+    const c = await client(s, key, 's3');
     // the confirm-token gate dry-runs first (cancel_order is destructive); update_order is not, so the execute pass
     // follows at once and replays list_orders from the dry run
     const code = 'r = acme.list_orders(status="paid")\nacme.update_order(order_id="order_3", note="s3")\nreturn len(r["items"])';
     const out = await c.call('run_script', { code });
-    if (engine === 'shadow') {
-      // legacy decides; nothing in the YAML rules applies: the replayed read passes its check
-      expect(out.ok, JSON.stringify(out.error)).toBe(true);
-      const checks = (await auditRows(s, 'tool_call')).filter((r) => r.tool_name === 'list_orders');
-      expect(checks.length).toBe(1);
-      return;
-    }
-    if (on) {
-      expect(out).toMatchObject({ ok: false, error: { code: 'policy_denied', message: expect.stringContaining('list-in-dry-runs-only') } });
-      const rows = (await auditRows(s, 'tool_call')).filter((r) => r.tool_name === 'list_orders');
-      expect(rows.map((r) => r.decision)).toEqual(['allowed', 'denied_policy']);
-    } else {
-      expect(out.ok, JSON.stringify(out.error)).toBe(true);
-      expect((await auditRows(s, 'tool_call')).filter((r) => r.tool_name === 'list_orders').map((r) => r.decision)).toEqual(['allowed']);
-    }
+    expect(out).toMatchObject({ ok: false, error: { code: 'policy_denied', message: expect.stringContaining('list-in-dry-runs-only') } });
+    const rows = (await auditRows(s, 'tool_call')).filter((r) => r.tool_name === 'list_orders');
+    expect(rows.map((r) => r.decision)).toEqual(['allowed', 'denied_policy']);
   });
 });
 
@@ -243,14 +240,14 @@ describe.each([
 describe.each([['sqlite', ''], ...(PG ? [['postgres', PG]] : [])])('the data-flow history across two instances (%s)', (_d, pgUrl) => {
   const servers: RunningServer[] = [];
   let dir: string | null = null;
-  const boot = async (flag: 'true' | 'false', db: string) => {
+  const boot = async (db: string) => {
     let url: string;
     if (pgUrl) url = await resetPg(pgUrl, `nr_it_p4_history_${db}`);
     else {
       dir ??= mkdtempSync(join(tmpdir(), 'nr-p4-history-'));
       url = `sqlite:${join(dir, `${db}.db`)}`;
     }
-    const shared = { NEUROUTER_CONFIG: config('          - { name: no-update-after-list, deny: { sequence: { first: { tools: [list_orders] }, then: { tools: [update_order] }, within: task } } }'), DATABASE_URL: url, NEUROUTER_MASTER_KEYS: `k1:${randomBytes(32).toString('base64')}`, HASH_PEPPER: randomBytes(32).toString('base64url'), NEUROUTER_EXECUTOR_MODE: 'off', NEUROUTER_POLICY_ENGINE: 'legacy', NEUROUTER_POLICY_PERSIST_HISTORY: flag };
+    const shared = { NEUROUTER_CONFIG: config('          - { name: no-update-after-list, deny: { sequence: { first: { tools: [list_orders] }, then: { tools: [update_order] }, within: task } } }'), DATABASE_URL: url, NEUROUTER_MASTER_KEYS: `k1:${randomBytes(32).toString('base64')}`, HASH_PEPPER: randomBytes(32).toString('base64url'), NEUROUTER_EXECUTOR_MODE: 'off' };
     const a = await bootServer(shared);
     const b = await bootServer(shared);
     servers.push(a, b);
@@ -261,8 +258,8 @@ describe.each([['sqlite', ''], ...(PG ? [['postgres', PG]] : [])])('the data-flo
     if (dir) rmSync(dir, { recursive: true, force: true });
   });
 
-  it('NEUROUTER_POLICY_PERSIST_HISTORY=true: a read on instance A taints the task on instance B, and after a restart', async () => {
-    const { a, b, key } = await boot('true', 'on');
+  it('a read on instance A taints the task on instance B, and after a restart', async () => {
+    const { a, b, key } = await boot('on');
     const ca = await client(a, key, 'taint');
     const cb = await client(b, key, 'taint');
     expect((await ca.call('list_orders', { status: 'paid' })).ok).toBe(true);
@@ -279,15 +276,6 @@ describe.each([['sqlite', ''], ...(PG ? [['postgres', PG]] : [])])('the data-flo
     expect(await a.services.dbs.main.db.selectFrom('task_policy_history').select('tool').where('tenant_id', '=', DEFAULT_TENANT_ID).where('task_id', '=', task).execute()).toEqual([]);
   });
 
-  it('NEUROUTER_POLICY_PERSIST_HISTORY=false (0.6.16): instance B does not know about the read', async () => {
-    const { a, b, key } = await boot('false', 'off');
-    const ca = await client(a, key, 'taint');
-    const cb = await client(b, key, 'taint');
-    expect((await ca.call('list_orders', { status: 'paid' })).ok).toBe(true);
-    expect((await cb.call('update_order', { order_id: 'order_3', note: 'b' })).ok).toBe(true);
-    // A still knows (its own memory)
-    expect(await ca.call('update_order', { order_id: 'order_3', note: 'a' })).toMatchObject({ ok: false, error: { code: 'policy_denied' } });
-  });
 });
 
 /* ------------------------------------------------------------------ principal role and email_domain */
@@ -296,7 +284,7 @@ describe('principal role and email_domain: an API key acts with its owner\'s acc
   let s: RunningServer;
   let key: string;
   beforeAll(async () => {
-    s = await bootServer({ NEUROUTER_CONFIG: config(''), NEUROUTER_POLICY_ENGINE: 'cedar' });
+    s = await bootServer({ NEUROUTER_CONFIG: config('') });
     key = await keyFor(s, 'acme', 'mock', [...ALL]);
   }, 60_000);
   afterAll(async () => {
@@ -316,16 +304,11 @@ describe('principal role and email_domain: an API key acts with its owner\'s acc
 
 /* ------------------------------------------------------------------ S1: a composite's own kill switch */
 
-describe.each([
-  ['legacy, NEUROUTER_POLICY_COMPOSITES=true', 'legacy', 'true'],
-  ['cedar, default (on)', 'cedar', undefined],
-  ['legacy, default (off: the 0.6.16 bypass)', 'legacy', undefined],
-] as const)('S1: a tool kill switch on a composite (%s)', (_label, engine, flag) => {
+describe.each(['on', 'off'])('S1: a tool kill switch on a composite (NEUROUTER_POLICIES=%s)', (policies) => {
   let s: RunningServer;
   let key: string;
-  const on = flag === 'true' || (flag === undefined && engine === 'cedar');
   beforeAll(async () => {
-    s = await bootServer({ NEUROUTER_CONFIG: config(''), NEUROUTER_POLICY_ENGINE: engine, ...(flag ? { NEUROUTER_POLICY_COMPOSITES: flag } : {}) });
+    s = await bootServer({ NEUROUTER_CONFIG: config(''), NEUROUTER_POLICIES: policies });
     key = await keyFor(s, 'acme', 'mock', [...ALL]);
     await s.services.dbs.main.db.insertInto('kill_switches').values({ tenant_id: DEFAULT_TENANT_ID, scope: 'tool', target: 'acme/mock/count_orders', kind: 'all', reason: 'test', created_by: null, created_at: Date.now() }).execute();
     s.services.runtime.invalidate();
@@ -334,12 +317,10 @@ describe.each([
     await s?.close();
   });
 
-  it(on ? 'stops the composite before its script runs' : 'is not seen: the composite runs', async () => {
-    const c = await client(s, key, `ks-${engine}-${flag}`);
+  it('stops the composite before its script runs (kill switches apply with policies off too)', async () => {
+    const c = await client(s, key, `ks-${policies}`);
     const out = await c.call('count_orders', { status: 'paid' });
-    if (on) {
-      expect(out).toMatchObject({ ok: false, error: { code: 'unavailable', message: expect.stringContaining('count_orders is disabled by the operator') } });
-      expect((await auditRows(s, 'tool_call')).filter((r) => r.tool_name === 'list_orders')).toEqual([]);
-    } else expect(out.ok, JSON.stringify(out.error)).toBe(true);
+    expect(out).toMatchObject({ ok: false, error: { code: 'unavailable', message: expect.stringContaining('count_orders is disabled by the operator') } });
+    expect((await auditRows(s, 'tool_call')).filter((r) => r.tool_name === 'list_orders')).toEqual([]);
   });
 });

@@ -44,7 +44,7 @@ function useNative(s: RunningServer, text: string): void {
   ev.native = (_env, rules) => {
     let set = cache.get(rules);
     if (!set) {
-      set = withNativeCedar(compiledFor(rules, { emptyLists: ev.fixes.emptyLists }), text, ev.engine!.host.cedar);
+      set = withNativeCedar(compiledFor(rules), text, ev.engine!.host.cedar);
       cache.set(rules, set);
     }
     return set;
@@ -85,7 +85,7 @@ describe('batch approvals (cedar)', () => {
   let key: string;
   let other: string;
   beforeAll(async () => {
-    s = await bootServer({ NEUROUTER_CONFIG: config(), NEUROUTER_POLICY_ENGINE: 'cedar' });
+    s = await bootServer({ NEUROUTER_CONFIG: config(), });
     key = await keyFor(s, 'acme', 'mock', [...ALL]);
     other = await keyFor(s, 'acme', 'mock', [...ALL]);
     useNative(s, POLICY);
@@ -285,7 +285,7 @@ return "no extra write"`;
 
 describe('batch approvals: client assurance and other engines', () => {
   it('client assurance: the user approves the plan in the MCP client; no suspension', async () => {
-    const s = await bootServer({ NEUROUTER_CONFIG: config(), NEUROUTER_POLICY_ENGINE: 'cedar' });
+    const s = await bootServer({ NEUROUTER_CONFIG: config(), });
     try {
       useNative(s, POLICY.replace('@approval("role:admin")', '@approval("role:admin") @assurance("client")'));
       const key = await keyFor(s, 'acme', 'mock', [...ALL]);
@@ -303,17 +303,17 @@ describe('batch approvals: client assurance and other engines', () => {
     }
   }, 60_000);
 
-  it.each(['shadow', 'legacy'])('%s: approval rules fail closed (the write is refused, nothing runs unapproved)', async (engine) => {
-    const s = await bootServer({ NEUROUTER_CONFIG: config(), NEUROUTER_POLICY_ENGINE: engine });
+  it('NEUROUTER_POLICIES=off: approval policies are not evaluated; the write runs without an approval', async () => {
+    const s = await bootServer({ NEUROUTER_CONFIG: config(), NEUROUTER_POLICIES: 'off' });
     try {
-      if (engine === 'shadow') useNative(s, POLICY);
-      // stored policy sets with @approval (P3 storage): legacy does not read native Cedar; the text check refuses writes
-      else s.services.policies.approvalRules = () => true;
+      useNative(s, POLICY);
+      expect(s.services.policies.enabled).toBe(false);
       const key = await keyFor(s, 'acme', 'mock', [...ALL]);
-      const c = await client(s, key, `ba-${engine}`);
-      const r = await c.call('run_script', { code: 'try:\n    acme.update_order(order_id="order_24", note="x")\nexcept Exception as e:\n    return str(e)\nreturn "written"' });
-      expect(r.data).toMatch(/nr:approval-needs-cedar/);
-      expect((await c.call('list_orders', { limit: 1 })).ok).toBe(true);
+      const c = await client(s, key, 'ba-off');
+      const r = await c.call('run_script', { code: 'acme.update_order(order_id="order_1", note="x")\nreturn "written"' });
+      expect(r.ok, JSON.stringify(r.error)).toBe(true);
+      expect(r.data).toBe('written');
+      expect(await s.services.dbs.main.db.selectFrom('approvals').select('id').execute()).toEqual([]);
     } finally {
       await s.close();
     }

@@ -1,25 +1,26 @@
 import type { ToolDef } from '@neurouter/shared';
 import type { PolicySpec } from '../../kernel/runtime-config.js';
+import type { PriorCall } from '../../dataplane/pipeline/cedar-request.js';
 
 /*
- * The legacy policy evaluator (0.6.13), kept verbatim: `NEUROUTER_POLICY_ENGINE=legacy` (the default) decides with it,
- * `shadow` compares the Cedar engine against it, and the equivalence tests use it as the oracle. Do not fix bugs here;
- * the Cedar path reproduces them (§16.1) until each fix ships behind its own flag. A fix that ships is an option of
- * `evaluatePolicies`, off by default (the verbatim 0.6.13 answer), and the compiler takes the same option.
+ * TEST-ONLY reference evaluator of the YAML policy shorthand (never imported by production code).
+ *
+ * Production compiles the shorthand to Cedar (`@neurouter/shared/policy` compileShorthand) and the Cedar engine decides.
+ * This is a direct, independent reading of the shorthand's semantics in plain JS, written without the compiler: the
+ * differential tests (cedar-differential.test.ts, cedar.test.ts T1) run random and hand-picked rule lists through both
+ * and require the same answer, so a compiler bug (a regex wrongly turned into `like`, a time-zone or wrap-around
+ * window, a sequence over the task history, precedence of denies) shows up as a disagreement.
+ *
+ * It started as the runtime evaluator before Cedar (0.6.13) and keeps its semantics, with the empty-list fix that is
+ * standard behaviour now: `tools: []` / `tags: []` name no tool.
  */
 
-export interface PriorCall {
-  tool: string;
-  tags: string[];
-  ok: boolean;
-}
-
-export type PolicyResult = { deny: false } | { deny: true; policy: string; message: string };
+export type ReferenceResult = { deny: false } | { deny: true; policy: string; message: string };
 
 const URL_RE = /^[a-z][a-z0-9+.-]*:\/\//i;
 
 /** Built-in `no-raw-urls` (§9.8): path parameters never carry absolute URLs or `..`. */
-export function noRawUrls(tool: ToolDef, args: Record<string, unknown>): PolicyResult {
+export function noRawUrls(tool: ToolDef, args: Record<string, unknown>): ReferenceResult {
   if (tool.binding.type !== 'http') return { deny: false };
   const pathArgs = new Set(tool.binding.params.filter((p) => p.in === 'path').map((p) => p.arg));
   const renamed = Object.entries(tool.args?.renamed ?? {});
@@ -31,17 +32,11 @@ export function noRawUrls(tool: ToolDef, args: Record<string, unknown>): PolicyR
   return { deny: false };
 }
 
-/** Options of `evaluatePolicies`; each is a fix behind its own flag (absent: the 0.6.13 answer). */
-export interface LegacyOptions {
-  /** Q1 (`NEUROUTER_POLICY_EMPTY_LISTS`): `tools: []` / `tags: []` name no tool, instead of being no constraint. */
-  emptyListsNameNothing?: boolean;
-}
-
-export function matches(sel: { tags?: string[]; tools?: string[] } | undefined, tool: string, tags: readonly string[], o: LegacyOptions = {}): boolean {
+/** A selector: no lists matches every tool; an empty list names no tool. */
+export function matches(sel: { tags?: string[]; tools?: string[] } | undefined, tool: string, tags: readonly string[]): boolean {
   if (!sel) return true;
-  const empty = o.emptyListsNameNothing === true ? false : undefined;
-  const byTool = sel.tools?.length ? sel.tools.includes(tool) : sel.tools ? empty : undefined;
-  const byTag = sel.tags?.length ? sel.tags.some((t) => tags.includes(t)) : sel.tags ? empty : undefined;
+  const byTool = sel.tools?.length ? sel.tools.includes(tool) : sel.tools ? false : undefined;
+  const byTag = sel.tags?.length ? sel.tags.some((t) => tags.includes(t)) : sel.tags ? false : undefined;
   if (byTool === undefined && byTag === undefined) return true;
   return Boolean(byTool) || Boolean(byTag);
 }
@@ -67,21 +62,16 @@ export function outsideHours(spec: string, now: Date): boolean {
   return !inside;
 }
 
-/**
- * Basic environment policies (§9.8): evaluated in order, first deny wins; `sequence` is a
- * data-flow rule over the task's call history (e.g. no external write after a sensitive read).
- */
-export function evaluatePolicies(policies: readonly PolicySpec[], tool: ToolDef, args: Record<string, unknown>, history: readonly PriorCall[], now: Date, o: LegacyOptions = {}): PolicyResult {
+/** Rules in order, first deny wins; `sequence` is a data-flow rule over the task's earlier successful calls. */
+export function evaluateReference(policies: readonly PolicySpec[], tool: ToolDef, args: Record<string, unknown>, history: readonly PriorCall[], now: Date): ReferenceResult {
   const builtin = noRawUrls(tool, args);
   if (builtin.deny) return builtin;
   for (const p of policies) {
     const d = p.deny;
     if (d.sequence) {
-      const thenHit = matches(d.sequence.then, tool.name, tool.tags, o);
-      if (!thenHit) continue;
-      const firstHit = history.some((h) => h.ok && matches(d.sequence!.first, h.tool, h.tags, o));
-      if (!firstHit) continue;
-    } else if (!matches({ ...(d.tools ? { tools: d.tools } : {}), ...(d.tags ? { tags: d.tags } : {}) }, tool.name, tool.tags, o)) continue;
+      if (!matches(d.sequence.then, tool.name, tool.tags)) continue;
+      if (!history.some((h) => h.ok && matches(d.sequence!.first, h.tool, h.tags))) continue;
+    } else if (!matches({ ...(d.tools ? { tools: d.tools } : {}), ...(d.tags ? { tags: d.tags } : {}) }, tool.name, tool.tags)) continue;
     if (d.when?.argMatches) {
       let all = true;
       for (const [arg, re] of Object.entries(d.when.argMatches)) {

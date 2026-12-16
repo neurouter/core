@@ -68,8 +68,7 @@ export async function policyRoutes(app: FastifyInstance, c: ApiContext): Promise
       config: fileRow?.config_path ? { path: fileRow.config_path, line: fileRow.config_line ?? null } : null,
       published: pub.revision ? await revisionDetail(pub.revision) : null,
       current: current ? validationView(current) : null,
-      engine: { mode: p.engineMode, notEnforced: p.notEnforced(pub.content) },
-      cedarAuthoring: p.cedarAuthoring,
+      engine: { enabled: p.policiesOn, notEnforced: p.notEnforced(pub.content) },
       ...(l.scope === 'environment' ? { promotionBlocked: await promotionBlocked(tenantId, l.environmentId) } : {}),
     };
   };

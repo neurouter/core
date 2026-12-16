@@ -3,7 +3,6 @@ import { NR_NO_RAW_URLS, parseOutsideHours, type CompiledPolicySet } from '@neur
 import type { PolicySpec } from '../../kernel/runtime-config.js';
 import { buildRequest, groupsUnknownReason, principalEntities, principalUid, type PolicyCallContext } from './cedar-request.js';
 import type { CedarHost } from './cedar.js';
-import { matches, type LegacyOptions } from './legacy-policy.js';
 
 /**
  * Policy marks for tool discovery: which tools the policies deny for this principal, so agents pick a usable tool
@@ -13,8 +12,7 @@ import { matches, type LegacyOptions } from './legacy-policy.js';
  * - `restricted`: some calls are denied (by argument values, time of day or the task's earlier calls);
  * - `approval`: some calls need an approval (`@approval` policies; batch approvals in code mode).
  *
- * The built-in `no-raw-urls` never marks a tool. Composite tools are marked only when their own calls are checked
- * (`NEUROUTER_POLICY_COMPOSITES`); otherwise policies don't apply to them (their inner calls are checked).
+ * The built-in `no-raw-urls` never marks a tool. Composite tools are marked like any tool (their own call is checked).
  */
 export type PolicyMarkStatus = 'forbidden' | 'restricted' | 'approval';
 export interface PolicyMark {
@@ -40,22 +38,33 @@ export function markReason(name: string, message: string | undefined): string {
 }
 
 /**
- * Marks from the YAML rules (the legacy engine, and the reference the Cedar classification is tested against).
- * A rule whose tools/tags match and that has no condition forbids the tool; one with `argMatches`, `outsideHours` or
- * `sequence` restricts it (time and history are not evaluated: the mark says the call may be denied). A rule that
- * can never fire (an invalid regex, an `outsideHours` the runtime can't parse) marks nothing.
+ * A shorthand selector over a tool name and its tags: a listed tool or a listed tag. No selector, or neither list
+ * given, matches every tool; an empty list names no tool (`tools: []` alone matches nothing).
  */
-export function shorthandMark(rules: readonly PolicySpec[], tool: ToolDef, o: LegacyOptions = {}): PolicyMark | null {
+export function selects(sel: { tags?: string[]; tools?: string[] } | undefined, tool: string, tags: readonly string[]): boolean {
+  if (!sel || (sel.tools === undefined && sel.tags === undefined)) return true;
+  return Boolean(sel.tools?.includes(tool)) || Boolean(sel.tags?.some((t) => tags.includes(t)));
+}
+
+/**
+ * Marks from the YAML rules, classified from their structure (the compiled set's partial evaluation gives the same
+ * answers; a property test checks it). A rule whose tools/tags match and that has no condition forbids the tool; one
+ * with `argMatches`, `outsideHours` or `sequence` restricts it (time and history are not evaluated: the mark says the
+ * call may be denied). A rule that can never fire (an invalid regex, an `outsideHours` the runtime can't parse, a
+ * `sequence.first` of empty lists) marks nothing.
+ */
+export function shorthandMark(rules: readonly PolicySpec[], tool: ToolDef): PolicyMark | null {
   let restricted: PolicyMark | null = null;
   for (const p of rules) {
     const d = p.deny;
     let conditional = false;
     if (d.sequence) {
-      if (!matches(d.sequence.then, tool.name, tool.tags, o)) continue;
-      // Q1 fix: a `first` of empty lists names no earlier call, so the rule never fires
-      if (o.emptyListsNameNothing && d.sequence.first && !d.sequence.first.tools?.length && !d.sequence.first.tags?.length && (d.sequence.first.tools || d.sequence.first.tags)) continue;
+      if (!selects(d.sequence.then, tool.name, tool.tags)) continue;
+      // a `first` of empty lists names no earlier call, so the rule never fires
+      const first = d.sequence.first;
+      if (first && (first.tools !== undefined || first.tags !== undefined) && !first.tools?.length && !first.tags?.length) continue;
       conditional = true;
-    } else if (!matches({ ...(d.tools ? { tools: d.tools } : {}), ...(d.tags ? { tags: d.tags } : {}) }, tool.name, tool.tags, o)) continue;
+    } else if (!selects({ ...(d.tools ? { tools: d.tools } : {}), ...(d.tags ? { tags: d.tags } : {}) }, tool.name, tool.tags)) continue;
     const am = d.when?.argMatches;
     if (am && Object.values(am).some((re) => !isRegexValid(re))) continue;
     if (am && Object.keys(am).length) conditional = true;

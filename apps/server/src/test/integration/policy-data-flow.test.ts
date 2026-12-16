@@ -14,7 +14,6 @@ import { bootServer, keyFor, REPO_ROOT } from '../fakes/server.js';
  *   probe that planned no write): a dry run that leads to a plan or an execute pass adds nothing;
  * - a read the execute pass answers from the dry run (B1 replay) counts once, where the script makes it;
  * - a request without an MCP session never joins a session's task (and so never inherits its history).
- * Both engines answer the same (`legacy` is the 0.6.13 evaluator, `cedar` the compiled rules).
  */
 const FIXTURES = resolve(REPO_ROOT, 'apps/server/src/test/fixtures');
 const POLICIES = `
@@ -52,7 +51,8 @@ type Env = Record<string, any>;
 const V2 = { 'x-neurouter-contract': '2' };
 const ALL = ['tools:read', 'tools:write', 'code:run'] as const;
 
-describe.each(['legacy', 'cedar'])('data-flow history: executed calls only (engine %s)', (engine) => {
+describe('data-flow history: executed calls only', () => {
+  const engine = 'cedar';
   let s: RunningServer;
   let key: string;
   let n = 0;
@@ -67,7 +67,7 @@ describe.each(['legacy', 'cedar'])('data-flow history: executed calls only (engi
   };
 
   beforeAll(async () => {
-    s = await bootServer({ NEUROUTER_CONFIG: config(), NEUROUTER_POLICY_ENGINE: engine });
+    s = await bootServer({ NEUROUTER_CONFIG: config() });
     key = await keyFor(s, 'acme', 'mock', [...ALL]);
   }, 60_000);
   afterAll(async () => {

@@ -155,9 +155,8 @@ Upgrading creates revision 1 of every environment's set from its existing `polic
 
 ## Authoring
 
-Organization rules, native Cedar and `defaultEffect: deny` need **Cedar authoring**, which is off by default:
-set `NEUROUTER_CEDAR_AUTHORING=true`. With it off, environments still take shorthand rules (as before), and
-anything else is refused with 422 `cedar_authoring_disabled`.
+Shorthand rules, native Cedar, organization rules and `defaultEffect: deny` can all be published through the API,
+the console and `neurouter.yaml`; no setting gates them.
 
 ### API
 
@@ -234,21 +233,13 @@ cases:
 
 Add `--org-rules` / `--org-cedar` to test with an organization layer.
 
-## Engines
+## Turning policies off
 
-The engine (`NEUROUTER_POLICY_ENGINE`) and the fix flags are described in [policy-engine.md](policy-engine.md). What
-each engine does with stored policy sets:
-
-- `legacy` (default) and `shadow` enforce the shorthand rules of the organization and the environment (organization
-  rules first). They do **not** enforce native Cedar or `defaultEffect: deny`: those are stored and validated, the
-  console and the API list them under "not enforced", and the server logs a warning at boot (and, in `shadow`, once
-  per published set). `shadow` compares the two engines on the shorthand rules only.
-- `cedar` decides with the whole set: built-ins, both layers' shorthand and native Cedar, and the default effect.
-
-Switch to `cedar` before relying on native policies or a default deny.
-
-Approval rules (`@approval`) also need `cedar`. In `legacy` and `shadow`, an environment whose stored policies hold
-one refuses its writes (fail closed; [approvals.md](approvals.md#other-engines)).
+The Cedar engine enforces the whole set: built-ins, both layers' shorthand and native Cedar, and the default effect.
+`NEUROUTER_POLICIES=off` (Helm `policies.enabled: false`) turns the policy step off for the whole server: stored sets
+are still validated and published, and the console and the API say they are not enforced. Kill switches, scopes, the
+read-only default, argument validation and the built-in `no-raw-urls` guard still apply. See
+[policy-engine.md](policy-engine.md#turning-policies-on-or-off).
 
 ## Rolling back
 

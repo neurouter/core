@@ -211,25 +211,12 @@ export function hashSet(set: CompiledPolicySet): HashedPolicySet {
 }
 
 /**
- * Whether a layer's native text holds batch-approval rules (`@approval`). Read from the text, so it works without the
- * Cedar engine: legacy and shadow, which do not enforce native Cedar, refuse the environment's writes instead (docs/approvals.md).
- */
-export function hasApprovalRules(l: PolicyLayers): boolean {
-  return [l.org?.cedar, l.env.cedar].some((t) => typeof t === 'string' && /@approval\s*\(/.test(t));
-}
-
-/** Whether the legacy evaluator can enforce these layers exactly (shorthand only, default allow). */
-export function legacyCanEnforce(l: PolicyLayers): boolean {
-  return l.defaultEffect === 'allow' && !l.org?.cedar?.trim() && !l.env.cedar?.trim();
-}
-
-/**
  * The set the engine evaluates for an environment: built-ins, org shorthand, org native, env shorthand, env native,
  * then the default. Precedence (`order`, which deny is reported) follows the same sequence. Throws when stored native
  * text does not parse (it was validated on save; the caller fails closed).
  */
-export function buildLayeredSet(cedar: Cedar | null, l: PolicyLayers, o: { emptyLists?: boolean } = {}): HashedPolicySet {
-  const base = compileLayeredShorthand({ org: l.org?.shorthand ?? [], env: l.env.shorthand, defaultEffect: l.defaultEffect, ...(o.emptyLists ? { emptyListsNameNothing: true } : {}) });
+export function buildLayeredSet(cedar: Cedar | null, l: PolicyLayers): HashedPolicySet {
+  const base = compileLayeredShorthand({ org: l.org?.shorthand ?? [], env: l.env.shorthand, defaultEffect: l.defaultEffect });
   const native: Array<{ scope: 'org' | 'env'; parsed: NativePolicy[] }> = [];
   for (const scope of ['org', 'env'] as const) {
     const text = (scope === 'org' ? l.org?.cedar : l.env.cedar) ?? '';

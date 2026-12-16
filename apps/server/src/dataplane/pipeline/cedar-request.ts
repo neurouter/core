@@ -1,7 +1,6 @@
 import { isIP } from 'node:net';
 import type { ToolDef } from '@neurouter/shared';
 import { argsTypeOf, wellFormed, type CedarRecord, type CedarType, type CompiledPolicySet } from '@neurouter/shared/policy';
-import type { PriorCall } from './legacy-policy.js';
 import type { IdpAttributes } from '../../kernel/identity/claims.js';
 import type { AccountAttributes, RunContext } from './context.js';
 
@@ -40,6 +39,13 @@ export interface BuiltRequest {
   refused: { arg: string; reason: string } | null;
 }
 
+/** One earlier call of the task (data-flow `sequence` rules read the successful ones). */
+export interface PriorCall {
+  tool: string;
+  tags: string[];
+  ok: boolean;
+}
+
 /** The parts of the run context the request reads. */
 export type PolicyCallContext = Pick<RunContext, 'principal' | 'environment' | 'server' | 'mode' | 'via' | 'dryRun' | 'origin' | 'client' | 'ip' | 'taskId'>;
 
@@ -55,7 +61,7 @@ export interface PolicyInput {
 const entity = (type: string, id: string): { __entity: EntityUid } => ({ __entity: { type, id } });
 const dict = <T>(): Record<string, T> => Object.create(null) as Record<string, T>;
 
-/* ------------------------------------------------------------------ built-in no-raw-urls (same check as legacy) */
+/* ------------------------------------------------------------------ built-in no-raw-urls */
 
 const URL_RE = /^[a-z][a-z0-9+.-]*:\/\//i;
 
@@ -75,7 +81,7 @@ export function rawUrlArg(tool: ToolDef, args: Record<string, unknown>): string 
 
 const formats = new Map<string, Intl.DateTimeFormat | null>();
 
-/** Minute of day in `zone` (an unknown zone falls back to UTC, as the legacy `outsideHours` does). */
+/** Minute of day in `zone` (an unknown zone falls back to UTC). */
 export function localMinute(zone: string, now: Date): number {
   let hh = now.getUTCHours();
   let mm = now.getUTCMinutes();

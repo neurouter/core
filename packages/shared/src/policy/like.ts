@@ -1,7 +1,7 @@
 import { likePattern } from './cedar-text.js';
 
 /**
- * Regex → Cedar `like` for the legacy `argMatches` (§10.1). Only regexes that are pure literals, each alternative
+ * Regex → Cedar `like` for `argMatches` (§10.1). Only regexes that are pure literals, each alternative
  * optionally anchored with `^`/`$`, are translated: `^main$` → `like "main"`, `prod-` → `like "*prod-*"`,
  * `^a|b$` → `like "a*" || like "*b"`. Anything else (`.`, classes, quantifiers, groups, lookarounds, flags) is left to
  * the JS fallback, because Cedar's `*` and JS's `.` disagree on line terminators.

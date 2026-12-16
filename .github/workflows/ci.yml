@@ -72,8 +72,8 @@ jobs:
         run: |
           set -euo pipefail
           printf 'NEUROUTER_MASTER_KEYS=k1:%s\nNEUROUTER_ACTIVE_KEY_ID=k1\nHASH_PEPPER=%s\n' "$(openssl rand -base64 32)" "$(openssl rand -hex 32)" > ci.env
-          # the Cedar policy engine decides (loads the pruned wasm package from the bundle)
-          docker run -d --name nr -p 3000:3000 --env-file ci.env -e NODE_ENV=development -e NEUROUTER_POLICY_ENGINE=cedar -e NEUROUTER_CONFIG=/app/neurouter.example.yaml neurouter-core:ci
+          # policies on (the default, set explicitly): the Cedar engine decides (loads the pruned wasm package from the bundle)
+          docker run -d --name nr -p 3000:3000 --env-file ci.env -e NODE_ENV=development -e NEUROUTER_POLICIES=on -e NEUROUTER_CONFIG=/app/neurouter.example.yaml neurouter-core:ci
           for i in $(seq 1 60); do curl -sf localhost:3000/readyz > ready.json && grep -q '"detail":"ready"' ready.json && break; sleep 2; done
           cat ready.json; echo
           grep -q '"executor":{"ok":true' ready.json
@@ -86,6 +86,7 @@ jobs:
           mcp -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"run_script","arguments":{"code":"return 6 * 7"}}}' > run.txt; grep -Eq '"(result|data)":42' run.txt || { cat run.txt; exit 1; }
           mcp -H 'x-neurouter-exposure: code' -d '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"search_tools","arguments":{"query":"find a pet by its id","format":"json"}}}' > search.txt; grep -q get_pet_by_id search.txt || { cat search.txt; exit 1; }
           docker logs nr > nr.log 2>&1; grep -q 'embedding model ready' nr.log
+          grep -q 'policies on: the Cedar engine decides every tool call' nr.log || { grep -i polic nr.log | tail -5; exit 1; }
 
   helm:
     runs-on: ubuntu-latest

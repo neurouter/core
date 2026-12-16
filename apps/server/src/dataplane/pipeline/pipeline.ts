@@ -49,14 +49,14 @@ import { applyPosition, boundArgs, itemsOf, nextSignals, pagingPlan, splitArgs, 
 import { nounOf, pathId } from '../envelope/relations.js';
 import { NO_RESULT, v1Result } from '../envelope/v1.js';
 import { TASK_HISTORY_CALLS, type TaskTracker } from '../tasks/tracker.js';
-import type { PriorCall } from './legacy-policy.js';
+import { rawUrlArg, type PriorCall } from './cedar-request.js';
 import { upstreamConnectUrl } from '../../kernel/connect-url.js';
 import type { UpstreamAuthDescriptor } from '../../kernel/runtime-config.js';
 import type { ArgValidator } from './arg-validate.js';
 import { principalUserId, traceIdOf, type RunContext } from './context.js';
 import { errorResult, type ErrorEvents } from './errors.js';
-import { NR_APPROVAL_NOT_COVERED, NR_APPROVAL_TOOL_MODE, POLICY_ERROR_MESSAGE, PolicyEvaluator, policyMarks, type PolicyTrailExtra } from './cedar.js';
-import { NR_DEFAULT_ALLOW, NR_POLICY_ERROR } from '@neurouter/shared/policy';
+import { NR_APPROVAL_NOT_COVERED, NR_APPROVAL_TOOL_MODE, POLICY_ERROR_MESSAGE, PolicyEvaluator, policyMarks, type PolicyOutcome, type PolicyTrailExtra } from './cedar.js';
+import { NO_RAW_URLS_NAME, NR_DEFAULT_ALLOW, NR_POLICY_ERROR } from '@neurouter/shared/policy';
 import { approvalPrecheck, PolicyMarksCache, type PolicyMark } from './policy-marks.js';
 import { readBackView, writePlan, type ConfirmProblem, type ConfirmTokens, type WritePlan } from './confirm-token.js';
 
@@ -177,7 +177,7 @@ export interface PipelineDeps {
   /** Records usage + traffic examples after a successful call (post-commit; never fails the call). */
   onSuccess?: (ctx: RunContext, tool: ToolDef, args: Record<string, unknown>) => void;
   log: { warn: (o: object, m: string) => void };
-  /** Step 6 (`NEUROUTER_POLICY_ENGINE`); default: the legacy evaluator. */
+  /** Step 6 (`NEUROUTER_POLICIES`); default: policies on (the Cedar engine). */
   policies?: PolicyEvaluator;
 }
 
@@ -270,7 +270,7 @@ export class Pipeline {
   private readonly policies: PolicyEvaluator;
   private readonly marks = new PolicyMarksCache();
   constructor(private readonly d: PipelineDeps) {
-    this.policies = d.policies ?? new PolicyEvaluator({ mode: 'legacy' });
+    this.policies = d.policies ?? new PolicyEvaluator();
   }
 
   /** Discovery marks (forbidden / restricted by policy) of `tools` for this caller; empty when the environment has no policies. */
@@ -278,11 +278,10 @@ export class Pipeline {
     return policyMarks(this.policies, this.marks, { ctx, rules: ctx.bundle.environment.policies, tools, buildHash: ctx.bundle.build.hash });
   }
 
-  /** The policy step (engine, fixes, native sets): the script runner and dispatch read it. */
   /**
    * Batch approvals' static pre-check of a write a script names (docs/approvals.md): `forbid` (the hard set denies it whatever the
    * arguments), `approval` (an approval policy may apply) or `permit`. `permit` when the environment has no approval
-   * policies under the cedar engine.
+   * policies, or policies are off.
    */
   approvalPrecheck(ctx: RunContext, tool: ToolDef): ReturnType<typeof approvalPrecheck> {
     const sets = this.policies.approvalSets(ctx.environment.id, ctx.bundle.environment.policies);
@@ -294,13 +293,15 @@ export class Pipeline {
     }
   }
 
+  /** The policy step (engine, native sets): the script runner and dispatch read it. */
   get policy(): PolicyEvaluator {
     return this.policies;
   }
 
   /**
    * A planned call's policy view (§8.3), when the environment has policies: it passed the policy step; `restricted`
-   * when a policy may still deny it at execute time (its discovery mark). Null without policies (plans unchanged).
+   * when a policy may still deny it at execute time (its discovery mark). Null without policies, or with policies off
+   * (plans unchanged).
    */
   plannedPolicy(ctx: RunContext, tool: ToolDef, determining: readonly string[]): PlannedPolicy | null {
     const rules = ctx.bundle.environment.policies;
@@ -358,9 +359,9 @@ export class Pipeline {
 
   async invoke(ctx: RunContext, name: string, rawArgs: Record<string, unknown>, opts: InvokeOptions = {}): Promise<ToolOutcome> {
     const out = await this.invokeSteps(ctx, name, rawArgs, opts);
-    // the stored data-flow history (when on) is written before the answer goes back, so the agent's next call sees
-    // this one on any instance
-    if (this.policies.fixes.persistHistory) await this.d.tracker.flushHistory(ctx.taskId);
+    // the stored data-flow history is written before the answer goes back, so the agent's next call sees this one on
+    // any instance
+    await this.d.tracker.flushHistory(ctx.taskId);
     return out;
   }
 
@@ -532,53 +533,66 @@ export class Pipeline {
     if (check.value) args = check.value;
     step('arguments', 'pass', check.coerced?.length ? `coerced ${check.coerced.join(', ')}` : undefined);
 
-    // 6 policies (incl. built-in no-raw-urls and data-flow rules over the task history; with the persisted history,
-    // the calls this task made on other instances or before a restart too, read only when a policy may need them)
-    const rules = ctx.bundle.environment.policies;
-    let history: readonly PriorCall[];
-    try {
-      const stored = this.policies.fixes.persistHistory && ctx.taskId !== null && this.policies.readsHistory(ctx.environment.id, rules);
-      history = stored ? policyHistory(await this.d.tracker.policyHistory(ctx.taskId, ctx.tenantId), ctx.runHistory, false) : policyHistory(this.d.tracker.callHistory(ctx.taskId), ctx.runHistory);
-    } catch (err) {
-      // the task's history can't be read: fail closed, as for any evaluation error
-      this.d.log.warn({ err }, 'task data-flow history unavailable (denied)');
-      this.d.metrics?.policyErrors.inc({ kind: 'history' });
-      trail.push({ step: 'policy', result: 'fail', detail: NR_POLICY_ERROR, errors: ['task history unavailable'] });
-      return fail('denied_policy', 'blocked', 'policy_denied', `${POLICY_ERROR_MESSAGE} (policy ${NR_POLICY_ERROR})`, { policy: NR_POLICY_ERROR, message: POLICY_ERROR_MESSAGE }, { audit: { decisionReason: 'policy_error' }, denial: { policy: NR_POLICY_ERROR, message: POLICY_ERROR_MESSAGE } });
-    }
-    // a resumed batch: the approval it holds satisfies its own approval policies, and the hard set decides again (docs/approvals.md)
-    const batch = ctx.via === 'script' && !ctx.dryRun ? ctx.batch : undefined;
-    const { outcome: evaluated, trail: polTrail } = this.policies.evaluate(ctx.environment.id, rules, { ctx, tool, args, history, now: new Date(this.d.now()) }, undefined, batch ? { approved: batch.approved } : {});
-    let pol = evaluated;
+    // 6 policies (incl. the built-in no-raw-urls and data-flow rules over the task's stored history, read only when a
+    // policy may need it). Policies off (`NEUROUTER_POLICIES=off`): the step is skipped, approvals included; the
+    // built-in no-raw-urls guard on path arguments still applies.
     /** An approval policy matched a write that is only being planned: it is planned with the approval it needs. */
-    let needsApproval: Extract<typeof evaluated, { kind: 'approval' }> | null = null;
-    if (pol.kind === 'approval') {
-      const plannedWrite = tool.risk.write && ((ctx.dryRun && ctx.via === 'script') || own?.dryRun === true);
-      if (plannedWrite) {
-        needsApproval = pol;
-        pol = { kind: 'allow', policies: pol.policies };
-      } else {
-        const reason = !tool.risk.write
-          ? `${pol.message} Approval policies apply to writes; a read can't wait for one.`
-          : batch
-            ? `${pol.message} The approval this batch runs under does not cover it; run the script again to ask for one.`
-            : ctx.via === 'script'
-              ? `${pol.message} This run holds no approval for it; run the script again (run_script) to ask for one.`
-              : `${pol.message} Writes that need an approval run as a batch: call it from run_script, which returns an approval link.`;
-        const id = !tool.risk.write ? pol.policy : ctx.via === 'script' ? NR_APPROVAL_NOT_COVERED : NR_APPROVAL_TOOL_MODE;
-        trail.push({ step: 'policy', result: 'fail', detail: id, ...polTrail });
-        return fail('denied_policy', 'blocked', 'policy_denied', `${reason} (policy ${id})`, { policy: id, message: reason }, { denial: { policy: id, message: reason } });
+    let needsApproval: Extract<PolicyOutcome, { kind: 'approval' }> | null = null;
+    /** The policy ids that determined the call (plans list them). */
+    let determining: string[] = [];
+    const batch = ctx.via === 'script' && !ctx.dryRun ? ctx.batch : undefined;
+    if (!this.policies.enabled) {
+      const raw = rawUrlArg(tool, args);
+      if (raw !== null) {
+        const message = `Argument "${raw}" must be an identifier, not a URL or relative path.`;
+        trail.push({ step: 'policy', result: 'fail', detail: NO_RAW_URLS_NAME });
+        return fail('denied_policy', 'blocked', 'policy_denied', `${message} (policy ${NO_RAW_URLS_NAME})`, { policy: NO_RAW_URLS_NAME, message }, { denial: { policy: NO_RAW_URLS_NAME, message } });
       }
+    } else {
+      const rules = ctx.bundle.environment.policies;
+      let history: readonly PriorCall[];
+      try {
+        const stored = ctx.taskId !== null && this.policies.readsHistory(ctx.environment.id, rules);
+        history = stored ? policyHistory(await this.d.tracker.policyHistory(ctx.taskId, ctx.tenantId), ctx.runHistory, false) : policyHistory(this.d.tracker.callHistory(ctx.taskId), ctx.runHistory);
+      } catch (err) {
+        // the task's history can't be read: fail closed, as for any evaluation error
+        this.d.log.warn({ err }, 'task data-flow history unavailable (denied)');
+        this.d.metrics?.policyErrors.inc({ kind: 'history' });
+        trail.push({ step: 'policy', result: 'fail', detail: NR_POLICY_ERROR, errors: ['task history unavailable'] });
+        return fail('denied_policy', 'blocked', 'policy_denied', `${POLICY_ERROR_MESSAGE} (policy ${NR_POLICY_ERROR})`, { policy: NR_POLICY_ERROR, message: POLICY_ERROR_MESSAGE }, { audit: { decisionReason: 'policy_error' }, denial: { policy: NR_POLICY_ERROR, message: POLICY_ERROR_MESSAGE } });
+      }
+      // a resumed batch: the approval it holds satisfies its own approval policies, and the hard set decides again (docs/approvals.md)
+      const { outcome: evaluated, trail: polTrail } = this.policies.evaluate(ctx.environment.id, rules, { ctx, tool, args, history, now: new Date(this.d.now()) }, undefined, batch ? { approved: batch.approved } : {});
+      let pol = evaluated;
+      if (pol.kind === 'approval') {
+        const plannedWrite = tool.risk.write && ((ctx.dryRun && ctx.via === 'script') || own?.dryRun === true);
+        if (plannedWrite) {
+          needsApproval = pol;
+          pol = { kind: 'allow', policies: pol.policies };
+        } else {
+          const reason = !tool.risk.write
+            ? `${pol.message} Approval policies apply to writes; a read can't wait for one.`
+            : batch
+              ? `${pol.message} The approval this batch runs under does not cover it; run the script again to ask for one.`
+              : ctx.via === 'script'
+                ? `${pol.message} This run holds no approval for it; run the script again (run_script) to ask for one.`
+                : `${pol.message} Writes that need an approval run as a batch: call it from run_script, which returns an approval link.`;
+          const id = !tool.risk.write ? pol.policy : ctx.via === 'script' ? NR_APPROVAL_NOT_COVERED : NR_APPROVAL_TOOL_MODE;
+          trail.push({ step: 'policy', result: 'fail', detail: id, ...polTrail });
+          return fail('denied_policy', 'blocked', 'policy_denied', `${reason} (policy ${id})`, { policy: id, message: reason }, { denial: { policy: id, message: reason } });
+        }
+      }
+      if (pol.kind === 'refuse') {
+        trail.push({ step: 'policy', result: 'fail', detail: `refused ${pol.arg}`, ...polTrail });
+        return fail('allowed', 'invalid_args', 'invalid_args', `Invalid arguments for ${tool.name}: ${pol.arg} ${pol.reason}.`, { errors: `${pol.arg} ${pol.reason}` }, { spec: { issues: [{ path: `/${pol.arg}`, keyword: 'policy', params: {}, message: pol.reason }] } });
+      }
+      if (pol.kind !== 'allow') {
+        trail.push({ step: 'policy', result: 'fail', detail: pol.policy, ...polTrail });
+        return fail('denied_policy', 'blocked', 'policy_denied', `${pol.message} (policy ${pol.policy})`, { policy: pol.policy, message: pol.message }, { ...(pol.kind === 'error' ? { audit: { decisionReason: 'policy_error' } } : {}), denial: { policy: pol.policy, message: pol.message } });
+      }
+      trail.push({ step: 'policy', result: 'pass', ...polTrail });
+      determining = pol.policies;
     }
-    if (pol.kind === 'refuse') {
-      trail.push({ step: 'policy', result: 'fail', detail: `refused ${pol.arg}`, ...polTrail });
-      return fail('allowed', 'invalid_args', 'invalid_args', `Invalid arguments for ${tool.name}: ${pol.arg} ${pol.reason}.`, { errors: `${pol.arg} ${pol.reason}` }, { spec: { issues: [{ path: `/${pol.arg}`, keyword: 'policy', params: {}, message: pol.reason }] } });
-    }
-    if (pol.kind !== 'allow') {
-      trail.push({ step: 'policy', result: 'fail', detail: pol.policy, ...polTrail });
-      return fail('denied_policy', 'blocked', 'policy_denied', `${pol.message} (policy ${pol.policy})`, { policy: pol.policy, message: pol.message }, { ...(pol.kind === 'error' ? { audit: { decisionReason: 'policy_error' } } : {}), denial: { policy: pol.policy, message: pol.message } });
-    }
-    trail.push({ step: 'policy', result: 'pass', ...polTrail });
     // steps 1–6 only (a composite's own call, a replayed read): nothing is called or recorded
     if (opts.policyOnly) return { ok: true, unknown: false, decision: 'allowed', status: 'ok', result: NO_RESULT, auditId, tool, draft: okDraft(null, { meta: metaBase() }), checked: true };
 
@@ -637,7 +651,7 @@ export class Pipeline {
     // 8a contract 2: `dry_run: true` returns the plan; outside prod a destructive tool's plan carries the confirmed call
     if (own?.dryRun && tool.risk.write) {
       step('dry_run', 'pass', 'dry_run argument');
-      const pp = needsApproval ? approvalPolicy(needsApproval) : this.plannedPolicy(ctx, tool, pol.policies);
+      const pp = needsApproval ? approvalPolicy(needsApproval) : this.plannedPolicy(ctx, tool, determining);
       const p = { ...(await this.labelled(ctx, tool, agentArgs, writePlan(tool, agentArgs, ctx.bundle.build.tools))), ...(pp ? { policy: pp } : {}) };
       const value = { plan: p, ...(tokenGate && confirmName ? { next: { tool: tool.name, args: { ...bound, [confirmName]: this.d.confirms!.mint(binding) } } } : {}) };
       record('dry_run', 'ok', { output: value });
@@ -648,7 +662,7 @@ export class Pipeline {
     if (ctx.dryRun && tool.risk.write) {
       step('dry_run', 'pass');
       const planned = this.plannedChange(tool, args, wouldConfirm, argsHash);
-      const pp = needsApproval ? approvalPolicy(needsApproval) : this.plannedPolicy(ctx, tool, pol.policies);
+      const pp = needsApproval ? approvalPolicy(needsApproval) : this.plannedPolicy(ctx, tool, determining);
       if (pp) planned.policy = pp;
       opts.planned?.push(planned);
       const value = { dry_run: true, planned: { tool: planned.tool, method: planned.method, path: planned.path, arguments: planned.arguments } };

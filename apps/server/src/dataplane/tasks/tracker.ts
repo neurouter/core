@@ -3,7 +3,7 @@ import type { TaskFraming, TaskOutcome } from '@neurouter/shared';
 import type { MainDB } from '../../kernel/db/schema.js';
 import { newId } from '../../kernel/lib/ids.js';
 import { parseJsonColumn, toJsonColumn } from '../../kernel/lib/json.js';
-import type { PriorCall } from '../pipeline/legacy-policy.js';
+import type { PriorCall } from '../pipeline/cedar-request.js';
 
 /** Stored tags (a JSON array of strings; anything else reads as none). */
 function tagsOf(v: unknown): string[] {
@@ -61,7 +61,7 @@ export type CounterField = 'call_count' | 'error_count' | 'write_count' | 'block
 export class TaskTracker {
   private readonly cache = new Map<string, { at: number; taskId: string | null }>();
   private readonly history = new Map<string, PriorCall[]>();
-  /** `NEUROUTER_POLICY_PERSIST_HISTORY`: store each task's successful calls (tool, tags) for data-flow policies. */
+  /** Store each task's successful calls (tool, tags) for data-flow policies (on whenever policies are on). */
   persistHistory = false;
   /** Per task: the tools already stored by this instance (skips repeat writes), and the write in flight. */
   private readonly stored = new Map<string, Set<string>>();

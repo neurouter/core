@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { callCtx, input, tool } from '../../test/fakes/policy.js';
-import { buildLayeredSet, hasApprovalRules, parseNative } from '../../kernel/policy/native.js';
-import { CedarEngine, compiledFor, hardSetOf, hasApprovals, NR_APPROVAL_NEEDS_CEDAR, PolicyEvaluator, withNativeCedar, type EngineSet } from './cedar.js';
+import { buildLayeredSet, parseNative } from '../../kernel/policy/native.js';
+import { CedarEngine, compiledFor, hardSetOf, hasApprovals, PolicyEvaluator, withNativeCedar, type EngineSet } from './cedar.js';
 import { approvalPrecheck, cedarMark } from './policy-marks.js';
 
 /** Approval policies (`@approval` forbids): outcome order forbid > approval > permit, the hard set, the pre-check. */
@@ -35,19 +35,18 @@ describe('approval outcomes', () => {
     expect(engine.decide('h', h, input(refund, { order_id: 'o', amount: 500 })).kind).toBe('allow');
   });
   it('a held approval satisfies only its own policies; the hard set still decides', () => {
-    const ev = new PolicyEvaluator({ mode: 'cedar', engine, native: () => set() });
+    const ev = new PolicyEvaluator({ engine, native: () => set() });
     const i = input(refund, { order_id: 'o', amount: 500 });
     expect(ev.evaluate('e', [], i).outcome.kind).toBe('approval');
     expect(ev.evaluate('e', [], i, undefined, { approved: new Set(['env:big-refunds']) })).toMatchObject({ outcome: { kind: 'allow' }, trail: { approval: ['env:big-refunds'] } });
     expect(ev.evaluate('e', [], input(cancel, { order_id: 'o' }), undefined, { approved: new Set(['env:big-refunds']) }).outcome.kind).toBe('approval');
     expect(ev.evaluate('e', [], input(refund, { order_id: 'o', amount: 50_000 }), undefined, { approved: new Set(['env:big-refunds']) }).outcome).toMatchObject({ kind: 'deny', policy: 'env:no-huge' });
   });
-  it('shadow refuses what an approval policy matches (fail closed); legacy with stored approval rules refuses writes', () => {
-    const shadow = new PolicyEvaluator({ mode: 'shadow', engine, native: () => set() });
-    expect(shadow.evaluate('e', [], input(cancel, { order_id: 'o' })).outcome).toMatchObject({ kind: 'deny', policy: NR_APPROVAL_NEEDS_CEDAR });
-    const legacy = new PolicyEvaluator({ mode: 'legacy', approvalRules: () => true });
-    expect(legacy.evaluate('e', [], input(cancel, { order_id: 'o' })).outcome).toMatchObject({ kind: 'deny', policy: NR_APPROVAL_NEEDS_CEDAR });
-    expect(legacy.evaluate('e', [], input(read, { order_id: 'o' })).outcome.kind).toBe('allow');
+  it('policies off: no approval outcome and no approval sets (the step is skipped)', () => {
+    const off = new PolicyEvaluator({ enabled: false, native: () => set() });
+    expect(off.evaluate('e', [], input(cancel, { order_id: 'o' })).outcome).toEqual({ kind: 'allow', policies: [] });
+    expect(off.approvalSets('e', [])).toBeNull();
+    expect(new PolicyEvaluator({ engine, native: () => set() }).approvalSets('e', [])).not.toBeNull();
   });
   it('scripts/run is never an approval outcome', () => {
     const s = withNativeCedar(compiledFor([]), '@id("x") @approval("role:admin") forbid (principal, action == Action::"scripts/run", resource);', cedar);
@@ -74,10 +73,10 @@ describe('marks and the static pre-check', () => {
 describe('stored (layered) policy sets', () => {
   it('carry the approval annotations; invalid ones are parse issues', () => {
     const l = { org: null, env: { shorthand: [], cedar: TEXT }, defaultEffect: 'allow' as const };
-    expect(hasApprovalRules(l)).toBe(true);
     const s = buildLayeredSet(cedar, l);
+    expect(hasApprovals(s)).toBe(true);
     expect(s.meta['env:ops-cancels']!.approval).toMatchObject({ approver: 'role:admin' });
     expect(parseNative(cedar, '@id("a") @approval("role:viewer") forbid (principal, action, resource);', 'env').issues).toMatchObject([{ code: 'approval_annotation' }]);
-    expect(hasApprovalRules({ org: null, env: { shorthand: [], cedar: '@id("a") forbid (principal, action, resource);' }, defaultEffect: 'allow' })).toBe(false);
+    expect(hasApprovals(buildLayeredSet(cedar, { org: null, env: { shorthand: [], cedar: '@id("a") forbid (principal, action, resource);' }, defaultEffect: 'allow' }))).toBe(false);
   });
 });

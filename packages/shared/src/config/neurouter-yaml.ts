@@ -89,9 +89,9 @@ export const YamlEnvironment = z
     codeMode: z.boolean().default(true),
     limits: LimitsInput.optional(),
     policies: z.array(Policy).default([]),
-    /** What the environment answers when no policy decides (Cedar engine; `deny` needs `features.cedarAuthoring`). */
+    /** What the environment answers when no policy decides (`allow` by default). */
     defaultEffect: DefaultEffect.optional(),
-    /** Native Cedar policies of the environment, evaluated after `policies` (needs `features.cedarAuthoring`). */
+    /** Native Cedar policies of the environment, evaluated after `policies`. */
     cedar: CedarSource.optional(),
     /** Outbound host allow-list (default: the baseUrl host only). */
     allowedHosts: z.array(z.string().min(1).max(253)).optional(),
@@ -233,7 +233,7 @@ export const NeurouterYaml = z
     settings: YamlSettings.optional(),
     /** IdP claims and groups mapping of the organization (Cedar design §5.5); see docs/sign-in.md. */
     identity: IdentityMapping.optional(),
-    /** Organization-wide settings: the org policy layer (applies to every environment; needs `features.cedarAuthoring`). */
+    /** Organization-wide settings: the org policy layer (applies to every environment). */
     org: z.strictObject({ policies: YamlOrgPolicies.optional() }).optional(),
     servers: z.array(YamlServer).default([]),
   })

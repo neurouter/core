@@ -171,16 +171,6 @@ export class ConfigSync {
     };
     await readCedar('org.policies', cfg.org?.policies?.cedar);
     for (const [si, s] of cfg.servers.entries()) for (const [ei, e] of (s.environments ?? []).entries()) await readCedar(`servers.${si}.environments.${ei}`, e.cedar);
-    if (!this.d.policies.cedarAuthoring) {
-      const off = (key: string, what: string) => out.diagnostics.push({ severity: 'error', code: 'cedar_authoring_disabled', message: `${key}: ${what} needs Cedar authoring, which is off on this server (NEUROUTER_CEDAR_AUTHORING)`, line: parsed.lines.get(key) ?? 1, col: 1, pointer: path });
-      if (cfg.org?.policies && (cfg.org.policies.rules?.length || cfg.org.policies.cedar)) off('org.policies', 'the organization policy layer');
-      for (const [si, s] of cfg.servers.entries()) {
-        for (const [ei, e] of (s.environments ?? []).entries()) {
-          if (e.cedar) off(`servers.${si}.environments.${ei}.cedar`, 'native Cedar policies');
-          if (e.defaultEffect === 'deny') off(`servers.${si}.environments.${ei}.defaultEffect`, 'defaultEffect: deny');
-        }
-      }
-    }
     if (out.diagnostics.some((d) => d.severity === 'error')) {
       out.ok = false;
       if (!opts.dryRun) await this.saveState(path, parsed.hash, 'error', out.diagnostics);

@@ -34,6 +34,13 @@ function isHttpUrl(s: string): boolean {
   }
 }
 
+/**
+ * Policy settings removed when Cedar became the only engine: the engine choice (`NEUROUTER_POLICY_ENGINE`), the fix
+ * flags (now always on) and the authoring gate (native Cedar is always available). Set, they are ignored with one
+ * warning at boot.
+ */
+export const REMOVED_POLICY_ENV = ['NEUROUTER_POLICY_ENGINE', 'NEUROUTER_POLICY_COMPOSITES', 'NEUROUTER_POLICY_REPLAY_CHECK', 'NEUROUTER_POLICY_PERSIST_HISTORY', 'NEUROUTER_POLICY_EMPTY_LISTS', 'NEUROUTER_CEDAR_AUTHORING'] as const;
+
 /** NEUROUTER_ISSUE_URL as the console sees it (`AuthConfig.issueUrl`): null when `off`. */
 export function issueUrlOf(env: { NEUROUTER_ISSUE_URL: string }): string | null {
   return env.NEUROUTER_ISSUE_URL === 'off' ? null : env.NEUROUTER_ISSUE_URL;
@@ -220,29 +227,22 @@ export const EnvFields = z
     NO_PROXY: zCsv.default([]),
 
     /**
-     * Policy engine at pipeline step 6: `legacy` (the YAML evaluator), `shadow` (legacy decides, the Cedar engine runs
-     * beside it and disagreements are logged and counted), `cedar` (Cedar decides; YAML rules compile to Cedar).
+     * Policies at pipeline step 6, decided by the Cedar engine: `on` (default) or `off`. Off skips the policy step
+     * (shorthand rules, native Cedar, the org layer, the default effect and approvals); kill switches, scopes, the
+     * read-only default and argument validation still apply. See docs/policy-engine.md.
      */
-    NEUROUTER_POLICY_ENGINE: z.preprocess((v) => (v === '' ? undefined : typeof v === 'string' ? v.trim().toLowerCase() : v), z.enum(['legacy', 'shadow', 'cedar']).default('legacy')),
-    /**
-     * Policy fixes (each applies to every engine, so shadow mode compares like with like). The three that can only add
-     * denies default to on with `NEUROUTER_POLICY_ENGINE=cedar` and off otherwise; the one that removes denies (an
-     * empty `tools: []` / `tags: []`) is off unless set. See docs/policy-engine.md.
-     * - COMPOSITES: a composite tool's own call is checked (kill switch on its name, policies on its name and tags).
-     * - REPLAY_CHECK: a read a script's execute pass answers from its dry run is checked again.
-     * - PERSIST_HISTORY: the data-flow history of a task is stored, so it survives restarts and other instances.
-     * - EMPTY_LISTS: `tools: []` or `tags: []` in a rule names no tool (it used to name every tool).
-     */
-    NEUROUTER_POLICY_COMPOSITES: opt(zBool),
-    NEUROUTER_POLICY_REPLAY_CHECK: opt(zBool),
-    NEUROUTER_POLICY_PERSIST_HISTORY: opt(zBool),
-    NEUROUTER_POLICY_EMPTY_LISTS: opt(zBool),
-    /**
-     * `features.cedarAuthoring`: native Cedar policies, the organization policy layer and `defaultEffect: deny` can be
-     * published (API, console, neurouter.yaml). Off: environment shorthand rules only (versioned either way). Native
-     * Cedar and a default deny are enforced only with NEUROUTER_POLICY_ENGINE=cedar.
-     */
-    NEUROUTER_CEDAR_AUTHORING: zBool.default(false),
+    NEUROUTER_POLICIES: z.preprocess((v) => {
+      if (v === '' || v === undefined) return undefined;
+      const s = typeof v === 'string' ? v.trim().toLowerCase() : v;
+      return s === 'true' || s === '1' || s === 'yes' ? 'on' : s === 'false' || s === '0' || s === 'no' ? 'off' : s;
+    }, z.enum(['on', 'off']).default('on')),
+    /** Removed: read only to warn at boot that they are set and ignored (`REMOVED_POLICY_ENV`). */
+    NEUROUTER_POLICY_ENGINE: opt(z.string()),
+    NEUROUTER_POLICY_COMPOSITES: opt(z.string()),
+    NEUROUTER_POLICY_REPLAY_CHECK: opt(z.string()),
+    NEUROUTER_POLICY_PERSIST_HISTORY: opt(z.string()),
+    NEUROUTER_POLICY_EMPTY_LISTS: opt(z.string()),
+    NEUROUTER_CEDAR_AUTHORING: opt(z.string()),
 
     METRICS_ENABLED: zBool.default(true),
     /** `server`/`environment` labels on Prometheus series (spec §12.1; the cloud turns them off: slugs repeat across tenants). */

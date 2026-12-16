@@ -17,7 +17,7 @@ ${org}servers:
         baseUrl: https://petstore.example.test
 ${env}`;
 
-describe('config-sync: policy layers from neurouter.yaml (Cedar authoring on)', () => {
+describe('config-sync: policy layers from neurouter.yaml', () => {
   let t: TestContext;
   let dir: string;
   let file: string;
@@ -43,7 +43,7 @@ describe('config-sync: policy layers from neurouter.yaml (Cedar authoring on)', 
 `,
       ),
     );
-    t = await createTestContext({ NEUROUTER_CONFIG: file, NEUROUTER_CEDAR_AUTHORING: 'true', NEUROUTER_POLICY_ENGINE: 'cedar' });
+    t = await createTestContext({ NEUROUTER_CONFIG: file });
     const s = (await t.json(t.admin, { url: '/api/servers' }, 200)).items.find((x: any) => x.slug === 'petstore');
     envId = (await t.json(t.admin, { url: `/api/servers/${s.id}/environments` }, 200)).items.find((e: any) => e.slug === 'dev').id;
   }, 60_000);
@@ -80,18 +80,20 @@ describe('config-sync: policy layers from neurouter.yaml (Cedar authoring on)', 
   });
 });
 
-describe('config-sync: Cedar authoring off', () => {
+describe('config-sync: native Cedar authoring needs no flag', () => {
   let t: TestContext;
   afterAll(async () => t?.close());
 
-  it('native Cedar, defaultEffect deny and org policies in the file are errors; nothing is applied', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'nr-policy-yaml-off-'));
+  it('native Cedar, defaultEffect deny and org policies in the file are applied', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'nr-policy-yaml-native-'));
     const file = join(dir, 'neurouter.yaml');
-    writeFileSync(file, yaml(`        defaultEffect: deny\n        cedar: { inline: 'forbid (principal, action, resource);' }\n`, 'org:\n  policies:\n    rules:\n      - { name: x, deny: { tags: [danger] } }\n'));
-    t = await createTestContext({ NEUROUTER_CONFIG: file, NEUROUTER_CEDAR_AUTHORING: 'false' });
+    writeFileSync(file, yaml(`        defaultEffect: deny\n        cedar: { inline: '@id("all") permit (principal, action, resource);' }\n`, 'org:\n  policies:\n    rules:\n      - { name: x, deny: { tags: [danger] } }\n'));
+    t = await createTestContext({ NEUROUTER_CONFIG: file });
     const st = await t.s.services.configSync.state();
-    const codes = st.diagnostics.filter((d) => d.code === 'cedar_authoring_disabled').map((d) => d.message);
-    expect(codes).toHaveLength(3);
-    expect((await t.json(t.admin, { url: '/api/servers' }, 200)).items).toHaveLength(0);
+    expect(st.diagnostics.filter((d) => d.severity === 'error')).toEqual([]);
+    const s = (await t.json(t.admin, { url: '/api/servers' }, 200)).items.find((x: any) => x.slug === 'petstore');
+    const envId = (await t.json(t.admin, { url: `/api/servers/${s.id}/environments` }, 200)).items.find((e: any) => e.slug === 'dev').id;
+    expect(await t.json(t.admin, { url: `/api/environments/${envId}/policies` }, 200)).toMatchObject({ defaultEffect: 'deny', published: { rev: 1, hasCedar: true }, engine: { enabled: true, notEnforced: [] } });
+    expect(await t.json(t.admin, { url: '/api/policies/org' }, 200)).toMatchObject({ published: { rev: 1, ruleCount: 1 } });
   }, 60_000);
 });

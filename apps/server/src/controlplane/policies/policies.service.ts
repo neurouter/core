@@ -10,7 +10,7 @@ import { AppError } from '../../kernel/lib/errors.js';
 import { newId } from '../../kernel/lib/ids.js';
 import { parseJsonColumn, toJsonColumn } from '../../kernel/lib/json.js';
 import { layerArtifact, policyContentHash, type PolicyLayerContent } from '../../kernel/policy/content.js';
-import { legacyCanEnforce, type PolicyIssue } from '../../kernel/policy/native.js';
+import type { PolicyIssue } from '../../kernel/policy/native.js';
 import { errorCount, validateLayer, type BuildTarget, type LayerValidation } from '../../kernel/policy/validate.js';
 import { CONFIG_CHANGED } from '../../kernel/runtime-config.js';
 
@@ -69,12 +69,9 @@ export class PoliciesService {
 
   constructor(private readonly d: PoliciesDeps) {}
 
-  get cedarAuthoring(): boolean {
-    return this.d.config.env.NEUROUTER_CEDAR_AUTHORING;
-  }
-
-  get engineMode(): 'legacy' | 'shadow' | 'cedar' {
-    return this.d.config.env.NEUROUTER_POLICY_ENGINE;
+  /** `NEUROUTER_POLICIES`: whether the data plane evaluates policies at all. */
+  get policiesOn(): boolean {
+    return this.d.config.env.NEUROUTER_POLICIES === 'on';
   }
 
   /* ---------------------------------------------------------------- reads */
@@ -148,39 +145,24 @@ export class PoliciesService {
 
   /* ---------------------------------------------------------------- validation */
 
-  /** Feature gate (`features.cedarAuthoring`): what this layer may hold when Cedar authoring is off. */
-  authoringIssues(l: LayerRef, c: PolicyLayerContent): PolicyIssue[] {
-    if (this.cedarAuthoring) return [];
-    const out: PolicyIssue[] = [];
-    const off = (what: string): PolicyIssue => ({ severity: 'error', code: 'cedar_authoring_disabled', message: `${what} needs Cedar authoring, which is off on this server (NEUROUTER_CEDAR_AUTHORING)`, policyId: null });
-    if (l.scope === 'org' && (c.shorthand.length || c.cedar?.trim())) out.push(off('The organization policy layer'));
-    if (c.cedar?.trim()) out.push(off('Native Cedar policies'));
-    if (c.defaultEffect === 'deny') out.push(off('defaultEffect: deny'));
-    return out;
-  }
-
   /** Validates a layer's content against the builds it applies to (cached per content and build set). */
   async validate(tenantId: string, l: LayerRef, c: PolicyLayerContent, opts: { targets?: BuildTarget[] } = {}): Promise<LayerValidation & { checkedAt: number }> {
     const targets = opts.targets ?? (await this.targets(tenantId, l));
-    const key = `${tenantId}|${l.scope}|${policyContentHash(c)}|${targets.map((t) => t.buildId).join(',')}|${this.cedarAuthoring}`;
+    const key = `${tenantId}|${l.scope}|${policyContentHash(c)}|${targets.map((t) => t.buildId).join(',')}`;
     const hit = this.validations.get(key);
     if (hit) return hit;
     const v = validateLayer({ scope: scopeOf(l), defaultEffect: c.defaultEffect, shorthand: c.shorthand, cedar: c.cedar }, targets);
-    v.issues.unshift(...this.authoringIssues(l, c));
-    if (v.issues.some((i) => i.severity === 'error')) v.ok = false;
     const out = { ...v, checkedAt: this.d.clock.now() };
     if (this.validations.size >= 64) this.validations.delete(this.validations.keys().next().value!);
     this.validations.set(key, out);
     return out;
   }
 
-  /** Parts of the content the server's engine does not enforce (shown in the console and returned on publish). */
+  /** Why the content is not enforced (shown in the console and returned on publish): policies are off on this server. */
   notEnforced(c: PolicyLayerContent): string[] {
-    if (this.engineMode === 'cedar') return [];
-    const out: string[] = [];
-    if (c.cedar?.trim()) out.push(`Native Cedar policies are not enforced with NEUROUTER_POLICY_ENGINE=${this.engineMode} (only cedar enforces them); shorthand rules are.`);
-    if (c.defaultEffect === 'deny') out.push(`defaultEffect: deny is not enforced with NEUROUTER_POLICY_ENGINE=${this.engineMode}: calls no policy decides are allowed.`);
-    return out;
+    if (this.policiesOn) return [];
+    const has = c.shorthand.length > 0 || Boolean(c.cedar?.trim()) || c.defaultEffect === 'deny';
+    return has ? ['Policies are off on this server (NEUROUTER_POLICIES=off): these policies are saved and validated but not enforced.'] : [];
   }
 
   /* ---------------------------------------------------------------- writes */
@@ -334,12 +316,6 @@ export class PoliciesService {
     }
     if (opts.record !== false) await this.d.db.updateTable('builds').set({ policy_check: toJsonColumn({ checkedAt: new Date(this.d.clock.now()).toISOString(), environments: report }) }).where('tenant_id', '=', tenantId).where('id', '=', buildId).execute();
     return out;
-  }
-
-  /** Whether the layers of an environment are fully enforced by the current engine. */
-  enforcedByEngine(org: PolicyLayerContent, env: PolicyLayerContent): boolean {
-    if (this.engineMode === 'cedar') return true;
-    return legacyCanEnforce({ org: { shorthand: org.shorthand, cedar: org.cedar }, env: { shorthand: env.shorthand, cedar: env.cedar }, defaultEffect: env.defaultEffect });
   }
 }
 

@@ -255,8 +255,11 @@ Local dev uses SQLite (no Docker). Production uses Postgres with pgvector.
 - Console "Report an issue" button: `NEUROUTER_ISSUE_URL` (Helm `issueUrl`) sets its target, default
   `https://github.com/neurouter/core/issues/new`; `off` hides it. The prefill carries only the version, the page's
   route template (`/servers/:id/tools`) and the browser, never names, slugs, ids or query strings.
+- Policies: the Cedar engine decides every tool call. `NEUROUTER_POLICIES=off` (Helm `policies.enabled: false`)
+  turns the policy step off; kill switches, scopes, the read-only default and argument validation still apply
+  ([docs/policy-engine.md](docs/policy-engine.md)).
 - Cloud Run demo: `deploy/cloudrun/setup.sh` and `deploy/cloudrun/deploy.sh` (reviewed and run by a human).
 
-Console sign-in (Google, GitHub, Microsoft, any OIDC provider, one-time links): [docs/sign-in.md](docs/sign-in.md). IdP groups and claims for policies: [docs/groups-and-claims.md](docs/groups-and-claims.md). Policy engine flags, script-run policies and policy outcomes in dry runs: [docs/policy-engine.md](docs/policy-engine.md). Policies (shorthand and Cedar, org and environment layers, revisions, CLI): [docs/policies.md](docs/policies.md).
+Console sign-in (Google, GitHub, Microsoft, any OIDC provider, one-time links): [docs/sign-in.md](docs/sign-in.md). IdP groups and claims for policies: [docs/groups-and-claims.md](docs/groups-and-claims.md). Turning policies on or off (`NEUROUTER_POLICIES`), script-run policies and policy outcomes in dry runs: [docs/policy-engine.md](docs/policy-engine.md). Policies (shorthand and Cedar, org and environment layers, revisions, CLI): [docs/policies.md](docs/policies.md).
 
 See [SECURITY.md](SECURITY.md) for the code-mode threat model.

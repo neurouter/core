@@ -6,13 +6,13 @@ import { createTestContext, importPetstore, type TestContext, type TestUser } fr
 const env = async (t: TestContext, serverId: string, slug = 'mock') => (await t.json(t.admin, { url: `/api/servers/${serverId}/environments` }, 200)).items.find((e: any) => e.slug === slug);
 const call = async (t: TestContext, envId: string, args: Record<string, unknown> = { pet_id: 1 }, toolName = 'get_pet_by_id') => t.json(t.admin, { method: 'POST', url: `/api/environments/${envId}/test`, payload: { toolName, arguments: args } }, 200);
 
-describe('policy sets API (shorthand; Cedar authoring off; legacy engine)', () => {
+describe('policy sets API (shorthand)', () => {
   let t: TestContext;
   let viewer: TestUser;
   let serverId: string;
   let mockId: string;
   beforeAll(async () => {
-    t = await createTestContext({ NEUROUTER_POLICY_ENGINE: 'legacy', NEUROUTER_CEDAR_AUTHORING: 'false' });
+    t = await createTestContext();
     serverId = (await importPetstore(t)).id;
     mockId = (await env(t, serverId)).id;
     viewer = await t.user('viewer@test.dev', 'viewer');
@@ -21,7 +21,7 @@ describe('policy sets API (shorthand; Cedar authoring off; legacy engine)', () =
 
   it('an environment without a set has no published revision', async () => {
     const v = await t.json(t.admin, { url: `/api/environments/${mockId}/policies` }, 200);
-    expect(v).toMatchObject({ scope: 'environment', environmentId: mockId, defaultEffect: 'allow', published: null, cedarAuthoring: false, engine: { mode: 'legacy', notEnforced: [] } });
+    expect(v).toMatchObject({ scope: 'environment', environmentId: mockId, defaultEffect: 'allow', published: null, engine: { enabled: true, notEnforced: [] } });
   });
 
   it('PUT publishes rev 1: mirror column, runtime, audit with a diff', async () => {
@@ -63,15 +63,6 @@ describe('policy sets API (shorthand; Cedar authoring off; legacy engine)', () =
     const one = await t.json(t.admin, { url: `/api/environments/${mockId}/policies/revisions/1` }, 200);
     expect(one.shorthand[0].name).toBe('no-pet-reads');
     expect((await t.as(t.admin, { url: `/api/environments/${mockId}/policies/revisions/99` })).statusCode).toBe(404);
-  });
-
-  it('Cedar authoring off: native Cedar, defaultEffect deny and the org layer are refused (422)', async () => {
-    const cedar = await t.as(t.admin, { method: 'PUT', url: `/api/environments/${mockId}/policies`, payload: { cedar: 'forbid (principal, action, resource);' } });
-    expect(cedar.statusCode).toBe(422);
-    expect(JSON.parse(cedar.body)).toMatchObject({ code: 'policy_invalid' });
-    expect(cedar.body).toContain('cedar_authoring_disabled');
-    expect((await t.as(t.admin, { method: 'PUT', url: `/api/environments/${mockId}/policies`, payload: { defaultEffect: 'deny' } })).statusCode).toBe(422);
-    expect((await t.as(t.admin, { method: 'PUT', url: '/api/policies/org', payload: { shorthand: [{ name: 'x', deny: { tags: ['danger'] } }] } })).statusCode).toBe(422);
   });
 
   it('validate: dry run with the compiled Cedar and "applies to"; nothing stored', async () => {
@@ -122,12 +113,12 @@ describe('policy sets API (shorthand; Cedar authoring off; legacy engine)', () =
   });
 });
 
-describe('policy sets API (Cedar authoring on; cedar engine)', () => {
+describe('policy sets API (native Cedar, defaultEffect and the org layer)', () => {
   let t: TestContext;
   let serverId: string;
   let mockId: string;
   beforeAll(async () => {
-    t = await createTestContext({ NEUROUTER_POLICY_ENGINE: 'cedar', NEUROUTER_CEDAR_AUTHORING: 'true' });
+    t = await createTestContext();
     serverId = (await importPetstore(t)).id;
     mockId = (await env(t, serverId)).id;
   }, 60_000);
@@ -177,22 +168,27 @@ describe('policy sets API (Cedar authoring on; cedar engine)', () => {
   });
 });
 
-describe('policy sets API (Cedar authoring on; legacy engine)', () => {
+describe('policy sets API (NEUROUTER_POLICIES=off)', () => {
   let t: TestContext;
   let mockId: string;
   beforeAll(async () => {
-    t = await createTestContext({ NEUROUTER_POLICY_ENGINE: 'legacy', NEUROUTER_CEDAR_AUTHORING: 'true' });
+    t = await createTestContext({ NEUROUTER_POLICIES: 'off' });
     mockId = (await env(t, (await importPetstore(t)).id)).id;
   }, 60_000);
   afterAll(async () => t?.close());
 
-  it('native Cedar is stored but not enforced, and the API says so; org shorthand is enforced', async () => {
-    const out = await t.json(t.admin, { method: 'PUT', url: `/api/environments/${mockId}/policies`, payload: { cedar: 'forbid (principal, action == Action::"get_pet_by_id", resource);', defaultEffect: 'deny' } }, 200);
-    expect(out.set.engine.mode).toBe('legacy');
-    expect(out.set.engine.notEnforced).toHaveLength(2);
-    expect(out.warnings.filter((w: any) => w.code === 'not_enforced')).toHaveLength(2);
+  it('policies are validated and stored but not enforced, and the API says so', async () => {
+    const empty = await t.json(t.admin, { url: `/api/environments/${mockId}/policies` }, 200);
+    expect(empty.engine).toEqual({ enabled: false, notEnforced: [] });
+    const out = await t.json(t.admin, { method: 'PUT', url: `/api/environments/${mockId}/policies`, payload: { cedar: '@id("no-reads") forbid (principal, action == Action::"get_pet_by_id", resource);', defaultEffect: 'deny' } }, 200);
+    expect(out.revision).toMatchObject({ rev: 1, hasCedar: true, defaultEffect: 'deny' });
+    expect(out.set.engine.enabled).toBe(false);
+    expect(out.set.engine.notEnforced).toEqual([expect.stringContaining('NEUROUTER_POLICIES=off')]);
+    expect(out.warnings.filter((w: any) => w.code === 'not_enforced')).toHaveLength(1);
     expect((await call(t, mockId)).ok).toBe(true);
     await t.json(t.admin, { method: 'PUT', url: '/api/policies/org', payload: { shorthand: [{ name: 'org-no-reads', deny: { tools: ['get_pet_by_id'] } }] } }, 200);
-    expect((await call(t, mockId)).detail).toBe('Blocked by the "org-no-reads" policy. (policy org-no-reads)');
+    expect((await call(t, mockId)).ok).toBe(true);
+    // invalid policies are still refused
+    expect((await t.as(t.admin, { method: 'PUT', url: `/api/environments/${mockId}/policies`, payload: { cedar: 'forbid (principal, action == Action::"get_pet_by_id", resource) when { context.args.nope == 1 };' } })).statusCode).toBe(422);
   });
 });

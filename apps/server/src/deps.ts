@@ -43,9 +43,8 @@ import { MockNamespaceBinder } from './dataplane/mock/namespace.js';
 import { ArgValidator } from './dataplane/pipeline/arg-validate.js';
 import { ErrorEvents } from './dataplane/pipeline/errors.js';
 import { Pipeline } from './dataplane/pipeline/pipeline.js';
-import { PolicyEvaluator, policyFixes } from './dataplane/pipeline/cedar.js';
+import { PolicyEvaluator } from './dataplane/pipeline/cedar.js';
 import { publishedNativeSets } from './dataplane/pipeline/policy-layers.js';
-import { hasApprovalRules } from './kernel/policy/native.js';
 import { RateLimiter } from './dataplane/rate-limit/limiter.js';
 import { LeaseRateLimitStore, MemoryRateLimitStore, PgBucketExecutor } from './dataplane/rate-limit/stores.js';
 import { ResultPages } from './dataplane/shaping/result-pages.js';
@@ -65,7 +64,7 @@ import { createVectorIndex } from './dataplane/search/vector-index.js';
 import { recordUsage } from './dataplane/tasks/usage.js';
 import { BuildsService } from './controlplane/servers/builds.service.js';
 import { PoliciesService } from './controlplane/policies/policies.service.js';
-import { unenforcedPolicySets } from './kernel/policy/store.js';
+import { REMOVED_POLICY_ENV } from './kernel/config/env.js';
 import { ServersService } from './controlplane/servers/servers.service.js';
 import { createGraphqlIntrospector, createSpecFetcher } from './controlplane/servers/fetch-spec.js';
 import { ConfigSync } from './controlplane/config-sync/reconcile.js';
@@ -355,9 +354,10 @@ export function createServices(input: ServiceInputs) {
   const http = new HttpInvoker(upstreamFetchFor, now);
   const confirms = new ConfirmTokens(db, keyring, now);
   const cursors = CursorCodec.fromKeyring(keyring, now);
-  const pe = config.env;
-  const policies: PolicyEvaluator = new PolicyEvaluator({ mode: pe.NEUROUTER_POLICY_ENGINE, metrics, log: logger, native: publishedNativeSets(() => policies, (id) => runtime.policyLayersOf(id), logger), approvalRules: (id) => { const l = runtime.policyLayersOf(id); return l !== undefined && hasApprovalRules(l); }, fixes: policyFixes(pe.NEUROUTER_POLICY_ENGINE, { composites: pe.NEUROUTER_POLICY_COMPOSITES, replayCheck: pe.NEUROUTER_POLICY_REPLAY_CHECK, persistHistory: pe.NEUROUTER_POLICY_PERSIST_HISTORY, emptyLists: pe.NEUROUTER_POLICY_EMPTY_LISTS }) });
-  tracker.persistHistory = policies.fixes.persistHistory;
+  // policies on: the Cedar engine loads here, and a load failure fails boot (closed)
+  const policies: PolicyEvaluator = new PolicyEvaluator({ enabled: config.env.NEUROUTER_POLICIES === 'on', metrics, log: logger, native: publishedNativeSets(() => policies, (id) => runtime.policyLayersOf(id), logger) });
+  // the data-flow history of a task is stored, so another instance or a restart sees it
+  tracker.persistHistory = policies.enabled;
   const pipeline = new Pipeline({
     policies,
     audit,
@@ -574,20 +574,17 @@ export async function initServices(s: Services): Promise<void> {
   const parts = await s.auditStore.maintainPartitions();
   for (const f of parts.failed) s.logger.warn({ partition: f.name, error: f.error }, 'audit partition could not be created');
   await s.users.ensureBootstrapAdminOnBoot();
-  await warnUnenforcedPolicies(s);
+  logPolicyState(s);
   await s.startExecutor();
 }
 
-/** Boot warning: published native Cedar or `defaultEffect: deny` that the configured engine does not enforce. */
-async function warnUnenforcedPolicies(s: Services): Promise<void> {
-  const mode = s.config.env.NEUROUTER_POLICY_ENGINE;
-  if (mode === 'cedar') return;
-  try {
-    const u = await unenforcedPolicySets(s.dbs.main.db);
-    if (u.native || u.defaultDeny) s.logger.warn({ engine: mode, nativeSets: u.native, defaultDenySets: u.defaultDeny }, 'published policy sets hold native Cedar or defaultEffect: deny, which only NEUROUTER_POLICY_ENGINE=cedar enforces; this engine enforces their shorthand rules only');
-  } catch (err) {
-    s.logger.warn({ err }, 'could not check the policy sets at boot');
-  }
+/** Boot log: whether policies are on, and one warning for removed policy settings that are still set (ignored). */
+function logPolicyState(s: Services): void {
+  const on = s.config.env.NEUROUTER_POLICIES === 'on';
+  s.logger.info({ policies: on ? 'on' : 'off' }, on ? 'policies on: the Cedar engine decides every tool call (NEUROUTER_POLICIES=on)' : 'policies off: no policy is evaluated and approvals are off; kill switches, scopes, read-only and argument validation still apply (NEUROUTER_POLICIES=off)');
+  const env = s.config.env as Record<string, unknown>;
+  const set = REMOVED_POLICY_ENV.filter((k) => env[k] !== undefined);
+  if (set.length) s.logger.warn({ ignored: set }, `${set.join(', ')} ${set.length > 1 ? 'were' : 'was'} removed and ${set.length > 1 ? 'are' : 'is'} ignored: Cedar is the only policy engine, its fixes are always on and native Cedar authoring is always available. Use NEUROUTER_POLICIES=on|off to turn policies on or off.`);
 }
 
 /** Traffic examples (§9.6 step 13): first 3 distinct successful argument shapes per tool, redacted keys dropped. */

@@ -7,24 +7,15 @@ import type { PolicySpec } from '../../kernel/runtime-config.js';
 import type { ToolDef } from '@neurouter/shared';
 import { buildRequest, buildScriptRequest, groupsUnknownReason, type BuiltRequest, type PolicyCallContext, type PolicyInput, type ScriptPolicyInput } from './cedar-request.js';
 import { cedarMark, principalKey, shorthandMark, type PolicyMark, type PolicyMarksCache } from './policy-marks.js';
-import { evaluatePolicies, type LegacyOptions } from './legacy-policy.js';
 
 /**
- * Policy evaluation at pipeline step 6. `NEUROUTER_POLICY_ENGINE`:
- * - `legacy` (default): the 0.6.13 evaluator decides (`legacy-policy.ts`); the wasm engine is not loaded.
- * - `shadow`: legacy decides; Cedar runs beside it. Every comparison is counted by outcome
- *   (`neurouter_policy_shadow_evaluations_total{outcome=agree|mismatch|error}`); a different answer is also logged and
- *   counted (`neurouter_policy_shadow_mismatch_total`, `policy_trail` `shadow`), and an agreeing one records Cedar's
- *   determining policy ids in `policy_trail` as cedar mode does.
- * - `cedar`: Cedar decides. The YAML rules compile to Cedar (bug-compatible); built-ins and the default allow are
- *   Cedar policies too, so the engine runs on every call.
+ * Policy evaluation at pipeline step 6, by the Cedar engine. YAML shorthand rules compile to Cedar; built-ins and the
+ * default allow are Cedar policies too, so the engine runs on every call. `NEUROUTER_POLICIES=off` turns the step off
+ * (no evaluator decides, no marks, no approvals); the engine is then not loaded.
  *
  * Fail closed: an evaluation error (a policy that errors, a failed call, a wasm trap) is a deny (`nr:policy-error`).
  * Cedar only narrows: it runs after kill switches, scopes and the read-only default, and its allow never re-grants.
  */
-
-export type PolicyEngineMode = 'legacy' | 'shadow' | 'cedar';
-export const POLICY_ENGINE_MODES: readonly PolicyEngineMode[] = ['legacy', 'shadow', 'cedar'];
 
 export type PolicyOutcome =
   | { kind: 'allow'; policies: string[] }
@@ -40,41 +31,12 @@ export type PolicyOutcome =
    */
   | { kind: 'approval'; policy: string; message: string; policies: string[]; requirements: ApprovalRequirement[] };
 
-/** Approval policies need the Cedar engine: in shadow mode a call one of them matches is refused (fail closed). */
-export const NR_APPROVAL_NEEDS_CEDAR = 'nr:approval-needs-cedar';
 /** An approval policy matched a call that is not part of a script batch (tool mode, `call_tool`): refused. */
 export const NR_APPROVAL_TOOL_MODE = 'nr:approval-in-scripts-only';
 /** A call needs an approval the running batch does not hold. */
 export const NR_APPROVAL_NOT_COVERED = 'nr:approval-not-covered';
 
 export const POLICY_ERROR_MESSAGE = 'The call was refused because the policies could not be evaluated.';
-
-/**
- * The phase-4 fixes (§16.1), each behind its own flag and applied by every engine (shadow compares like with like):
- * - `composites` (S1/Q5, `NEUROUTER_POLICY_COMPOSITES`): a composite tool's own call is checked at dispatch (tool kill
- *   switch, policies on its name and tags) before its script runs; its inner calls are checked as before.
- * - `replayCheck` (S3, `NEUROUTER_POLICY_REPLAY_CHECK`): a read a script's execute pass answers from its dry run (B1)
- *   goes through the policy step again, now, with the execute pass's history.
- * - `persistHistory` (`NEUROUTER_POLICY_PERSIST_HISTORY`): a task's data-flow history (successful calls' tools and
- *   tags) is stored with the task, so another instance or a restart still sees it.
- * - `emptyLists` (Q1, `NEUROUTER_POLICY_EMPTY_LISTS`): `tools: []` / `tags: []` name no tool (they named every tool).
- *
- * The first three only add denies; they default to on in cedar mode. `emptyLists` removes denies; it is off unless set.
- */
-export interface PolicyFixes {
-  composites: boolean;
-  replayCheck: boolean;
-  persistHistory: boolean;
-  emptyLists: boolean;
-}
-
-export const NO_POLICY_FIXES: PolicyFixes = Object.freeze({ composites: false, replayCheck: false, persistHistory: false, emptyLists: false });
-
-/** The fixes in effect: the explicit flags, else the engine's defaults. */
-export function policyFixes(mode: PolicyEngineMode, flags: { composites?: boolean | undefined; replayCheck?: boolean | undefined; persistHistory?: boolean | undefined; emptyLists?: boolean | undefined } = {}): PolicyFixes {
-  const cedar = mode === 'cedar';
-  return { composites: flags.composites ?? cedar, replayCheck: flags.replayCheck ?? cedar, persistHistory: flags.persistHistory ?? cedar, emptyLists: flags.emptyLists ?? false };
-}
 
 /**
  * Native Cedar policies of an environment (appended after its compiled YAML rules), or null. Storage and authoring
@@ -136,18 +98,13 @@ export function withHash(set: CompiledPolicySet): EngineSet {
 }
 
 const compiledCache = new WeakMap<readonly PolicySpec[], EngineSet>();
-const compiledCacheQ1 = new WeakMap<readonly PolicySpec[], EngineSet>();
 
-/**
- * The compiled set of an environment's YAML rules (cached per bundle: the rules array is stable for a bundle).
- * `emptyLists`: the Q1 fix (an empty `tools`/`tags` list names no tool).
- */
-export function compiledFor(rules: readonly PolicySpec[], o: { emptyLists?: boolean } = {}): EngineSet {
-  const cache = o.emptyLists ? compiledCacheQ1 : compiledCache;
-  let s = cache.get(rules);
+/** The compiled set of an environment's YAML rules (cached per bundle: the rules array is stable for a bundle). */
+export function compiledFor(rules: readonly PolicySpec[]): EngineSet {
+  let s = compiledCache.get(rules);
   if (!s) {
-    s = withHash(compileShorthand(rules as readonly ShorthandPolicy[], o.emptyLists ? { emptyListsNameNothing: true } : {}));
-    cache.set(rules, s);
+    s = withHash(compileShorthand(rules as readonly ShorthandPolicy[]));
+    compiledCache.set(rules, s);
   }
   return s;
 }
@@ -320,7 +277,7 @@ export class CedarEngine {
   }
 }
 
-/** A deny: the reported policy is the first determining forbid by precedence (legacy "first deny wins"). */
+/** A deny: the reported policy is the first determining forbid by precedence ("first deny wins"). */
 function denyOf(set: CompiledPolicySet, reason: readonly string[], rawUrlArg: string | null): PolicyOutcome {
   const forbids = reason.filter((id) => set.meta[id]?.effect === 'forbid').sort((a, b) => set.meta[a]!.order - set.meta[b]!.order);
   const first = forbids[0];
@@ -338,7 +295,7 @@ function denyOf(set: CompiledPolicySet, reason: readonly string[], rawUrlArg: st
   return { kind: 'deny', policy: m.name, message, policies: forbids };
 }
 
-/* ------------------------------------------------------------------ evaluator (the flag) */
+/* ------------------------------------------------------------------ evaluator (the switch) */
 
 /** What step 6 records in `policy_trail` besides the step, result and detail. */
 export interface PolicyTrailExtra {
@@ -347,7 +304,6 @@ export interface PolicyTrailExtra {
   groupsUnknown?: string;
   /** The approval policies that determined the call (it needed an approval), or that a held approval satisfied. */
   approval?: string[];
-  shadow?: { result: 'pass' | 'fail'; policy?: string; message?: string; errors?: string[] };
 }
 
 export interface PolicyStepResultOf {
@@ -355,73 +311,43 @@ export interface PolicyStepResultOf {
   trail: PolicyTrailExtra;
 }
 
-function legacyOutcome(input: PolicyInput, rules: readonly PolicySpec[], o: LegacyOptions = {}): PolicyOutcome {
-  const r = evaluatePolicies(rules, input.tool, input.args, input.history, input.now, o);
-  return r.deny ? { kind: 'deny', policy: r.policy, message: r.message, policies: [] } : { kind: 'allow', policies: [] };
-}
+const ALLOW: PolicyStepResultOf = Object.freeze({ outcome: Object.freeze({ kind: 'allow', policies: [] }) as PolicyOutcome, trail: Object.freeze({}) });
 
-const isDeny = (o: PolicyOutcome) => o.kind !== 'allow';
-
-/** True when both engines answer the same for the agent (allow/deny, policy name and message). */
-export function sameAnswer(a: PolicyOutcome, b: PolicyOutcome): boolean {
-  if (a.kind === 'allow' || b.kind === 'allow') return a.kind === b.kind;
-  if (a.kind === 'refuse' || b.kind === 'refuse') return false;
-  return a.policy === b.policy && a.message === b.message;
-}
-
+/**
+ * The policy step. `enabled` (`NEUROUTER_POLICIES`, default on): the Cedar engine decides every call. Off: the step is
+ * skipped (the pipeline does not call `evaluate`), every query here answers "no policies" and the engine is not loaded.
+ */
 export class PolicyEvaluator {
-  readonly mode: PolicyEngineMode;
+  readonly enabled: boolean;
+  /** The Cedar engine; null when policies are off. A load failure with policies on fails boot (closed). */
   readonly engine: CedarEngine | null;
-  readonly fixes: PolicyFixes;
-  /** Native Cedar policies per environment (P3 storage; tests). Never read in legacy mode. */
+  /** Native Cedar policies and layers per environment (published policy sets; tests). */
   native: NativeSets | null;
-  /**
-   * Whether an environment's stored policies hold approval rules (`@approval`). Legacy and shadow do not enforce native
-   * Cedar; there an approval rule fails closed: every write of the environment is refused (`nr:approval-needs-cedar`).
-   */
-  approvalRules: ((environmentId: string) => boolean) | null;
-  constructor(private readonly o: { mode: PolicyEngineMode; metrics?: Metrics; log?: CedarEngineOptions['log']; engine?: CedarEngine; fixes?: PolicyFixes; native?: NativeSets; approvalRules?: (environmentId: string) => boolean }) {
-    this.mode = o.mode;
-    this.approvalRules = o.approvalRules ?? null;
-    this.fixes = o.fixes ?? policyFixes(o.mode);
+  constructor(o: { enabled?: boolean; metrics?: Metrics; log?: CedarEngineOptions['log']; engine?: CedarEngine; native?: NativeSets } = {}) {
+    this.enabled = o.enabled ?? true;
     this.native = o.native ?? null;
-    // `legacy` never loads the wasm engine; a load failure in `cedar` mode fails boot (closed)
-    let engine: CedarEngine | null = null;
-    if (o.mode !== 'legacy') {
-      try {
-        engine = o.engine ?? new CedarEngine({ ...(o.metrics ? { metrics: o.metrics } : {}), ...(o.log ? { log: o.log } : {}) });
-      } catch (err) {
-        if (o.mode === 'cedar') throw err;
-        o.log?.error({ err }, 'policy engine failed to load; shadow mode is off');
-      }
-    }
-    this.engine = engine;
+    this.engine = this.enabled ? (o.engine ?? new CedarEngine({ ...(o.metrics ? { metrics: o.metrics } : {}), ...(o.log ? { log: o.log } : {}) })) : null;
   }
 
-  /** The legacy evaluator's options for the fixes in effect. */
-  private get legacyOptions(): LegacyOptions {
-    return this.fixes.emptyLists ? { emptyListsNameNothing: true } : {};
-  }
-
-  /** The environment's native Cedar set (with its compiled YAML rules), when the engine runs and one is configured. */
+  /** The environment's layered set (org layer, native Cedar, default effect), when one is published. */
   nativeSet(environmentId: string, rules: readonly PolicySpec[]): EngineSet | null {
-    if (this.mode === 'legacy' || !this.engine || !this.native) return null;
+    if (!this.engine || !this.native) return null;
     return this.native(environmentId, rules);
   }
 
-  /** The policy set a Cedar decision uses: the native set, else the compiled YAML rules. */
+  /** The policy set a decision uses: the layered set, else the compiled YAML rules. */
   setFor(environmentId: string, rules: readonly PolicySpec[], native?: EngineSet | null): EngineSet {
-    return native ?? this.nativeSet(environmentId, rules) ?? compiledFor(rules, { emptyLists: this.fixes.emptyLists });
+    return native ?? this.nativeSet(environmentId, rules) ?? compiledFor(rules);
   }
 
-  /** Whether the environment has any policy besides the built-ins (YAML rules or native Cedar). */
+  /** Whether the environment has any policy besides the built-ins (YAML rules or native Cedar); false when off. */
   hasPolicies(environmentId: string, rules: readonly PolicySpec[]): boolean {
-    return rules.length > 0 || this.nativeSet(environmentId, rules) !== null;
+    return this.enabled && (rules.length > 0 || this.nativeSet(environmentId, rules) !== null);
   }
 
   /** Whether a decision may read the task's data-flow history (a `sequence` rule, or native Cedar policies). */
   readsHistory(environmentId: string, rules: readonly PolicySpec[]): boolean {
-    return rules.some((r) => r.deny.sequence) || this.nativeSet(environmentId, rules) !== null;
+    return this.enabled && (rules.some((r) => r.deny.sequence) || this.nativeSet(environmentId, rules) !== null);
   }
 
   /**
@@ -430,38 +356,19 @@ export class PolicyEvaluator {
    * only the policies recorded on it (a call that needs another approval stays an `approval` outcome).
    */
   evaluate(slotId: string, rules: readonly PolicySpec[], input: PolicyInput, native?: EngineSet, o: { approved?: ReadonlySet<string> } = {}): PolicyStepResultOf {
-    if (this.mode !== 'cedar' && input.tool.risk.write && this.approvalRules?.(input.ctx.environment.id)) {
-      const message = 'This environment has approval policies, and approvals need NEUROUTER_POLICY_ENGINE=cedar; its writes are refused until then.';
-      return { outcome: { kind: 'deny', policy: NR_APPROVAL_NEEDS_CEDAR, message, policies: [] }, trail: {} };
-    }
-    if (this.mode === 'legacy' || !this.engine) return { outcome: legacyOutcome(input, rules, this.legacyOptions), trail: {} };
+    if (!this.engine) return ALLOW;
     const set = this.setFor(input.ctx.environment.id, rules, native);
-    let cedar = this.engine.decide(slotId, set, input);
+    const cedar = this.engine.decide(slotId, set, input);
     if (o.approved && hasApprovals(set)) {
       const hard = this.engine.decide(`${slotId}#hard`, hardSetOf(set), input);
-      if (hard.kind !== 'allow') cedar = hard;
-      else if (cedar.kind === 'approval' && cedar.policies.every((id) => o.approved!.has(id))) {
-        if (this.mode === 'cedar') return { outcome: { kind: 'allow', policies: hard.policies }, trail: { ...trailOf(hard), approval: cedar.policies } };
-      }
+      if (hard.kind !== 'allow') return { outcome: hard, trail: trailOf(hard) };
+      if (cedar.kind === 'approval' && cedar.policies.every((id) => o.approved!.has(id))) return { outcome: { kind: 'allow', policies: hard.policies }, trail: { ...trailOf(hard), approval: cedar.policies } };
     }
-    if (this.mode === 'cedar') return { outcome: cedar, trail: trailOf(cedar) };
-    const legacy = legacyOutcome(input, rules, this.legacyOptions);
-    const shadowed = this.shadowed(legacy, cedar, { tool: input.tool.name, environment: input.ctx.environment.id });
-    // shadow: the legacy evaluator decides, but it has no approval outcome. A call an approval policy matches is
-    // refused rather than let through unapproved (fail closed); approvals themselves need the cedar engine.
-    if (cedar.kind === 'approval' && legacy.kind === 'allow') {
-      const message = `This call needs an approval (${cedar.message}), and approvals need NEUROUTER_POLICY_ENGINE=cedar; it was refused.`;
-      return { outcome: { kind: 'deny', policy: NR_APPROVAL_NEEDS_CEDAR, message, policies: cedar.policies }, trail: shadowed.trail };
-    }
-    return shadowed;
+    return { outcome: cedar, trail: trailOf(cedar) };
   }
 
-  /**
-   * The environment's policy set and its hard set when it has approval policies and the cedar engine decides; null
-   * otherwise (no approval flow: legacy has no approval outcome, shadow refuses such calls).
-   */
+  /** The environment's policy set and its hard set when it has approval policies; null otherwise (and when off). */
   approvalSets(environmentId: string, rules: readonly PolicySpec[]): { full: EngineSet; hard: EngineSet } | null {
-    if (this.mode !== 'cedar' || !this.engine) return null;
     const full = this.nativeSet(environmentId, rules);
     if (!full || !hasApprovals(full)) return null;
     return { full, hard: hardSetOf(full) };
@@ -469,29 +376,14 @@ export class PolicyEvaluator {
 
   /**
    * A script run (`Action::"scripts/run"`, §8.4), once before it runs. Only native Cedar policies can name this action
-   * (every compiled YAML rule is scoped to `Action::"tools/call"`), so the legacy evaluator and YAML-only sets allow it
-   * without evaluating anything.
+   * (every compiled YAML rule is scoped to `Action::"tools/call"`), so YAML-only sets allow it without evaluating anything.
    */
   evaluateScript(rules: readonly PolicySpec[], input: ScriptPolicyInput, native?: EngineSet): PolicyStepResultOf {
-    const allow: PolicyOutcome = { kind: 'allow', policies: [] };
-    if (this.mode === 'legacy' || !this.engine) return { outcome: allow, trail: {} };
+    if (!this.engine) return ALLOW;
     const set = native ?? this.nativeSet(input.ctx.environment.id, rules);
-    if (!set) return { outcome: allow, trail: {} };
+    if (!set) return ALLOW;
     const cedar = this.engine.decideScript(input.ctx.environment.id, set, input);
-    if (this.mode === 'cedar') return { outcome: cedar, trail: trailOf(cedar) };
-    return this.shadowed(allow, cedar, { tool: 'scripts/run', environment: input.ctx.environment.id });
-  }
-
-  /** Shadow mode: legacy decides; Cedar's answer is compared, counted and (when different) logged and put on the trail. */
-  private shadowed(legacy: PolicyOutcome, cedar: PolicyOutcome, where: { tool: string; environment: string }): PolicyStepResultOf {
-    const agree = sameAnswer(legacy, cedar);
-    this.o.metrics?.policyShadowEvaluations.inc({ outcome: cedar.kind === 'error' ? 'error' : agree ? 'agree' : 'mismatch' });
-    // agreement: the trail carries what Cedar determined (the policy ids), as in cedar mode
-    if (agree) return { outcome: legacy, trail: trailOf(cedar) };
-    this.o.metrics?.policyShadowMismatch.inc({ legacy: isDeny(legacy) ? 'deny' : 'allow', cedar: cedar.kind });
-    this.o.log?.warn({ ...where, legacy: summary(legacy), cedar: summary(cedar) }, 'policy shadow mismatch');
-    const shadow: PolicyTrailExtra['shadow'] = cedar.kind === 'allow' ? { result: 'pass' } : cedar.kind === 'refuse' ? { result: 'fail', policy: 'refuse', message: `${cedar.arg} ${cedar.reason}` } : { result: 'fail', policy: cedar.policy, message: cedar.message, ...(cedar.kind === 'error' ? { errors: cedar.errors } : {}) };
-    return { outcome: legacy, trail: { shadow } };
+    return { outcome: cedar, trail: trailOf(cedar) };
   }
 }
 
@@ -517,29 +409,27 @@ function rulesId(rules: readonly PolicySpec[]): number {
 }
 
 /**
- * Discovery marks of `tools` (only marked tools are in the map). No rules: an empty map at no cost.
+ * Discovery marks of `tools` (only marked tools are in the map). No rules, or policies off: an empty map at no cost.
  *
- * YAML rules are classified from their structure (`shorthandMark`), whatever the engine: partial evaluation gives
- * the same answers for compiled YAML (tested) but costs ~4 ms per tool on a cold cache, because the partial API
- * parses the policy text on every call. A set with native Cedar policies is classified by partial evaluation.
+ * YAML rules are classified from their structure (`shorthandMark`): partial evaluation gives the same answers for
+ * compiled YAML (a property test checks it on random rule lists) but costs ~4 ms per tool on a cold cache, because the
+ * partial API parses the policy text on every call. A layered set (native Cedar, the org layer, a default deny) is
+ * classified by partial evaluation.
  */
 export function policyMarks(ev: PolicyEvaluator, cache: PolicyMarksCache, input: MarksInput): Map<string, PolicyMark> {
   const out = new Map<string, PolicyMark>();
+  const engine = ev.engine;
+  if (!engine) return out;
   const { ctx, rules, tools, buildHash } = input;
   const native = input.native ?? ev.nativeSet(ctx.environment.id, rules);
   if (!rules.length && !native) return out;
-  const engine = ev.mode === 'legacy' ? null : ev.engine;
-  const set = engine && native ? native : null;
-  const q1 = ev.fixes.emptyLists;
-  const key = `${ctx.environment.id}|${set ? set.hash : rulesId(rules)}|${buildHash}|${set ? `cedar|${principalKey(set, ctx)}` : `yaml${q1 ? '|q1' : ''}`}`;
+  const key = `${ctx.environment.id}|${native ? native.hash : rulesId(rules)}|${buildHash}|${native ? `cedar|${principalKey(native, ctx)}` : 'yaml'}`;
   const known = cache.get(key);
   for (const t of tools) {
-    // composites are marked once their own calls are checked (S1)
-    if (t.kind === 'composite' && !ev.fixes.composites) continue;
     let m = known.get(t.name);
     if (m === undefined) {
       try {
-        m = set && engine ? cedarMark(engine.host.cedar, set, ctx, t) : shorthandMark(rules, t, q1 ? { emptyListsNameNothing: true } : {});
+        m = native ? cedarMark(engine.host.cedar, native, ctx, t) : shorthandMark(rules, t);
       } catch {
         m = null;
       }
@@ -548,10 +438,6 @@ export function policyMarks(ev: PolicyEvaluator, cache: PolicyMarksCache, input:
     if (m) out.set(t.name, m);
   }
   return out;
-}
-
-function summary(o: PolicyOutcome): string {
-  return o.kind === 'allow' ? 'allow' : o.kind === 'refuse' ? `refuse:${o.arg}` : `${o.kind}:${o.policy}`;
 }
 
 /** Trail fields for a Cedar decision: the determining ids (left out when only the default allow decided) and errors. */

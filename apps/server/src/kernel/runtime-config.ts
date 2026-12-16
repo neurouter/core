@@ -111,7 +111,7 @@ export interface PolicyLayersRuntime extends PolicyLayers {
 }
 
 /**
- * Puts the published layers on an environment: `policies` = org shorthand + env shorthand (legacy order: org first),
+ * Puts the published layers on an environment: `policies` = org shorthand + env shorthand (org first),
  * and `policyLayers` when the org layer, native Cedar or a default deny is present.
  */
 export function applyPublishedLayers(env: EnvironmentRuntime, layers: PublishedLayers): EnvironmentRuntime {
@@ -144,7 +144,7 @@ export interface EnvironmentRuntime {
   codeMode: boolean;
   limits: EnvLimits;
   /**
-   * Shorthand rules the legacy evaluator runs, in order: the org layer's, then the environment's (the published
+   * Shorthand rules (compiled to Cedar), in order: the org layer's, then the environment's (the published
    * revision; `environments.policies` when the environment has no policy set yet).
    */
   policies: PolicySpec[];

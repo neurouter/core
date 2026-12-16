@@ -4,7 +4,7 @@ import { compileShorthand, NR_DEFAULT_ALLOW, type CompiledPolicySet, type Shorth
  * Layering (org vs environment). The set evaluated for a call is the built-ins, then the organization's rules, then
  * the environment's rules, then the environment's default. Cedar's "a satisfied forbid wins" means an environment
  * `permit` can never undo an org `forbid`; precedence (`order`) only picks which deny is reported: built-ins first,
- * then org rules in order, then environment rules in order (the legacy "first deny wins").
+ * then org rules in order, then environment rules in order ("first deny wins").
  *
  * This module layers shorthand rules (pure, no engine). Native Cedar text needs the engine to parse; the server appends
  * it per layer (shorthand of a layer first, then its native policies).
@@ -19,8 +19,6 @@ export interface ShorthandLayers {
   env: readonly ShorthandPolicy[];
   /** The environment's answer when nothing decides: `allow` (default) keeps `nr:default-allow`, `deny` drops it. */
   defaultEffect?: 'allow' | 'deny';
-  /** `NEUROUTER_POLICY_EMPTY_LISTS`: `tools: []` / `tags: []` name no tool (see `CompileOptions`). */
-  emptyListsNameNothing?: boolean;
 }
 
 /** The layer of a policy id (`nr:`, `org:`, `env:`). */
@@ -37,9 +35,8 @@ export function layerOf(id: string): 'nr' | PolicyScope | null {
  */
 export function compileLayeredShorthand(l: ShorthandLayers): CompiledPolicySet {
   const orgRules = l.org ?? [];
-  const q1 = l.emptyListsNameNothing ? { emptyListsNameNothing: true } : {};
-  const org = orgRules.length ? compileShorthand(orgRules, { scope: 'org', orderBase: 1, ...q1 }) : null;
-  const env = compileShorthand(l.env, { scope: 'env', orderBase: orgRules.length + 1, derivedBase: org?.derived.length ?? 0, ...q1 });
+  const org = orgRules.length ? compileShorthand(orgRules, { scope: 'org', orderBase: 1 }) : null;
+  const env = compileShorthand(l.env, { scope: 'env', orderBase: orgRules.length + 1, derivedBase: org?.derived.length ?? 0 });
   let out: CompiledPolicySet = env;
   if (org) {
     const policies: Record<string, string> = {};

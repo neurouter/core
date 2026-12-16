@@ -23,7 +23,7 @@ import type { Call, EnvelopeErrorCode, ErrorInfo, Truncated } from '../envelope/
 import { NO_RESULT, v1Result } from '../envelope/v1.js';
 import { envLabel, killSwitchFor, resolveVisibleTool, writeEnabled, type Confirmer, type InvokeOptions, type McpToolResult, type Pipeline, type PlannedChange, type ToolOutcome } from '../pipeline/pipeline.js';
 import { POLICY_ERROR_MESSAGE, type PolicyTrailExtra } from '../pipeline/cedar.js';
-import type { PriorCall } from '../pipeline/legacy-policy.js';
+import type { PriorCall } from '../pipeline/cedar-request.js';
 import { NR_POLICY_ERROR } from '@neurouter/shared/policy';
 import type { OpsTools } from '../ops/ops.js';
 import { opFor, reportEnabled } from '../ops/ops.js';
@@ -393,7 +393,7 @@ export class ScriptRunner {
     } finally {
       this.running.set(key, (this.running.get(key) ?? 1) - 1);
       // the run's stored data-flow history (replayed reads, a dry run's reads) is written before the answer goes back
-      if (this.d.pipeline.policy.fixes.persistHistory) await this.d.tracker.flushHistory(ctx.taskId).catch(() => undefined);
+      await this.d.tracker.flushHistory(ctx.taskId).catch(() => undefined);
     }
   }
 
@@ -433,7 +433,7 @@ export class ScriptRunner {
     const named = scriptFunctions(code, allowedTools(ctx)).map((t) => t.name);
     let history: PriorCall[];
     try {
-      history = ev.fixes.persistHistory ? await this.d.tracker.policyHistory(ctx.taskId, ctx.tenantId) : this.d.tracker.callHistory(ctx.taskId);
+      history = await this.d.tracker.policyHistory(ctx.taskId, ctx.tenantId);
     } catch {
       return this.scriptDenied(ctx, code, mode, NR_POLICY_ERROR, POLICY_ERROR_MESSAGE, { errors: ['task history unavailable'] });
     }
@@ -903,12 +903,10 @@ export class ScriptRunner {
       const hit = o.replay?.use.take(key);
       if (hit) {
         // S3: the dry run's decision was made then, as a dry run; the policies decide the replayed read again, now
-        if (this.d.pipeline.policy.fixes.replayCheck) {
-          const check = await this.d.pipeline.invoke(ctx, t.name, args, { ...opts, policyOnly: true });
-          if (!check.ok) {
-            innerFailed = true;
-            return denied(check);
-          }
+        const check = await this.d.pipeline.invoke(ctx, t.name, args, { ...opts, policyOnly: true });
+        if (!check.ok) {
+          innerFailed = true;
+          return denied(check);
         }
         replayed++;
         // a replayed read is this run's call: it enters the task's data-flow history here, in the script's order
