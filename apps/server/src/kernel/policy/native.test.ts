@@ -56,6 +56,7 @@ describe('lintNative', () => {
   const lint = (text: string, scope: 'org' | 'env', d: 'allow' | 'deny' = 'allow') => lintNative(parseNative(cedar, text, scope).policies, scope, d).map((i) => `${i.severity}:${i.code}`);
   it('org: per-tool actions are errors; context.args and permits are warnings', () => {
     expect(lint('forbid (principal, action == Action::"get_pet_by_id", resource);', 'org')).toContain('error:org_per_tool_action');
+    expect(lint('forbid (principal, action == Action::"scripts/run", resource) when { context.env.kind == "prod" };', 'org')).toEqual([]);
     expect(lint('forbid (principal, action in Action::"tools/call", resource) when { context.args.x == 1 };', 'org')).toEqual(['warning:org_context_args']);
     expect(lint('permit (principal, action in Action::"tools/call", resource) when { resource.read_only };', 'org')).toEqual(['warning:org_permit']);
   });
@@ -125,7 +126,7 @@ describe('validateLayer', () => {
       const v = validateLayer({ scope: 'env', defaultEffect: 'allow', shorthand: [], cedar: text }, [target]);
       const envs = cedar.getValidRequestEnvsPolicy(text as never, schema as never);
       expect(envs.type).toBe('success');
-      const actions = envs.type === 'success' ? envs.actions.filter((a) => a !== 'Action::"tools/call"') : [];
+      const actions = envs.type === 'success' ? envs.actions.filter((a) => a !== 'Action::"tools/call"' && a !== 'Action::"scripts/run"') : [];
       expect(v.policies[0]!.appliesTo, text).toBe(actions.length);
     }
   });

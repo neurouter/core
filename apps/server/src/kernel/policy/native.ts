@@ -151,7 +151,8 @@ export function contextAttrs(json: PolicyJson): Set<string> {
 export function lintNative(policies: readonly NativePolicy[], scope: 'org' | 'env', defaultEffect: 'allow' | 'deny'): PolicyIssue[] {
   const out: PolicyIssue[] = [];
   for (const p of policies) {
-    const actions = scopeActions(p.json.action).filter((a) => a !== 'tools/call');
+    // the action groups every server's schema has (`tools/call`, `scripts/run`) are fine in org rules
+    const actions = scopeActions(p.json.action).filter((a) => a !== 'tools/call' && a !== 'scripts/run');
     const ctx = contextAttrs(p.json);
     if (scope === 'org' && actions.length) out.push({ severity: 'error', code: 'org_per_tool_action', message: `${p.id} names the action${actions.length > 1 ? 's' : ''} ${actions.map((a) => `Action::"${a}"`).join(', ')}; org policies apply to every server, so use action in Action::"tools/call" and resource attributes`, policyId: p.id });
     if (scope === 'org' && ctx.has('args')) out.push({ severity: 'warning', code: 'org_context_args', message: `${p.id} reads context.args, whose types differ between servers; org policies should read arguments through context.call tags (context.call.getTag("<arg>"))`, policyId: p.id });

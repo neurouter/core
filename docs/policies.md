@@ -30,7 +30,7 @@ first in this order: built-ins, then organization shorthand rules, organization 
 environment Cedar (each in the order written).
 
 Write organization rules so that they fit every server: they must not name a per-tool action
-(`Action::"delete_pet"`), because that action doesn't exist on other servers and validation would fail there. Use
+(`Action::"delete_pet"`; `Action::"tools/call"` and `Action::"scripts/run"` are fine), because that action doesn't exist on other servers and validation would fail there. Use
 `action in Action::"tools/call"` with resource attributes (`resource.destructive`, `resource.tags`,
 `resource.name`) instead. Argument types differ between servers too, so organization rules should read arguments
 as text through call tags (`context.call.getTag("account_id")`), not through `context.args`.
@@ -104,6 +104,8 @@ with `GET /api/servers/:id/builds/:buildId/cedar-schema` (any member can) to use
 | `context.time` | `now` (datetime), `utc_minute` (minute of the UTC day), `local["<IANA zone>"]` (minute of the local day; only zones a shorthand rule of the set names). |
 | `context.task` | Calls earlier in the task: `present`, `ok_tools`, `ok_tags`, `calls`. |
 | `context.client`, `context.ip` | Asserted by the agent's client: don't grant access on them (validation warns on a `permit` that reads them). |
+| `principal.role`, `principal.email_domain` | The member's organization role and email domain (guard with `has`); see [policy-engine.md](policy-engine.md#principal-attributes-role-and-email_domain). |
+| `Action::"scripts/run"` | A `run_script` call, checked once before the script runs; native Cedar only. See [policy-engine.md](policy-engine.md#actionscriptsrun). Organization rules may name it. |
 
 ## Fail-closed semantics
 
@@ -232,13 +234,14 @@ Add `--org-rules` / `--org-cedar` to test with an organization layer.
 
 ## Engines
 
-`NEUROUTER_POLICY_ENGINE` selects the engine:
+The engine (`NEUROUTER_POLICY_ENGINE`) and the fix flags are described in [policy-engine.md](policy-engine.md). What
+each engine does with stored policy sets:
 
-- `legacy` (default): the original evaluator. It enforces the shorthand rules of the organization and the
-  environment. It does **not** enforce native Cedar or `defaultEffect: deny`: those are stored and validated, the
-  console and API say "not enforced", and the server logs a warning at boot and per environment.
-- `shadow`: legacy decides; Cedar evaluates the same shorthand layers alongside and mismatches are counted.
-- `cedar`: Cedar decides with the whole set, including native policies and the default effect.
+- `legacy` (default) and `shadow` enforce the shorthand rules of the organization and the environment (organization
+  rules first). They do **not** enforce native Cedar or `defaultEffect: deny`: those are stored and validated, the
+  console and the API list them under "not enforced", and the server logs a warning at boot (and, in `shadow`, once
+  per published set). `shadow` compares the two engines on the shorthand rules only.
+- `cedar` decides with the whole set: built-ins, both layers' shorthand and native Cedar, and the default effect.
 
 Switch to `cedar` before relying on native policies or a default deny.
 
