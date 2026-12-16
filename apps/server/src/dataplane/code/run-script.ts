@@ -661,7 +661,7 @@ export class ScriptRunner {
         null,
       );
     }
-    // a dry run's calls are its own data-flow history, never the task's (only executed calls are)
+    // a dry run's calls are its own data-flow history; what reached the agent joins the task's (answeredByDryRun)
     const runHistory: RunCall[] = [];
     const ctx: RunContext = { ...ctx0, taskId, via: 'script', mode: 'code', scriptRunId: runId, dryRun: mode === 'dry_run', ...(mode === 'dry_run' ? { runHistory } : {}) };
     /** What the run is recorded as: a probe that planned no write was the execute (B1). */
