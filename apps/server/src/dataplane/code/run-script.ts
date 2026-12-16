@@ -13,6 +13,7 @@ import type { Metrics } from '../../kernel/observability/metrics.js';
 import type { ResultPages } from '../shaping/result-pages.js';
 import type { TaskTracker } from '../tasks/tracker.js';
 import type { RunContext } from '../pipeline/context.js';
+import type { PriorCall } from '../pipeline/legacy-policy.js';
 import { errorResult } from '../pipeline/errors.js';
 import type { QuotaEnforcer } from '../../kernel/quotas/quotas.js';
 import type { TenantRef } from '../../kernel/tenancy/types.js';
@@ -356,8 +357,12 @@ export class ScriptRunner {
     // B1 (0.3.4): the dry run's reads are real upstream calls; its read responses are kept for this call's execute pass
     const reads = new ReadReplay();
     const dry = await this.runOnce(executor, ctx, code, 'dry_run', inputs, callAs, signal, { probe: true, record: reads });
-    // no write planned: the dry run made every call the execute would make, so it is the execute (recorded as one)
-    if (!dry.planned.length) return { result: dry.result, draft: dry.draft };
+    // no write planned: the dry run made every call the execute would make, so it is the execute (recorded as one),
+    // and its calls are the task's executed calls
+    if (!dry.planned.length) {
+      for (const call of dry.history) this.d.tracker.remember(dry.taskId, call);
+      return { result: dry.result, draft: dry.draft };
+    }
     if (dry.status !== 'ok') return { result: dry.result, draft: dry.draft };
     const replay = { use: reads, from: dry.runId };
     const destructive = dry.planned.filter((p) => destructiveTools.has(p.tool));
@@ -651,7 +656,9 @@ export class ScriptRunner {
         null,
       );
     }
-    const ctx: RunContext = { ...ctx0, taskId, via: 'script', mode: 'code', scriptRunId: runId, dryRun: mode === 'dry_run' };
+    // a dry run's calls are its own data-flow history, never the task's (only executed calls are)
+    const runHistory: PriorCall[] = [];
+    const ctx: RunContext = { ...ctx0, taskId, via: 'script', mode: 'code', scriptRunId: runId, dryRun: mode === 'dry_run', ...(mode === 'dry_run' ? { runHistory } : {}) };
     /** What the run is recorded as: a probe that planned no write was the execute (B1). */
     const recordedMode = (): 'dry_run' | 'execute' => (o.probe && mode === 'dry_run' && !planned.length ? 'execute' : mode);
     let replayed = 0;
@@ -711,7 +718,7 @@ export class ScriptRunner {
       const resultChars = lim.resultChars ?? SCRIPT_RESULT_CHARS;
       const agentCut = ctx.contract === 2 && status === 'ok' && !body.truncated ? await this.agentCut(ctx, value ?? null, resultChars) : null;
       const draft = this.scriptDraft(ctx, status, { ...body, agentCut, resultChars, listNotes: lists.notes() }, value ?? null, mode, planned, callAs, { calls, left: { calls: Math.max(0, lim.maxToolCalls - calls), seconds: Math.max(0, Math.floor((lim.wallTimeSec * 1000 - (ended - started)) / 1000)) } }, innerErrors, { [META_CALL_ID]: auditId, [META_TASK_ID]: taskId, 'dev.neurouter/script-run-id': runId }, { code, inputs });
-      return { status, planned, runId, result: v1Result(text.length > resultChars ? `${text.slice(0, resultChars - 42)}… (truncated preview)` : text, structured, meta, isError), draft };
+      return { status, planned, runId, taskId, history: runHistory, result: v1Result(text.length > resultChars ? `${text.slice(0, resultChars - 42)}… (truncated preview)` : text, structured, meta, isError), draft };
     };
     /** contract 2: the error objects raised into the script (by JSON message), so an uncaught one becomes the run's error */
     const innerErrors = new Map<string, InnerError>();
@@ -764,6 +771,8 @@ export class ScriptRunner {
       const hit = o.replay?.use.take(key);
       if (hit) {
         replayed++;
+        // a replayed read is this run's call: it enters the task's data-flow history here, in the script's order
+        this.d.tracker.remember(taskId, { tool: t.name, tags: t.tags, ok: true });
         return hit;
       }
       const out = await this.d.pipeline.invoke(ctx, t.name, args, opts);
@@ -885,6 +894,10 @@ interface RunOnce {
   planned: PlannedChange[];
   draft: Draft;
   runId: string;
+  /** The task the run belongs to (opened by the run when the request had none). */
+  taskId: string;
+  /** A dry run's calls in order (data-flow history; empty for an execute run). */
+  history: PriorCall[];
 }
 
 /** A script's tool call through the pipeline (scripts: `planned`, `pace`, `position`, `signal`). */
