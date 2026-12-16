@@ -12,8 +12,10 @@ import { evaluatePolicies } from './legacy-policy.js';
 /**
  * Policy evaluation at pipeline step 6. `NEUROUTER_POLICY_ENGINE`:
  * - `legacy` (default): the 0.6.13 evaluator decides (`legacy-policy.ts`); the wasm engine is not loaded.
- * - `shadow`: legacy decides; Cedar runs beside it, and a different answer is logged and counted
- *   (`neurouter_policy_shadow_mismatch_total`, `policy_trail` `shadow`).
+ * - `shadow`: legacy decides; Cedar runs beside it. Every comparison is counted by outcome
+ *   (`neurouter_policy_shadow_evaluations_total{outcome=agree|mismatch|error}`); a different answer is also logged and
+ *   counted (`neurouter_policy_shadow_mismatch_total`, `policy_trail` `shadow`), and an agreeing one records Cedar's
+ *   determining policy ids in `policy_trail` as cedar mode does.
  * - `cedar`: Cedar decides. The YAML rules compile to Cedar (bug-compatible); built-ins and the default allow are
  *   Cedar policies too, so the engine runs on every call.
  *
@@ -291,7 +293,10 @@ export class PolicyEvaluator {
     const cedar = this.engine.decide(slotId, set, input);
     if (this.mode === 'cedar') return { outcome: cedar, trail: trailOf(cedar) };
     const legacy = legacyOutcome(input, rules);
-    if (sameAnswer(legacy, cedar)) return { outcome: legacy, trail: {} };
+    const agree = sameAnswer(legacy, cedar);
+    this.o.metrics?.policyShadowEvaluations.inc({ outcome: cedar.kind === 'error' ? 'error' : agree ? 'agree' : 'mismatch' });
+    // agreement: the trail carries what Cedar determined (the policy ids), as in cedar mode
+    if (agree) return { outcome: legacy, trail: trailOf(cedar) };
     this.o.metrics?.policyShadowMismatch.inc({ legacy: isDeny(legacy) ? 'deny' : 'allow', cedar: cedar.kind });
     this.o.log?.warn({ tool: input.tool.name, environment: input.ctx.environment.id, legacy: summary(legacy), cedar: summary(cedar) }, 'policy shadow mismatch');
     const shadow: PolicyTrailExtra['shadow'] = cedar.kind === 'allow' ? { result: 'pass' } : cedar.kind === 'refuse' ? { result: 'fail', policy: 'refuse', message: `${cedar.arg} ${cedar.reason}` } : { result: 'fail', policy: cedar.policy, message: cedar.message, ...(cedar.kind === 'error' ? { errors: cedar.errors } : {}) };
