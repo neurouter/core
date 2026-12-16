@@ -126,12 +126,20 @@ describe('search_tools policy marks', () => {
 
 describe('demotion of forbidden hits', () => {
   const h = (name: string, score: number, status?: 'forbidden' | 'restricted') => ({ name, score, ...(status ? { policy: { status, reason: 'r' } } : {}) });
-  it('drops a forbidden hit below usable hits that match about as well, not below much worse ones', () => {
-    const out = demoteForbidden([h('forbidden_top', 0.033, 'forbidden'), h('close', 0.031), h('restricted', 0.0305, 'restricted'), h('far', 0.02)]);
-    expect(out.map((x) => x.name)).toEqual(['close', 'restricted', 'forbidden_top', 'far']);
+  const names = (xs: Array<{ name: string }>) => xs.map((x) => x.name);
+  it('drops a forbidden hit below usable hits that match about as well (within the band), not below worse ones', () => {
+    const out = demoteForbidden([h('get_forbidden', 0.033, 'forbidden'), h('get_close', 0.0315), h('get_restricted', 0.031, 'restricted'), h('get_far', 0.03)], 'fetch the thing');
+    expect(names(out)).toEqual(['get_close', 'get_restricted', 'get_forbidden', 'get_far']);
   });
-  it('an exact-name match (+1) stays first; restricted hits are not demoted; order is stable', () => {
-    expect(demoteForbidden([h('exact', 1.03, 'forbidden'), h('b', 0.033), h('c', 0.033)]).map((x) => x.name)).toEqual(['exact', 'b', 'c']);
-    expect(demoteForbidden([h('r', 0.033, 'restricted'), h('b', 0.032)]).map((x) => x.name)).toEqual(['r', 'b']);
+  it('a forbidden tool the query names keeps its place above tools that are not substitutes', () => {
+    // the live case: `repos_delete` (forbidden) fell from 1st to 4th below other repos_delete_* tools
+    const hits = [h('repos_delete', 0.045, 'forbidden'), h('repos_delete_deployment', 0.0445), h('repos_delete_webhook', 0.044), h('repos_delete_repo_ruleset', 0.0435)];
+    expect(names(demoteForbidden(hits, 'delete a repository'))).toEqual(['repos_delete', 'repos_delete_deployment', 'repos_delete_webhook', 'repos_delete_repo_ruleset']);
+    // the same hits for a query that does not name it: the usable near-ties go first
+    expect(names(demoteForbidden(hits, 'remove a repo webhook'))[0]).toBe('repos_delete_deployment');
+  });
+  it('an exact-name match stays first; restricted hits are not demoted; order is stable', () => {
+    expect(names(demoteForbidden([h('exact', 1.03, 'forbidden'), h('b', 0.033), h('c', 0.033)], 'exact'))).toEqual(['exact', 'b', 'c']);
+    expect(names(demoteForbidden([h('r', 0.033, 'restricted'), h('b', 0.032)], 'q'))).toEqual(['r', 'b']);
   });
 });
