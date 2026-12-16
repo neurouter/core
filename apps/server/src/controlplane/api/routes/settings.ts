@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { stringify } from 'yaml';
 import { createLlmClient } from '@neurouter/evals';
-import { api, clampCodeLimits, DEFAULT_CODE_LIMITS, DETERMINISTIC_JUDGE_MODEL, parseSecretRef, LLM_PROVIDER_KINDS, parseModelRef, PROVIDER_ENV_KEYS, PROVIDER_LABELS, PROVIDER_MODELS, providerForModel, SUPPORTED_PROTOCOL_VERSIONS, type AuditExport, type KeyStatus, type LlmProviderKind, type ModelProvider, type Settings } from '@neurouter/shared';
+import { api, clampCodeLimits, DEFAULT_CODE_LIMITS, DETERMINISTIC_JUDGE_MODEL, parseSecretRef, LLM_PROVIDER_KINDS, parseModelRef, PROVIDER_ENV_KEYS, PROVIDER_LABELS, PROVIDER_MODELS, providerForModel, SUPPORTED_PROTOCOL_VERSIONS, type AuditExport, effectiveIdentityIssuers, type IdentitySettings, type KeyStatus, type LlmProviderKind, type ModelProvider, type Settings } from '@neurouter/shared';
 import type { CommittedAuditRow } from '../../../kernel/audit/writer.js';
 import { pingDatabase } from '../../../kernel/db/index.js';
 import { toIso, toIsoOrNull } from '../../../kernel/lib/clock.js';
@@ -61,6 +61,7 @@ function fileManagedSettings(c: ApiContext): string[] {
     if (st?.discovery) out.push('discovery.nativeSearchClients');
     if (st?.audit?.storeOutputs !== undefined) out.push('audit.storeOutputs');
     if (st?.audit?.webhook !== undefined || st?.audit?.otelLogs !== undefined) out.push('audit.export');
+    if (p.config?.identity !== undefined) out.push('identity.mapping');
     return out;
   } catch {
     return [];
@@ -251,6 +252,20 @@ export async function settingsRoutes(app: FastifyInstance, c: ApiContext): Promi
   });
 
   const tenantRef = (req: FastifyRequest) => requireTenant(req).tenant;
+  const identityView = async (tenantId: string): Promise<IdentitySettings> => {
+    const mapping = await c.identity.mapping(tenantId);
+    return { mapping, effective: effectiveIdentityIssuers(mapping, { oidcGroupsClaim: c.config.env.OIDC_GROUPS_CLAIM }), configManaged: fileManagedSettings(c).includes('identity.mapping') };
+  };
+  // admins only (settings:write), reading included: the mapping decides who is in which policy group
+  route(app, 'settings.identity', api.settings.identity, async (req) => identityView(tenantOf(req)));
+  route(app, 'settings.updateIdentity', api.settings.updateIdentity, async (req) => {
+    const u = requireUser(req);
+    const tid = tenantOf(req);
+    if (fileManagedSettings(c).includes('identity.mapping')) throw new AppError('config_managed', 'identity is set in neurouter.yaml', { extensions: { configPath: c.config.env.NEUROUTER_CONFIG ?? 'neurouter.yaml', configLine: null } });
+    await c.identity.setMapping(tid, req.body.mapping, u.id);
+    return identityView(tid);
+  });
+
   route(app, 'settings.testModel', api.settings.testModel, async (req) => testModel(c, tenantRef(req)));
 
   route(app, 'modelProviders.list', api.modelProviders.list, async (req) => ({ items: await providers(c, tenantRef(req)) }));
@@ -354,6 +369,8 @@ export async function settingsRoutes(app: FastifyInstance, c: ApiContext): Promi
   route(app, 'config.export', api.config.export, async (req, reply) => {
     const servers = await db.selectFrom('servers').selectAll().where('tenant_id', '=', tenantOf(req)).where('status', '!=', 'removed_from_config').orderBy('slug').execute();
     const out: Record<string, unknown> = { version: 1, instance: { name: (await c.settings.get('orgName', tenantOf(req))) ?? c.config.env.ORG_NAME }, settings: { codeMode: { enabled: await c.settings.get('codeModeEnabled', tenantOf(req)) } }, servers: [] as unknown[] };
+    const identity = await c.identity.mapping(tenantOf(req));
+    if (identity) out.identity = identity;
     for (const s of servers) {
       const src = parseJsonColumn<{ url?: string; path?: string }>(s.spec_source) ?? {};
       const envs = await db.selectFrom('environments').selectAll().where('server_id', '=', s.id).where('tenant_id', '=', tenantOf(req)).where('status', '!=', 'removed_from_config').orderBy('created_at').execute();

@@ -27,6 +27,7 @@ import { CursorCodec } from './dataplane/paging/cursor.js';
 import { ConfirmTokens } from './dataplane/pipeline/confirm-token.js';
 import { NamedSecrets } from './kernel/secrets/named-secrets.js';
 import { SETTING_DEFAULTS, SettingsService } from './kernel/settings/settings.service.js';
+import { IdentityService } from './kernel/identity/service.js';
 import { EnvRefGate } from './kernel/secrets/env-refs.js';
 import { SingleTenantResolver, type TenantRef, type TenantResolver } from './kernel/tenancy/index.js';
 import { DEFAULT_MODEL_KEYS, DEFAULT_QUOTAS, DEFAULT_SECRET_REFS, DEFAULT_USAGE, type NeurouterExtensions, type TenantEntitlements } from './extensions.js';
@@ -166,6 +167,8 @@ export function createServices(input: ServiceInputs) {
   const quotas = ext.quotas ?? DEFAULT_QUOTAS;
   const usage = ext.usage ?? DEFAULT_USAGE;
   const settings = new SettingsService(db, clock, coord);
+  // IdP claims and groups mapping (sign-in capture, principals of every plane)
+  const identity = new IdentityService(db, clock, settings, { oidcGroupsClaim: config.env.OIDC_GROUPS_CLAIM });
   /**
    * What the organization's plan includes (extension `entitlements`; core default: everything). A failing hook
    * fails closed for code mode (never advertise what the host may refuse) and reports no limits.
@@ -326,7 +329,7 @@ export function createServices(input: ServiceInputs) {
   const rateLimitStore = coord.backend === 'postgres' && dbs.main.dialect === 'postgres' ? new LeaseRateLimitStore(new PgBucketExecutor(db), clock) : (coord.rateLimit ?? new MemoryRateLimitStore(clock));
   const limiter = new RateLimiter(rateLimitStore);
   const external = config.externalAs ? new ExternalJwtVerifier(config.externalAs) : null;
-  const authenticator = new McpAuthenticator(db, clock, { pepper: config.hashPepper, external, resourceBase: { publicUrl: config.publicUrl, aliases: config.env.NEUROUTER_RESOURCE_ALIASES } }, coord);
+  const authenticator = new McpAuthenticator(db, clock, { pepper: config.hashPepper, external, resourceBase: { publicUrl: config.publicUrl, aliases: config.env.NEUROUTER_RESOURCE_ALIASES }, identity }, coord);
   const tracker = new TaskTracker(db, now, (taskId, tenantId) => void coord.publish('events.task', { taskId, tenantId }).catch(() => {}));
   const errors = new ErrorEvents(db, now);
   const pages = new ResultPages(db, now);
@@ -515,7 +518,7 @@ export function createServices(input: ServiceInputs) {
   return {
     config, logger, clock, dbs, coord, version: input.version,
     extensions: ext, tenancy, quotas, usage, secretRefs, modelKeys, envRefs, entitlementsOf, codeModeFor,
-    settings, keyring, metrics, auditStore, audit, sinkDispatcher, redactionRules: redactionRules!, envelope, secretProvider, namedSecrets, jobs, postCommit,
+    settings, identity, keyring, metrics, auditStore, audit, sinkDispatcher, redactionRules: redactionRules!, envelope, secretProvider, namedSecrets, jobs, postCommit,
     outboundFetch, upstreamFetchFor, embedder, vectorIndex, indexer: indexer!, search,
     runtime, bus, limiter, authenticator, tracker, errors, pages, mock, mockStore, mockNamespaces, credentials, http, pipeline, ops, scripts, dispatcher,
     executor: () => executor, executorHealth, startExecutor,

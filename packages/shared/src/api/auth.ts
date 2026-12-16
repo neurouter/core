@@ -158,6 +158,26 @@ export const PlanEntitlements = z.object({
 });
 export type PlanEntitlements = z.infer<typeof PlanEntitlements>;
 
+/**
+ * The signed-in user's IdP groups and claims in the active organization (`/api/me/identity`), for debugging a
+ * mapping: what the latest sign-in captured and what the mapping makes of it (what policies see).
+ */
+export const MeIdentity = z.object({
+  /** The latest verified sign-in; null when none was captured (e.g. a one-time local link). */
+  source: z.object({ provider: z.string(), issuer: z.string(), capturedAt: z.string() }).nullable(),
+  /** Captured claim values (only the claims a mapping names). */
+  captured: z.record(z.string(), z.union([z.string(), z.array(z.string())])),
+  /** Claims the IdP didn't include (Entra groups overage, distributed claims) or that were invalid or too long. */
+  unresolved: z.array(z.string()),
+  groups: z.array(z.string()),
+  /** The group set is unknown (an unresolved groups claim, too many or invalid values): policies must not read it as empty. */
+  groupsUnknown: z.boolean(),
+  /** Why the groups are unknown (e.g. "groups unknown: sign in again; last sign-in 31 days ago"); null when known. */
+  unknownReason: z.string().nullable(),
+  claims: z.record(z.string(), z.union([z.string(), z.array(z.string())])),
+});
+export type MeIdentity = z.infer<typeof MeIdentity>;
+
 export const meEndpoints = {
   get: endpoint({
     method: 'GET', path: '/api/me', kind: 'json', access: ['user'], tenant: false,
@@ -166,6 +186,10 @@ export const meEndpoints = {
   badges: endpoint({
     method: 'GET', path: '/api/me/badges', kind: 'json', access: ['user'], tenant: false,
     summary: 'Sidebar badge counts', response: Badges,
+  }),
+  identity: endpoint({
+    method: 'GET', path: '/api/me/identity', kind: 'json', access: ['user'],
+    summary: 'My IdP groups and claims in the active organization (latest sign-in, after the mapping)', response: MeIdentity,
   }),
   entitlements: endpoint({
     method: 'GET', path: '/api/me/entitlements', kind: 'json', access: ['user'],

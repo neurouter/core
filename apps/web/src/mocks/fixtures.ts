@@ -23,6 +23,8 @@ export type ContractFixtures = Partial<Record<string, Resolver | object | null>>
 export function problem(status: number, code: string, title: string, detail: string, ext: Record<string, unknown> = {}): Response {
   return HttpResponse.json({ type: problemType(code), title, status, code, detail, requestId: `req_mock_${code}`, ...ext }, { status, headers: { 'content-type': PROBLEM_CONTENT_TYPE } });
 }
+/** The built-in IdP groups defaults (no mapping set): the OIDC_* provider and Microsoft, issuer-qualified. */
+const DEFAULT_IDENTITY = (['oidc', 'microsoft'] as const).map((issuer) => ({ issuer, builtin: true, groups: { claim: 'groups', prefix: `${issuer}:`, map: {}, unmapped: 'keep' as const }, claims: {} }));
 const notFound = (what: string) => problem(404, 'not_found', 'Not found', `${what} not found`);
 
 const p = (ctx: Ctx, k: string) => String(ctx.params[k] ?? '');
@@ -437,6 +439,8 @@ export function contractFixtures(db: MockDb, opts: { demo?: boolean; me?: Me } =
     'me.badges': () => badges(),
     // a self-hosted install: everything available, nothing limited
     'me.entitlements': { plan: null, codeMode: { available: true }, limits: {}, upgradeUrl: null },
+    // a demo sign-in through the OIDC_* provider with two groups
+    'me.identity': { source: { provider: 'oidc', issuer: 'https://idp.example.com', capturedAt: '2026-01-01T00:00:00.000Z' }, captured: { groups: ['engineering', 'support'] }, unresolved: [], groups: ['oidc:engineering', 'oidc:support'], groupsUnknown: false, unknownReason: null, claims: {} },
 
     /* ---------------------------------------------------------------- tenants, members, invites (multi-tenancy spec §2) */
     'tenants.list': (ctx) => {
@@ -1494,6 +1498,8 @@ export function contractFixtures(db: MockDb, opts: { demo?: boolean; me?: Me } =
       if (b.general?.orgName) db.settings.orgName = b.general.orgName;
       return settingsView(db);
     },
+    'settings.identity': { mapping: null, effective: DEFAULT_IDENTITY, configManaged: false },
+    'settings.updateIdentity': { mapping: null, effective: DEFAULT_IDENTITY, configManaged: false },
     'settings.testModel': () => {
       const kind = providerForModel(db.settings.evalModel);
       return kind && db.settings.keys[kind].configured ? { ok: true, model: db.settings.evalModel, latencyMs: 640 } : problem(412, 'llm_key_missing', 'Model provider key missing', 'Add a key for the eval model provider first.');

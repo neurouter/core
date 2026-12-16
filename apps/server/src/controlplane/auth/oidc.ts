@@ -3,6 +3,8 @@ import * as client from 'openid-client';
 export interface OidcCallbackResult {
   claims: Record<string, unknown>;
   idToken: string | null;
+  /** The verified ID token's claims alone (no userinfo): the only source of IdP groups and mapped claims. */
+  idTokenClaims?: Record<string, unknown>;
 }
 
 /** Thin seam over openid-client v6 so login logic is unit-testable with a fake provider. */
@@ -68,7 +70,8 @@ export class OpenIdClientProvider implements OidcProvider {
       expectedNonce: checks.nonce,
       idTokenExpected: true,
     });
-    const claims: Record<string, unknown> = { ...(tokens.claims() ?? {}) };
+    const idTokenClaims: Record<string, unknown> = { ...(tokens.claims() ?? {}) };
+    const claims: Record<string, unknown> = { ...idTokenClaims };
     if (config.serverMetadata().userinfo_endpoint && typeof claims.sub === 'string') {
       try {
         const info = await client.fetchUserInfo(config, tokens.access_token, claims.sub);
@@ -77,7 +80,7 @@ export class OpenIdClientProvider implements OidcProvider {
         // userinfo is optional; the ID token is authoritative
       }
     }
-    return { claims, idToken: tokens.id_token ?? null };
+    return { claims, idToken: tokens.id_token ?? null, idTokenClaims };
   }
 
   /** RP-initiated logout URL when the IdP advertises `end_session_endpoint`. */

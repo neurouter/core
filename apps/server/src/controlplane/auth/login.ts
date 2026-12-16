@@ -9,6 +9,7 @@ import type { Clock } from '../../kernel/lib/clock.js';
 import { randomToken, sha256 } from '../../kernel/lib/crypto.js';
 import { pack, unpack } from '../../kernel/secrets/envelope.js';
 import type { EnvelopeService } from '../../kernel/secrets/envelope.service.js';
+import type { IdentityService } from '../../kernel/identity/service.js';
 import type { UsersService } from '../users/users.service.js';
 import type { OidcProvider } from './oidc.js';
 import type { ProviderIdentity, SocialProvider, SocialProviderId } from './providers.js';
@@ -76,6 +77,8 @@ export class LoginService {
     private readonly cfg: LoginConfig,
     private readonly provider: OidcProvider | null,
     private readonly social: ReadonlyMap<SocialProviderId, SocialProvider> = new Map(),
+    /** Stores the verified claims of each sign-in for the IdP groups mapping (Cedar design §5.5). */
+    private readonly identity: Pick<IdentityService, 'capture'> | null = null,
   ) {}
 
   get oidcEnabled(): boolean {
@@ -168,8 +171,9 @@ export class LoginService {
 
     let claims: Record<string, unknown>;
     let idToken: string | null;
+    let idTokenClaims: Record<string, unknown> | undefined;
     try {
-      ({ claims, idToken } = await this.provider!.callback(currentUrl, { codeVerifier: verifier, state, nonce: row.nonce }));
+      ({ claims, idToken, idTokenClaims } = await this.provider!.callback(currentUrl, { codeVerifier: verifier, state, nonce: row.nonce }));
     } catch (err) {
       return fail('idp_error', `callback_failed:${(err as Error).message.slice(0, 120)}`);
     }
@@ -185,6 +189,9 @@ export class LoginService {
     const name = typeof claims.name === 'string' && claims.name.trim() ? claims.name.trim().slice(0, 200) : email.split('@')[0]!;
     const user = await this.users.upsertOidc({ email, name, issuer: this.provider!.issuer, subject: sub, role: roleFromClaims(claims, this.cfg) });
     if (user.status !== 'active') return fail('disabled', 'user_disabled', user.id);
+    // groups and mapped claims: the verified ID token only (userinfo is merged into `claims` above, never used here)
+    const iss = typeof idTokenClaims?.iss === 'string' ? idTokenClaims.iss : this.provider!.issuer;
+    await this.identity?.capture(user.id, { kind: 'oidc', issuer: iss }, idTokenClaims ?? {});
     this.audit.auth({ tenantId: await this.auditTenant(user.id), userId: user.id, action: 'auth.login', reason: 'oidc', ip: meta.ip ?? null, userAgent: meta.userAgent ?? null });
     return { ok: true, userId: user.id, returnTo: row.return_to, idToken, provider: 'oidc' };
   }
@@ -213,6 +220,8 @@ export class LoginService {
     // social providers carry no group claims: OIDC_DEFAULT_ROLE (the bootstrap email is owner, UsersService)
     const user = await this.users.upsertOidc({ email, name, issuer: ident.issuer, subject: ident.subject, role: this.cfg.defaultRole, provider: id });
     if (user.status !== 'active') return fail('disabled', 'user_disabled', user.id);
+    // Google and Microsoft: the verified ID token; GitHub: none (this sign-in still replaces an older snapshot)
+    await this.identity?.capture(user.id, { kind: id, issuer: ident.issuer }, ident.claims ?? {});
     this.audit.auth({ tenantId: await this.auditTenant(user.id), userId: user.id, action: 'auth.login', reason: id, ip: meta.ip ?? null, userAgent: meta.userAgent ?? null });
     return { ok: true, userId: user.id, returnTo: row.return_to, idToken: null, provider: id };
   }

@@ -12,6 +12,7 @@ export const GLOBAL_TABLES = [
   'tenant_slug_aliases',
   'users',
   'user_identities',
+  'user_claims',
   'web_sessions',
   'oidc_login_states',
   'local_links',

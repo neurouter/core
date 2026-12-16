@@ -1,13 +1,16 @@
 import type { ContractVersion, OutputSchemaMode, Scope, TaskFraming, Via } from '@neurouter/shared';
+import type { IdpAttributes } from '../../kernel/identity/claims.js';
 import type { CallTrace } from '../../kernel/observability/tracing.js';
 import type { RuntimeBundle } from '../../kernel/runtime-config.js';
 import type { TenantRef } from '../../kernel/tenancy/types.js';
 
 export type Principal =
-  | { type: 'api_key'; userId: string; apiKeyId: string; scopes: Scope[]; profile: string | null; purpose: 'user' | 'eval'; name: string; rateLimit: { perMinute: number; burst: number } | null }
+  /** `owner`: the owning user's IdP groups and claims in this organization (the key itself has none). */
+  | { type: 'api_key'; userId: string; apiKeyId: string; scopes: Scope[]; profile: string | null; purpose: 'user' | 'eval'; name: string; rateLimit: { perMinute: number; burst: number } | null; owner?: IdpAttributes }
   /** An OAuth token, or a console user acting in the console (`via: console`: no token or client, both null). */
-  | { type: 'user'; userId: string; oauthTokenId: string | null; oauthClientId: string | null; scopes: Scope[]; familyId: string; name: string; /** a customer of the environment (no Neurouter account) */ customer?: boolean }
-  | { type: 'external'; subject: string; issuer: string; scopes: Scope[]; bearer: string; name: string };
+  | ({ type: 'user'; userId: string; oauthTokenId: string | null; oauthClientId: string | null; scopes: Scope[]; familyId: string; name: string; /** a customer of the environment (no Neurouter account) */ customer?: boolean } & Partial<IdpAttributes>)
+  /** IdP `groups` and allow-listed `claims` (mapped per organization at authentication; never from tool arguments). */
+  | ({ type: 'external'; subject: string; issuer: string; scopes: Scope[]; bearer: string; name: string } & Partial<IdpAttributes>);
 
 export interface ClientInfo {
   name: string | null;

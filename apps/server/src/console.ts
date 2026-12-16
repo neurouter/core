@@ -86,8 +86,9 @@ export function buildApiContext(s: Services, opts: { oidcProvider?: OidcProvider
     },
     oidcProvider,
     opts.socialProviders ?? socialProvidersFromEnv(config.env, enabled, s.outboundFetch as typeof fetch),
+    s.identity,
   );
-  const links = new LocalLinkService(s.dbs.main.db, s.clock, s.users, s.audit, config.publicUrl);
+  const links = new LocalLinkService(s.dbs.main.db, s.clock, s.users, s.audit, config.publicUrl, s.identity);
   const views = new Views(s.dbs.main.db, config.publicUrl, s.namedSecrets, s.envRefs, async (tenantId) => (s.tenancy.multi ? ((await s.tenancy.byId(tenantId))?.slug ?? null) : null));
 
   /**
@@ -95,11 +96,12 @@ export function buildApiContext(s: Services, opts: { oidcProvider?: OidcProvider
    * on Postgres (audit `user_id`, `oauth_client_id`, …): the real user id, and null for the token and client a
    * console session does not have; never a placeholder string (0.4.0 staging F1: `'console'` stopped the audit writer).
    */
-  const adminCtx = (bundle: RuntimeBundle, userId: string): RunContext => ({
+  const adminCtx = async (bundle: RuntimeBundle, userId: string): Promise<RunContext> => ({
     tenantId: bundle.tenantId,
     server: { id: bundle.server.id, slug: bundle.server.slug },
     environment: { id: bundle.environment.id, slug: bundle.environment.slug, kind: bundle.environment.kind },
-    principal: { type: 'user', userId, oauthTokenId: null, oauthClientId: null, scopes: ['tools:read', 'tools:write', 'code:run'], familyId: `console:${userId}`, name: 'console' },
+    // the user's IdP groups and claims in this organization, as on their OAuth tokens
+    principal: { type: 'user', userId, oauthTokenId: null, oauthClientId: null, scopes: ['tools:read', 'tools:write', 'code:run'], familyId: `console:${userId}`, name: 'console', ...(await s.identity.forUser(bundle.tenantId, userId)) },
     credentialKey: `console:${userId}`,
     origin: 'live',
     client: { name: 'neurouter-console', version: s.version, protocolVersion: null, era: 'modern', caps: null },
@@ -194,13 +196,13 @@ export function buildApiContext(s: Services, opts: { oidcProvider?: OidcProvider
 
   const ports: ConsolePorts = {
     async searchTools(tenantId, environmentId, q, format, limit, userId) {
-      const ctx = adminCtx(await bundleOf(tenantId, environmentId), userId);
+      const ctx = await adminCtx(await bundleOf(tenantId, environmentId), userId);
       const res = await s.dispatcher.search(ctx, q, limit, format, true);
       return { tools: res.tools as unknown as Array<Record<string, unknown>>, totalVisible: res.totalVisible, mode: res.mode, ...(res.tools.length ? {} : { hint: 'No tool matches. If the user needs something this API cannot do, call neurouter_report_unmet_need.' }) };
     },
     async agentEntry(tenantId, tool: ToolDef, environmentId, userId) {
       if (!environmentId) return { name: tool.name, title: tool.title, description: tool.description, inputSchema: tool.inputSchema };
-      const ctx = adminCtx(await bundleOf(tenantId, environmentId), userId);
+      const ctx = await adminCtx(await bundleOf(tenantId, environmentId), userId);
       return apiToolEntry(ctx, tool) as unknown as Record<string, unknown>;
     },
     async testEnvironment(tenantId, environmentId, toolName, args, userId, baseUrlOverride) {
@@ -220,7 +222,7 @@ export function buildApiContext(s: Services, opts: { oidcProvider?: OidcProvider
       if (!tool) return { ok: false, outcome: 'fail', latencyMs: null, credential, detail: `Unknown tool ${toolName}` };
       if (tool.risk.write) return { ok: false, outcome: 'fail', latencyMs: null, credential, detail: 'Test calls are limited to read tools' };
       const t0 = s.clock.now();
-      const out = await s.pipeline.invoke(adminCtx(bundle, userId), toolName, args ?? {});
+      const out = await s.pipeline.invoke(await adminCtx(bundle, userId), toolName, args ?? {});
       const status = out.error?.code === 'upstream_auth' ? 'rejected' : credential;
       return { ok: out.ok, outcome: out.ok ? 'ok' : 'fail', latencyMs: s.clock.now() - t0, credential: status, ...(out.ok ? { result: out.value } : { detail: out.error?.message ?? out.status }) };
     },
@@ -235,7 +237,7 @@ export function buildApiContext(s: Services, opts: { oidcProvider?: OidcProvider
       const bundle = await bundleOf(tenantId, environmentId);
       if (!bundle.environment.isMock || tool.risk.write) return null;
       const args = tool.examples[0]?.arguments ?? {};
-      const out = await s.pipeline.invoke({ ...adminCtx(bundle, userId), mockNamespace: `preview:${environmentId}` }, tool.name, args);
+      const out = await s.pipeline.invoke({ ...(await adminCtx(bundle, userId)), mockNamespace: `preview:${environmentId}` }, tool.name, args);
       return out.ok ? out.value : null;
     },
     executorStatus() {
@@ -257,6 +259,7 @@ export function buildApiContext(s: Services, opts: { oidcProvider?: OidcProvider
     features: s.extensions.features ?? (async () => ({})),
     version: s.version,
     settings: s.settings,
+    identity: s.identity,
     audit: s.audit,
     auditStore: s.auditStore,
     jobs: s.jobs,

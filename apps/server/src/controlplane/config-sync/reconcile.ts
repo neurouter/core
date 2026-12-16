@@ -304,6 +304,7 @@ export class ConfigSync {
     const st = cfg.settings;
     const t = tenantId;
     if (cfg.instance?.name) await this.d.settings.set('orgName', cfg.instance.name, null, t);
+    if (cfg.identity !== undefined) await this.d.settings.set('identityMapping', cfg.identity, null, t);
     if (!st) return;
     if (st.codeMode?.enabled !== undefined) await this.d.settings.set('codeModeEnabled', st.codeMode.enabled, null, t);
     if (st.evals?.model) await this.d.settings.set('evalModel', st.evals.model, null, t);

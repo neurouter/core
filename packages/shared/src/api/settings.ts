@@ -3,6 +3,7 @@ import { ConfigMode, JobKind, JobStatus, KillSwitchKind, KillSwitchScope } from 
 import { CodeLimits } from '../config/limits.js';
 import { LlmProviderKind } from '../config/llm-models.js';
 import { EvalEffort } from '../config/neurouter-yaml.js';
+import { IdentityMapping } from '../config/identity.js';
 import { Diagnostic } from '../domain/tool-model.js';
 import { Id, IdParams, IsoDateTime, Items, Ref, queryOptional } from './common.js';
 import { endpoint } from './endpoint.js';
@@ -112,6 +113,30 @@ export type SettingsPatch = z.infer<typeof SettingsPatch>;
 export const ModelTestResult = z.object({ ok: z.boolean(), model: z.string(), latencyMs: z.number().int().nullable(), error: z.string().optional() });
 export type ModelTestResult = z.infer<typeof ModelTestResult>;
 
+/** One issuer entry with its defaults applied (`builtin`: a default the organization didn't override). */
+export const EffectiveIdentityIssuerView = z.object({
+  issuer: z.string(),
+  builtin: z.boolean(),
+  groups: z.object({ claim: z.string(), prefix: z.string(), map: z.record(z.string(), z.string()), unmapped: z.enum(['keep', 'drop']) }).nullable(),
+  claims: z.record(z.string(), z.object({ claim: z.string(), type: z.enum(['string', 'set']) })),
+});
+export type EffectiveIdentityIssuerView = z.infer<typeof EffectiveIdentityIssuerView>;
+
+/** The organization's IdP claims and groups mapping (`/api/settings/identity`). */
+export const IdentitySettings = z.object({
+  /** As set (console or neurouter.yaml `identity`); null = the built-in defaults. */
+  mapping: IdentityMapping.nullable(),
+  /** What applies: the organization's entries and the built-in defaults it doesn't override. */
+  effective: z.array(EffectiveIdentityIssuerView),
+  /** Set in neurouter.yaml: the API refuses changes (409 config_managed). */
+  configManaged: z.boolean(),
+});
+export type IdentitySettings = z.infer<typeof IdentitySettings>;
+
+/** Replaces the mapping; `null` goes back to the built-in defaults. */
+export const IdentitySettingsPut = z.object({ mapping: IdentityMapping.nullable() });
+export type IdentitySettingsPut = z.infer<typeof IdentitySettingsPut>;
+
 export const settingsEndpoints = {
   get: endpoint({
     method: 'GET', path: '/api/settings', kind: 'json', access: ['settings:read'],
@@ -120,6 +145,14 @@ export const settingsEndpoints = {
   update: endpoint({
     method: 'PATCH', path: '/api/settings', kind: 'json', access: ['settings:write'],
     summary: 'Update settings by section (409 config_managed for file-set fields)', body: SettingsPatch, response: Settings,
+  }),
+  identity: endpoint({
+    method: 'GET', path: '/api/settings/identity', kind: 'json', access: ['settings:write'],
+    summary: 'IdP claims and groups mapping (admins only): as set, and with defaults applied', response: IdentitySettings,
+  }),
+  updateIdentity: endpoint({
+    method: 'PUT', path: '/api/settings/identity', kind: 'json', access: ['settings:write'],
+    summary: 'Replace the IdP claims and groups mapping (null = defaults; 409 config_managed when neurouter.yaml sets it)', body: IdentitySettingsPut, response: IdentitySettings,
   }),
   testModel: endpoint({
     method: 'POST', path: '/api/settings/models/test', kind: 'json', access: ['settings:write'],

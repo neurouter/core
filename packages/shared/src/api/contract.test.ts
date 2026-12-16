@@ -16,7 +16,7 @@ import { Capability } from '../domain/capabilities.js';
 /** Every endpoint key named in backend spec §14.2–§14.15 (backend keys, A45). */
 const SPEC_KEYS = [
   // §14.2
-  'auth.config', 'auth.oidcStart', 'auth.oidcCallback', 'auth.link', 'auth.logout', 'me.get', 'me.badges', 'me.entitlements',
+  'auth.config', 'auth.oidcStart', 'auth.oidcCallback', 'auth.link', 'auth.logout', 'me.get', 'me.badges', 'me.entitlements', 'me.identity',
   // §14.3
   'metrics.overview', 'metrics.timeseries', 'metrics.toolUsage',
   // §14.4
@@ -44,7 +44,7 @@ const SPEC_KEYS = [
   // §14.12
   'audit.list', 'audit.get', 'audit.export', 'audit.verify',
   // §14.13
-  'settings.get', 'settings.update', 'settings.testModel', 'killSwitches.list', 'killSwitches.set', 'killSwitches.clear',
+  'settings.get', 'settings.update', 'settings.identity', 'settings.updateIdentity', 'settings.testModel', 'killSwitches.list', 'killSwitches.set', 'killSwitches.clear',
   'config.status', 'config.reload', 'config.export', 'config.validate', 'system.info', 'jobs.get', 'events.stream',
   // §14.14
   'public.report', 'public.badge',

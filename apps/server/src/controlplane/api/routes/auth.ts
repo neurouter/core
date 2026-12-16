@@ -209,6 +209,23 @@ export async function authRoutes(app: FastifyInstance, c: ApiContext): Promise<v
 
   route(app, 'me.badges', api.me.badges, async (req) => badges(c, req.tenantCtx?.tenant.id ?? null));
 
+  // what the policies see for me in this organization (IdP groups and claims after the mapping)
+  route(app, 'me.identity', api.me.identity, async (req) => {
+    const user = requireUser(req);
+    const t = requireTenant(req).tenant;
+    const snap = await c.identity.snapshotOf(user.id);
+    const mapped = await c.identity.forUser(t.id, user.id);
+    return {
+      source: snap ? { provider: snap.provider, issuer: snap.issuer, capturedAt: new Date(snap.capturedAt).toISOString() } : null,
+      captured: snap?.snapshot.values ?? {},
+      unresolved: snap?.snapshot.unresolved ?? [],
+      groups: mapped.groups,
+      groupsUnknown: mapped.groupsUnknown === true,
+      unknownReason: mapped.unknownReason ?? null,
+      claims: mapped.claims,
+    };
+  });
+
   route(app, 'me.entitlements', api.me.entitlements, async (req) => {
     const t = requireTenant(req).tenant;
     const e = await tenantEntitlements(c, t);
