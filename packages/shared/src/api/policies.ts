@@ -260,7 +260,14 @@ export const PolicySimulation = z.object({
 });
 export type PolicySimulation = z.infer<typeof PolicySimulation>;
 
-/** Formal analysis (host feature `policies.analyze`): properties of the candidate against the published layers. */
+/**
+ * Formal analysis (host feature `policies.analyze`): properties of the candidate against the published layers, for
+ * every well-formed request of the environment's schema. `holds: true` means the property is true:
+ * - `equivalent`: the change decides every request as before.
+ * - `allows_more`: the change allows some request the published set denies (counterexamples: such requests).
+ * - `allows_less`: the change denies some request the published set allows (counterexamples: such requests).
+ * - `never_errors`: no policy of the changed set can fail to evaluate.
+ */
 export const PolicyAnalysisCheck = z.enum(['equivalent', 'allows_more', 'allows_less', 'never_errors']);
 export type PolicyAnalysisCheck = z.infer<typeof PolicyAnalysisCheck>;
 
