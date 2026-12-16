@@ -9,8 +9,9 @@ import { bootServer, keyFor, REPO_ROOT } from '../fakes/server.js';
 
 /**
  * The data-flow history behind `sequence` rules holds a task's executed calls only, in order:
- * - a script's dry run (the confirm-token probe, `mode: "dry_run"`, the prod confirmation pass) adds nothing: its reads
- *   are seen only by its own later calls, and its planned writes were not made;
+ * - a script's dry run never adds its planned writes (they were not made); its reads are seen by its own later calls,
+ *   and join the task's history only when the dry run's answer goes to the agent (`mode: "dry_run"`, a failed run, a
+ *   probe that planned no write): a dry run that leads to a plan or an execute pass adds nothing;
  * - a read the execute pass answers from the dry run (B1 replay) counts once, where the script makes it;
  * - a request without an MCP session never joins a session's task (and so never inherits its history).
  * Both engines answer the same (`legacy` is the 0.6.13 evaluator, `cedar` the compiled rules).
@@ -99,6 +100,14 @@ describe.each(['legacy', 'cedar'])('data-flow history: executed calls only (engi
     const u = await session();
     expect(await u.call('update_order', { order_id: 'order_3', note: 'd', dry_run: true })).toMatchObject({ ok: true });
     expect(await u.call('get_order', { order_id: 'order_1' })).toMatchObject({ ok: true });
+  });
+
+  it('a dry run whose answer the agent gets (mode dry_run) counts its reads: their data reached the agent', async () => {
+    const t = await session();
+    const dry = await t.call('run_script', { code: 'r = acme.list_orders(status="paid")\nreturn len(r["items"])', mode: 'dry_run' });
+    expect(dry.ok, JSON.stringify(dry.error)).toBe(true);
+    expect(await t.call('update_order', { order_id: 'order_3', note: 'h' })).toMatchObject({ ok: false, error: { code: 'policy_denied' } });
+    expect(s.services.tracker.callHistory(await t.task()).map((h) => `${h.tool}:${h.ok}`)).toEqual(['list_orders:true', 'update_order:false']);
   });
 
   it('a dry run still sees its own earlier calls (it predicts the execute)', async () => {

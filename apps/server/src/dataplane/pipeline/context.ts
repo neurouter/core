@@ -34,6 +34,9 @@ export function originOf(p: Principal): TrafficOrigin {
 }
 
 /** Fixed at authentication; never taken from tool arguments (§9.2). */
+/** A call in a dry run's own history. */
+export type RunCall = PriorCall & { planned?: true };
+
 export interface RunContext {
   tenantId: string;
   /** The resolved tenant (MCP route); absent on internal callers (console), which the pipeline resolves by id when it needs it. */
@@ -55,10 +58,11 @@ export interface RunContext {
   scriptRunId?: string;
   dryRun?: boolean;
   /**
-   * A script dry run's own calls, in order (planned writes count as made): its later calls see them in the data-flow
-   * history, but they never enter the task's history, since nothing in a dry run is the task's executed call.
+   * A script dry run's own calls, in order (`planned`: a write it planned, counted as made): its later calls see them
+   * in the data-flow history; the task's history gets only what the run executed, and only when its answer is the
+   * agent's (see `ScriptRunner`).
    */
-  runHistory?: PriorCall[];
+  runHistory?: RunCall[];
   /** Execute run bound to an approved plan (prod code mode, §9.7): `${tool}|${argsHash}` → calls left (each call uses one). */
   approvedPlan?: Map<string, number>;
   traceparent: string | null;

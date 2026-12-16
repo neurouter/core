@@ -324,11 +324,11 @@ export class Pipeline {
       this.d.metrics?.toolCall(ctx.bundle.server.slug, ctx.bundle.environment.slug, tool?.name ?? name, ctx.via, decision, status, (this.d.now() - start) / 1000);
       const blocked = decision.startsWith('denied_');
       this.d.tracker.bump(ctx.taskId, { call_count: 1, ...(status !== 'ok' && !blocked ? { error_count: 1 } : {}), ...(blocked ? { blocked_count: 1 } : {}), ...(write && status === 'ok' && decision !== 'dry_run' ? { write_count: 1 } : {}) });
-      // the data-flow history holds executed calls only: a dry run's calls stay in its own run history, and a planned
-      // or unconfirmed write (`dry_run`) was not made
+      // the task's data-flow history holds executed calls only: a dry run's calls go to its own run history (the
+      // script runner decides what reaches the task), and a planned or unconfirmed write (`dry_run`) was not made
       if (tool) {
         const call = { tool: tool.name, tags: tool.tags, ok: status === 'ok' && !blocked };
-        if (ctx.runHistory) ctx.runHistory.push(call);
+        if (ctx.runHistory) ctx.runHistory.push(decision === 'dry_run' ? { ...call, planned: true } : call);
         else if (decision !== 'dry_run' && !ctx.dryRun) this.d.tracker.remember(ctx.taskId, call);
       }
     };

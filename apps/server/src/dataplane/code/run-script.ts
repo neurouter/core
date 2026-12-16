@@ -12,8 +12,7 @@ import { toJsonColumn } from '../../kernel/lib/json.js';
 import type { Metrics } from '../../kernel/observability/metrics.js';
 import type { ResultPages } from '../shaping/result-pages.js';
 import type { TaskTracker } from '../tasks/tracker.js';
-import type { RunContext } from '../pipeline/context.js';
-import type { PriorCall } from '../pipeline/legacy-policy.js';
+import type { RunCall, RunContext } from '../pipeline/context.js';
 import { errorResult } from '../pipeline/errors.js';
 import type { QuotaEnforcer } from '../../kernel/quotas/quotas.js';
 import type { TenantRef } from '../../kernel/tenancy/types.js';
@@ -308,7 +307,7 @@ export class ScriptRunner {
       const confirmWrites = ctx.bundle.environment.writes.enabled && confirmMode !== 'none';
       if (mode === 'execute' && confirmWrites) {
         const dry = await this.runOnce(executor, ctx, code, 'dry_run', inputs, callAs, signal);
-        if (dry.status !== 'ok') return { result: dry.result, draft: dry.draft };
+        if (dry.status !== 'ok') return this.answeredByDryRun(dry);
         if (dry.planned.length) {
           const listed = dry.planned.slice(0, 20).map((p) => `- ${p.method} ${p.path} (${p.tool})`).join('\n');
           const synthetic: ToolDef = { ...ctx.bundle.build.tools.find((t) => t.name === dry.planned[0]!.tool)!, name: 'run_script', title: `run a script with ${dry.planned.length} write(s)` };
@@ -334,7 +333,7 @@ export class ScriptRunner {
         }
       }
       const run = await this.runOnce(executor, ctx, code, mode, inputs, callAs, signal);
-      return { result: run.result, draft: run.draft };
+      return mode === 'dry_run' ? this.answeredByDryRun(run) : { result: run.result, draft: run.draft };
     } finally {
       this.running.set(key, (this.running.get(key) ?? 1) - 1);
     }
@@ -357,13 +356,8 @@ export class ScriptRunner {
     // B1 (0.3.4): the dry run's reads are real upstream calls; its read responses are kept for this call's execute pass
     const reads = new ReadReplay();
     const dry = await this.runOnce(executor, ctx, code, 'dry_run', inputs, callAs, signal, { probe: true, record: reads });
-    // no write planned: the dry run made every call the execute would make, so it is the execute (recorded as one),
-    // and its calls are the task's executed calls
-    if (!dry.planned.length) {
-      for (const call of dry.history) this.d.tracker.remember(dry.taskId, call);
-      return { result: dry.result, draft: dry.draft };
-    }
-    if (dry.status !== 'ok') return { result: dry.result, draft: dry.draft };
+    // no write planned: the dry run made every call the execute would make, so it is the execute (recorded as one)
+    if (!dry.planned.length || dry.status !== 'ok') return this.answeredByDryRun(dry);
     const replay = { use: reads, from: dry.runId };
     const destructive = dry.planned.filter((p) => destructiveTools.has(p.tool));
     if (!destructive.length) {
@@ -383,6 +377,17 @@ export class ScriptRunner {
     const text = `${why}The script makes ${destructive.length} destructive change(s); nothing changed yet. Repeat with the confirm token to run it.`;
     const next = { tool: callAs.name, args: { ...withoutConfirm(callAs.args), confirm: this.d.confirms.mint(binding) } };
     return { result: dry.result, draft: errorDraft({ code: 'confirmation_required', message: text, text, name: callAs.name, args: callAs.args, next: [next] }, { data: { plan: this.planOf(ctx, dry.planned) }, flags: ['dry_run'], write: true, ...(dry.draft.meta ? { meta: dry.draft.meta } : {}) }) };
+  }
+
+  /**
+   * A dry run whose own answer goes back to the agent (`mode: "dry_run"`, a failed dry run, a confirm-token probe
+   * that planned no write and so was the execute): the reads it made reached the upstream and their data reaches the
+   * agent, so they join the task's data-flow history, in order. Its planned writes never do. A dry run that only
+   * leads to a plan or to an execute pass (which makes or replays the reads itself) adds nothing.
+   */
+  private answeredByDryRun(dry: RunOnce): ScriptReply {
+    for (const { planned, ...call } of dry.history) if (!planned) this.d.tracker.remember(dry.taskId, call);
+    return { result: dry.result, draft: dry.draft };
   }
 
   /** What a script confirm token binds: the code, the inputs and the destructive calls of its plan. */
@@ -657,7 +662,7 @@ export class ScriptRunner {
       );
     }
     // a dry run's calls are its own data-flow history, never the task's (only executed calls are)
-    const runHistory: PriorCall[] = [];
+    const runHistory: RunCall[] = [];
     const ctx: RunContext = { ...ctx0, taskId, via: 'script', mode: 'code', scriptRunId: runId, dryRun: mode === 'dry_run', ...(mode === 'dry_run' ? { runHistory } : {}) };
     /** What the run is recorded as: a probe that planned no write was the execute (B1). */
     const recordedMode = (): 'dry_run' | 'execute' => (o.probe && mode === 'dry_run' && !planned.length ? 'execute' : mode);
@@ -897,7 +902,7 @@ interface RunOnce {
   /** The task the run belongs to (opened by the run when the request had none). */
   taskId: string;
   /** A dry run's calls in order (data-flow history; empty for an execute run). */
-  history: PriorCall[];
+  history: RunCall[];
 }
 
 /** A script's tool call through the pipeline (scripts: `planned`, `pace`, `position`, `signal`). */
