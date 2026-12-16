@@ -264,14 +264,35 @@ describe('shadow mode', () => {
     const warnings: unknown[] = [];
     const ev = new PolicyEvaluator({ mode: 'shadow', engine, metrics, log: { warn: (o) => warnings.push(o), error: () => undefined } });
     const rules: PolicySpec[] = [{ name: 'p', deny: { tools: ['push_commit'] } }];
-    // agreement: nothing extra
-    expect(ev.evaluate('sh', rules, input(push))).toEqual({ outcome: { kind: 'deny', policy: 'p', message: 'Blocked by the "p" policy.', policies: [] }, trail: {} });
+    // agreement: legacy's answer, with the ids Cedar determined on the trail (as cedar mode records them)
+    expect(ev.evaluate('sh', rules, input(push))).toEqual({ outcome: { kind: 'deny', policy: 'p', message: 'Blocked by the "p" policy.', policies: [] }, trail: { policies: ['env:p'] } });
+    // an agreeing allow decided by the default allow alone adds nothing
+    expect(ev.evaluate('sh', rules, input(read))).toEqual({ outcome: { kind: 'allow', policies: [] }, trail: {} });
     // a set that disagrees (a native forbid legacy doesn't know)
     const native = withNativeCedar(compiledFor(rules), '@id("no-reads") forbid (principal, action, resource) when { resource.name == "get_file" };', engine.host.cedar);
     const r = ev.evaluate('sh2', rules, input(read), native);
     expect(r.outcome).toMatchObject({ kind: 'allow' });
     expect(r.trail.shadow).toEqual({ result: 'fail', policy: 'env:no-reads', message: 'Blocked by the "env:no-reads" policy.' });
     expect(warnings).toHaveLength(1);
+  });
+
+  it('every comparison is counted by outcome; the series exist at 0 before the first one', async () => {
+    const metrics = new Metrics({ defaultMetrics: false });
+    const count = async () => {
+      const text = await metrics.registry.metrics();
+      return Object.fromEntries([...text.matchAll(/^neurouter_policy_shadow_evaluations_total\{outcome="(\w+)"\} (\d+)$/gm)].map((m) => [m[1], Number(m[2])]));
+    };
+    expect(await count()).toEqual({ agree: 0, mismatch: 0, error: 0 });
+    const ev = new PolicyEvaluator({ mode: 'shadow', engine, metrics });
+    const rules: PolicySpec[] = [{ name: 'p', deny: { tools: ['push_commit'] } }];
+    ev.evaluate('sh3', rules, input(push));
+    ev.evaluate('sh3', rules, input(read));
+    const native = withNativeCedar(compiledFor(rules), '@id("no-reads") forbid (principal, action, resource) when { resource.name == "get_file" };', engine.host.cedar);
+    ev.evaluate('sh4', rules, input(read), native);
+    // a policy that errors at evaluation: Cedar fails closed, legacy decides
+    const failing = withNativeCedar(compiledFor(rules), '@id("bad") forbid (principal, action, resource) when { context.nope == 1 };', engine.host.cedar);
+    ev.evaluate('sh5', rules, input(read), failing);
+    expect(await count()).toEqual({ agree: 2, mismatch: 1, error: 1 });
   });
 });
 
@@ -298,16 +319,17 @@ describe('policy marks', () => {
       expect(Object.fromEntries(marks)).toEqual({
         push_commit: { status: 'forbidden', reason: 'Pushing is off.' },
         get_file: { status: 'restricted', reason: 'Only non-prod repos.' },
-        send_email: { status: 'restricted', reason: 'Some calls are blocked by the "flow" policy.' },
-        query_x: { status: 'restricted', reason: 'Some calls are blocked by the "hours" policy.' },
+        // no message of its own: the policy name (the renderings say "blocked by policy" around it)
+        send_email: { status: 'restricted', reason: 'flow' },
+        query_x: { status: 'restricted', reason: 'hours' },
       });
     }
     expect(policyMarks(new PolicyEvaluator({ mode: 'cedar', engine }), new PolicyMarksCache(), { ctx: callCtx(), rules: [], tools, buildHash: 'b' }).size).toBe(0);
   });
 
   it('Q1: an empty tools list forbids every tool', () => {
-    expect(shorthandMark([{ name: 'all', deny: { tools: [] } }], read)).toEqual({ status: 'forbidden', reason: 'Blocked by the "all" policy.' });
-    expect(cedarMark(engine.host.cedar, compiledFor([{ name: 'all', deny: { tools: [] } }]), callCtx(), read)).toEqual({ status: 'forbidden', reason: 'Blocked by the "all" policy.' });
+    expect(shorthandMark([{ name: 'all', deny: { tools: [] } }], read)).toEqual({ status: 'forbidden', reason: 'all' });
+    expect(cedarMark(engine.host.cedar, compiledFor([{ name: 'all', deny: { tools: [] } }]), callCtx(), read)).toEqual({ status: 'forbidden', reason: 'all' });
   });
 
   it('native Cedar sets are classified by partial evaluation (principal-dependent)', () => {

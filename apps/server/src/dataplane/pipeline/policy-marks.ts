@@ -38,9 +38,12 @@ function matches(sel: { tags?: string[]; tools?: string[] } | undefined, tool: s
   return Boolean(byTool) || Boolean(byTag);
 }
 
-/** The reason shown for a restricted tool: the policy's message, else a sentence naming the policy. */
-function restrictedReason(p: PolicySpec): string {
-  return p.message ?? `Some calls are blocked by the "${p.name}" policy.`;
+/**
+ * The reason a mark gives: the policy's own message, else its name. Renderings put it after "Blocked by policy for
+ * you: " or "Some calls are blocked by policy: ", so the default message ("Blocked by the … policy.") would say it twice.
+ */
+export function markReason(name: string, message: string | undefined): string {
+  return message === undefined || message === `Blocked by the "${name}" policy.` ? name : message;
 }
 
 /**
@@ -65,8 +68,8 @@ export function shorthandMark(rules: readonly PolicySpec[], tool: ToolDef): Poli
       if (!parseOutsideHours(d.when.outsideHours)) continue;
       conditional = true;
     }
-    if (!conditional) return { status: 'forbidden', reason: p.message ?? `Blocked by the "${p.name}" policy.` };
-    restricted ??= { status: 'restricted', reason: restrictedReason(p) };
+    if (!conditional) return { status: 'forbidden', reason: markReason(p.name, p.message) };
+    restricted ??= { status: 'restricted', reason: markReason(p.name, p.message) };
   }
   return restricted;
 }
@@ -98,13 +101,13 @@ export function cedarMark(cedar: Cedar, set: CompiledPolicySet, ctx: PolicyCallC
   const byOrder = (ids: readonly string[]) => ids.filter((id) => id !== NR_NO_RAW_URLS && set.meta[id]?.effect === 'forbid').sort((a, b) => set.meta[a]!.order - set.meta[b]!.order);
   if (res.decision === 'deny') {
     const first = byOrder(res.mustBeDetermining)[0];
-    if (first) return { status: 'forbidden', reason: set.meta[first]!.message };
+    if (first) return { status: 'forbidden', reason: markReason(set.meta[first]!.name, set.meta[first]!.message) };
   }
   const maybe = byOrder([...new Set([...res.mayBeDetermining, ...res.nontrivialResiduals, ...res.mustBeDetermining])]);
   const first = maybe[0];
   if (!first) return null;
   const m = set.meta[first]!;
-  return { status: 'restricted', reason: m.source === 'shorthand' && m.message === `Blocked by the "${m.name}" policy.` ? `Some calls are blocked by the "${m.name}" policy.` : m.message };
+  return { status: 'restricted', reason: markReason(m.name, m.message) };
 }
 
 /** Principal attributes the marks of a set depend on (none for shorthand-only sets: their rules don't read the principal). */

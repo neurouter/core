@@ -21,6 +21,8 @@ const POLICIES = `
           - { name: no-cancel, deny: { tools: [cancel_order] }, message: "Cancelling orders is off." }
           - { name: no-high-orders, deny: { tools: [get_order], when: { argMatches: { order_id: "^order_1\\\\d$" } } }, message: "Only orders 1-9." }
           - { name: no-count, deny: { tools: [count_orders] } }
+          - { name: no-refunds, deny: { tools: [create_refund] } }
+          - { name: few-customers, deny: { tools: [list_customers], when: { argMatches: { limit: "^[0-9]{3,}$" } } } }
 `;
 
 function configFile(withPolicies: boolean): string {
@@ -39,6 +41,8 @@ const SEARCHES: Array<[string, Record<string, string>, Record<string, unknown>]>
   ['v2 tool', { 'x-neurouter-contract': '2' }, { query: 'cancel an order' }],
   ['v2 python full', { 'x-neurouter-contract': '2' }, { query: 'get an order', format: 'python', detail: 'full' }],
   ['v2 batch', { 'x-neurouter-contract': '2' }, { queries: ['cancel an order', 'count orders by status'] }],
+  ['v1 json default message', {}, { query: 'refund an order', format: 'json' }],
+  ['v1 json default restricted', {}, { query: 'list customers', format: 'json' }],
 ];
 
 async function searches(s: RunningServer): Promise<Record<string, unknown>> {
@@ -82,7 +86,7 @@ describe('search_tools policy marks', () => {
     const env = assertEnvelope(res['marked-cedar']!['v2 tool'], 'v2 tool');
     const tools = env.data.tools as Array<Record<string, unknown>>;
     expect(tools.find((t) => t.name === 'cancel_order')).toMatchObject({ policy: { status: 'forbidden', reason: 'Cancelling orders is off.' } });
-    for (const t of tools.filter((x) => x.name !== 'cancel_order' && x.name !== 'get_order')) expect(t.policy, String(t.name)).toBeUndefined();
+    for (const t of tools.filter((x) => !['cancel_order', 'get_order', 'create_refund', 'list_customers'].includes(String(x.name)))) expect(t.policy, String(t.name)).toBeUndefined();
     const batch = assertEnvelope(res['marked-cedar']!['v2 batch'], 'v2 batch');
     const count = (batch.data.results as Array<{ tools: Array<Record<string, unknown>> }>).flatMap((r) => r.tools).find((t) => t.name === 'count_orders');
     expect(count?.policy).toBeUndefined();
@@ -101,6 +105,16 @@ describe('search_tools policy marks', () => {
     expect(json.content[0]!.text).toMatch(/cancel_order\(.*\[Blocked by policy for you: Cancelling orders is off\.\]/);
     const py = res['marked-cedar']!['v1 python'] as { content: Array<{ text: string }> };
     expect(py.content[0]!.text).toMatch(/Blocked by policy for you: Cancelling orders is off\./);
+  });
+
+  it('a policy without a message of its own: the reason is its name, said once', () => {
+    const forbidden = res['marked-cedar']!['v1 json default message'] as { structuredContent: { tools: Array<Record<string, unknown>> }; content: Array<{ text: string }> };
+    expect(forbidden.structuredContent.tools.find((t) => t.name === 'create_refund')?.policy).toEqual({ status: 'forbidden', reason: 'no-refunds' });
+    expect(forbidden.content[0]!.text).toMatch(/create_refund\(.*\[Blocked by policy for you: no-refunds\]/);
+    const restricted = res['marked-cedar']!['v1 json default restricted'] as { structuredContent: { tools: Array<Record<string, unknown>> }; content: Array<{ text: string }> };
+    expect(restricted.structuredContent.tools.find((t) => t.name === 'list_customers')?.policy).toEqual({ status: 'restricted', reason: 'few-customers' });
+    expect(restricted.content[0]!.text).toMatch(/list_customers\(.*\[Some calls are blocked by policy: few-customers\]/);
+    for (const r of [forbidden, restricted]) expect(r.content[0]!.text).not.toMatch(/blocked by policy[^\]]*blocked by the/i);
   });
 
   it('a forbidden tool keeps its place among the hits (marked, not hidden)', () => {
