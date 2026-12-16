@@ -1,11 +1,11 @@
 import { createRequire } from 'node:module';
 import { createHash } from 'node:crypto';
 import type * as CedarWasm from '@cedar-policy/cedar-wasm/nodejs';
-import { compileShorthand, cedarString, NR_DEFAULT_DENY, NR_NO_RAW_URLS, NR_POLICY_ERROR, type CompiledPolicySet, type PolicyMeta, type ShorthandPolicy } from '@neurouter/shared/policy';
+import { compileShorthand, cedarString, NR_DEFAULT_DENY, NR_GROUPS_UNKNOWN, NR_NO_RAW_URLS, NR_POLICY_ERROR, type CompiledPolicySet, type PolicyMeta, type ShorthandPolicy } from '@neurouter/shared/policy';
 import type { Metrics } from '../../kernel/observability/metrics.js';
 import type { PolicySpec } from '../../kernel/runtime-config.js';
 import type { ToolDef } from '@neurouter/shared';
-import { buildRequest, type PolicyCallContext, type PolicyInput } from './cedar-request.js';
+import { buildRequest, groupsUnknownReason, type BuiltRequest, type PolicyCallContext, type PolicyInput } from './cedar-request.js';
 import { cedarMark, principalKey, shorthandMark, type PolicyMark, type PolicyMarksCache } from './policy-marks.js';
 import { evaluatePolicies } from './legacy-policy.js';
 
@@ -26,7 +26,8 @@ export const POLICY_ENGINE_MODES: readonly PolicyEngineMode[] = ['legacy', 'shad
 
 export type PolicyOutcome =
   | { kind: 'allow'; policies: string[] }
-  | { kind: 'deny'; policy: string; message: string; policies: string[] }
+  /** `groupsUnknown`: decided without the principal because its IdP groups are unknown (the reason). */
+  | { kind: 'deny'; policy: string; message: string; policies: string[]; groupsUnknown?: string }
   /** Fail closed: the engine could not answer. */
   | { kind: 'error'; policy: string; message: string; errors: string[] }
   /** An argument a policy compares can't be represented exactly (numbers, S9): invalid arguments, not a deny. */
@@ -110,6 +111,7 @@ export function withNativeCedar(set: CompiledPolicySet, text: string, cedar: Ced
   const policies = { ...set.policies };
   const meta: Record<string, PolicyMeta> = { ...set.meta };
   const argRefs = new Set(set.argRefs);
+  let groups = set.needs.groups === true;
   let order = Math.max(0, ...Object.values(set.meta).filter((m) => m.order < Number.MAX_SAFE_INTEGER).map((m) => m.order)) + 1;
   parts.policies.forEach((p, i) => {
     const json = cedar.policyToJson(p);
@@ -120,8 +122,18 @@ export function withNativeCedar(set: CompiledPolicySet, text: string, cedar: Ced
     policies[id] = p;
     meta[id] = { name: id, message: ann.message ?? `Blocked by the "${id}" policy.`, order: order++, effect: json.json.effect, source: 'cedar' };
     collectArgRefs(json.json, argRefs);
+    if (refersToGroups(json.json)) groups = true;
   });
-  return withHash({ ...set, policies, meta, argRefs: [...argRefs].sort(), needs: { ...set.needs, full: true } });
+  return withHash({ ...set, policies, meta, argRefs: [...argRefs].sort(), needs: { ...set.needs, full: true, ...(groups ? { groups } : {}) } });
+}
+
+/** A `Group` entity anywhere in the policy (scope or condition): `principal in Group::"x"`, `principal.owner in …`. */
+function refersToGroups(node: unknown): boolean {
+  if (Array.isArray(node)) return node.some(refersToGroups);
+  if (typeof node !== 'object' || node === null) return false;
+  const o = node as Record<string, unknown>;
+  if (o.type === 'Group' && typeof o.id === 'string') return true;
+  return Object.values(o).some(refersToGroups);
 }
 
 /** Top-level `context.args.<x>` names a policy reads (`.`, `has`). */
@@ -162,6 +174,8 @@ export class CedarEngine {
     try {
       const built = buildRequest(set, input);
       if (built.refused) return { kind: 'refuse', ...built.refused };
+      const unknownGroups = set.needs.groups ? groupsUnknownReason(input.ctx.principal) : null;
+      if (unknownGroups) return this.decideWithoutPrincipal(set, built, unknownGroups);
       this.ensure(slotId, set);
       const r = this.host.cedar.statefulIsAuthorized({ ...built.request, preparsedPolicySetId: slotId } as Parameters<Cedar['statefulIsAuthorized']>[0]);
       if (r.type !== 'success') return this.error('failure', r.errors.map((e) => e.message));
@@ -181,6 +195,30 @@ export class CedarEngine {
       }
       return this.error('exception', [String((err as Error)?.message ?? err)]);
     }
+  }
+
+  /**
+   * The principal's groups are unknown (the IdP did not send the whole list) and some policy names a group: decide
+   * with the principal unknown (partial evaluation). Only an answer that holds for any principal stands; a call
+   * whose answer depends on the principal is denied with the reason (fail closed, §5.5).
+   */
+  private decideWithoutPrincipal(set: EngineSet, built: BuiltRequest, reason: string): PolicyOutcome {
+    const req = built.request;
+    const r = this.host.cedar.isAuthorizedPartial({
+      principal: null,
+      action: req.action,
+      resource: req.resource,
+      context: req.context as never,
+      entities: req.entities as never,
+      policies: { staticPolicies: set.policies },
+    });
+    if (r.type !== 'residuals') return this.error('failure', r.errors.map((e) => e.message));
+    const res = r.response;
+    if (res.errored.length) return this.error('policy', res.errored.map((id) => `${id}: evaluation error`));
+    if (res.decision === 'allow' && !res.nontrivialResiduals.length) return { kind: 'allow', policies: res.mustBeDetermining };
+    if (res.decision === 'deny' && res.mustBeDetermining.some((id) => set.meta[id]?.effect === 'forbid')) return denyOf(set, res.mustBeDetermining, built.rawUrlArg);
+    const forbids = [...new Set([...res.nontrivialResiduals, ...res.mayBeDetermining])].filter((id) => set.meta[id]?.effect === 'forbid').sort((a, b) => set.meta[a]!.order - set.meta[b]!.order);
+    return { kind: 'deny', policy: forbids[0] ? set.meta[forbids[0]]!.name : NR_GROUPS_UNKNOWN, message: `Your groups are unknown (${reason}), and the answer to this call depends on them.`, policies: forbids, groupsUnknown: reason };
   }
 
   private error(kind: string, errors: string[]): PolicyOutcome {
@@ -206,6 +244,7 @@ function denyOf(set: CompiledPolicySet, reason: readonly string[], rawUrlArg: st
 export interface PolicyTrailExtra {
   policies?: string[];
   errors?: string[];
+  groupsUnknown?: string;
   shadow?: { result: 'pass' | 'fail'; policy?: string; message?: string; errors?: string[] };
 }
 
@@ -322,7 +361,7 @@ function trailOf(o: PolicyOutcome): PolicyTrailExtra {
     const ids = o.policies.filter((id) => id !== 'nr:default-allow');
     return ids.length ? { policies: o.policies } : {};
   }
-  if (o.kind === 'deny') return o.policies.length ? { policies: o.policies } : {};
+  if (o.kind === 'deny') return { ...(o.policies.length ? { policies: o.policies } : {}), ...(o.groupsUnknown ? { groupsUnknown: o.groupsUnknown } : {}) };
   if (o.kind === 'error') return { errors: o.errors };
   return {};
 }

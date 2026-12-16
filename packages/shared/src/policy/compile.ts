@@ -50,6 +50,8 @@ export interface RequestNeeds {
   zones: string[];
   /** Resource attributes read (`name`, `tags`). */
   resource: string[];
+  /** Some policy names a `Group` (native Cedar): a principal whose groups are unknown is decided without them. */
+  groups?: boolean;
 }
 
 export interface CompiledPolicySet {
@@ -68,6 +70,8 @@ export const NR_NO_RAW_URLS = 'nr:no-raw-urls';
 export const NR_DEFAULT_ALLOW = 'nr:default-allow';
 export const NR_DEFAULT_DENY = 'nr:default-deny';
 export const NR_POLICY_ERROR = 'nr:policy-error';
+/** A call that depends on the principal while its IdP groups are unknown (fail closed). */
+export const NR_GROUPS_UNKNOWN = 'nr:groups-unknown';
 /** The legacy built-in's name (`policy_trail.detail`, agent message). */
 export const LEGACY_NO_RAW_URLS = 'no-raw-urls';
 

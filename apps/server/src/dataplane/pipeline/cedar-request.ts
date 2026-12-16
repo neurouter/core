@@ -2,6 +2,7 @@ import { isIP } from 'node:net';
 import type { ToolDef } from '@neurouter/shared';
 import { argsTypeOf, wellFormed, type CedarRecord, type CedarType, type CompiledPolicySet } from '@neurouter/shared/policy';
 import type { PriorCall } from './legacy-policy.js';
+import type { IdpAttributes } from '../../kernel/identity/claims.js';
 import type { RunContext } from './context.js';
 
 /**
@@ -186,17 +187,41 @@ export function argsValue(tool: ToolDef, args: Record<string, unknown>, strictAr
 
 const MAX_GROUPS = 100;
 const MAX_CLAIM_BYTES = 256;
+const MAX_CLAIM_ITEMS = 100;
 
-/** IdP groups and claims a principal may carry (added by claims capture; absent until then: no parents, no claims). */
-interface IdentityExtras {
-  groups?: unknown;
-  claims?: unknown;
+/** The IdP attributes behind a principal: its own, or (API keys) its owner's. Absent: none mapped. */
+function idpOf(p: RunContext['principal']): Partial<IdpAttributes> | undefined {
+  return p.type === 'api_key' ? p.owner : p;
 }
 
-function groupsOf(p: RunContext['principal']): string[] {
-  const g = (p as IdentityExtras).groups;
+const claimString = (x: unknown): x is string => typeof x === 'string' && x.length > 0 && Buffer.byteLength(x) <= MAX_CLAIM_BYTES;
+
+function groupsOf(a: Partial<IdpAttributes> | undefined): EntityUid[] {
+  const g = a?.groups;
   if (!Array.isArray(g)) return [];
-  return [...new Set(g.filter((x): x is string => typeof x === 'string' && x.length > 0 && Buffer.byteLength(x) <= MAX_CLAIM_BYTES).map(wellFormed))].slice(0, MAX_GROUPS);
+  return [...new Set(g.filter(claimString).map(wellFormed))].slice(0, MAX_GROUPS).map((id) => ({ type: 'Group', id }));
+}
+
+/** Mapped claims (§5.5): a string, or a set of strings; anything else is dropped. Own keys only. */
+function claimsOf(a: Partial<IdpAttributes> | undefined): Record<string, Json> {
+  const out = dict<Json>();
+  const c = a?.claims;
+  if (!c || typeof c !== 'object') return out;
+  for (const [k, v] of Object.entries(c)) {
+    if (claimString(v)) out[wellFormed(k)] = wellFormed(v);
+    else if (Array.isArray(v)) out[wellFormed(k)] = [...new Set(v.filter(claimString).map(wellFormed))].slice(0, MAX_CLAIM_ITEMS);
+  }
+  return out;
+}
+
+/**
+ * Why the principal's groups are unknown (the IdP did not send the whole set), else null. Policies that reference
+ * groups must then not be decided from the partial list (§5.5): see `CedarEngine.decide`.
+ */
+export function groupsUnknownReason(p: RunContext['principal']): string | null {
+  const a = idpOf(p);
+  if (!a?.groupsUnknown) return null;
+  return a.unknownReason?.trim() || 'groups unknown: the identity provider did not send the full group list';
 }
 
 /** The principal's entity uid. */
@@ -206,19 +231,29 @@ export function principalUid(p: RunContext['principal']): EntityUid {
   return { type: p.customer ? 'Customer' : 'User', id: p.userId };
 }
 
-function principalEntities(ctx: PolicyCallContext): EntityJson[] {
+/** The principal entity, its owner (API keys: `principal.owner`, with the owner's groups and claims) and their groups. */
+export function principalEntities(ctx: PolicyCallContext): EntityJson[] {
   const p = ctx.principal;
   const uid = principalUid(p);
   const scopes = [...p.scopes];
-  // claims mapping (identity.claims) is not configured yet: no claim enters the request
-  const claims = dict<Json>();
-  const groups = groupsOf(p).map((g) => ({ type: 'Group', id: g }));
+  const idp = idpOf(p);
+  const claims = claimsOf(idp);
+  const groups = groupsOf(idp);
+  const groupEntities = groups.map((g) => ({ uid: g, attrs: {}, parents: [] }));
+  if (p.type === 'api_key') {
+    const owner = entity('User', p.userId);
+    return [
+      { uid, attrs: { name: wellFormed(p.name), purpose: p.purpose, ...(p.profile ? { profile: p.profile } : {}), scopes, owner }, parents: [] },
+      // the owner is known only by id, groups and claims here (not by name or scopes)
+      { uid: owner.__entity, attrs: { claims }, parents: groups },
+      ...groupEntities,
+    ];
+  }
   let attrs: Record<string, Json>;
-  if (p.type === 'api_key') attrs = { name: wellFormed(p.name), purpose: p.purpose, ...(p.profile ? { profile: p.profile } : {}), scopes, owner: entity('User', p.userId) };
-  else if (p.type === 'external') attrs = { name: wellFormed(p.name), issuer: wellFormed(p.issuer), subject: wellFormed(p.subject), scopes, claims };
+  if (p.type === 'external') attrs = { name: wellFormed(p.name), issuer: wellFormed(p.issuer), subject: wellFormed(p.subject), scopes, claims };
   else if (p.customer) attrs = { name: wellFormed(p.name), environment: ctx.environment.slug, scopes, claims };
   else attrs = { name: wellFormed(p.name), scopes, claims, ...(p.oauthClientId ? { client_id: p.oauthClientId } : {}) };
-  return [{ uid, attrs, parents: p.type === 'api_key' ? [] : groups }, ...(p.type === 'api_key' ? [] : groups.map((g) => ({ uid: g, attrs: {}, parents: [] })))];
+  return [{ uid, attrs, parents: groups }, ...groupEntities];
 }
 
 /* ------------------------------------------------------------------ resource (§5.3) */

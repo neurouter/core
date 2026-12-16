@@ -199,6 +199,63 @@ describe('native Cedar policies', () => {
   });
 });
 
+describe('IdP groups and claims (§5.1, §5.5)', () => {
+  const refund = tool('create_refund', { write: true, inputSchema: { type: 'object', properties: { amount: { type: 'number' } } } });
+  const read = tool('get_order', {});
+  const set = withNativeCedar(
+    compileShorthand([]),
+    '@id("finance-refunds") @message("Refunds are for finance.") forbid (principal, action == Action::"create_refund", resource) unless { principal in Group::"finance" || (principal has owner && principal.owner in Group::"finance") };\n' +
+      '@id("emea-only") @message("EMEA staff only.") forbid (principal, action == Action::"get_order", resource) when { principal has claims && principal.claims has region && principal.claims.region != "emea" };',
+    engine.host.cedar,
+  );
+  const user = (idp: Record<string, unknown>) => callCtx({ principal: { type: 'user', userId: 'u1', oauthTokenId: null, oauthClientId: null, scopes: [], familyId: 'f', name: 'U', ...idp } as never });
+  const apiKey = (owner: Record<string, unknown> | undefined) =>
+    callCtx({ principal: { type: 'api_key', userId: 'u1', apiKeyId: 'k1', scopes: [], profile: null, purpose: 'user', name: 'K', rateLimit: null, ...(owner ? { owner } : {}) } as never });
+
+  it('maps groups to parents and claims to principal.claims; an API key acts with its owner\'s', () => {
+    expect(set.needs.groups).toBe(true);
+    expect(engine.decide('g1', set, input(refund, { amount: 1 }, [], NOW, user({ groups: ['finance'], claims: {} })))).toMatchObject({ kind: 'allow' });
+    expect(engine.decide('g1', set, input(refund, { amount: 1 }, [], NOW, user({ groups: ['sales'], claims: {} })))).toMatchObject({ kind: 'deny', policy: 'env:finance-refunds' });
+    expect(engine.decide('g1', set, input(refund, { amount: 1 }, [], NOW, apiKey({ groups: ['finance'], claims: {} })))).toMatchObject({ kind: 'allow' });
+    expect(engine.decide('g1', set, input(refund, { amount: 1 }, [], NOW, apiKey(undefined)))).toMatchObject({ kind: 'deny', policy: 'env:finance-refunds' });
+    expect(engine.decide('g1', set, input(read, {}, [], NOW, user({ groups: [], claims: { region: 'apac' } })))).toMatchObject({ kind: 'deny', policy: 'env:emea-only' });
+    expect(engine.decide('g1', set, input(read, {}, [], NOW, user({ groups: [], claims: { region: 'emea', roles: ['a', 'b'] } })))).toMatchObject({ kind: 'allow' });
+  });
+
+  it('groups unknown: a call whose answer depends on them is denied with the reason; others are decided as usual', () => {
+    const reason = 'groups unknown: sign in again; last sign-in 31 days ago';
+    const unknown = user({ groups: ['finance'], claims: {}, groupsUnknown: true, unknownReason: reason });
+    const out = engine.decide('g1', set, input(refund, { amount: 1 }, [], NOW, unknown));
+    expect(out).toMatchObject({ kind: 'deny', policy: 'env:finance-refunds', groupsUnknown: reason });
+    expect(out.kind === 'deny' && out.message).toContain(reason);
+    // get_order's policy reads claims, not groups, but the principal is unknown as a whole: still fail closed
+    expect(engine.decide('g1', set, input(read, {}, [], NOW, unknown))).toMatchObject({ kind: 'deny', groupsUnknown: reason });
+    // a tool no principal-dependent policy applies to
+    expect(engine.decide('g1', set, input(tool('list_orders', {}), {}, [], NOW, unknown))).toMatchObject({ kind: 'allow' });
+    // an API key whose owner's groups are unknown; the default reason when the IdP gave none
+    expect(engine.decide('g1', set, input(refund, { amount: 1 }, [], NOW, apiKey({ groups: [], claims: {}, groupsUnknown: true })))).toMatchObject({ kind: 'deny', groupsUnknown: expect.stringMatching(/identity provider/) });
+    // the trail carries the reason
+    const ev = new PolicyEvaluator({ mode: 'cedar', engine });
+    expect(ev.evaluate('g2', [], input(refund, { amount: 1 }, [], NOW, unknown), set).trail).toMatchObject({ groupsUnknown: reason, policies: ['env:finance-refunds'] });
+  });
+
+  it('groups unknown does not matter to a set that names no group (compiled YAML)', () => {
+    const yaml = compiledFor([{ name: 'no-cancel', deny: { tools: ['cancel_order'] } }]);
+    expect(yaml.needs.groups).toBeUndefined();
+    const unknown = user({ groups: [], claims: {}, groupsUnknown: true, unknownReason: 'r' });
+    expect(engine.decide('g3', yaml, input(refund, { amount: 1 }, [], NOW, unknown))).toMatchObject({ kind: 'allow' });
+  });
+
+  it('discovery marks with unknown groups show what may be denied', () => {
+    const ev = new PolicyEvaluator({ mode: 'cedar', engine });
+    const unknown = user({ groups: ['finance'], claims: {}, groupsUnknown: true, unknownReason: 'r' });
+    const known = user({ groups: ['finance'], claims: { region: 'emea' } });
+    const tools = [refund, read];
+    expect(policyMarks(ev, new PolicyMarksCache(), { ctx: known, rules: [], tools, buildHash: 'b', native: set }).size).toBe(0);
+    expect([...policyMarks(ev, new PolicyMarksCache(), { ctx: unknown, rules: [], tools, buildHash: 'b', native: set }).keys()].sort()).toEqual(['create_refund', 'get_order']);
+  });
+});
+
 /* ------------------------------------------------------------------ shadow mode */
 
 describe('shadow mode', () => {

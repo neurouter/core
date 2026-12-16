@@ -1,7 +1,7 @@
 import type { ToolDef } from '@neurouter/shared';
 import { NR_NO_RAW_URLS, parseOutsideHours, type CompiledPolicySet } from '@neurouter/shared/policy';
 import type { PolicySpec } from '../../kernel/runtime-config.js';
-import { buildRequest, principalUid, type PolicyCallContext } from './cedar-request.js';
+import { buildRequest, groupsUnknownReason, principalEntities, principalUid, type PolicyCallContext } from './cedar-request.js';
 import type { CedarHost } from './cedar.js';
 
 /**
@@ -85,7 +85,8 @@ export function cedarMark(cedar: Cedar, set: CompiledPolicySet, ctx: PolicyCallC
   const context: Record<string, unknown> = { ...built.request.context, derived: unknown('derived'), call: unknown('call'), task: unknown('task'), time: unknown('time') };
   if (set.needs.full) Object.assign(context, { args: unknown('args'), dry_run: unknown('dry_run') });
   const r = cedar.isAuthorizedPartial({
-    principal: principalUid(ctx.principal),
+    // groups unknown: mark what may be denied to someone (the call itself is decided the same way)
+    principal: set.needs.groups && groupsUnknownReason(ctx.principal) ? null : principalUid(ctx.principal),
     action: built.request.action,
     resource: built.request.resource,
     context: context as never,
@@ -110,8 +111,9 @@ export function cedarMark(cedar: Cedar, set: CompiledPolicySet, ctx: PolicyCallC
 export function principalKey(set: CompiledPolicySet, ctx: PolicyCallContext): string {
   if (!set.needs.full) return '';
   const p = principalUid(ctx.principal);
-  const groups = (ctx.principal as { groups?: unknown }).groups;
-  return JSON.stringify([p.type, p.id, [...ctx.principal.scopes].sort(), Array.isArray(groups) ? [...groups].sort() : [], ctx.mode, ctx.via, ctx.origin, ctx.environment.kind]);
+  // everything principalEntities reads (groups and claims included, an API key's via its owner)
+  const ents = principalEntities(ctx).map((e) => JSON.stringify([e.uid, e.attrs, e.parents]));
+  return JSON.stringify([p.type, p.id, ents, groupsUnknownReason(ctx.principal), ctx.mode, ctx.via, ctx.origin, ctx.environment.kind]);
 }
 
 const MAX_KEYS = 500;

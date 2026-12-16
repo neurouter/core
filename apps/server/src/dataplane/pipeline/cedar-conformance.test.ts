@@ -39,7 +39,9 @@ const principals: Array<[string, PolicyCallContext['principal']]> = [
   ['user', { type: 'user', userId: 'u1', oauthTokenId: 't', oauthClientId: 'c', scopes: ['tools:read'], familyId: 'f', name: 'Ann' }],
   ['customer', { type: 'user', userId: 'u2', oauthTokenId: null, oauthClientId: null, scopes: ['tools:read'], familyId: 'f', name: 'Cu', customer: true }],
   ['external', { type: 'external', subject: 's"1', issuer: 'https://idp.example', scopes: ['tools:read'], bearer: 'x', name: 'Ext' }],
-  ['user with groups', { type: 'user', userId: 'u3', oauthTokenId: null, oauthClientId: null, scopes: [], familyId: 'f', name: 'G', groups: ['finance', 'eng'] } as never],
+  ['user with groups', { type: 'user', userId: 'u3', oauthTokenId: null, oauthClientId: null, scopes: [], familyId: 'f', name: 'G', groups: ['finance', 'eng'], claims: { region: 'emea', roles: ['a', 'b'] } }],
+  ['api key with owner', { type: 'api_key', userId: 'u4', apiKeyId: 'k4', scopes: [], profile: 'p', purpose: 'user', name: 'K', rateLimit: null, owner: { groups: ['finance'], claims: { region: 'emea' } } }],
+  ['external, groups unknown', { type: 'external', subject: 's2', issuer: 'https://idp.example', scopes: [], bearer: 'x', name: 'E', groups: ['g'], claims: { roles: ['a'] }, groupsUnknown: true, unknownReason: 'r' }],
 ];
 
 describe('T5: requests conform to the generated schema', () => {
@@ -47,7 +49,7 @@ describe('T5: requests conform to the generated schema', () => {
     const r = await compile({ spec: { bytes: readFileSync(resolve(REPO_ROOT, spec)) }, ...(overlay ? { overlay: readFileSync(resolve(REPO_ROOT, overlay), 'utf8') } : {}), namespace: ns });
     const tools = r.tools.filter((t: ToolDef) => !t.hidden);
     expect(tools.length).toBeGreaterThan(0);
-    const schema = cedarSchema(tools, { zones: set.needs.zones, derived: set.derived.map((d) => d.key) });
+    const schema = cedarSchema(tools, { zones: set.needs.zones, derived: set.derived.map((d) => d.key), claims: { region: 'string', roles: 'set' } });
     const parsed = cedar.preparseSchema(`t5-${ns}-${tools.length}`, schema);
     expect(parsed.type, JSON.stringify(parsed)).toBe('success');
     cedar.preparsePolicySet('t5', { staticPolicies: set.policies });

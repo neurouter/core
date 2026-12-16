@@ -15,6 +15,8 @@ export const PolicyStep = z.object({
   policies: z.array(z.string()).optional(),
   /** Cedar engine: evaluation errors (the call was denied, fail closed). */
   errors: z.array(z.string()).optional(),
+  /** The principal's IdP groups were unknown (the reason) and a policy references groups: decided without them. */
+  groupsUnknown: z.string().optional(),
   /** Shadow mode: the Cedar answer when it differed from the legacy evaluator's. */
   shadow: z.object({ result: PolicyStepResult, policy: z.string().optional(), message: z.string().optional(), errors: z.array(z.string()).optional() }).optional(),
 });

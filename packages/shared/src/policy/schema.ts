@@ -227,7 +227,8 @@ export function cedarSchema(tools: readonly ToolDef[], o: SchemaOptions = {}): s
   const lines = [
     `type Claims = { ${claims} };`,
     'entity Group;',
-    'entity User in [Group] = { name: String, scopes: Set<String>, claims: Claims, client_id?: String };',
+    // an API key's owner (`ApiKey.owner`) is known only by id, claims and groups: name and scopes are optional
+    'entity User in [Group] = { name?: String, scopes?: Set<String>, claims: Claims, client_id?: String };',
     'entity Customer in [Group] = { name: String, environment: String, scopes: Set<String>, claims: Claims };',
     'entity ApiKey = { name: String, purpose: String, profile?: String, scopes: Set<String>, owner: User };',
     'entity External in [Group] = { name: String, issuer: String, subject: String, scopes: Set<String>, claims: Claims };',
