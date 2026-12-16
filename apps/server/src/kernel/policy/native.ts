@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { MAX_CEDAR_TEXT_BYTES } from '@neurouter/shared';
-import { compileLayeredShorthand, NR_DEFAULT_ALLOW, NR_NO_RAW_URLS, type CompiledPolicySet, type PolicyMeta, type ShorthandPolicy } from '@neurouter/shared/policy';
+import { approvalSpecOf, compileLayeredShorthand, NR_DEFAULT_ALLOW, NR_NO_RAW_URLS, type CompiledPolicySet, type PolicyMeta, type ShorthandPolicy } from '@neurouter/shared/policy';
 import type { Cedar } from './wasm.js';
 
 /**
@@ -107,6 +107,13 @@ export function parseNative(cedar: Cedar, text: string, scope: 'org' | 'env'): P
       return;
     }
     seen.add(id);
+    // batch-approval annotations (`@approval`, `@quorum`, `@ttl`, `@assurance`, `@self_approve`) are checked here
+    try {
+      approvalSpecOf(ann, json.effect, id);
+    } catch (err) {
+      issues.push({ severity: 'error', code: 'approval_annotation', message: (err as Error).message, policyId: id });
+      return;
+    }
     policies.push({ id, text: p, json, message: ann.message ?? null });
   });
   return { policies, issues };
@@ -203,6 +210,14 @@ export function hashSet(set: CompiledPolicySet): HashedPolicySet {
   return { ...set, hash: createHash('sha256').update(JSON.stringify(set.policies)).digest('hex') };
 }
 
+/**
+ * Whether a layer's native text holds batch-approval rules (`@approval`). Read from the text, so it works without the
+ * Cedar engine: legacy and shadow, which do not enforce native Cedar, refuse the environment's writes instead (docs/approvals.md).
+ */
+export function hasApprovalRules(l: PolicyLayers): boolean {
+  return [l.org?.cedar, l.env.cedar].some((t) => typeof t === 'string' && /@approval\s*\(/.test(t));
+}
+
 /** Whether the legacy evaluator can enforce these layers exactly (shorthand only, default allow). */
 export function legacyCanEnforce(l: PolicyLayers): boolean {
   return l.defaultEffect === 'allow' && !l.org?.cedar?.trim() && !l.env.cedar?.trim();
@@ -245,7 +260,8 @@ export function buildLayeredSet(cedar: Cedar | null, l: PolicyLayers, o: { empty
     for (const id of shorthandOf(scope)) put(id, base.policies[id]!, base.meta[id]!);
     for (const p of native.find((n) => n.scope === scope)?.parsed ?? []) {
       if (Object.hasOwn(policies, p.id)) throw new Error(`policy id ${p.id} is used twice`);
-      put(p.id, p.text, { name: p.id, message: p.message ?? `Blocked by the "${p.id}" policy.`, effect: p.json.effect, source: 'cedar' });
+      const approval = approvalSpecOf(p.json.annotations ?? {}, p.json.effect, p.id);
+      put(p.id, p.text, { name: p.id, message: p.message ?? (approval ? `The "${p.id}" policy needs an approval.` : `Blocked by the "${p.id}" policy.`), effect: p.json.effect, source: 'cedar', ...(approval ? { approval } : {}) });
       argRefsOf(p.json, argRefs);
       if (refersToGroups(p.json)) groups = true;
     }

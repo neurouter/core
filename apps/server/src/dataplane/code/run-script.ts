@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import type { Kysely } from 'kysely';
 import { generateOpsStub, generateOpsStubV2, generateStubs, NR_HOST_STUBS, pyArgMap, pyCallText, pyNameMap, scriptApi, scriptCommonTypeStubs, scriptErrorType, scriptPrelude, shapeResponse, fitJsonChars, cutJsonText } from '@neurouter/compiler';
-import type { Executor, HostCallResult, RunResult } from '@neurouter/executor';
+import type { Executor, HostCallResult, RunCheckpoint, RunResult } from '@neurouter/executor';
 import { META_CALL_ID, META_PLANNED_CHANGES, META_RESULT_HANDLE, META_TASK_ID, META_TRUNCATED, opsMcpName, READ_RESULT, SCRIPT_BUILTIN_ALTERNATIVES, SCRIPT_RESULT_CHARS, scriptBuiltinsLine, type ErrorCode, type ScriptStatus, type ToolDef } from '@neurouter/shared';
 import type { AuditRecorder } from '../../kernel/audit/recorder.js';
 import type { Redactor } from '../../kernel/audit/redact.js';
@@ -34,6 +34,9 @@ import { exampleArgs } from '../envelope/relations.js';
 import { boundArgs, itemsOf, pagingPlan, splitArgs, type PagingPlan } from '../paging/plan.js';
 import { fieldsHint, projectChecked } from '../paging/fit.js';
 import { wrapScript } from './wrap.js';
+import type { ApprovalsService } from '../../kernel/approvals/service.js';
+import type { Keyring } from '../../kernel/secrets/keyring.js';
+import { BatchApprovals, PENDING_MARK } from '../approvals/batch.js';
 import { apiLabel } from '../mcp/label.js';
 import { DEFAULT_RATE_LIMIT_WAIT_SEC, newPaceBudget, type PaceBudget } from '../rate-limit/pacer.js';
 
@@ -87,6 +90,9 @@ export interface RunScriptDeps {
   /** Quota hook (`extensions.quotas`, spec §6.2): `script_start` is checked before a script runs. Absent = no check. */
   quotas?: QuotaEnforcer;
   tenantRef?: (tenantId: string) => Promise<TenantRef | null>;
+  /** Batch approvals (docs/approvals.md): the approvals store and the keyring that seals suspended scripts. Absent: no approval flow. */
+  approvals?: ApprovalsService;
+  keyring?: Keyring;
 }
 
 /** What contract-2 code mode is given per run: module stubs, the prelude and the type-check declarations. */
@@ -234,7 +240,7 @@ export function exampleCall(tools: ToolDef[]): string | null {
  * annotations say what a script can do here (writes possible → not read-only; destructive when any
  * callable tool is destructive).
  */
-export function runScriptEntry(ctx: RunContext): Omit<typeof RUN_SCRIPT_DEFINITION, 'inputSchema'> & { inputSchema: Record<string, unknown> } & { annotations: { readOnlyHint: boolean; destructiveHint: boolean; idempotentHint: boolean; openWorldHint: boolean } } {
+export function runScriptEntry(ctx: RunContext, approvals = false): Omit<typeof RUN_SCRIPT_DEFINITION, 'inputSchema'> & { inputSchema: Record<string, unknown> } & { annotations: { readOnlyHint: boolean; destructiveHint: boolean; idempotentHint: boolean; openWorldHint: boolean } } {
   const tools = allowedTools(ctx);
   const call = exampleCall(tools);
   const writes = tools.some((t) => t.risk.write);
@@ -242,7 +248,12 @@ export function runScriptEntry(ctx: RunContext): Omit<typeof RUN_SCRIPT_DEFINITI
   const destructive = tools.some((t) => t.risk.write && t.risk.destructive);
   // contract 2 outside prod (D5): scripts with destructive calls run with the confirm token of their dry run
   const confirm = ctx.contract === 2 && destructive && ctx.bundle.environment.writes.confirm === 'none';
-  const inputSchema = confirm ? { ...RUN_SCRIPT_DEFINITION.inputSchema, properties: { ...RUN_SCRIPT_DEFINITION.inputSchema.properties, confirm: { type: 'string', description: 'The token from the dry run (data.next / error.next) when the script makes destructive changes.' } } } : RUN_SCRIPT_DEFINITION.inputSchema;
+  let inputSchema: Record<string, unknown> = confirm ? { ...RUN_SCRIPT_DEFINITION.inputSchema, properties: { ...RUN_SCRIPT_DEFINITION.inputSchema.properties, confirm: { type: 'string', description: 'The token from the dry run (data.next / error.next) when the script makes destructive changes.' } } } : RUN_SCRIPT_DEFINITION.inputSchema;
+  // batch approvals (docs/approvals.md): a script whose writes need an approval is suspended; `resume` runs it once approved
+  if (approvals) {
+    const s = inputSchema as typeof RUN_SCRIPT_DEFINITION.inputSchema;
+    inputSchema = { ...s, properties: { ...s.properties, resume: { type: 'string', description: 'The approval_id of an approved batch: resumes the suspended script (no code needed).' } }, required: [] };
+  }
   return { ...RUN_SCRIPT_DEFINITION, description, inputSchema, annotations: { readOnlyHint: !writes, destructiveHint: destructive, idempotentHint: false, openWorldHint: true } };
 }
 
@@ -264,17 +275,47 @@ export class ScriptRunner {
   private readonly running = new Map<string, number>();
   private readonly stubCache = new Map<string, ScriptSurface>();
 
-  constructor(private readonly d: RunScriptDeps) {}
+  private readonly batches: BatchApprovals;
+
+  constructor(private readonly d: RunScriptDeps) {
+    this.batches = new BatchApprovals(d, {
+      runOnce: (...a) => this.runOnce(...a),
+      answeredByDryRun: (dry) => this.answeredByDryRun(dry),
+      scriptPolicy: (ctx, code, mode) => this.scriptPolicy(ctx, code, mode),
+      planOf: (ctx, planned) => this.planOf(ctx, planned),
+      finishRejected: (ctx, code, mode, status, message, errorCode) => this.finishRejected(ctx, code, mode, status, message, errorCode),
+      slot: (ctx) => this.slot(ctx),
+    });
+  }
+
+  /** A per-principal run slot (≤ 2 at once, wait ≤ 5 s); null when none freed up. Release it when done. */
+  private async slot(ctx: RunContext): Promise<(() => void) | null> {
+    const key = ctx.credentialKey;
+    const deadline = this.d.now() + QUEUE_WAIT_MS;
+    while ((this.running.get(key) ?? 0) >= MAX_CONCURRENT_PER_PRINCIPAL) {
+      if (this.d.now() > deadline) return null;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    this.running.set(key, (this.running.get(key) ?? 0) + 1);
+    return () => this.running.set(key, (this.running.get(key) ?? 1) - 1);
+  }
+
+  /** `neurouter_approval_status` (docs/approvals.md): the state of a batch approval, and the call that resumes it. */
+  approvalStatus(ctx: RunContext, args: Record<string, unknown>): Promise<ScriptReply> {
+    return this.batches.status(ctx, args);
+  }
 
   async run(ctx: RunContext, args: Record<string, unknown>, confirmer: Confirmer | null, signal?: AbortSignal, opts: { allowWithoutScope?: boolean; callAs?: ScriptCallAs } = {}): Promise<ScriptReply> {
     const code = typeof args.code === 'string' ? args.code : '';
     const mode = args.mode === 'dry_run' ? 'dry_run' : 'execute';
     const inputs = args.inputs && typeof args.inputs === 'object' && !Array.isArray(args.inputs) ? (args.inputs as Record<string, unknown>) : {};
     const callAs = opts.callAs ?? { name: 'run_script', args };
+    const resumeId = !opts.callAs && typeof args.resume === 'string' && args.resume ? args.resume : null;
     const early = (message: string, code_: 'script_rejected' | 'executor_unavailable' | 'executor_busy' | 'quota_exceeded' | 'policy_denied', spec: Partial<ErrorSpec> = {}, extra: { retryAfterMs?: number } = {}): ScriptReply => ({
       result: errorResult(message, null, code_, extra),
       draft: errorDraft({ code: code_, message, name: callAs.name, args: callAs.args, next: [], ...(extra.retryAfterMs !== undefined ? { retryAfterMs: extra.retryAfterMs } : {}), ...spec }),
     });
+    if (resumeId) return this.batches.resume(ctx, resumeId, callAs, signal);
     if (!code) return early('run_script needs `code`', 'script_rejected', { code: 'invalid_args', text: 'run_script needs `code` (a Python script); nothing was run.', issues: [{ path: '', keyword: 'required', params: { missingProperty: 'code' }, message: 'required' }] });
     if (Buffer.byteLength(code, 'utf8') > 16 * 1024) return early('Script larger than 16 KiB', 'script_rejected', { code: 'too_large', text: 'The script is larger than 16 KiB; nothing was run.' });
     const executor = this.d.executor();
@@ -310,6 +351,11 @@ export class ScriptRunner {
     try {
       // contract 2 outside prod (D5): a script whose dry run plans destructive calls runs only with a confirm token
       // for exactly that plan; the token round is the dry run's answer
+      // batch approvals (docs/approvals.md): writes an approval policy matches suspend the script at its first write
+      if (!opts.callAs && mode === 'execute') {
+        const batch = await this.batches.gate(executor, ctx, code, inputs, callAs, signal, confirmer);
+        if (batch) return batch;
+      }
       const gated = await this.tokenGate(executor, ctx, code, mode, inputs, args, callAs, signal);
       if (gated) return gated;
       // writes that need confirmation (prod, or confirm set elsewhere): dry run first, then elicit once with the plan (§9.7)
@@ -358,11 +404,12 @@ export class ScriptRunner {
     const marks = this.d.pipeline.policyMarks(ctx, named);
     const forbidden: Array<{ fn: string; reason: string }> = [];
     const restricted: Array<{ fn: string; reason: string }> = [];
+    const approval: Array<{ fn: string; reason: string }> = [];
     const allowed: string[] = [];
     for (const t of named) {
       const m = marks.get(t.name);
       if (!m) allowed.push(t.pyName);
-      else (m.status === 'forbidden' ? forbidden : restricted).push({ fn: t.pyName, reason: m.reason });
+      else (m.status === 'forbidden' ? forbidden : m.status === 'approval' ? approval : restricted).push({ fn: t.pyName, reason: m.reason });
     }
     const seen = new Set<string>();
     const unique = blocked.filter((b) => {
@@ -371,7 +418,7 @@ export class ScriptRunner {
       seen.add(k);
       return true;
     });
-    return { blocked: unique.slice(0, 20), preflight: { ...(forbidden.length ? { forbidden } : {}), ...(restricted.length ? { restricted } : {}), ...(allowed.length ? { allowed } : {}) } };
+    return { blocked: unique.slice(0, 20), preflight: { ...(forbidden.length ? { forbidden } : {}), ...(restricted.length ? { restricted } : {}), ...(approval.length ? { approval } : {}), ...(allowed.length ? { allowed } : {}) } };
   }
 
   /**
@@ -712,8 +759,10 @@ export class ScriptRunner {
    * execute it was when it planned none. `record` keeps its read responses; `replay.use` answers this run's reads from
    * them (same function and arguments, in order) until its first write, which goes upstream like every call after it.
    */
-  private async runOnce(executor: Executor, ctx0: RunContext, code: string, mode: 'dry_run' | 'execute', inputs: Record<string, unknown>, callAs: ScriptCallAs, signal: AbortSignal | undefined, o: { probe?: boolean; record?: ReadReplay; replay?: { use: ReadReplay; from: string } } = {}): Promise<RunOnce> {
+  private async runOnce(executor: Executor, ctx0: RunContext, code: string, mode: 'dry_run' | 'execute', inputs: Record<string, unknown>, callAs: ScriptCallAs, signal: AbortSignal | undefined, o: RunOnceOptions = {}): Promise<RunOnce> {
     const started = this.d.now();
+    /** batch approvals: the snapshot is taken at the first planned write; when (ms into the run) it was asked for */
+    let checkpointAtMs: number | undefined;
     const runId = newId();
     const codeHash = sha256Hex(code);
     const phases: Phase[] = [];
@@ -793,8 +842,9 @@ export class ScriptRunner {
       const resultChars = lim.resultChars ?? SCRIPT_RESULT_CHARS;
       const agentCut = ctx.contract === 2 && status === 'ok' && !body.truncated ? await this.agentCut(ctx, value ?? null, resultChars) : null;
       const draft = this.scriptDraft(ctx, status, { ...body, agentCut, resultChars, listNotes: lists.notes() }, value ?? null, mode, planned, callAs, { calls, left: { calls: Math.max(0, lim.maxToolCalls - calls), seconds: Math.max(0, Math.floor((lim.wallTimeSec * 1000 - (ended - started)) / 1000)) } }, innerErrors, { [META_CALL_ID]: auditId, [META_TASK_ID]: taskId, 'dev.neurouter/script-run-id': runId }, { code, inputs }, dryPolicy);
-      return { status, planned, runId, taskId, tenantId: ctx.tenantId, history: runHistory, ...(dryPolicy ? { policy: dryPolicy } : {}), result: v1Result(text.length > resultChars ? `${text.slice(0, resultChars - 42)}… (truncated preview)` : text, structured, meta, isError), draft };
+      return { status, planned, runId, taskId, tenantId: ctx.tenantId, history: runHistory, ...(dryPolicy ? { policy: dryPolicy } : {}), ...(checkpoint ? { checkpoint } : {}), elapsedMs: ended - started, result: v1Result(text.length > resultChars ? `${text.slice(0, resultChars - 42)}… (truncated preview)` : text, structured, meta, isError), draft };
     };
+    let checkpoint: RunOnce['checkpoint'];
     /** contract 2: the error objects raised into the script (by JSON message), so an uncaught one becomes the run's error */
     const innerErrors = new Map<string, InnerError>();
     /** calls a policy refused, in order (a dry run's plan lists them as `blocked`) */
@@ -846,6 +896,7 @@ export class ScriptRunner {
         o.replay?.use.stop();
         const w = await this.d.pipeline.invoke(ctx, t.name, args, opts);
         if (!w.ok) innerFailed = true;
+        if (ctx.batch && w.decision !== 'dry_run') ctx.batch.writes.push({ tool: t.name, argsHash: '', arguments: args, ok: w.ok, ...(w.ok ? {} : { error: w.error?.message ?? w.draft.error?.message ?? 'failed' }) });
         return denied(w);
       }
       const key = ReadReplay.key(t.name, opts.selection ? { ...args, '\u0000fields': opts.selection } : args, opts.position);
@@ -872,6 +923,18 @@ export class ScriptRunner {
 
     const host = {
       call: async (fn: string, kwargs: Record<string, unknown>): Promise<HostCallResult> => {
+        if (!o.checkpoint || checkpointAtMs !== undefined) return call(fn, kwargs);
+        // batch approvals: the answer to the call that planned the first write asks the executor for the snapshot
+        // (taken paused at that call, before it sees the answer: a resumed run makes it again, for real)
+        const r = await call(fn, kwargs);
+        if (planned.length && checkpointAtMs === undefined) {
+          checkpointAtMs = this.d.now() - started;
+          return { ...r, checkpoint: true } as HostCallResult;
+        }
+        return r;
+      },
+    };
+    const call = async (fn: string, kwargs: Record<string, unknown>): Promise<HostCallResult> => {
         if (calls >= lim.maxToolCalls) return { ok: false, error: { code: 'limit_exceeded', message: `${lim.maxToolCalls} tool calls` } };
         calls++;
         return sem.run(async () => {
@@ -929,17 +992,20 @@ export class ScriptRunner {
             if (v2 && out.draft.error) return raise(await errorInfoFor(ctx, out.draft.error), planOf(out.draft.data));
             return { ok: false, error: { code: out.error?.code ?? 'tool_error', message: out.error?.message ?? 'tool call failed', ...(out.error?.errorId ? { errorId: out.error.errorId } : {}) } };
           }
-          const value = v2 ? innerValue(ctx, out, argsIn) : (out.value ?? null);
+          const value = v2 ? innerValue(ctx, out, argsIn) : pendingValue(ctx, out, out.value ?? null);
           return { ok: true, value: sa.fields && out.decision !== 'dry_run' ? scriptFields(value, sa.fields, plan.list, fn, lists) : value };
         });
-      },
     };
 
     const wall = new AbortController();
-    const timer = setTimeout(() => wall.abort(new Error('wall time')), lim.wallTimeSec * 1000);
+    // a resumed batch continues the dry run's wall time: the clock paused while the approval was pending (docs/approvals.md)
+    const wallMs = o.resume ? Math.max(1000, lim.wallTimeSec * 1000 - o.resume.elapsedMs) : lim.wallTimeSec * 1000;
+    const timer = setTimeout(() => wall.abort(new Error('wall time')), wallMs);
     const onAbort = () => wall.abort(new Error('cancelled'));
     signal?.addEventListener('abort', onAbort, { once: true });
     const t1 = this.d.now();
+    // a resumed run reads the dry run's frozen clock and seed (the snapshot was taken with them)
+    const osPolicy = o.resume?.osPolicy ?? { datetime: new Date(started).toISOString(), seed: parseInt(sha256Hex(runId).slice(0, 8), 16) };
     let res: RunResult;
     try {
       res = await executor.run(
@@ -954,8 +1020,10 @@ export class ScriptRunner {
           ...(surface.typeStubs ? { typeStubs: surface.typeStubs } : {}),
           inputs,
           limits: { cpuTimeSec: lim.cpuTimeSec, wallTimeSec: lim.wallTimeSec, maxMemoryMb: lim.maxMemoryMb, maxToolCalls: lim.maxToolCalls, maxConcurrentCalls: lim.maxConcurrentCalls, maxResultBytes: lim.maxResultBytes },
-          osPolicy: { datetime: new Date(started).toISOString(), seed: parseInt(sha256Hex(runId).slice(0, 8), 16) },
-          typeCheck: true,
+          osPolicy,
+          typeCheck: !o.resume,
+          ...(o.checkpoint ? { maxSnapshotBytes: MAX_SUSPENSION_BYTES } : {}),
+          ...(o.resume ? { resume: { snapshot: o.resume.snapshot } } : {}),
         },
         host,
         wall.signal,
@@ -973,12 +1041,30 @@ export class ScriptRunner {
     const execMs = this.d.now() - t1;
     if (res.status === 'type_error' || res.status === 'syntax_error') phases.push({ name: 'type_check', status: 'failed', durationMs: execMs }, { name: 'execute', status: 'skipped', durationMs: 0 });
     else phases.push({ name: 'type_check', status: 'ok', durationMs: 0 }, { name: 'execute', status: res.status === 'ok' ? 'ok' : 'failed', durationMs: execMs });
+    if (o.checkpoint) checkpoint = { ...(res.checkpoint ? { snapshot: res.checkpoint } : {}), ...(checkpointAtMs !== undefined ? { atMs: checkpointAtMs } : {}), osPolicy };
     return finish(res.status as ScriptStatus, { value: res.value, ...(res.error ? { error: v2 ? scriptHintV2(withBuiltinHint({ ...res.error }, 2), ns, [...byFn.keys()], blockedFns) : blockedHint(withBuiltinHint({ ...res.error }), ns, blockedFns) } : {}), stats: { wallMs: res.stats.wallMs, suspensions: res.stats.suspensions, toolCalls: calls }, stdout: res.stdout, truncated: res.truncated === true, preview: res.preview, valueBytes: res.valueBytes });
   }
 }
 
-interface RunOnce {
+/** Batch approvals: the largest snapshot a suspended script may keep (docs/approvals.md). */
+const MAX_SUSPENSION_BYTES = 8 * 1024 * 1024;
+
+export interface RunOnceOptions {
+  probe?: boolean;
+  record?: ReadReplay;
+  replay?: { use: ReadReplay; from: string };
+  /** A batch-approval dry run: the executor dumps the run at its first planned write. */
+  checkpoint?: boolean;
+  /** A resumed batch: the snapshot, the dry run's clock and seed, and the wall time it had used. */
+  resume?: { snapshot: Uint8Array; osPolicy: { datetime: string; seed: number }; elapsedMs: number };
+}
+
+export interface RunOnce {
   status: ScriptStatus;
+  /** Wall time of the run (ms). */
+  elapsedMs: number;
+  /** A batch-approval dry run: the executor's snapshot at the first planned write (or why there is none). */
+  checkpoint?: { snapshot?: RunCheckpoint; atMs?: number; osPolicy: { datetime: string; seed: number } };
   result: McpToolResult;
   planned: PlannedChange[];
   draft: Draft;
@@ -1007,7 +1093,7 @@ export interface BlockedCall {
  */
 export interface DryRunPolicy {
   blocked: BlockedCall[];
-  preflight: { forbidden?: Array<{ fn: string; reason: string }>; restricted?: Array<{ fn: string; reason: string }>; allowed?: string[] };
+  preflight: { forbidden?: Array<{ fn: string; reason: string }>; restricted?: Array<{ fn: string; reason: string }>; approval?: Array<{ fn: string; reason: string }>; allowed?: string[] };
 }
 
 /** A script's tool call through the pipeline (scripts: `planned`, `pace`, `position`, `signal`). */
@@ -1168,8 +1254,17 @@ function scriptFields(value: unknown, fields: string[], list: boolean, fn: strin
 }
 
 function innerValue(ctx: RunContext, out: { value?: unknown; decision: string; tool?: ToolDef }, args: Record<string, unknown>): unknown {
-  if (ctx.dryRun && out.decision === 'dry_run' && out.tool?.risk.write) return { plan: writePlan(out.tool, args, ctx.bundle.build.tools) };
+  if (ctx.dryRun && out.decision === 'dry_run' && out.tool?.risk.write) return pendingValue(ctx, out, { plan: writePlan(out.tool, args, ctx.bundle.build.tools) });
   return out.value ?? null;
+}
+
+/**
+ * A batch-approval dry run: a planned write's placeholder carries `pending: "nr:pending:<tool>"`, so a later write
+ * whose arguments use it (a write that depends on another's result) is found in the plan and refused (v1).
+ */
+function pendingValue(ctx: RunContext, out: { decision: string; tool?: ToolDef }, value: unknown): unknown {
+  if (!ctx.batchPlan || out.decision !== 'dry_run' || !out.tool?.risk.write || !value || typeof value !== 'object' || Array.isArray(value)) return value;
+  return { ...(value as Record<string, unknown>), pending: `${PENDING_MARK}${out.tool.name}` };
 }
 
 /** A tool's function name in its namespace (`github.issues_get` → `issues_get`). */

@@ -1,7 +1,7 @@
 import { createRequire } from 'node:module';
 import { createHash } from 'node:crypto';
 import type * as CedarWasm from '@cedar-policy/cedar-wasm/nodejs';
-import { compileShorthand, cedarString, NR_DEFAULT_DENY, NR_GROUPS_UNKNOWN, NR_NO_RAW_URLS, NR_POLICY_ERROR, type CompiledPolicySet, type PolicyMeta, type ShorthandPolicy } from '@neurouter/shared/policy';
+import { approvalSpecOf, compileShorthand, cedarString, NR_DEFAULT_DENY, NR_GROUPS_UNKNOWN, NR_NO_RAW_URLS, NR_POLICY_ERROR, type ApprovalRequirement, type CompiledPolicySet, type PolicyMeta, type ShorthandPolicy } from '@neurouter/shared/policy';
 import type { Metrics } from '../../kernel/observability/metrics.js';
 import type { PolicySpec } from '../../kernel/runtime-config.js';
 import type { ToolDef } from '@neurouter/shared';
@@ -33,8 +33,19 @@ export type PolicyOutcome =
   /** Fail closed: the engine could not answer. */
   | { kind: 'error'; policy: string; message: string; errors: string[] }
   /** An argument a policy compares can't be represented exactly (numbers, S9): invalid arguments, not a deny. */
-  | { kind: 'refuse'; arg: string; reason: string };
-// An approval outcome (`@approval` forbids, two pre-parsed sets per environment) slots in here later.
+  | { kind: 'refuse'; arg: string; reason: string }
+  /**
+   * Every determining forbid is an approval policy (`@approval`): the call needs an approval (forbid > approval >
+   * permit). `policy`/`message`: the first by precedence; `requirements`: each determining approval policy.
+   */
+  | { kind: 'approval'; policy: string; message: string; policies: string[]; requirements: ApprovalRequirement[] };
+
+/** Approval policies need the Cedar engine: in shadow mode a call one of them matches is refused (fail closed). */
+export const NR_APPROVAL_NEEDS_CEDAR = 'nr:approval-needs-cedar';
+/** An approval policy matched a call that is not part of a script batch (tool mode, `call_tool`): refused. */
+export const NR_APPROVAL_TOOL_MODE = 'nr:approval-in-scripts-only';
+/** A call needs an approval the running batch does not hold. */
+export const NR_APPROVAL_NOT_COVERED = 'nr:approval-not-covered';
 
 export const POLICY_ERROR_MESSAGE = 'The call was refused because the policies could not be evaluated.';
 
@@ -160,11 +171,41 @@ export function withNativeCedar(set: CompiledPolicySet, text: string, cedar: Ced
     let id = `${scope}:${ann.id ?? `policy${i + 1}`}`;
     if (id in policies) id = `${id}#${i + 1}`;
     policies[id] = p;
-    meta[id] = { name: id, message: ann.message ?? `Blocked by the "${id}" policy.`, order: order++, effect: json.json.effect, source: 'cedar' };
+    const approval = approvalSpecOf(ann, json.json.effect, id);
+    meta[id] = { name: id, message: ann.message ?? (approval ? `The "${id}" policy needs an approval.` : `Blocked by the "${id}" policy.`), order: order++, effect: json.json.effect, source: 'cedar', ...(approval ? { approval } : {}) };
     collectArgRefs(json.json, argRefs);
     if (refersToGroups(json.json)) groups = true;
   });
   return withHash({ ...set, policies, meta, argRefs: [...argRefs].sort(), needs: { ...set.needs, full: true, ...(groups ? { groups } : {}) } });
+}
+
+/** Whether a set holds approval policies (`@approval` forbids). */
+export function hasApprovals(set: CompiledPolicySet): boolean {
+  return Object.values(set.meta).some((m) => m.approval);
+}
+
+const hardSets = new WeakMap<EngineSet, EngineSet>();
+/**
+ * The *hard* set of an environment: the full set without its approval policies (every plain forbid, plus the
+ * permits). It denies what no approval can allow; the full set adds what needs one. Cached per full set.
+ */
+export function hardSetOf(set: EngineSet): EngineSet {
+  if (!hasApprovals(set)) return set;
+  let h = hardSets.get(set);
+  if (!h) {
+    const keep = Object.keys(set.policies).filter((id) => !set.meta[id]?.approval);
+    h = withHash({ ...set, policies: Object.fromEntries(keep.map((id) => [id, set.policies[id]!])), meta: Object.fromEntries(keep.map((id) => [id, set.meta[id]!])) });
+    hardSets.set(set, h);
+  }
+  return h;
+}
+
+/** The approval requirements of determining policy ids (those with `@approval`), by precedence. */
+export function requirementsOf(set: CompiledPolicySet, ids: readonly string[]): ApprovalRequirement[] {
+  return ids
+    .filter((id) => set.meta[id]?.approval)
+    .sort((a, b) => set.meta[a]!.order - set.meta[b]!.order)
+    .map((id) => ({ policy: id, name: set.meta[id]!.name, message: set.meta[id]!.message, ...set.meta[id]!.approval! }));
 }
 
 /** A `Group` entity anywhere in the policy (scope or condition): `principal in Group::"x"`, `principal.owner in …`. */
@@ -216,7 +257,9 @@ export class CedarEngine {
 
   /** Decides a script run (`Action::"scripts/run"`, §8.4). Never throws. */
   decideScript(slotId: string, set: EngineSet, input: ScriptPolicyInput): PolicyOutcome {
-    return this.decideWith(slotId, set, input.ctx, () => buildScriptRequest(set, input));
+    const o = this.decideWith(slotId, set, input.ctx, () => buildScriptRequest(set, input));
+    // approvals are for the writes of a script (each inner call), not for the run itself: one on scripts/run refuses it
+    return o.kind === 'approval' ? { kind: 'deny', policy: o.policy, message: `${o.message} (approval policies apply to tool calls, not to Action::"scripts/run")`, policies: o.policies } : o;
   }
 
   private decideWith(slotId: string, set: EngineSet, ctx: PolicyCallContext, build: () => BuiltRequest): PolicyOutcome {
@@ -282,6 +325,14 @@ function denyOf(set: CompiledPolicySet, reason: readonly string[], rawUrlArg: st
   const forbids = reason.filter((id) => set.meta[id]?.effect === 'forbid').sort((a, b) => set.meta[a]!.order - set.meta[b]!.order);
   const first = forbids[0];
   if (!first) return { kind: 'deny', policy: NR_DEFAULT_DENY, message: 'No policy allows this call for this credential.', policies: [] };
+  // forbid > approval > permit: only approval policies determined the deny (the hard set allows the call)
+  if (forbids.every((id) => set.meta[id]!.approval)) {
+    const m = set.meta[first]!;
+    return { kind: 'approval', policy: m.name, message: m.message, policies: forbids, requirements: requirementsOf(set, forbids) };
+  }
+  // a plain forbid and approval policies: the forbid decides (approval policies never stand in for it)
+  const hard = forbids.filter((id) => !set.meta[id]!.approval);
+  if (hard.length < forbids.length) return denyOf({ ...set, meta: Object.fromEntries(Object.entries(set.meta).filter(([id]) => !set.meta[id]!.approval)) }, hard, rawUrlArg);
   const m = set.meta[first]!;
   const message = first === NR_NO_RAW_URLS ? `Argument "${rawUrlArg ?? ''}" must be an identifier, not a URL or relative path.` : m.message;
   return { kind: 'deny', policy: m.name, message, policies: forbids };
@@ -294,6 +345,8 @@ export interface PolicyTrailExtra {
   policies?: string[];
   errors?: string[];
   groupsUnknown?: string;
+  /** The approval policies that determined the call (it needed an approval), or that a held approval satisfied. */
+  approval?: string[];
   shadow?: { result: 'pass' | 'fail'; policy?: string; message?: string; errors?: string[] };
 }
 
@@ -322,8 +375,14 @@ export class PolicyEvaluator {
   readonly fixes: PolicyFixes;
   /** Native Cedar policies per environment (P3 storage; tests). Never read in legacy mode. */
   native: NativeSets | null;
-  constructor(private readonly o: { mode: PolicyEngineMode; metrics?: Metrics; log?: CedarEngineOptions['log']; engine?: CedarEngine; fixes?: PolicyFixes; native?: NativeSets }) {
+  /**
+   * Whether an environment's stored policies hold approval rules (`@approval`). Legacy and shadow do not enforce native
+   * Cedar; there an approval rule fails closed: every write of the environment is refused (`nr:approval-needs-cedar`).
+   */
+  approvalRules: ((environmentId: string) => boolean) | null;
+  constructor(private readonly o: { mode: PolicyEngineMode; metrics?: Metrics; log?: CedarEngineOptions['log']; engine?: CedarEngine; fixes?: PolicyFixes; native?: NativeSets; approvalRules?: (environmentId: string) => boolean }) {
     this.mode = o.mode;
+    this.approvalRules = o.approvalRules ?? null;
     this.fixes = o.fixes ?? policyFixes(o.mode);
     this.native = o.native ?? null;
     // `legacy` never loads the wasm engine; a load failure in `cedar` mode fails boot (closed)
@@ -365,12 +424,47 @@ export class PolicyEvaluator {
     return rules.some((r) => r.deny.sequence) || this.nativeSet(environmentId, rules) !== null;
   }
 
-  evaluate(slotId: string, rules: readonly PolicySpec[], input: PolicyInput, native?: EngineSet): PolicyStepResultOf {
+  /**
+   * Decides one call. `approved`: the approval policy ids a held approval satisfies (a resumed batch, docs/approvals.md). Then the
+   * *hard* set decides the call again, on its own slot: an approval never overrides a plain forbid, and it satisfies
+   * only the policies recorded on it (a call that needs another approval stays an `approval` outcome).
+   */
+  evaluate(slotId: string, rules: readonly PolicySpec[], input: PolicyInput, native?: EngineSet, o: { approved?: ReadonlySet<string> } = {}): PolicyStepResultOf {
+    if (this.mode !== 'cedar' && input.tool.risk.write && this.approvalRules?.(input.ctx.environment.id)) {
+      const message = 'This environment has approval policies, and approvals need NEUROUTER_POLICY_ENGINE=cedar; its writes are refused until then.';
+      return { outcome: { kind: 'deny', policy: NR_APPROVAL_NEEDS_CEDAR, message, policies: [] }, trail: {} };
+    }
     if (this.mode === 'legacy' || !this.engine) return { outcome: legacyOutcome(input, rules, this.legacyOptions), trail: {} };
     const set = this.setFor(input.ctx.environment.id, rules, native);
-    const cedar = this.engine.decide(slotId, set, input);
+    let cedar = this.engine.decide(slotId, set, input);
+    if (o.approved && hasApprovals(set)) {
+      const hard = this.engine.decide(`${slotId}#hard`, hardSetOf(set), input);
+      if (hard.kind !== 'allow') cedar = hard;
+      else if (cedar.kind === 'approval' && cedar.policies.every((id) => o.approved!.has(id))) {
+        if (this.mode === 'cedar') return { outcome: { kind: 'allow', policies: hard.policies }, trail: { ...trailOf(hard), approval: cedar.policies } };
+      }
+    }
     if (this.mode === 'cedar') return { outcome: cedar, trail: trailOf(cedar) };
-    return this.shadowed(legacyOutcome(input, rules, this.legacyOptions), cedar, { tool: input.tool.name, environment: input.ctx.environment.id });
+    const legacy = legacyOutcome(input, rules, this.legacyOptions);
+    const shadowed = this.shadowed(legacy, cedar, { tool: input.tool.name, environment: input.ctx.environment.id });
+    // shadow: the legacy evaluator decides, but it has no approval outcome. A call an approval policy matches is
+    // refused rather than let through unapproved (fail closed); approvals themselves need the cedar engine.
+    if (cedar.kind === 'approval' && legacy.kind === 'allow') {
+      const message = `This call needs an approval (${cedar.message}), and approvals need NEUROUTER_POLICY_ENGINE=cedar; it was refused.`;
+      return { outcome: { kind: 'deny', policy: NR_APPROVAL_NEEDS_CEDAR, message, policies: cedar.policies }, trail: shadowed.trail };
+    }
+    return shadowed;
+  }
+
+  /**
+   * The environment's policy set and its hard set when it has approval policies and the cedar engine decides; null
+   * otherwise (no approval flow: legacy has no approval outcome, shadow refuses such calls).
+   */
+  approvalSets(environmentId: string, rules: readonly PolicySpec[]): { full: EngineSet; hard: EngineSet } | null {
+    if (this.mode !== 'cedar' || !this.engine) return null;
+    const full = this.nativeSet(environmentId, rules);
+    if (!full || !hasApprovals(full)) return null;
+    return { full, hard: hardSetOf(full) };
   }
 
   /**
@@ -467,6 +561,7 @@ function trailOf(o: PolicyOutcome): PolicyTrailExtra {
     return ids.length ? { policies: o.policies } : {};
   }
   if (o.kind === 'deny') return { ...(o.policies.length ? { policies: o.policies } : {}), ...(o.groupsUnknown ? { groupsUnknown: o.groupsUnknown } : {}) };
+  if (o.kind === 'approval') return { policies: o.policies, approval: o.requirements.map((r) => r.policy) };
   if (o.kind === 'error') return { errors: o.errors };
   return {};
 }

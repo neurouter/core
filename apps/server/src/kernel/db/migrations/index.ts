@@ -18,13 +18,14 @@ import { m0020_eval_live } from './main/0020_eval_live.js';
 import { m0021_user_claims } from './main/0021_user_claims.js';
 import { m0022_task_policy_history } from './main/0022_task_policy_history.js';
 import { m0023_policy_sets } from './main/0023_policy_sets.js';
+import { m0024_batch_approvals } from './main/0024_batch_approvals.js';
 import { m0006_audit } from './audit/0006_audit.js';
 import { m0007_metrics } from './audit/0007_metrics.js';
 import { m0015_audit_tenant_chains } from './audit/0015_audit_tenant_chains.js';
 import type { DialectMigration } from './types.js';
 
 /** Static migration sets (bundler-safe, explicit order). Numbering is global across both sets (Hub convention). */
-export const MAIN_MIGRATIONS: readonly DialectMigration[] = [m0001_core, m0002_servers, m0003_auth, m0004_ops, m0005_evals, m0008_tenant_scope, m0009_mock_state, m0010_eval_origin, m0011_eval_cache_tokens, m0012_task_state, m0013_eval_limits, m0014_tenancy, m0016_login_providers, m0017_customers, m0018_build_storage, m0019_mock_shape, m0020_eval_live, m0021_user_claims, m0022_task_policy_history, m0023_policy_sets];
+export const MAIN_MIGRATIONS: readonly DialectMigration[] = [m0001_core, m0002_servers, m0003_auth, m0004_ops, m0005_evals, m0008_tenant_scope, m0009_mock_state, m0010_eval_origin, m0011_eval_cache_tokens, m0012_task_state, m0013_eval_limits, m0014_tenancy, m0016_login_providers, m0017_customers, m0018_build_storage, m0019_mock_shape, m0020_eval_live, m0021_user_claims, m0022_task_policy_history, m0023_policy_sets, m0024_batch_approvals];
 
 export const AUDIT_MIGRATIONS: readonly DialectMigration[] = [m0006_audit, m0007_metrics, m0015_audit_tenant_chains];
 

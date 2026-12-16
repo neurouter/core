@@ -1241,6 +1241,13 @@ export function contractFixtures(db: MockDb, opts: { demo?: boolean; me?: Me } =
       }
       return { ...i, errorId: 'err_7f21aa', failingCall, task: taskRow };
     },
+    // a pending batch approval (docs/approvals.md): two refunds an agent's script will make
+    'approvals.get': (ctx) => demoApproval(p(ctx, 'id')),
+    'approvals.decide': async (ctx) => {
+      const b = await body<{ decision: 'approve' | 'decline'; planHash: string }>(ctx);
+      const a = demoApproval(p(ctx, 'id'));
+      return { ...a, status: b.decision === 'approve' ? ('approved' as const) : ('declined' as const), script: b.decision === 'approve' ? ('approved' as const) : ('refused' as const), canDecide: false, decidedAt: iso(Date.now()), decisions: [{ name: 'Demo Viewer', email: 'demo@example.com', decision: b.decision, at: iso(Date.now()), recordHash: 'b7c1d2e3f4a5b6c7d8e9f0a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1' }] };
+    },
     'inbox.triageIssue': async (ctx) => {
       const i = db.issues.find((x) => x.id === p(ctx, 'id'));
       if (!i) return notFound('Issue');
@@ -1579,3 +1586,29 @@ export function addUnmetNeedReport(db: MockDb): void {
 }
 
 export { createDb };
+
+/** The demo's batch approval: a script that refunds two orders, waiting for a finance approver. */
+function demoApproval(id: string) {
+  const now = Date.now();
+  const refund = (n: number, order: string, amount: number) => ({ n, tool: 'create_refund', method: 'POST', path: '/orders/{orderId}/refunds', target: `order ${order}`, effect: 'Refunds part or all of an order.', reversible: false, arguments: { order_id: order, amount, reason: 'damaged' }, count: 1, approval: ['env:big-refunds'] });
+  return {
+    id,
+    status: 'pending' as const,
+    script: 'pending' as const,
+    reason: null,
+    assurance: 'human' as const,
+    server: { id: 'srv_acme_orders', slug: 'acme-orders', name: 'Acme Orders' },
+    environment: { id: 'env_acme-orders_prod', slug: 'prod', kind: 'prod' },
+    requestedBy: { type: 'user', name: 'Support agent', client: 'claude-code', self: false },
+    createdAt: iso(now - 4 * 60_000),
+    expiresAt: iso(now + 26 * 60_000),
+    decidedAt: null,
+    writeCount: 2,
+    plan: [refund(1, 'ORD-55120', 129.9), refund(2, 'ORD-55187', 240)],
+    planHash: 'a3f9c2d1e0b8a7f6e5d4c3b2a1f0e9d8c7b6a5f4e3d2c1b0a9f8e7d6c5b4a3f2',
+    requirements: [{ policy: 'env:big-refunds', message: 'Refunds over 100 EUR need a finance approval.', approver: 'group:finance', quorum: 1, assurance: 'human' as const, approvals: 0, canApprove: true }],
+    decisions: [],
+    recordHash: 'c0ffee00c0ffee00c0ffee00c0ffee00c0ffee00c0ffee00c0ffee00c0ffee00',
+    canDecide: true,
+  };
+}

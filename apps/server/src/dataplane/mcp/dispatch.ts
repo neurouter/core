@@ -1,3 +1,4 @@
+import { APPROVAL_STATUS_TOOL } from '../approvals/batch.js';
 import { CALL_TOOL, META_CALL_ID, META_NEXT_TOOLS, META_TASK_ID, META_TOOL_NAMES, OPS_TOOLS, opsMcpName, READ_RESULT, REPORT, RUN_SCRIPT, scriptBuiltinsLine, SEARCH_RESULT_CHARS, SEARCH_TOOLS, type OpsTool, type ToolDef } from '@neurouter/shared';
 import type { AuditRecorder } from '../../kernel/audit/recorder.js';
 import { newId } from '../../kernel/lib/ids.js';
@@ -99,7 +100,7 @@ export function demoteForbidden<T extends Pick<SearchItem, 'name' | 'score' | 'p
 
 /** The one-line note a search hit carries for a policy mark (text renderings and docstrings). */
 export function policyNote(p: NonNullable<SearchItem['policy']>): string {
-  return p.status === 'forbidden' ? `Blocked by policy for you: ${p.reason}` : `Some calls are blocked by policy: ${p.reason}`;
+  return p.status === 'forbidden' ? `Blocked by policy for you: ${p.reason}` : p.status === 'approval' ? `Some calls need an approval (run them in run_script): ${p.reason}` : `Some calls are blocked by policy: ${p.reason}`;
 }
 
 /**
@@ -241,6 +242,10 @@ export class Dispatcher {
       if (!surface.code) return { kind: 'unknown', message: `Unknown tool: ${name}` };
       const r = await this.d.scripts.run({ ...ctx, mode: 'code' }, args, confirmer, signal);
       if (r.inputRequired) return { kind: 'input_required', result: r.inputRequired };
+      return { kind: 'reply', result: r.result, draft: r.draft };
+    }
+    if (name === APPROVAL_STATUS_TOOL && surface.tools.some((t) => t.name === APPROVAL_STATUS_TOOL)) {
+      const r = await this.d.scripts.approvalStatus(ctx, args);
       return { kind: 'reply', result: r.result, draft: r.draft };
     }
     if (name === CALL_TOOL) {

@@ -918,6 +918,57 @@ export interface PolicyDraftsTable {
   updated_at: number;
 }
 
+/** Suspended scripts and their batch approvals (0024; docs/approvals.md). */
+export interface ScriptSuspensionsTable {
+  id: string;
+  tenant_id: string;
+  approval_id: string;
+  server_id: string;
+  environment_id: string;
+  credential_key: string;
+  principal_type: string;
+  principal_id: string;
+  task_id: string | null;
+  dry_run_id: string;
+  resumed_run_id: string | null;
+  code_hash: string;
+  inputs_hash: string;
+  plan_hash: string;
+  binding: string;
+  kek_id: string;
+  sealed: Buffer;
+  sealed_bytes: number;
+  snapshot_bytes: number;
+  status: 'pending' | 'approved' | 'resumed' | 'expired' | 'refused' | 'deviated';
+  reason: string | null;
+  created_at: number;
+  expires_at: number;
+  updated_at: number;
+}
+
+export interface ApprovalsTable {
+  id: string;
+  tenant_id: string;
+  suspension_id: string;
+  server_id: string;
+  environment_id: string;
+  status: 'pending' | 'approved' | 'declined' | 'expired' | 'cancelled';
+  assurance: 'client' | 'human' | 'step_up';
+  quorum: number;
+  self_approve: number;
+  requirements: string;
+  policy_ids: string;
+  plan: string;
+  plan_hash: string;
+  write_count: number;
+  requested_by: string;
+  decisions: Generated<string>;
+  record_hash: string;
+  created_at: number;
+  expires_at: number;
+  decided_at: number | null;
+}
+
 export interface AuditLogTable {
   seq: number;
   id: string;
@@ -1133,6 +1184,8 @@ export interface MainDB {
   policy_sets: PolicySetsTable;
   policy_revisions: PolicyRevisionsTable;
   policy_drafts: PolicyDraftsTable;
+  script_suspensions: ScriptSuspensionsTable;
+  approvals: ApprovalsTable;
 }
 
 export interface AuditDB {
@@ -1210,6 +1263,8 @@ export const MAIN_TABLE_COLUMNS = {
   policy_sets: ['id', 'tenant_id', 'scope', 'environment_id', 'published_rev', 'default_effect', 'managed_by', 'config_path', 'config_line', 'created_at', 'updated_at'],
   policy_revisions: ['id', 'tenant_id', 'set_id', 'rev', 'source', 'default_effect', 'shorthand', 'cedar_text', 'compiled', 'hash', 'validation', 'message', 'based_on_rev', 'created_by', 'created_at'],
   policy_drafts: ['set_id', 'tenant_id', 'default_effect', 'shorthand', 'cedar_text', 'based_on_rev', 'updated_by', 'updated_at'],
+  script_suspensions: ['id', 'tenant_id', 'approval_id', 'server_id', 'environment_id', 'credential_key', 'principal_type', 'principal_id', 'task_id', 'dry_run_id', 'resumed_run_id', 'code_hash', 'inputs_hash', 'plan_hash', 'binding', 'kek_id', 'sealed', 'sealed_bytes', 'snapshot_bytes', 'status', 'reason', 'created_at', 'expires_at', 'updated_at'],
+  approvals: ['id', 'tenant_id', 'suspension_id', 'server_id', 'environment_id', 'status', 'assurance', 'quorum', 'self_approve', 'requirements', 'policy_ids', 'plan', 'plan_hash', 'write_count', 'requested_by', 'decisions', 'record_hash', 'created_at', 'expires_at', 'decided_at'],
 } as const satisfies { [T in keyof MainDB]: readonly (keyof MainDB[T])[] };
 
 export const AUDIT_TABLE_COLUMNS = {

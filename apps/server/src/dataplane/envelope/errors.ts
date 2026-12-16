@@ -45,6 +45,7 @@ const CODE_MAP: Record<ErrorCode, { code: EnvelopeErrorCode; retry: Retry }> = {
   audit_unavailable: { code: 'unavailable', retry: 'after_wait' },
   quota_exceeded: { code: 'limit_exceeded', retry: 'no' },
   internal_error: { code: 'unavailable', retry: 'no' },
+  approval_pending: { code: 'approval_pending', retry: 'after_wait' },
 };
 
 const DEFAULT_RETRY: Record<EnvelopeErrorCode, Retry> = {
@@ -67,6 +68,7 @@ const DEFAULT_RETRY: Record<EnvelopeErrorCode, Retry> = {
   script_error: 'after_fix',
   limit_exceeded: 'after_fix',
   unavailable: 'after_wait',
+  approval_pending: 'after_wait',
 };
 
 const isEnvelopeCode = (c: string): c is EnvelopeErrorCode => (ENVELOPE_ERROR_CODES as readonly string[]).includes(c);

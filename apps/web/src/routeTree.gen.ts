@@ -18,6 +18,7 @@ import { Route as AppKeysRouteImport } from './routes/_app/keys'
 import { Route as AuthLinkRouteImport } from './routes/auth/link'
 import { Route as AuthLoggedOutRouteImport } from './routes/auth/logged-out'
 import { Route as AuthLoginRouteImport } from './routes/auth/login'
+import { Route as AppApprovalsApprovalIdRouteImport } from './routes/_app/approvals/$approvalId'
 import { Route as AppEvalsIndexRouteImport } from './routes/_app/evals/index'
 import { Route as AppEvalsCompareRouteImport } from './routes/_app/evals/compare'
 import { Route as AppInboxIndexRouteImport } from './routes/_app/inbox/index'
@@ -86,6 +87,11 @@ const AuthLoginRoute = AuthLoginRouteImport.update({
   id: '/auth/login',
   path: '/auth/login',
   getParentRoute: () => rootRouteImport,
+} as any)
+const AppApprovalsApprovalIdRoute = AppApprovalsApprovalIdRouteImport.update({
+  id: '/approvals/$approvalId',
+  path: '/approvals/$approvalId',
+  getParentRoute: () => AppRoute,
 } as any)
 const AppEvalsIndexRoute = AppEvalsIndexRouteImport.update({
   id: '/evals/',
@@ -224,6 +230,7 @@ export interface FileRoutesByFullPath {
   '/auth/logged-out': typeof AuthLoggedOutRoute
   '/auth/login': typeof AuthLoginRoute
   '/servers/$serverId': typeof AppServersServerIdRouteRouteWithChildren
+  '/approvals/$approvalId': typeof AppApprovalsApprovalIdRoute
   '/evals/compare': typeof AppEvalsCompareRoute
   '/servers/new': typeof AppServersNewRoute
   '/settings/appearance': typeof AppSettingsAppearanceRoute
@@ -257,6 +264,7 @@ export interface FileRoutesByTo {
   '/auth/logged-out': typeof AuthLoggedOutRoute
   '/auth/login': typeof AuthLoginRoute
   '/': typeof AppIndexRoute
+  '/approvals/$approvalId': typeof AppApprovalsApprovalIdRoute
   '/evals/compare': typeof AppEvalsCompareRoute
   '/servers/new': typeof AppServersNewRoute
   '/settings/appearance': typeof AppSettingsAppearanceRoute
@@ -293,6 +301,7 @@ export interface FileRoutesById {
   '/auth/login': typeof AuthLoginRoute
   '/_app/': typeof AppIndexRoute
   '/_app/servers/$serverId': typeof AppServersServerIdRouteRouteWithChildren
+  '/_app/approvals/$approvalId': typeof AppApprovalsApprovalIdRoute
   '/_app/evals/compare': typeof AppEvalsCompareRoute
   '/_app/servers/new': typeof AppServersNewRoute
   '/_app/settings/appearance': typeof AppSettingsAppearanceRoute
@@ -329,6 +338,7 @@ export interface FileRouteTypes {
     | '/auth/logged-out'
     | '/auth/login'
     | '/servers/$serverId'
+    | '/approvals/$approvalId'
     | '/evals/compare'
     | '/servers/new'
     | '/settings/appearance'
@@ -362,6 +372,7 @@ export interface FileRouteTypes {
     | '/auth/logged-out'
     | '/auth/login'
     | '/'
+    | '/approvals/$approvalId'
     | '/evals/compare'
     | '/servers/new'
     | '/settings/appearance'
@@ -397,6 +408,7 @@ export interface FileRouteTypes {
     | '/auth/login'
     | '/_app/'
     | '/_app/servers/$serverId'
+    | '/_app/approvals/$approvalId'
     | '/_app/evals/compare'
     | '/_app/servers/new'
     | '/_app/settings/appearance'
@@ -494,6 +506,13 @@ declare module '@tanstack/react-router' {
       fullPath: '/auth/login'
       preLoaderRoute: typeof AuthLoginRouteImport
       parentRoute: typeof rootRouteImport
+    }
+    '/_app/approvals/$approvalId': {
+      id: '/_app/approvals/$approvalId'
+      path: '/approvals/$approvalId'
+      fullPath: '/approvals/$approvalId'
+      preLoaderRoute: typeof AppApprovalsApprovalIdRouteImport
+      parentRoute: typeof AppRoute
     }
     '/_app/evals/': {
       id: '/_app/evals/'
@@ -700,6 +719,7 @@ interface AppRouteChildren {
   AppKeysRoute: typeof AppKeysRoute
   AppIndexRoute: typeof AppIndexRoute
   AppServersServerIdRouteRoute: typeof AppServersServerIdRouteRouteWithChildren
+  AppApprovalsApprovalIdRoute: typeof AppApprovalsApprovalIdRoute
   AppEvalsCompareRoute: typeof AppEvalsCompareRoute
   AppServersNewRoute: typeof AppServersNewRoute
   AppSettingsAppearanceRoute: typeof AppSettingsAppearanceRoute
@@ -723,6 +743,7 @@ const AppRouteChildren: AppRouteChildren = {
   AppKeysRoute: AppKeysRoute,
   AppIndexRoute: AppIndexRoute,
   AppServersServerIdRouteRoute: AppServersServerIdRouteRouteWithChildren,
+  AppApprovalsApprovalIdRoute: AppApprovalsApprovalIdRoute,
   AppEvalsCompareRoute: AppEvalsCompareRoute,
   AppServersNewRoute: AppServersNewRoute,
   AppSettingsAppearanceRoute: AppSettingsAppearanceRoute,

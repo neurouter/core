@@ -31,6 +31,7 @@ export const ERROR_CODES = [
   'audit_unavailable',
   'quota_exceeded',
   'internal_error',
+  'approval_pending',
 ] as const;
 export type ErrorCode = (typeof ERROR_CODES)[number];
 
@@ -70,6 +71,7 @@ export const ERROR_CATALOG: Record<ErrorCode, ErrorCatalogEntry> = {
   audit_unavailable: { title: 'Audit unavailable', explanation: 'The audit log cannot accept records right now, so calls are refused.', howToFix: 'Retry in a few seconds.' },
   quota_exceeded: { title: 'Usage limit reached', explanation: '{message}', howToFix: 'Tell the user a usage limit of this deployment was reached.{retryHint}{upgradeHint}' },
   internal_error: { title: 'Neurouter internal error', explanation: 'Neurouter failed while handling "{tool}" (not the API): {detail}', howToFix: 'Do not retry the same call; call neurouter_report_issue with the error_id so the operator can fix it.' },
+  approval_pending: { title: 'Waiting for an approval', explanation: 'The script\'s writes need a batch approval ({detail}); nothing was changed yet.', howToFix: 'Give the user the approval link. When it is approved, resume with run_script(resume=<approval_id>); neurouter_approval_status tells the state.' },
 };
 
 /**

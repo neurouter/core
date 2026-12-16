@@ -4,6 +4,7 @@ import type { EndpointDef } from './endpoint.js';
 import { environmentEndpoints, writeSwitchEndpoints } from './environments.js';
 import { evalEndpoints, readinessEndpoints, suggestionEndpoints } from './evals.js';
 import { inboxEndpoints } from './inbox.js';
+import { approvalEndpoints } from './approvals.js';
 import { keyEndpoints, oauthClientEndpoints, oauthGrantEndpoints } from './keys.js';
 import { metricsEndpoints } from './metrics.js';
 import { overlayEndpoints } from './overlays.js';
@@ -43,6 +44,7 @@ export const api = {
   calls: callEndpoints,
   scripts: scriptEndpoints,
   inbox: inboxEndpoints,
+  approvals: approvalEndpoints,
   evals: evalEndpoints,
   readiness: readinessEndpoints,
   suggestions: suggestionEndpoints,

@@ -1,3 +1,5 @@
+import type { ApprovalsService } from '../../kernel/approvals/service.js';
+import type { ApprovalsExtension } from '../../extensions.js';
 import type { Logger } from 'pino';
 import type { AuditRecorder } from '../../kernel/audit/recorder.js';
 import type { AuditStore } from '../../kernel/audit/store.js';
@@ -89,6 +91,10 @@ export interface ApiContext {
   instanceId: string;
   /** Eval service (§15); optional so route tests can build a context without it. */
   evals?: EvalsService;
+  /** Batch approvals (docs/approvals.md); optional so route tests can build a context without it. */
+  approvals?: ApprovalsService;
+  /** `extensions.approvals` (step-up verification). */
+  approvalsExt?: ApprovalsExtension;
   /** Audit post-commit hooks (SSE `call.recorded`). */
   postCommit: Array<(rows: readonly CommittedAuditRow[]) => void>;
 }

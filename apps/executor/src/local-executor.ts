@@ -1,5 +1,5 @@
 import { MontyRunner, type MontyRunnerOptions } from './monty-runner.js';
-import type { Executor, ExecutorHealth, HostBridge, RunRequest, RunResult } from './types.js';
+import type { Executor, ExecutorHealth, ExecutorIdentity, HostBridge, RunRequest, RunResult } from './types.js';
 
 export interface LocalExecutorOptions extends MontyRunnerOptions {
   /** Allow in production (tests only). `NEUROUTER_EXECUTOR_MODE=local` is refused when NODE_ENV=production. */
@@ -20,6 +20,10 @@ export class LocalExecutor implements Executor {
 
   async health(): Promise<ExecutorHealth> {
     return this.runner.health();
+  }
+
+  async identity(): Promise<ExecutorIdentity> {
+    return this.runner.identity();
   }
 
   run(req: RunRequest, host: HostBridge, signal: AbortSignal): Promise<RunResult> {

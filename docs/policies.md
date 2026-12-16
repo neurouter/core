@@ -14,6 +14,8 @@ You can write policies two ways:
 Shorthand rules compile to Cedar. Both kinds can live in the same policy set: the shorthand rules come first, then
 the native policies.
 
+A native `forbid` with `@approval` asks for a batch approval instead of refusing: see [approvals.md](approvals.md).
+
 ## Layers
 
 Each call is checked against one set made of three layers:
@@ -244,6 +246,9 @@ each engine does with stored policy sets:
 - `cedar` decides with the whole set: built-ins, both layers' shorthand and native Cedar, and the default effect.
 
 Switch to `cedar` before relying on native policies or a default deny.
+
+Approval rules (`@approval`) also need `cedar`. In `legacy` and `shadow`, an environment whose stored policies hold
+one refuses its writes (fail closed; [approvals.md](approvals.md#other-engines)).
 
 ## Rolling back
 

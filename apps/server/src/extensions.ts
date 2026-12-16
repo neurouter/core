@@ -45,7 +45,7 @@ export { DEFAULT_QUOTAS } from './kernel/quotas/quotas.js';
  * Capabilities this core wires, for feature detection by a hosted build (an extension refuses to start, or
  * falls back, when one it relies on is missing). Additive: names are never reused with another meaning.
  */
-export const EXTENSION_FEATURES = ['database.poolFactory', 'background.detached', 'quotas.tool_call', 'quotas.create', 'quotas.eval_run', 'quotas.script_start', 'auth.providers', 'auth.noMembership', 'entitlements'] as const;
+export const EXTENSION_FEATURES = ['database.poolFactory', 'background.detached', 'quotas.tool_call', 'quotas.create', 'quotas.eval_run', 'quotas.script_start', 'auth.providers', 'auth.noMembership', 'entitlements', 'approvals'] as const;
 export type ExtensionFeature = (typeof EXTENSION_FEATURES)[number];
 
 export interface UsageEvent {
@@ -147,6 +147,24 @@ export interface NeurouterExtensions {
   database?: { mainPoolFactory?: PoolFactory; auditPoolFactory?: PoolFactory };
   /** Tightens the upstream net policy per tenant (cloud: no private ranges). */
   netPolicy?: (base: NetPolicy, t: TenantRef) => NetPolicy;
+  /** Batch approvals beyond core (feature `approvals`): quorum > 1, step-up assurance, delivery of approval links. */
+  approvals?: ApprovalsExtension;
+}
+
+/**
+ * Batch approvals (docs/approvals.md). Core serves one approver per requirement (`@quorum` 1), `human` assurance from
+ * a console session and `client` assurance in the MCP client; it refuses (fails closed) what it can't serve.
+ */
+export interface ApprovalsExtension {
+  /** Largest `@quorum` served: decisions of that many distinct approvers complete a requirement. Core: 1. */
+  maxQuorum?: number;
+  /**
+   * `@assurance("step_up")`: whether this approver just proved presence (a passkey, a fresh sign-in) for this decision.
+   * Absent: core refuses step-up requirements when the script asks.
+   */
+  stepUp?: (input: { tenantId: string; approvalId: string; userId: string; request: FastifyRequest }) => Promise<boolean>;
+  /** Delivers a new approval's link to its approvers (Slack, email, an inbox). Core: the link goes to the agent only. */
+  deliver?: (approval: { id: string; tenantId: string; environmentId: string; writes: number; requirements: Array<{ policy: string; approver: string; quorum: number }>; expiresAt: number }, link: string) => Promise<void>;
 }
 
 /** Core defaults for the policy extensions (self-hosted OSS behaviour). */

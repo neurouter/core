@@ -66,6 +66,7 @@ export const ENVELOPE_ERROR_CODES = [
   'script_error',
   'limit_exceeded',
   'unavailable',
+  'approval_pending',
 ] as const;
 export type EnvelopeErrorCode = (typeof ENVELOPE_ERROR_CODES)[number];
 

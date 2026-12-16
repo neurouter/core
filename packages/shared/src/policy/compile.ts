@@ -1,5 +1,6 @@
 import { cedarString, cedarStringSet } from './cedar-text.js';
 import { likeExpression } from './like.js';
+import type { ApprovalSpec } from './approval.js';
 
 /**
  * YAML `policies:` → Cedar (§10.1). One `forbid` per rule, in list order, plus the built-ins. Bug-compatible with the
@@ -37,6 +38,8 @@ export interface PolicyMeta {
   order: number;
   effect: 'forbid' | 'permit';
   source: 'builtin' | 'shorthand' | 'cedar';
+  /** An approval policy (`@approval` on a forbid): a call it matches needs an approval, not a refusal. */
+  approval?: ApprovalSpec;
 }
 
 /** What the request must carry for this set; the runtime builds only these parts (the engine runs without a schema). */

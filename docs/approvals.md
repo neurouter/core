@@ -1,0 +1,200 @@
+# Batch approvals
+
+Some writes need a person to agree to them first: refunds over a limit, changes in production, deleting records.
+In code mode, Neurouter can pause an agent's script before its first write and ask for one approval of the whole
+batch: every write the script will make, with its arguments and how many times. Once someone approves, the agent
+resumes the script. It makes exactly the approved writes and nothing else.
+
+This page covers writing approval policies, what the agent and the approver see, and what is checked when the script
+resumes.
+
+A batch approval is not all-or-nothing. The writes run one by one, and a write that fails does not undo the writes
+before it. The result lists what was `done`, what `failed`, and what was `not_run`.
+
+## Requirements
+
+- The Cedar engine: `NEUROUTER_POLICY_ENGINE=cedar`. See [Other engines](#other-engines) for what happens without it.
+- Native Cedar policies ([policies.md](policies.md); authoring them needs `NEUROUTER_CEDAR_AUTHORING`).
+- Code mode, and an executor that can suspend scripts (executor 0.2.0 or later). This works with the embedded
+  executor (the default) and with a remote executor of the same version. A remote executor that is too old is
+  refused with "cannot suspend scripts", and nothing runs.
+
+## Writing approval policies
+
+An approval policy is a `forbid` with an `@approval` annotation. It does not refuse the call: it asks for an approval.
+
+```cedar
+@id("big-refunds")
+@approval("group:finance")
+@ttl("PT2H")
+@message("Refunds over 100 EUR need a finance approval.")
+forbid (principal, action == Action::"create_refund", resource)
+when { context.args has amount && context.args.amount > 100 };
+```
+
+| Annotation | Values | Default |
+|---|---|---|
+| `@approval` | `group:<IdP group>`, `role:admin` (admins and owners), `role:owner` | (required) |
+| `@quorum` | `1` to `99`: distinct approvers needed | `1` |
+| `@ttl` | ISO-8601 duration, at most 24 hours (`PT30M`, `PT2H`, `P1D`) | `PT30M` |
+| `@assurance` | `human` (the console page), `client` (the user confirms in the MCP client), `step_up` | `human` |
+| `@self_approve` | `"true"` lets the user who started the run approve it | `"false"` |
+
+`@approval` goes only on a `forbid`. The other annotations need `@approval` on the same policy. An invalid value is a
+validation error when you save, and a stored set with one does not load (fail closed).
+
+### Outcome order: forbid > approval > permit
+
+Neurouter evaluates two policy sets for each environment:
+
+- the *full* set (everything);
+- the *hard* set (the full set without its approval policies).
+
+The outcome of a call is:
+
+1. **forbid** if the hard set denies it. A plain `forbid` always wins over an approval policy.
+2. **approval** if only approval policies deny it.
+3. **permit** otherwise.
+
+An approval satisfies only the policies recorded on it. A write that another approval policy matches still needs
+that other approval.
+
+### Production confirmation
+
+`writes.confirm: elicit` (production) works as before: the user confirms the plan in the MCP client. It is the
+built-in approval `nr:prod-confirm` with `client` assurance. If a script also needs a `human` batch approval, that
+approval covers the confirmation: the approver sees the whole plan.
+
+## What the agent sees
+
+The agent calls `run_script` with `mode: "execute"` (the default). In an environment with approval policies:
+
+1. **Static pre-check.** Every function the script calls must be named literally. If the script picks a function by
+   a computed name (`getattr(acme, name)`, `ops.parallel(calls)`, `_nr.call(fn=name)`), it is refused with
+   "name the function literally". Neurouter checks each write the script names against the hard set, without
+   arguments. A write that is forbidden whatever its arguments fails fast, and nothing runs.
+2. **Dry run.** The script runs with every write simulated. Reads are real. The executor takes a snapshot of the run
+   at its first write. The dry run continues to the end, so the plan lists every write and how many times it runs.
+   If no write needs an approval, the script runs as usual.
+3. **`approval_pending`.** The agent gets an error with code `approval_pending`. Its `data` holds:
+   - `approval.approval_id`, `approval.link`, `approval.expires_at`;
+   - the policies that asked for the approval;
+   - the `plan`.
+
+   The `next` calls are `neurouter_approval_status(approval_id)` and `run_script(resume=approval_id)`. Nothing has
+   been written yet.
+4. **The link.** If the MCP client supports URL elicitation, Neurouter asks it to open the approval page (`-32042`).
+   When the client retries the same call, it gets the same pending approval, or the resumed run once the batch is
+   approved. Every client also gets the link in the tool result, to pass to its user.
+5. **Resume.** The agent calls `run_script(resume=approval_id)` with the same credential. While the approval is
+   pending, the answer is `approval_pending` again. `neurouter_approval_status` reports the state without side
+   effects.
+
+The resumed run starts at the first write. The reads before it are not made again. The script sees the same clock
+and random seed as in the dry run.
+
+The wall-time limit pauses while the approval is pending: the resumed run gets the time the dry run had left at its
+first write. The CPU budget carries over in the snapshot.
+
+The result is the script's return value plus `batch`:
+
+```json
+{
+  "result": 2,
+  "batch": {
+    "approval_id": "…",
+    "done": [{ "tool": "update_order", "args": { "order_id": "order_1" } }],
+    "failed": [],
+    "not_run": [{ "tool": "update_order", "args": { "order_id": "order_2" } }],
+    "undo": { "note": "Suggested only: …", "writes": [ … ] }
+  }
+}
+```
+
+`undo` lists the reversible writes the batch made. It is only a suggestion: undoing is a new script, which needs its
+own approval and never runs automatically.
+
+### What is refused
+
+| Case | Answer |
+|---|---|
+| A write outside the approved plan, or more times than approved | The write raises `ConfirmationRequired` in the script, which can catch it. The batch is marked `deviated`. |
+| A write that uses the result of an earlier write in the same script (dependent writes) | Refused at the dry run: split the script. |
+| More than 8 MiB of script state at the first write | Refused (`limit_exceeded`): keep less in variables before the first write. |
+| Another credential resuming | `not_found`: the approval id says nothing to it. |
+| An expired, declined, or already resumed approval | `confirmation_declined`, with the reason. |
+| A different executor or Monty build than the one that took the snapshot | Refused (version pin). Run the script again. |
+| A policy or build change since the dry run | Every planned write is checked again before the resume. A new forbid, or an approval policy the approval does not cover, refuses the batch and nothing is written. |
+| Inside the run | Every call, including the first resumed write, is checked against the hard set again. |
+
+Outside scripts (a direct tool call, `call_tool`), a write that an approval policy matches is refused, and the agent
+is told to run it from a script (`nr:approval-in-scripts-only`). A read that an approval policy matches is refused:
+approvals apply to writes.
+
+## What the approver sees
+
+The link opens `/approvals/<id>` in the console. Any signed-in member of the organization can open it. The page
+shows:
+
+- who asked, from which client, in which environment;
+- each write with its arguments, how many times it runs, and whether it can be undone;
+- the policies that asked for the approval;
+- the decisions so far.
+
+**Approve batch** and **Decline** show only for an eligible approver:
+
+- `role:admin` and `role:owner` use the member's role in the organization.
+- `group:<g>` uses the member's IdP groups ([groups-and-claims.md](groups-and-claims.md)). If the groups are unknown
+  (no recent sign-in), the member is not eligible until they sign in again.
+- The user who started the run may not approve it: that is the OAuth user, or the owner of the API key. A policy can
+  allow it with `@self_approve("true")`; every policy of the batch must allow it.
+- A decision carries the plan hash the approver saw. If the plan changed, the decision is refused.
+
+One decline ends the approval. The approval completes when every policy has its quorum.
+
+## Records and audit
+
+Each approval keeps a record hash:
+
+- It starts as a hash of the request: the plan hash, the policies, who asked, and when.
+- Each decision moves it to `sha256(previous hash + decision)`.
+- Each step is also an audit event (`approvals.request`, `approvals.approve`, `approvals.decline`). The event carries
+  the previous and the new record hash, so the approval and the hash-chained audit log vouch for each other.
+
+The suspended script is stored sealed: AES-256-GCM, under a key derived from the keyring. Its associated data binds it
+to all of these:
+
+- the approval and the run;
+- the organization and the environment;
+- the code, inputs and plan hashes;
+- the credential and the principal;
+- the build;
+- the Monty and executor versions;
+- the expiry.
+
+Monty does not authenticate snapshots itself, so a changed byte, a swapped snapshot, or a resume under another
+credential fails to open.
+
+## Other engines
+
+Approvals need `NEUROUTER_POLICY_ENGINE=cedar`. Without it, approval rules fail closed:
+
+- `legacy` and `shadow` do not enforce native Cedar. When an environment's stored policies hold an `@approval`
+  rule, every write in that environment is refused (`nr:approval-needs-cedar`). Reads work.
+- In `shadow`, if native policies are supplied to the engine, a call that an approval policy matches is refused
+  (`nr:approval-needs-cedar`) and not let through unapproved.
+
+## Not in core
+
+These have extension points (`extensions.approvals`) and are refused in core, which fails closed:
+
+- `@quorum` above 1 (`maxQuorum`);
+- `@assurance("step_up")` (`stepUp`);
+- delivering links by Slack or email (`deliver`);
+- an approvals inbox.
+
+## Database
+
+Migration `0024_batch_approvals` adds `script_suspensions` (the sealed snapshot and its status) and `approvals` (the
+plan, the policies, the decisions and the record hash). Rolling it back drops both tables, and pending approvals are
+lost.
