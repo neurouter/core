@@ -1,1 +1,1 @@
-export const CLI_VERSION = '0.6.15';
+export const CLI_VERSION = '0.6.16';
