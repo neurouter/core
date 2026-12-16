@@ -95,6 +95,29 @@ is older than that:
 It applies to users (OAuth tokens and the console) and to API key owners. External tokens carry their own claims
 on every request, and their lifetime is the token's.
 
+## No sign-in recorded
+
+Claims are stored at each sign-in. A user can have no stored sign-in at all: someone who has not signed in since
+Neurouter started recording claims, or an account that was created but never signed in. Their groups are then
+**unknown**, not empty:
+
+- `groups: []`, `claims: {}`, `groupsUnknown: true`, with the reason
+  `groups unknown: no IdP sign-in recorded; sign in to the console to record one`;
+- this applies whenever the organization's mapping maps groups from some issuer, and the built-in `oidc` and
+  `microsoft` entries do. Only an organization that turns groups off for every issuer (`groups: false`) reads "no
+  sign-in" as "no groups", because no one can have any;
+- API keys follow their owner: the owner's groups are unknown under `owner` until the owner signs in;
+- signing in to the console once records the claims, and MCP tokens and API keys pick them up within 30 seconds.
+
+Every sign-in stores a record, an empty one when the sign-in carries no claims. Users who sign in only with GitHub,
+or only with a one-time local link, therefore have **known** empty groups, by design: their sign-in can't carry
+any. A local link also replaces an earlier OIDC sign-in's groups (see [When](#idp-groups-and-claims) above), so a
+"deny members of group X" rule does not apply to a user whose latest sign-in was a local link. Use `maxAge` to
+bound how long any sign-in, local links included, counts.
+
+Unknown groups only change decisions of policies that name a group: such a call is decided without the principal,
+and denied, with the reason, when the answer depends on who is calling.
+
 ## Limits and validation
 
 Claims are untrusted input, so each value goes through these checks:
