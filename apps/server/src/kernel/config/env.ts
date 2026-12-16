@@ -219,6 +219,12 @@ export const EnvFields = z
     HTTP_PROXY: opt(z.url({ protocol: /^https?$/ })),
     NO_PROXY: zCsv.default([]),
 
+    /**
+     * Policy engine at pipeline step 6: `legacy` (the YAML evaluator), `shadow` (legacy decides, the Cedar engine runs
+     * beside it and disagreements are logged and counted), `cedar` (Cedar decides; YAML rules compile to Cedar).
+     */
+    NEUROUTER_POLICY_ENGINE: z.preprocess((v) => (v === '' ? undefined : typeof v === 'string' ? v.trim().toLowerCase() : v), z.enum(['legacy', 'shadow', 'cedar']).default('legacy')),
+
     METRICS_ENABLED: zBool.default(true),
     /** `server`/`environment` labels on Prometheus series (spec §12.1; the cloud turns them off: slugs repeat across tenants). */
     METRICS_PER_SERVER_LABELS: zBool.default(true),

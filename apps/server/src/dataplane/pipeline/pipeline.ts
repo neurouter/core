@@ -53,10 +53,11 @@ import type { UpstreamAuthDescriptor } from '../../kernel/runtime-config.js';
 import type { ArgValidator } from './arg-validate.js';
 import { principalUserId, traceIdOf, type RunContext } from './context.js';
 import { errorResult, type ErrorEvents } from './errors.js';
-import { evaluatePolicies } from './policy.js';
+import { PolicyEvaluator, policyMarks, type PolicyTrailExtra } from './cedar.js';
+import { PolicyMarksCache, type PolicyMark } from './policy-marks.js';
 import { readBackView, writePlan, type ConfirmProblem, type ConfirmTokens, type WritePlan } from './confirm-token.js';
 
-export interface PolicyStep {
+export interface PolicyStep extends PolicyTrailExtra {
   step: PolicyStepName;
   result: PolicyStepResult;
   detail?: string;
@@ -148,6 +149,8 @@ export interface PipelineDeps {
   /** Records usage + traffic examples after a successful call (post-commit; never fails the call). */
   onSuccess?: (ctx: RunContext, tool: ToolDef, args: Record<string, unknown>) => void;
   log: { warn: (o: object, m: string) => void };
+  /** Step 6 (`NEUROUTER_POLICY_ENGINE`); default: the legacy evaluator. */
+  policies?: PolicyEvaluator;
 }
 
 const PREVIEW_TEXT_BYTES = 8192;
@@ -227,7 +230,16 @@ export function graphqlAuthError(errors: ReadonlyArray<{ message?: string; exten
 /** A list whose upstream answered the cursor it was sent as its next one (P5). */
 export const REPEATED_CURSOR_NOTE = 'The API returned the same next-page cursor it was sent, so paging stopped here; the list may hold more items.';
 export class Pipeline {
-  constructor(private readonly d: PipelineDeps) {}
+  private readonly policies: PolicyEvaluator;
+  private readonly marks = new PolicyMarksCache();
+  constructor(private readonly d: PipelineDeps) {
+    this.policies = d.policies ?? new PolicyEvaluator({ mode: 'legacy' });
+  }
+
+  /** Discovery marks (forbidden / restricted by policy) of `tools` for this caller; empty when the environment has no policies. */
+  policyMarks(ctx: RunContext, tools: readonly ToolDef[]): Map<string, PolicyMark> {
+    return policyMarks(this.policies, this.marks, { ctx, rules: ctx.bundle.environment.policies, tools, buildHash: ctx.bundle.build.hash });
+  }
 
   /**
    * The connect URL when the environment signs each user in upstream (login_exchange, OAuth broker) and the
@@ -427,12 +439,16 @@ export class Pipeline {
     step('arguments', 'pass', check.coerced?.length ? `coerced ${check.coerced.join(', ')}` : undefined);
 
     // 6 policies (incl. built-in no-raw-urls and data-flow rules over the task history)
-    const pol = evaluatePolicies(ctx.bundle.environment.policies, tool, args, this.d.tracker.callHistory(ctx.taskId), new Date(this.d.now()));
-    if (pol.deny) {
-      step('policy', 'fail', pol.policy);
-      return fail('denied_policy', 'blocked', 'policy_denied', `${pol.message} (policy ${pol.policy})`, { policy: pol.policy, message: pol.message });
+    const { outcome: pol, trail: polTrail } = this.policies.evaluate(ctx.environment.id, ctx.bundle.environment.policies, { ctx, tool, args, history: this.d.tracker.callHistory(ctx.taskId), now: new Date(this.d.now()) });
+    if (pol.kind === 'refuse') {
+      trail.push({ step: 'policy', result: 'fail', detail: `refused ${pol.arg}`, ...polTrail });
+      return fail('allowed', 'invalid_args', 'invalid_args', `Invalid arguments for ${tool.name}: ${pol.arg} ${pol.reason}.`, { errors: `${pol.arg} ${pol.reason}` }, { spec: { issues: [{ path: `/${pol.arg}`, keyword: 'policy', params: {}, message: pol.reason }] } });
     }
-    step('policy', 'pass');
+    if (pol.kind !== 'allow') {
+      trail.push({ step: 'policy', result: 'fail', detail: pol.policy, ...polTrail });
+      return fail('denied_policy', 'blocked', 'policy_denied', `${pol.message} (policy ${pol.policy})`, { policy: pol.policy, message: pol.message }, pol.kind === 'error' ? { audit: { decisionReason: 'policy_error' } } : {});
+    }
+    trail.push({ step: 'policy', result: 'pass', ...polTrail });
 
     // 7 rate limits (principal, principal × tool); an eval reference session computes ground truth (harness work,
     // not agent traffic: a long-workflow reference script walks every item) and is not throttled. The built-in mock

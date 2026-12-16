@@ -72,7 +72,8 @@ jobs:
         run: |
           set -euo pipefail
           printf 'NEUROUTER_MASTER_KEYS=k1:%s\nNEUROUTER_ACTIVE_KEY_ID=k1\nHASH_PEPPER=%s\n' "$(openssl rand -base64 32)" "$(openssl rand -hex 32)" > ci.env
-          docker run -d --name nr -p 3000:3000 --env-file ci.env -e NODE_ENV=development -e NEUROUTER_CONFIG=/app/neurouter.example.yaml neurouter-core:ci
+          # the Cedar policy engine decides (loads the pruned wasm package from the bundle)
+          docker run -d --name nr -p 3000:3000 --env-file ci.env -e NODE_ENV=development -e NEUROUTER_POLICY_ENGINE=cedar -e NEUROUTER_CONFIG=/app/neurouter.example.yaml neurouter-core:ci
           for i in $(seq 1 60); do curl -sf localhost:3000/readyz > ready.json && grep -q '"detail":"ready"' ready.json && break; sleep 2; done
           cat ready.json; echo
           grep -q '"executor":{"ok":true' ready.json

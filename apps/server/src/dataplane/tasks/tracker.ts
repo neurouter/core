@@ -3,7 +3,7 @@ import type { TaskFraming, TaskOutcome } from '@neurouter/shared';
 import type { MainDB } from '../../kernel/db/schema.js';
 import { newId } from '../../kernel/lib/ids.js';
 import { toJsonColumn } from '../../kernel/lib/json.js';
-import type { PriorCall } from '../pipeline/policy.js';
+import type { PriorCall } from '../pipeline/legacy-policy.js';
 
 export const TASK_IDLE_MS = 10 * 60_000;
 

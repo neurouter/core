@@ -54,8 +54,11 @@ COPY apps/web/package.json apps/web/
 ENV ONNXRUNTIME_NODE_INSTALL=skip
 # image slimming: keep only this platform's onnxruntime binaries (the package ships darwin, win32 and
 # linux arm64/x64), and drop onnxruntime-web: @huggingface/transformers' Node build inlines what it
-# uses of it and loads onnxruntime-node for inference
+# uses of it and loads onnxruntime-node for inference. The Cedar policy engine ships its wasm three
+# times (esm, web, nodejs; 4.4 MB each); the server loads only `@cedar-policy/cedar-wasm/nodejs`.
 RUN npm ci --omit=dev --no-audit --no-fund --workspace @neurouter/server --workspace neurouter --include-workspace-root=false \
+ && rm -rf node_modules/@cedar-policy/cedar-wasm/esm node_modules/@cedar-policy/cedar-wasm/web \
+ && test -f node_modules/@cedar-policy/cedar-wasm/nodejs/cedar_wasm_bg.wasm \
  && cd node_modules/onnxruntime-node/bin/napi-v6 \
  && find . -mindepth 1 -maxdepth 2 ! -path ./linux ! -path "./linux/$(node -p process.arch)" -exec rm -rf {} + \
  && test -f "linux/$(node -p process.arch)/onnxruntime_binding.node" \

@@ -41,6 +41,9 @@ export const EXTERNAL = [
   // see otelPlugin for @opentelemetry/api); pg is instrumented by patching the module on load
   '@fastify/otel',
   'pg',
+  // the Cedar policy engine loads its .wasm next to its own module (and is reloaded after a trap)
+  '@cedar-policy/cedar-wasm',
+  '@cedar-policy/cedar-wasm/*',
   // pino resolves its transport worker files at runtime
   'pino',
   'pino-pretty',

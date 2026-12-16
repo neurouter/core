@@ -8,6 +8,7 @@ import { resolveVisibleTool } from '../pipeline/pipeline.js';
 import { applyArgTransforms } from '../http/request-builder.js';
 import type { Confirmer, McpToolResult, Pipeline } from '../pipeline/pipeline.js';
 import type { ToolSearchService } from '../search/search.service.js';
+import type { PolicyMarkStatus } from '../pipeline/policy-marks.js';
 import { scriptApiFor, toolExample, type ScriptRunner } from '../code/run-script.js';
 import { firstSentence, pyCallText } from '@neurouter/compiler';
 import { opFor, opsDefinition, reportEnabled, type OpsOp, type OpsTools } from '../ops/ops.js';
@@ -71,6 +72,24 @@ export interface SearchItem {
   similarity?: number | null;
   /** the API tool behind the hit (absent for ops tools) */
   tool?: ToolDef;
+  /** Policies deny this tool for the caller (`forbidden`) or some of its calls (`restricted`); absent: no policy applies. */
+  policy?: { status: PolicyMarkStatus; reason: string };
+}
+
+/** A forbidden hit ranks as if its score were this much lower: below usable tools that match about as well. */
+export const FORBIDDEN_RANK_FACTOR = 0.9;
+/** Longest policy reason shown in a search hit. */
+const POLICY_REASON_CHARS = 200;
+
+/** Ranked hits with forbidden ones scored `FORBIDDEN_RANK_FACTOR` lower (stable otherwise). */
+export function demoteForbidden<T extends Pick<SearchItem, 'score' | 'policy'>>(items: readonly T[]): T[] {
+  const rank = (h: T) => (h.policy?.status === 'forbidden' ? h.score * FORBIDDEN_RANK_FACTOR : h.score);
+  return items.map((h, i) => ({ h, i })).sort((a, b) => rank(b.h) - rank(a.h) || a.i - b.i).map((x) => x.h);
+}
+
+/** The one-line note a search hit carries for a policy mark (text renderings and docstrings). */
+export function policyNote(p: NonNullable<SearchItem['policy']>): string {
+  return p.status === 'forbidden' ? `Blocked by policy for you: ${p.reason}` : `Some calls are blocked by policy: ${p.reason}`;
 }
 
 /** What a route produced before rendering: both renderings, or a protocol-level answer. */
@@ -378,10 +397,10 @@ export class Dispatcher {
       // the stubs are bare `def`s; say how to call them (gemini-3.5-flash-lite called `find_pets_by_status(...)` without the namespace)
       const ns = ctx.server.slug.replace(/-/g, '_');
       const how = surface.code ? `# In run_script call these as ${ns}.<name>(...), e.g. ${res.tools.find((t) => t.pyName && !t.pyName.startsWith('ops.'))?.pyName ?? `${ns}.<name>`}(...); helpers as ops.<name>(...).\n# ${scriptBuiltinsLine()}\n\n` : '';
-      text = how + res.tools.map((t) => (t.pySignature ? `${t.pySignature}\n    """${t.description.split('\n')[0]!.slice(0, 300)}"""` : `${t.name} — ${t.description.split('\n')[0]!.slice(0, 200)}`)).join('\n\n');
+      text = how + res.tools.map((t) => (t.pySignature ? `${t.pySignature}\n    """${t.description.split('\n')[0]!.slice(0, 300)}${t.policy ? `\n    ${policyNote(t.policy)}` : ''}"""` : `${t.name} — ${t.description.split('\n')[0]!.slice(0, 200)}`)).join('\n\n');
     } else {
       // the text is what most clients give the model: each hit with its arguments (required ones marked)
-      text = res.tools.map((t) => `${t.name}(${t.args ?? ''}) — ${t.description.split('\n')[0]!.slice(0, 200)}${t.write ? ' (write)' : ''}`).join('\n');
+      text = res.tools.map((t) => `${t.name}(${t.args ?? ''}) — ${t.description.split('\n')[0]!.slice(0, 200)}${t.write ? ' (write)' : ''}${t.policy ? ` [${policyNote(t.policy)}]` : ''}`).join('\n');
       text += `\n\nArguments: name: type; "*" = required.${includeSchemas ? ' Full JSON Schemas are in structuredContent.tools[].inputSchema.' : ''}`;
     }
     return { result: v1Result(text, structured, meta), draft: okDraft(structured) };
@@ -493,7 +512,8 @@ export class Dispatcher {
       const python = format === 'python' && sig;
       const signature = python ? pySignatureLine(sig!, h.pyName ?? `${ns}.${h.name}`) : `${h.name}(${h.args ?? ''})`;
       const example = ex ? (python && h.tool ? (h.tool.kind === 'composite' ? pyCall(h.pyName ?? h.tool.pyName, ex, h.tool) : pyCallText(h.tool, ex, ns)) : `${h.name}(${JSON.stringify(ex)})`) : undefined;
-      const doc = full && python && h.tool ? api?.docs[h.tool.name] : undefined;
+      const apiDoc = full && python && h.tool ? api?.docs[h.tool.name] : undefined;
+      const doc = apiDoc && h.policy ? `${apiDoc}\n${policyNote(h.policy)}` : apiDoc;
       // the TypedDicts the signature names (a form or JSON body's fields; P3b-03: `body: CreateMessageRequest` alone
       // said nothing about the fields to send)
       const types = full && python && api ? usedTypes(sig!, api.types) : undefined;
@@ -505,6 +525,7 @@ export class Dispatcher {
         ...(example && example.length <= 300 ? { example } : {}),
         read_only: h.readOnly,
         destructive: Boolean(h.destructive),
+        ...(h.policy ? { policy: h.policy } : {}),
         ...(full && h.inputSchema ? { input_schema: h.inputSchema } : {}),
         ...(returns ? { returns } : {}),
         ...(doc ? { doc } : {}),
@@ -534,7 +555,7 @@ export class Dispatcher {
     }
     const { ranked, mode } = await this.d.search.search(query, allowed, limit);
     const byName = new Map(visible.map((t) => [t.name, t]));
-    const items: SearchItem[] = [];
+    let items: SearchItem[] = [];
     for (const r of ranked) {
       const t = byName.get(r.name);
       if (!t) continue;
@@ -552,6 +573,16 @@ export class Dispatcher {
         similarity: r.similarity,
         tool: t,
       });
+    }
+    // policy marks: forbidden and restricted tools stay listed, marked; a forbidden one drops below usable tools that
+    // match about as well, so the agent sees the alternative first
+    const marks = this.d.pipeline.policyMarks(ctx, items.map((h) => h.tool!));
+    if (marks.size) {
+      for (const h of items) {
+        const m = marks.get(h.name);
+        if (m) h.policy = { status: m.status, reason: m.reason.length > POLICY_REASON_CHARS ? `${m.reason.slice(0, POLICY_REASON_CHARS - 1)}…` : m.reason };
+      }
+      items = demoteForbidden(items);
     }
     // ops tools are searchable too ("neurouter" finds them all); contract 2 only finds the listed ones
     const q = query.toLowerCase();

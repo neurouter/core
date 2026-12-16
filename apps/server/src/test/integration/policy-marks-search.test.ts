@@ -1,0 +1,123 @@
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import type { RunningServer } from '../../server.js';
+import { demoteForbidden } from '../../dataplane/mcp/dispatch.js';
+import { assertEnvelope } from '../fakes/envelope-assert.js';
+import { rawMcp } from '../fakes/golden.js';
+import { bootServer, keyFor, REPO_ROOT } from '../fakes/server.js';
+
+/**
+ * Policy marks in tool discovery: `search_tools` marks forbidden and restricted tools (contract 1 and 2, JSON and
+ * Python formats), never hides them, and leaves the output byte-identical when the environment has no policies.
+ */
+const FIXTURES = resolve(REPO_ROOT, 'apps/server/src/test/fixtures');
+const BASE = readFileSync(join(FIXTURES, 'acme.neurouter.yaml'), 'utf8')
+  .replace('path: ../../../../../examples/acme-orders/openapi.yaml', `path: ${JSON.stringify(resolve(REPO_ROOT, 'examples/acme-orders/openapi.yaml'))}`)
+  .replace('overlay: acme.overlay.yaml', `overlay: ${JSON.stringify(join(FIXTURES, 'acme.overlay.yaml'))}`);
+const POLICIES = `
+        policies:
+          - { name: no-cancel, deny: { tools: [cancel_order] }, message: "Cancelling orders is off." }
+          - { name: no-high-orders, deny: { tools: [get_order], when: { argMatches: { order_id: "^order_1\\\\d$" } } }, message: "Only orders 1-9." }
+          - { name: no-count, deny: { tools: [count_orders] } }
+`;
+
+function configFile(withPolicies: boolean): string {
+  const dir = mkdtempSync(join(tmpdir(), 'nr-marks-'));
+  const file = join(dir, 'neurouter.yaml');
+  // policies on the mock environment (its block ends at `codeMode: true` before the prod environment)
+  const text = withPolicies ? BASE.replace(/(- slug: mock\n(?:\s+.*\n)*?\s+codeMode: true)\n/, `$1${POLICIES}`) : BASE;
+  if (withPolicies && !text.includes('no-cancel')) throw new Error('policies not inserted');
+  writeFileSync(file, text);
+  return file;
+}
+
+const SEARCHES: Array<[string, Record<string, string>, Record<string, unknown>]> = [
+  ['v1 json', {}, { query: 'cancel an order', format: 'json' }],
+  ['v1 python', {}, { query: 'cancel an order', format: 'python' }],
+  ['v2 tool', { 'x-neurouter-contract': '2' }, { query: 'cancel an order' }],
+  ['v2 python full', { 'x-neurouter-contract': '2' }, { query: 'get an order', format: 'python', detail: 'full' }],
+  ['v2 batch', { 'x-neurouter-contract': '2' }, { queries: ['cancel an order', 'count orders by status'] }],
+];
+
+async function searches(s: RunningServer): Promise<Record<string, unknown>> {
+  const key = await keyFor(s, 'acme', 'mock', ['tools:read', 'tools:write', 'code:run']);
+  const out: Record<string, unknown> = {};
+  for (const [label, headers, args] of SEARCHES) {
+    const c = rawMcp(`${s.url}/mcp/acme/mock`, key, { headers });
+    await c.initialize();
+    const r = (await c.call('search_tools', args)) as { result: Record<string, unknown> };
+    out[label] = JSON.parse(JSON.stringify(r.result).replace(/\b(aud|call|tsk|task|t)_[0-9A-Za-z]{6,}/g, '$1_xxxx').replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g, 'uuid'));
+  }
+  return out;
+}
+
+describe('search_tools policy marks', () => {
+  const servers: RunningServer[] = [];
+  const res: Record<string, Record<string, unknown>> = {};
+  beforeAll(async () => {
+    const plain = configFile(false);
+    const marked = configFile(true);
+    for (const [name, file, engine] of [['plain-legacy', plain, 'legacy'], ['plain-cedar', plain, 'cedar'], ['marked-legacy', marked, 'legacy'], ['marked-cedar', marked, 'cedar']] as const) {
+      const s = await bootServer({ NEUROUTER_CONFIG: file, NEUROUTER_POLICY_ENGINE: engine });
+      servers.push(s);
+      res[name] = await searches(s);
+    }
+  }, 180_000);
+  afterAll(async () => {
+    for (const s of servers) await s.close();
+  });
+
+  it('no policies: the output is byte-identical whatever the engine, and carries no mark', () => {
+    expect(JSON.stringify(res['plain-cedar'])).toBe(JSON.stringify(res['plain-legacy']));
+    expect(JSON.stringify(res['plain-legacy'])).not.toMatch(/"policy"|blocked by policy/i);
+  });
+
+  it('both engines mark the same tools the same way', () => {
+    expect(res['marked-cedar']).toEqual(res['marked-legacy']);
+  });
+
+  it('contract 2: a compact policy field on marked hits; unaffected and composite tools unmarked', () => {
+    const env = assertEnvelope(res['marked-cedar']!['v2 tool'], 'v2 tool');
+    const tools = env.data.tools as Array<Record<string, unknown>>;
+    expect(tools.find((t) => t.name === 'cancel_order')).toMatchObject({ policy: { status: 'forbidden', reason: 'Cancelling orders is off.' } });
+    for (const t of tools.filter((x) => x.name !== 'cancel_order' && x.name !== 'get_order')) expect(t.policy, String(t.name)).toBeUndefined();
+    const batch = assertEnvelope(res['marked-cedar']!['v2 batch'], 'v2 batch');
+    const count = (batch.data.results as Array<{ tools: Array<Record<string, unknown>> }>).flatMap((r) => r.tools).find((t) => t.name === 'count_orders');
+    expect(count?.policy).toBeUndefined();
+  });
+
+  it('code mode (python, full detail): the docstring gets one line, the hit the policy field', () => {
+    const env = assertEnvelope(res['marked-cedar']!['v2 python full'], 'v2 python full');
+    const get = (env.data.tools as Array<Record<string, unknown>>).find((t) => t.name === 'get_order')!;
+    expect(get.policy).toEqual({ status: 'restricted', reason: 'Only orders 1-9.' });
+    expect(String(get.doc)).toMatch(/\nSome calls are blocked by policy: Only orders 1-9\.$/);
+  });
+
+  it('contract 1: structured hits and the text say it', () => {
+    const json = res['marked-cedar']!['v1 json'] as { structuredContent: { tools: Array<Record<string, unknown>> }; content: Array<{ text: string }> };
+    expect(json.structuredContent.tools.find((t) => t.name === 'cancel_order')?.policy).toEqual({ status: 'forbidden', reason: 'Cancelling orders is off.' });
+    expect(json.content[0]!.text).toMatch(/cancel_order\(.*\[Blocked by policy for you: Cancelling orders is off\.\]/);
+    const py = res['marked-cedar']!['v1 python'] as { content: Array<{ text: string }> };
+    expect(py.content[0]!.text).toMatch(/Blocked by policy for you: Cancelling orders is off\./);
+  });
+
+  it('a forbidden tool keeps its place among the hits (marked, not hidden)', () => {
+    const names = (r: unknown) => (assertEnvelope(r, 'x').data.tools as Array<{ name: string }>).map((t) => t.name);
+    expect(names(res['marked-cedar']!['v2 tool'])).toContain('cancel_order');
+    expect(new Set(names(res['marked-cedar']!['v2 tool']))).toEqual(new Set(names(res['plain-legacy']!['v2 tool'])));
+  });
+});
+
+describe('demotion of forbidden hits', () => {
+  const h = (name: string, score: number, status?: 'forbidden' | 'restricted') => ({ name, score, ...(status ? { policy: { status, reason: 'r' } } : {}) });
+  it('drops a forbidden hit below usable hits that match about as well, not below much worse ones', () => {
+    const out = demoteForbidden([h('forbidden_top', 0.033, 'forbidden'), h('close', 0.031), h('restricted', 0.0305, 'restricted'), h('far', 0.02)]);
+    expect(out.map((x) => x.name)).toEqual(['close', 'restricted', 'forbidden_top', 'far']);
+  });
+  it('an exact-name match (+1) stays first; restricted hits are not demoted; order is stable', () => {
+    expect(demoteForbidden([h('exact', 1.03, 'forbidden'), h('b', 0.033), h('c', 0.033)]).map((x) => x.name)).toEqual(['exact', 'b', 'c']);
+    expect(demoteForbidden([h('r', 0.033, 'restricted'), h('b', 0.032)]).map((x) => x.name)).toEqual(['r', 'b']);
+  });
+});
