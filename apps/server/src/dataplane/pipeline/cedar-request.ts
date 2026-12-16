@@ -3,7 +3,7 @@ import type { ToolDef } from '@neurouter/shared';
 import { argsTypeOf, wellFormed, type CedarRecord, type CedarType, type CompiledPolicySet } from '@neurouter/shared/policy';
 import type { PriorCall } from './legacy-policy.js';
 import type { IdpAttributes } from '../../kernel/identity/claims.js';
-import type { RunContext } from './context.js';
+import type { AccountAttributes, RunContext } from './context.js';
 
 /**
  * Builds the Cedar request of one tool call (entities + context, §5). Everything comes from the gateway (the run
@@ -231,6 +231,18 @@ export function principalUid(p: RunContext['principal']): EntityUid {
   return { type: p.customer ? 'Customer' : 'User', id: p.userId };
 }
 
+/**
+ * A member's account attributes (§5.1, gateway-set): `role` (the organization role: owner, admin or viewer) and
+ * `email_domain` (lower-case, from the account's email). Absent for a user who is not an active member, and for
+ * customers and external principals.
+ */
+function accountAttrs(a: AccountAttributes | undefined): Record<string, Json> {
+  const out: Record<string, Json> = {};
+  if (a?.role) out.role = a.role;
+  if (a?.emailDomain) out.email_domain = wellFormed(a.emailDomain);
+  return out;
+}
+
 /** The principal entity, its owner (API keys: `principal.owner`, with the owner's groups and claims) and their groups. */
 export function principalEntities(ctx: PolicyCallContext): EntityJson[] {
   const p = ctx.principal;
@@ -244,15 +256,15 @@ export function principalEntities(ctx: PolicyCallContext): EntityJson[] {
     const owner = entity('User', p.userId);
     return [
       { uid, attrs: { name: wellFormed(p.name), purpose: p.purpose, ...(p.profile ? { profile: p.profile } : {}), scopes, owner }, parents: [] },
-      // the owner is known only by id, groups and claims here (not by name or scopes)
-      { uid: owner.__entity, attrs: { claims }, parents: groups },
+      // the owner is known by id, account (role, email domain), groups and claims here (not by name or scopes)
+      { uid: owner.__entity, attrs: { claims, ...accountAttrs(p.account) }, parents: groups },
       ...groupEntities,
     ];
   }
   let attrs: Record<string, Json>;
   if (p.type === 'external') attrs = { name: wellFormed(p.name), issuer: wellFormed(p.issuer), subject: wellFormed(p.subject), scopes, claims };
   else if (p.customer) attrs = { name: wellFormed(p.name), environment: ctx.environment.slug, scopes, claims };
-  else attrs = { name: wellFormed(p.name), scopes, claims, ...(p.oauthClientId ? { client_id: p.oauthClientId } : {}) };
+  else attrs = { name: wellFormed(p.name), scopes, claims, ...(p.oauthClientId ? { client_id: p.oauthClientId } : {}), ...accountAttrs(p.account) };
   return [{ uid, attrs, parents: groups }, ...groupEntities];
 }
 
@@ -323,6 +335,68 @@ function regexesOf(set: CompiledPolicySet): Array<RegExp | null> {
   return r;
 }
 
+/** `context.task` (§9): the tools and tags of the task's successful calls, in a set each. */
+function taskSummary(ctx: PolicyCallContext, history: readonly PriorCall[]): Json {
+  const okTools = new Set<string>();
+  const okTags = new Set<string>();
+  for (const h of history) {
+    if (!h.ok) continue;
+    okTools.add(h.tool);
+    for (const t of h.tags) okTags.add(t);
+  }
+  return { present: ctx.taskId !== null, ok_tools: [...okTools], ok_tags: [...okTags], calls: history.length };
+}
+
+/** `context.time` with the zones the set names. */
+function timeOf(set: CompiledPolicySet, now: Date, full: boolean): Json {
+  const local = dict<Json>();
+  for (const z of set.needs.zones) local[z] = localMinute(z, now);
+  return { utc_minute: now.getUTCHours() * 60 + now.getUTCMinutes(), local, ...(full ? { now: { __extn: { fn: 'datetime', arg: now.toISOString() } } } : {}) };
+}
+
+/** The context every action shares: how the call came in, the environment, the clock, the task, the client. */
+function sharedContext(set: CompiledPolicySet, ctx: PolicyCallContext, history: readonly PriorCall[], now: Date): Record<string, Json> {
+  const out: Record<string, Json> = {
+    mode: ctx.mode,
+    via: ctx.via,
+    dry_run: ctx.dryRun === true,
+    env: { slug: ctx.environment.slug, kind: ctx.environment.kind },
+    origin: ctx.origin,
+    time: timeOf(set, now, true),
+    task: taskSummary(ctx, history),
+    client: ctx.client.name ? { name: wellFormed(ctx.client.name) } : {},
+  };
+  if (ctx.ip && isIP(ctx.ip) && !ctx.ip.includes('%')) out.ip = { __extn: { fn: 'ip', arg: ctx.ip } };
+  return out;
+}
+
+/** The action of a script run (§8.4): evaluated once, before the script runs; the resource is the server. */
+export const SCRIPTS_RUN = 'scripts/run';
+
+/** What `Action::"scripts/run"` is decided on (gateway-set; the code only as its hash and size). */
+export interface ScriptPolicyInput {
+  ctx: PolicyCallContext;
+  code: { hash: string; bytes: number };
+  /** Tool names of the functions the script names (`scriptFunctions`). */
+  namedTools: readonly string[];
+  history: readonly PriorCall[];
+  now: Date;
+}
+
+/** The request of a script run: always the whole request (only native Cedar policies can name this action). */
+export function buildScriptRequest(set: CompiledPolicySet, input: ScriptPolicyInput): BuiltRequest {
+  const { ctx } = input;
+  const server = { type: 'Server', id: ctx.server.slug };
+  const context: Record<string, Json> = {
+    ...sharedContext(set, ctx, input.history, input.now),
+    code_hash: input.code.hash,
+    code_bytes: input.code.bytes,
+    named_tools: [...new Set(input.namedTools)].sort(),
+  };
+  const entities: EntityJson[] = [{ uid: { type: 'Action', id: SCRIPTS_RUN }, attrs: {}, parents: [] }, { uid: server, attrs: { slug: ctx.server.slug }, parents: [] }, ...principalEntities(ctx)];
+  return { request: { principal: principalUid(ctx.principal), action: { type: 'Action', id: SCRIPTS_RUN }, resource: server, context, entities }, rawUrlArg: null, refused: null };
+}
+
 export function buildRequest(set: CompiledPolicySet, input: PolicyInput, opts: { full?: boolean } = {}): BuiltRequest {
   const { ctx, tool, args, history, now } = input;
   const full = opts.full === true || set.needs.full;
@@ -357,22 +431,8 @@ export function buildRequest(set: CompiledPolicySet, input: PolicyInput, opts: {
     context.call = entity('Call', 'call');
   }
 
-  if (full || set.needs.task) {
-    const okTools = new Set<string>();
-    const okTags = new Set<string>();
-    for (const h of history) {
-      if (!h.ok) continue;
-      okTools.add(h.tool);
-      for (const t of h.tags) okTags.add(t);
-    }
-    context.task = { present: ctx.taskId !== null, ok_tools: [...okTools], ok_tags: [...okTags], calls: history.length };
-  }
-
-  if (full || set.needs.zones.length) {
-    const local = dict<Json>();
-    for (const z of set.needs.zones) local[z] = localMinute(z, now);
-    context.time = { utc_minute: now.getUTCHours() * 60 + now.getUTCMinutes(), local, ...(full ? { now: { __extn: { fn: 'datetime', arg: now.toISOString() } } } : {}) };
-  }
+  if (full || set.needs.task) context.task = taskSummary(ctx, history);
+  if (full || set.needs.zones.length) context.time = timeOf(set, now, full);
 
   let refused: BuiltRequest['refused'] = null;
   if (full) {
@@ -383,13 +443,7 @@ export function buildRequest(set: CompiledPolicySet, input: PolicyInput, opts: {
       refused = { arg: err.arg, reason: err.reason };
       context.args = {};
     }
-    context.mode = ctx.mode;
-    context.via = ctx.via;
-    context.dry_run = ctx.dryRun === true;
-    context.env = { slug: ctx.environment.slug, kind: ctx.environment.kind };
-    context.origin = ctx.origin;
-    context.client = ctx.client.name ? { name: wellFormed(ctx.client.name) } : {};
-    if (ctx.ip && isIP(ctx.ip) && !ctx.ip.includes('%')) context.ip = { __extn: { fn: 'ip', arg: ctx.ip } };
+    Object.assign(context, sharedContext(set, ctx, history, now));
     entities.push(...principalEntities(ctx));
   }
 

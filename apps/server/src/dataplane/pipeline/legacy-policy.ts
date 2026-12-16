@@ -4,7 +4,8 @@ import type { PolicySpec } from '../../kernel/runtime-config.js';
 /*
  * The legacy policy evaluator (0.6.13), kept verbatim: `NEUROUTER_POLICY_ENGINE=legacy` (the default) decides with it,
  * `shadow` compares the Cedar engine against it, and the equivalence tests use it as the oracle. Do not fix bugs here;
- * the Cedar path reproduces them (§16.1) until each fix ships behind its own flag.
+ * the Cedar path reproduces them (§16.1) until each fix ships behind its own flag. A fix that ships is an option of
+ * `evaluatePolicies`, off by default (the verbatim 0.6.13 answer), and the compiler takes the same option.
  */
 
 export interface PriorCall {
@@ -30,10 +31,17 @@ export function noRawUrls(tool: ToolDef, args: Record<string, unknown>): PolicyR
   return { deny: false };
 }
 
-function matches(sel: { tags?: string[]; tools?: string[] } | undefined, tool: string, tags: readonly string[]): boolean {
+/** Options of `evaluatePolicies`; each is a fix behind its own flag (absent: the 0.6.13 answer). */
+export interface LegacyOptions {
+  /** Q1 (`NEUROUTER_POLICY_EMPTY_LISTS`): `tools: []` / `tags: []` name no tool, instead of being no constraint. */
+  emptyListsNameNothing?: boolean;
+}
+
+export function matches(sel: { tags?: string[]; tools?: string[] } | undefined, tool: string, tags: readonly string[], o: LegacyOptions = {}): boolean {
   if (!sel) return true;
-  const byTool = sel.tools?.length ? sel.tools.includes(tool) : undefined;
-  const byTag = sel.tags?.length ? sel.tags.some((t) => tags.includes(t)) : undefined;
+  const empty = o.emptyListsNameNothing === true ? false : undefined;
+  const byTool = sel.tools?.length ? sel.tools.includes(tool) : sel.tools ? empty : undefined;
+  const byTag = sel.tags?.length ? sel.tags.some((t) => tags.includes(t)) : sel.tags ? empty : undefined;
   if (byTool === undefined && byTag === undefined) return true;
   return Boolean(byTool) || Boolean(byTag);
 }
@@ -63,17 +71,17 @@ export function outsideHours(spec: string, now: Date): boolean {
  * Basic environment policies (§9.8): evaluated in order, first deny wins; `sequence` is a
  * data-flow rule over the task's call history (e.g. no external write after a sensitive read).
  */
-export function evaluatePolicies(policies: readonly PolicySpec[], tool: ToolDef, args: Record<string, unknown>, history: readonly PriorCall[], now: Date): PolicyResult {
+export function evaluatePolicies(policies: readonly PolicySpec[], tool: ToolDef, args: Record<string, unknown>, history: readonly PriorCall[], now: Date, o: LegacyOptions = {}): PolicyResult {
   const builtin = noRawUrls(tool, args);
   if (builtin.deny) return builtin;
   for (const p of policies) {
     const d = p.deny;
     if (d.sequence) {
-      const thenHit = matches(d.sequence.then, tool.name, tool.tags);
+      const thenHit = matches(d.sequence.then, tool.name, tool.tags, o);
       if (!thenHit) continue;
-      const firstHit = history.some((h) => h.ok && matches(d.sequence!.first, h.tool, h.tags));
+      const firstHit = history.some((h) => h.ok && matches(d.sequence!.first, h.tool, h.tags, o));
       if (!firstHit) continue;
-    } else if (!matches({ ...(d.tools ? { tools: d.tools } : {}), ...(d.tags ? { tags: d.tags } : {}) }, tool.name, tool.tags)) continue;
+    } else if (!matches({ ...(d.tools ? { tools: d.tools } : {}), ...(d.tags ? { tags: d.tags } : {}) }, tool.name, tool.tags, o)) continue;
     if (d.when?.argMatches) {
       let all = true;
       for (const [arg, re] of Object.entries(d.when.argMatches)) {

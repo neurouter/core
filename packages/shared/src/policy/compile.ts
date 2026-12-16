@@ -86,12 +86,18 @@ export function parseOutsideHours(spec: string): { start: number; end: number; z
 
 type Matcher = { tags?: string[]; tools?: string[] } | undefined;
 
-/** Legacy `matches(sel, tool, tags)` over a tool name and tag set expression; null = always true. */
-function matcherExpr(sel: Matcher, name: string, tags: string, needs: Set<string>): string | null {
+/** A selector given only as empty lists (`tools: []`, `tags: []`, Q1). */
+export const onlyEmptyLists = (sel: Matcher): boolean => Boolean(sel && !sel.tools?.length && !sel.tags?.length && (sel.tools !== undefined || sel.tags !== undefined));
+
+/**
+ * Legacy `matches(sel, tool, tags)` over a tool name and tag set expression; null = always true. `emptyNamesNothing`
+ * (the Q1 fix): an empty list names no tool instead of every tool, so a selector of empty lists only is `false`.
+ */
+function matcherExpr(sel: Matcher, name: string, tags: string, needs: Set<string>, emptyNamesNothing = false): string | null {
   if (!sel) return null;
   const tools = sel.tools?.length ? sel.tools : null;
   const tagList = sel.tags?.length ? sel.tags : null;
-  if (!tools && !tagList) return null;
+  if (!tools && !tagList) return emptyNamesNothing && onlyEmptyLists(sel) ? 'false' : null;
   const parts: string[] = [];
   if (tools) {
     parts.push(`${cedarStringSet(tools)}.contains(${name})`);
@@ -108,10 +114,10 @@ function matcherExpr(sel: Matcher, name: string, tags: string, needs: Set<string
  * Legacy `history.some((h) => h.ok && matches(first, h.tool, h.tags))` over the task summary: an ok call was one of
  * the tools or carried one of the tags; with no tools and no tags, any ok call.
  */
-function historyExpr(sel: Matcher): string {
+function historyExpr(sel: Matcher, emptyNamesNothing = false): string {
   const tools = sel?.tools?.length ? sel.tools : null;
   const tags = sel?.tags?.length ? sel.tags : null;
-  if (!tools && !tags) return '!context.task.ok_tools.isEmpty()';
+  if (!tools && !tags) return emptyNamesNothing && onlyEmptyLists(sel) ? 'false' : '!context.task.ok_tools.isEmpty()';
   const parts: string[] = [];
   if (tools) parts.push(`context.task.ok_tools.containsAny(${cedarStringSet(tools)})`);
   if (tags) parts.push(`context.task.ok_tags.containsAny(${cedarStringSet(tags)})`);
@@ -135,12 +141,18 @@ export interface CompileOptions {
   scope?: 'env' | 'org';
   /** First `order` value of this layer's rules. */
   orderBase?: number;
+  /**
+   * The Q1 fix (`NEUROUTER_POLICY_EMPTY_LISTS`): `tools: []` / `tags: []` name no tool. Off: bug-compatible with the
+   * legacy evaluator, where an empty list is no constraint (so `tools: []` alone denies every tool).
+   */
+  emptyListsNameNothing?: boolean;
 }
 
 /** Compiles shorthand rules (plus the built-ins and the default allow) into one Cedar policy set. */
 export function compileShorthand(rules: readonly ShorthandPolicy[], o: CompileOptions = {}): CompiledPolicySet {
   const scope = o.scope ?? 'env';
   const base = o.orderBase ?? 1;
+  const q1 = o.emptyListsNameNothing === true;
   const policies: Record<string, string> = {};
   const meta: Record<string, PolicyMeta> = {};
   const derived: DerivedRegex[] = [];
@@ -161,13 +173,14 @@ export function compileShorthand(rules: readonly ShorthandPolicy[], o: CompileOp
     const d = p.deny;
     const conds: string[] = [];
     if (d.sequence) {
-      const then = matcherExpr(d.sequence.then, 'resource.name', 'resource.tags', resource);
+      const then = matcherExpr(d.sequence.then, 'resource.name', 'resource.tags', resource, q1);
       if (then) conds.push(then);
-      conds.push(historyExpr(d.sequence.first));
+      conds.push(historyExpr(d.sequence.first, q1));
       task = true;
     } else {
-      const sel = matcherExpr({ ...(d.tools ? { tools: d.tools } : {}), ...(d.tags ? { tags: d.tags } : {}) }, 'resource.name', 'resource.tags', resource);
+      const sel = matcherExpr({ ...(d.tools ? { tools: d.tools } : {}), ...(d.tags ? { tags: d.tags } : {}) }, 'resource.name', 'resource.tags', resource, q1);
       if (sel) conds.push(sel);
+      if (sel === 'false') warnings.push(`${p.name}: an empty tools/tags list names no tool; the rule never fires`);
     }
     const am = d.when?.argMatches;
     if (am) {

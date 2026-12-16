@@ -3,6 +3,7 @@ import { NR_NO_RAW_URLS, parseOutsideHours, type CompiledPolicySet } from '@neur
 import type { PolicySpec } from '../../kernel/runtime-config.js';
 import { buildRequest, groupsUnknownReason, principalEntities, principalUid, type PolicyCallContext } from './cedar-request.js';
 import type { CedarHost } from './cedar.js';
+import { matches, type LegacyOptions } from './legacy-policy.js';
 
 /**
  * Policy marks for tool discovery: which tools the policies deny for this principal, so agents pick a usable tool
@@ -12,8 +13,8 @@ import type { CedarHost } from './cedar.js';
  * - `restricted`: some calls are denied (by argument values, time of day or the task's earlier calls);
  * - `approval`: reserved for approval policies (not emitted yet).
  *
- * The built-in `no-raw-urls` never marks a tool. Composite tools are not marked: policies don't apply to them yet
- * (their inner calls are checked).
+ * The built-in `no-raw-urls` never marks a tool. Composite tools are marked only when their own calls are checked
+ * (`NEUROUTER_POLICY_COMPOSITES`); otherwise policies don't apply to them (their inner calls are checked).
  */
 export type PolicyMarkStatus = 'forbidden' | 'restricted' | 'approval';
 export interface PolicyMark {
@@ -30,14 +31,6 @@ const isRegexValid = (re: string) => {
   }
 };
 
-function matches(sel: { tags?: string[]; tools?: string[] } | undefined, tool: string, tags: readonly string[]): boolean {
-  if (!sel) return true;
-  const byTool = sel.tools?.length ? sel.tools.includes(tool) : undefined;
-  const byTag = sel.tags?.length ? sel.tags.some((t) => tags.includes(t)) : undefined;
-  if (byTool === undefined && byTag === undefined) return true;
-  return Boolean(byTool) || Boolean(byTag);
-}
-
 /**
  * The reason a mark gives: the policy's own message, else its name. Renderings put it after "Blocked by policy for
  * you: " or "Some calls are blocked by policy: ", so the default message ("Blocked by the … policy.") would say it twice.
@@ -52,15 +45,17 @@ export function markReason(name: string, message: string | undefined): string {
  * `sequence` restricts it (time and history are not evaluated: the mark says the call may be denied). A rule that
  * can never fire (an invalid regex, an `outsideHours` the runtime can't parse) marks nothing.
  */
-export function shorthandMark(rules: readonly PolicySpec[], tool: ToolDef): PolicyMark | null {
+export function shorthandMark(rules: readonly PolicySpec[], tool: ToolDef, o: LegacyOptions = {}): PolicyMark | null {
   let restricted: PolicyMark | null = null;
   for (const p of rules) {
     const d = p.deny;
     let conditional = false;
     if (d.sequence) {
-      if (!matches(d.sequence.then, tool.name, tool.tags)) continue;
+      if (!matches(d.sequence.then, tool.name, tool.tags, o)) continue;
+      // Q1 fix: a `first` of empty lists names no earlier call, so the rule never fires
+      if (o.emptyListsNameNothing && d.sequence.first && !d.sequence.first.tools?.length && !d.sequence.first.tags?.length && (d.sequence.first.tools || d.sequence.first.tags)) continue;
       conditional = true;
-    } else if (!matches({ ...(d.tools ? { tools: d.tools } : {}), ...(d.tags ? { tags: d.tags } : {}) }, tool.name, tool.tags)) continue;
+    } else if (!matches({ ...(d.tools ? { tools: d.tools } : {}), ...(d.tags ? { tags: d.tags } : {}) }, tool.name, tool.tags, o)) continue;
     const am = d.when?.argMatches;
     if (am && Object.values(am).some((re) => !isRegexValid(re))) continue;
     if (am && Object.keys(am).length) conditional = true;

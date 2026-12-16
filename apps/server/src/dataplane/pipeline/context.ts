@@ -5,11 +5,21 @@ import type { RuntimeBundle } from '../../kernel/runtime-config.js';
 import type { TenantRef } from '../../kernel/tenancy/types.js';
 import type { PriorCall } from './legacy-policy.js';
 
+/**
+ * A member's account in the organization (gateway-set, Cedar `principal.role` / `principal.email_domain`): the
+ * organization role of an active membership, and the domain of the account's email (lower case). Absent when the user
+ * is not an active member (customers, external principals: never).
+ */
+export interface AccountAttributes {
+  role?: 'owner' | 'admin' | 'viewer';
+  emailDomain?: string;
+}
+
 export type Principal =
-  /** `owner`: the owning user's IdP groups and claims in this organization (the key itself has none). */
-  | { type: 'api_key'; userId: string; apiKeyId: string; scopes: Scope[]; profile: string | null; purpose: 'user' | 'eval'; name: string; rateLimit: { perMinute: number; burst: number } | null; owner?: IdpAttributes }
+  /** `owner`: the owning user's IdP groups and claims in this organization (the key itself has none); `account`: the owner's. */
+  | { type: 'api_key'; userId: string; apiKeyId: string; scopes: Scope[]; profile: string | null; purpose: 'user' | 'eval'; name: string; rateLimit: { perMinute: number; burst: number } | null; owner?: IdpAttributes; account?: AccountAttributes }
   /** An OAuth token, or a console user acting in the console (`via: console`: no token or client, both null). */
-  | ({ type: 'user'; userId: string; oauthTokenId: string | null; oauthClientId: string | null; scopes: Scope[]; familyId: string; name: string; /** a customer of the environment (no Neurouter account) */ customer?: boolean } & Partial<IdpAttributes>)
+  | ({ type: 'user'; userId: string; oauthTokenId: string | null; oauthClientId: string | null; scopes: Scope[]; familyId: string; name: string; /** a customer of the environment (no Neurouter account) */ customer?: boolean; account?: AccountAttributes } & Partial<IdpAttributes>)
   /** IdP `groups` and allow-listed `claims` (mapped per organization at authentication; never from tool arguments). */
   | ({ type: 'external'; subject: string; issuer: string; scopes: Scope[]; bearer: string; name: string } & Partial<IdpAttributes>);
 
