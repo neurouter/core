@@ -221,6 +221,7 @@ export async function authRoutes(app: FastifyInstance, c: ApiContext): Promise<v
       unresolved: snap?.snapshot.unresolved ?? [],
       groups: mapped.groups,
       groupsUnknown: mapped.groupsUnknown === true,
+      unknownReason: mapped.unknownReason ?? null,
       claims: mapped.claims,
     };
   });

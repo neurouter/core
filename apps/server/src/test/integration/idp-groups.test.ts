@@ -1,6 +1,7 @@
 import { DEFAULT_TENANT_ID, NeurouterYaml } from '@neurouter/shared';
 import { createLocalJWKSet, exportJWK, generateKeyPair, SignJWT, type JWK } from 'jose';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { LocalLinkService } from '../../controlplane/auth/local-link.js';
 import { LoginService } from '../../controlplane/auth/login.js';
 import type { OidcProvider } from '../../controlplane/auth/oidc.js';
 import { GitHubProvider, MicrosoftProvider, type SocialProvider, type SocialProviderId } from '../../controlplane/auth/providers.js';
@@ -123,6 +124,35 @@ describe('IdP claims and groups: capture at sign-in, principals, API', () => {
     expect(await principalOf(token)).toMatchObject({ groups: [], groupsUnknown: true });
   });
 
+  it('maxAge: claims older than the organization allows make groups and claims unknown, with the reason', async () => {
+    await s().identity.setMapping(DEFAULT_TENANT_ID, { issuers: [{ issuer: 'oidc', claims: { department: { claim: 'dept' } } }] }, null);
+    const userId = await oidcSignIn({ sub: 'u-age', email: 'old@acme.dev', email_verified: true, iss: ISSUER, groups: ['finance'], dept: 'Finance' });
+    const token = await accessToken(userId);
+    const age = async (days: number) => s().dbs.main.db.updateTable('user_claims').set({ captured_at: Date.now() - days * 86_400_000 }).where('user_id', '=', userId).execute();
+    await age(31);
+    // no maxAge (the default): unchanged behaviour
+    expect(await principalOf(token)).toMatchObject({ groups: ['oidc:finance'], claims: { department: 'Finance' } });
+    await s().identity.setMapping(DEFAULT_TENANT_ID, { maxAge: '30d', issuers: [{ issuer: 'oidc', claims: { department: { claim: 'dept' } } }] }, null);
+    expect(await principalOf(token)).toEqual(expect.objectContaining({ groups: [], claims: {}, groupsUnknown: true, unknownReason: 'groups unknown: sign in again; last sign-in 31 days ago (maxAge 30d)' }));
+    await age(29);
+    expect(await principalOf(token)).toMatchObject({ groups: ['oidc:finance'], claims: { department: 'Finance' } });
+    // a new sign-in makes them fresh again
+    await age(40);
+    await oidcSignIn({ sub: 'u-age', email: 'old@acme.dev', email_verified: true, iss: ISSUER, groups: ['support'] });
+    expect(await principalOf(token)).toMatchObject({ groups: ['oidc:support'] });
+    await s().identity.setMapping(DEFAULT_TENANT_ID, null, null);
+  });
+
+  it('a one-time local-link sign-in replaces the stored claims, so earlier OIDC groups don\'t carry over', async () => {
+    const links = new LocalLinkService(s().dbs.main.db, s().clock, s().users, s().audit, 'http://console.test');
+    const link = await links.create();
+    await s().identity.capture(link.userId, { kind: 'oidc', issuer: ISSUER }, { groups: ['finance'] });
+    expect(await s().identity.forUser(DEFAULT_TENANT_ID, link.userId)).toMatchObject({ groups: ['oidc:finance'] });
+    await t.json(null, { method: 'POST', url: '/api/auth/link', payload: { token: link.token } }, 200);
+    expect(await s().identity.snapshotOf(link.userId)).toMatchObject({ provider: 'local', snapshot: { values: {}, unresolved: [] } });
+    expect(await s().identity.forUser(DEFAULT_TENANT_ID, link.userId)).toEqual({ groups: [], claims: {} });
+  });
+
   it('API keys carry nothing themselves; the owner\'s groups are under `owner`', async () => {
     await s().identity.capture(t.admin.id, { kind: 'oidc', issuer: ISSUER }, { groups: ['platform'] });
     const key = await t.json(t.admin, { method: 'POST', url: '/api/keys', payload: { name: 'groups-key', serverId: target.serverId, environmentId: target.environmentId, scopes: ['tools:read'] } }, 201);
@@ -171,7 +201,7 @@ describe('IdP claims and groups: capture at sign-in, principals, API', () => {
     const set = await t.json(t.admin, { method: 'PUT', url: '/api/settings/identity', payload: { mapping: { issuers: [{ issuer: 'oidc', groups: { prefix: '', map: { platform: 'admins' } } }] } } }, 200);
     expect(set.effective[0]).toMatchObject({ issuer: 'oidc', builtin: false, groups: { claim: 'groups', prefix: '', map: { platform: 'admins' }, unmapped: 'keep' } });
     const me = await t.json(t.admin, { url: '/api/me/identity' }, 200);
-    expect(me).toMatchObject({ source: { provider: 'oidc', issuer: ISSUER }, captured: { groups: ['platform'] }, unresolved: [], groups: ['admins'], groupsUnknown: false, claims: {} });
+    expect(me).toMatchObject({ source: { provider: 'oidc', issuer: ISSUER }, captured: { groups: ['platform'] }, unresolved: [], groups: ['admins'], groupsUnknown: false, unknownReason: null, claims: {} });
     expect((await t.json(viewer, { url: '/api/me/identity' }, 200)).source).toBeNull();
   });
 

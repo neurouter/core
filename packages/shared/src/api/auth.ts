@@ -172,6 +172,8 @@ export const MeIdentity = z.object({
   groups: z.array(z.string()),
   /** The group set is unknown (an unresolved groups claim, too many or invalid values): policies must not read it as empty. */
   groupsUnknown: z.boolean(),
+  /** Why the groups are unknown (e.g. "groups unknown: sign in again; last sign-in 31 days ago"); null when known. */
+  unknownReason: z.string().nullable(),
   claims: z.record(z.string(), z.union([z.string(), z.array(z.string())])),
 });
 export type MeIdentity = z.infer<typeof MeIdentity>;

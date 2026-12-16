@@ -12,6 +12,8 @@ export interface IdpAttributes {
   groups: string[];
   claims: Claims;
   groupsUnknown?: true;
+  /** Why the groups are unknown, for errors and traces (e.g. "groups unknown: sign in again; last sign-in 31 days ago"). */
+  unknownReason?: string;
 }
 
 /**
@@ -144,6 +146,7 @@ export function mapIdentity(m: IdentityMapping | null, snap: ClaimSnapshot, src:
     const g = e.groups;
     if (snap.unresolved.includes(g.claim)) {
       out.groupsUnknown = true;
+      out.unknownReason = `groups unknown: the IdP did not send a usable "${g.claim}" claim (too many groups, a distributed claim or an invalid value)`;
     } else {
       const raw = snap.values[g.claim];
       const values = raw === undefined ? [] : Array.isArray(raw) ? raw : [raw];
@@ -160,11 +163,14 @@ export function mapIdentity(m: IdentityMapping | null, snap: ClaimSnapshot, src:
         if (name.length <= IDENTITY_LIMITS.valueChars) groups.add(name);
         else {
           out.groupsUnknown = true;
+          out.unknownReason = `groups unknown: a group name is longer than ${IDENTITY_LIMITS.valueChars} characters with its prefix`;
           break;
         }
       }
-      if (out.groupsUnknown || groups.size > IDENTITY_LIMITS.groups) out.groupsUnknown = true;
-      else out.groups = [...groups].sort();
+      if (!out.groupsUnknown && groups.size > IDENTITY_LIMITS.groups) {
+        out.groupsUnknown = true;
+        out.unknownReason = `groups unknown: more than ${IDENTITY_LIMITS.groups} groups`;
+      } else if (!out.groupsUnknown) out.groups = [...groups].sort();
     }
   }
   for (const [name, a] of Object.entries(e.claims)) {

@@ -5,7 +5,9 @@ Each organization sets its own mapping. Policies see the result as `principal.gr
 `principal.claims.<name>`.
 
 - **When:** claims are read at sign-in and kept until the user signs in again. A user's MCP tokens and API keys
-  read them from that sign-in, and changes reach them within 30 seconds.
+  read them from that sign-in, and changes reach them within 30 seconds. Each sign-in replaces the previous one's
+  claims. A one-time console link carries none, so it clears them. To bound how old they may get, set `maxAge`
+  (see [Stale claims](#stale-claims-maxage)).
 - **Which tokens:** only the verified ID token. Userinfo, tool arguments and request headers are never used.
 - **Customers** (people who connect with an API's own sign-in) have no groups or claims.
 
@@ -50,6 +52,7 @@ In `neurouter.yaml` (top level) or with `PUT /api/settings/identity` (admins onl
 
 ```yaml
 identity:
+  maxAge: 24h                           # optional: older sign-ins make groups and claims unknown
   issuers:
     - issuer: microsoft                 # oidc | google | github | microsoft | external | an exact issuer URL
       groups:
@@ -72,6 +75,25 @@ identity:
 - Only claims named here, plus the default groups claim, are stored at sign-in. A claim added later appears after
   the user's next sign-in.
 - When `neurouter.yaml` sets `identity`, the API refuses changes with `409 config_managed`.
+
+## Stale claims: `maxAge`
+
+Claims are a snapshot of the last sign-in, and MCP tokens are refreshed without contacting the IdP. Without a
+limit, someone removed from `finance` in the IdP stays in `finance` in Neurouter until they sign in again, which
+could be weeks. If a policy lets `finance` approve refunds, that person keeps approving them for those weeks.
+
+Set `maxAge` (minutes `m`, hours `h` or days `d`, from `5m` to `365d`; default: no limit). When the last sign-in
+is older than that:
+
+- the user's groups and claims become unknown: `groups: []`, `claims: {}`, `groupsUnknown: true`, so policies fail
+  closed;
+- the reason is given, e.g. `groups unknown: sign in again; last sign-in 31 days ago (maxAge 30d)`, in
+  `principal.unknownReason` and `GET /api/me/identity`;
+- the user signs in to the console again to refresh them. Their existing MCP tokens and API keys pick up the new
+  claims within 30 seconds.
+
+It applies to users (OAuth tokens and the console) and to API key owners. External tokens carry their own claims
+on every request, and their lifetime is the token's.
 
 ## Limits and validation
 
@@ -96,7 +118,7 @@ Claims are untrusted input, so each value goes through these checks:
 - the latest sign-in (provider, issuer, time);
 - what was captured;
 - which claims were unresolved;
-- the resulting `groups`, `groupsUnknown` and `claims`.
+- the resulting `groups`, `groupsUnknown`, `unknownReason` and `claims`.
 
 `GET /api/settings/identity` (admins) shows the mapping as set and with the defaults applied.
 

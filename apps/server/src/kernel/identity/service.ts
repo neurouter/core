@@ -1,5 +1,5 @@
 import type { Kysely } from 'kysely';
-import { IdentityMapping } from '@neurouter/shared';
+import { IdentityMapping, parseIdentityMaxAge } from '@neurouter/shared';
 import type { MainDB } from '../db/schema.js';
 import type { Clock } from '../lib/clock.js';
 import { parseJsonColumn, toJsonColumn } from '../lib/json.js';
@@ -74,11 +74,31 @@ export class IdentityService {
     return { provider: r.provider, issuer: r.issuer, capturedAt: Number(r.captured_at), snapshot: parseSnapshot(parseJsonColumn(r.claims)) };
   }
 
-  /** A user's groups and claims in one organization (none without a snapshot, e.g. a local-link sign-in). */
+  /**
+   * After a sign-in without IdP claims (a one-time local link): replaces the snapshot with an empty one, as any
+   * later sign-in replaces an earlier one, so an earlier OIDC sign-in's groups don't carry over.
+   */
+  async clear(userId: string, provider: string): Promise<void> {
+    const row = { provider, issuer: provider, claims: toJsonColumn({ values: {}, unresolved: [] }), captured_at: this.clock.now() };
+    await this.db
+      .insertInto('user_claims')
+      .values({ user_id: userId, ...row })
+      .onConflict((oc) => oc.column('user_id').doUpdateSet(row))
+      .execute();
+  }
+
+  /**
+   * A user's groups and claims in one organization (none without a snapshot). With the organization's `maxAge`, a
+   * snapshot older than that makes both unknown (fail closed: no groups, no claims, `groupsUnknown` and the reason).
+   */
   async forUser(tenantId: string, userId: string): Promise<IdpAttributes> {
     const s = await this.snapshotOf(userId);
     if (!s) return { groups: [], claims: {} };
-    return mapIdentity(await this.mapping(tenantId), s.snapshot, { kind: s.provider, issuer: s.issuer }, this.opts);
+    const m = await this.mapping(tenantId);
+    const maxAge = m?.maxAge ? parseIdentityMaxAge(m.maxAge) : null;
+    const age = this.clock.now() - s.capturedAt;
+    if (maxAge !== null && age > maxAge) return { groups: [], claims: {}, groupsUnknown: true, unknownReason: `groups unknown: sign in again; last sign-in ${ageText(age)} ago (maxAge ${m!.maxAge})` };
+    return mapIdentity(m, s.snapshot, { kind: s.provider, issuer: s.issuer }, this.opts);
   }
 
   /** An external token's groups and claims (`verified`: its payload after signature, issuer and audience checks). */
@@ -87,4 +107,10 @@ export class IdentityService {
     const src = { kind: 'external', issuer };
     return mapIdentity(m, snapshotClaims(verified, claimNamesFor([m], src, this.opts)), src, this.opts);
   }
+}
+
+/** `3 days`, `5 hours`, `12 minutes`. */
+function ageText(ms: number): string {
+  const [n, unit] = ms >= 86_400_000 ? [Math.floor(ms / 86_400_000), 'day'] : ms >= 3_600_000 ? [Math.floor(ms / 3_600_000), 'hour'] : [Math.max(1, Math.floor(ms / 60_000)), 'minute'];
+  return `${n} ${unit}${n === 1 ? '' : 's'}`;
 }

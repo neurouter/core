@@ -440,7 +440,7 @@ export function contractFixtures(db: MockDb, opts: { demo?: boolean; me?: Me } =
     // a self-hosted install: everything available, nothing limited
     'me.entitlements': { plan: null, codeMode: { available: true }, limits: {}, upgradeUrl: null },
     // a demo sign-in through the OIDC_* provider with two groups
-    'me.identity': { source: { provider: 'oidc', issuer: 'https://idp.example.com', capturedAt: '2026-01-01T00:00:00.000Z' }, captured: { groups: ['engineering', 'support'] }, unresolved: [], groups: ['oidc:engineering', 'oidc:support'], groupsUnknown: false, claims: {} },
+    'me.identity': { source: { provider: 'oidc', issuer: 'https://idp.example.com', capturedAt: '2026-01-01T00:00:00.000Z' }, captured: { groups: ['engineering', 'support'] }, unresolved: [], groups: ['oidc:engineering', 'oidc:support'], groupsUnknown: false, unknownReason: null, claims: {} },
 
     /* ---------------------------------------------------------------- tenants, members, invites (multi-tenancy spec §2) */
     'tenants.list': (ctx) => {

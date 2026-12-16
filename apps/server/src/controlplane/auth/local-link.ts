@@ -3,6 +3,7 @@ import type { AuditRecorder } from '../../kernel/audit/recorder.js';
 import type { MainDB } from '../../kernel/db/schema.js';
 import type { Clock } from '../../kernel/lib/clock.js';
 import { randomToken, sha256 } from '../../kernel/lib/crypto.js';
+import type { IdentityService } from '../../kernel/identity/service.js';
 import type { UsersService } from '../users/users.service.js';
 
 export const LOCAL_LINK_TTL_MS = 15 * 60_000;
@@ -19,6 +20,8 @@ export class LocalLinkService {
     private readonly users: UsersService,
     private readonly audit: AuditRecorder,
     private readonly publicUrl: string,
+    /** A link sign-in carries no IdP claims: it replaces the user's earlier snapshot with an empty one. */
+    private readonly identity: Pick<IdentityService, 'clear'> | null = null,
   ) {}
 
   async create(): Promise<{ url: string; token: string; expiresAt: number; userId: string }> {
@@ -38,6 +41,7 @@ export class LocalLinkService {
     const res = await this.db.updateTable('local_links').set({ used_at: now }).where('token_hash', '=', hash).where('used_at', 'is', null).where('expires_at', '>', now).executeTakeFirst();
     if (Number(res.numUpdatedRows) !== 1) return null;
     const row = await this.db.selectFrom('local_links').select('user_id').where('token_hash', '=', hash).executeTakeFirst();
+    if (row) await this.identity?.clear(row.user_id, 'local');
     return row?.user_id ?? null;
   }
 }

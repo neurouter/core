@@ -88,7 +88,7 @@ export function buildApiContext(s: Services, opts: { oidcProvider?: OidcProvider
     opts.socialProviders ?? socialProvidersFromEnv(config.env, enabled, s.outboundFetch as typeof fetch),
     s.identity,
   );
-  const links = new LocalLinkService(s.dbs.main.db, s.clock, s.users, s.audit, config.publicUrl);
+  const links = new LocalLinkService(s.dbs.main.db, s.clock, s.users, s.audit, config.publicUrl, s.identity);
   const views = new Views(s.dbs.main.db, config.publicUrl, s.namedSecrets, s.envRefs, async (tenantId) => (s.tenancy.multi ? ((await s.tenancy.byId(tenantId))?.slug ?? null) : null));
 
   /**

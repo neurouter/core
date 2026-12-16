@@ -124,8 +124,26 @@ export function effectiveIdentityIssuers(m: Pick<IdentityMapping, 'issuers'> | n
   return out;
 }
 
+const DURATION_UNIT_MS = { m: 60_000, h: 3_600_000, d: 86_400_000 } as const;
+/** `30m`, `24h`, `30d` → milliseconds; null when not a duration. */
+export function parseIdentityMaxAge(s: string): number | null {
+  const m = /^([1-9][0-9]{0,4})([mhd])$/.exec(s);
+  return m ? Number(m[1]) * DURATION_UNIT_MS[m[2] as keyof typeof DURATION_UNIT_MS] : null;
+}
+const MaxAge = z
+  .string()
+  .refine((s) => {
+    const ms = parseIdentityMaxAge(s);
+    return ms !== null && ms >= 5 * 60_000 && ms <= 365 * 86_400_000;
+  }, 'maxAge: a duration such as "24h" or "30d" (minutes m, hours h, days d), between 5m and 365d');
+
 export const IdentityMapping = z
   .strictObject({
+    /**
+     * Claims captured at a sign-in older than this make a user's groups and claims unknown until they sign in again
+     * (e.g. someone removed from an IdP group keeps it in Neurouter only this long). Default: no limit.
+     */
+    maxAge: MaxAge.optional(),
     issuers: z.array(IdentityIssuer).max(IDENTITY_LIMITS.issuers).default([]),
   })
   .superRefine((m, ctx) => {

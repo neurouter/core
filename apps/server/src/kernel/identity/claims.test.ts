@@ -1,4 +1,4 @@
-import { IDENTITY_LIMITS, IdentityMapping, effectiveIdentityIssuers, type IdentityMappingInput } from '@neurouter/shared';
+import { IDENTITY_LIMITS, IdentityMapping, effectiveIdentityIssuers, parseIdentityMaxAge, type IdentityMappingInput } from '@neurouter/shared';
 import { describe, expect, it } from 'vitest';
 import { claimNamesFor, mapIdentity, normalizeClaimValue, parseSnapshot, snapshotClaims, type ClaimSnapshot } from './claims.js';
 
@@ -71,7 +71,7 @@ describe('groups and claims mapping', () => {
   });
 
   it('Entra overage: unknown, not empty', () => {
-    expect(mapIdentity(null, snap({}, ['groups']), { kind: 'microsoft', issuer: ENTRA })).toEqual({ groups: [], claims: {}, groupsUnknown: true });
+    expect(mapIdentity(null, snap({}, ['groups']), { kind: 'microsoft', issuer: ENTRA })).toEqual({ groups: [], claims: {}, groupsUnknown: true, unknownReason: expect.stringMatching(/^groups unknown: the IdP did not send a usable "groups" claim/) });
   });
 
   it('static map, unmapped keep/drop, prefixes', () => {
@@ -105,7 +105,7 @@ describe('groups and claims mapping', () => {
 
   it('more than the group limit makes the set unknown (an incomplete set would let a forbid fail open)', () => {
     const many = Array.from({ length: IDENTITY_LIMITS.groups + 1 }, (_, i) => `g${i}`);
-    expect(mapIdentity(null, snap({ groups: many }), { kind: 'oidc', issuer: OKTA })).toEqual({ groups: [], claims: {}, groupsUnknown: true });
+    expect(mapIdentity(null, snap({ groups: many }), { kind: 'oidc', issuer: OKTA })).toEqual({ groups: [], claims: {}, groupsUnknown: true, unknownReason: `groups unknown: more than ${IDENTITY_LIMITS.groups} groups` });
     expect(mapIdentity(null, snap({ groups: many.slice(0, IDENTITY_LIMITS.groups) }), { kind: 'oidc', issuer: OKTA }).groups).toHaveLength(IDENTITY_LIMITS.groups);
   });
 
@@ -149,6 +149,13 @@ describe('mapping config validation', () => {
     expect(bad({ issuers: [{ issuer: 'oidc', groups: { claim: 'has space' } }] })).toMatch(/claim name/);
     expect(bad({ issuers: [{ issuer: 'oidc', groups: { claim: '_claim_names' } }] })).toMatch(/distributed/);
     expect(bad({ issuers: [{ issuer: 'oidc', extra: 1 }] })).not.toBeNull();
+  });
+
+  it('maxAge: a duration between 5m and 365d', () => {
+    expect(parseIdentityMaxAge('24h')).toBe(86_400_000);
+    expect(parseIdentityMaxAge('30d')).toBe(30 * 86_400_000);
+    expect(bad({ maxAge: '30d', issuers: [] })).toBeNull();
+    for (const v of ['1m', '366d', '24', '1w', '0h', '-1d', '1.5h']) expect(bad({ maxAge: v })).toMatch(/maxAge/);
   });
 
   it('effective issuers: listed entries replace the built-in defaults they name', () => {
