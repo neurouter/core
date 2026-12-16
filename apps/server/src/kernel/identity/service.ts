@@ -1,5 +1,5 @@
 import type { Kysely } from 'kysely';
-import { IdentityMapping, parseIdentityMaxAge } from '@neurouter/shared';
+import { effectiveIdentityIssuers, IdentityMapping, parseIdentityMaxAge } from '@neurouter/shared';
 import type { MainDB } from '../db/schema.js';
 import type { Clock } from '../lib/clock.js';
 import { parseJsonColumn, toJsonColumn } from '../lib/json.js';
@@ -88,13 +88,17 @@ export class IdentityService {
   }
 
   /**
-   * A user's groups and claims in one organization (none without a snapshot). With the organization's `maxAge`, a
-   * snapshot older than that makes both unknown (fail closed: no groups, no claims, `groupsUnknown` and the reason).
+   * A user's groups and claims in one organization. With the organization's `maxAge`, a snapshot older than that makes
+   * both unknown (fail closed: no groups, no claims, `groupsUnknown` and the reason). Without a snapshot (the user
+   * has not signed in since claims were recorded, or never interactively), groups are unknown too whenever the
+   * organization's mapping (built-in defaults included) maps groups from some issuer: "no sign-in recorded" is not
+   * "in no group". Every sign-in stores a snapshot, an empty one for sign-ins without claims (GitHub, a local link),
+   * so those users are known to have no groups.
    */
   async forUser(tenantId: string, userId: string): Promise<IdpAttributes> {
     const s = await this.snapshotOf(userId);
-    if (!s) return { groups: [], claims: {} };
     const m = await this.mapping(tenantId);
+    if (!s) return effectiveIdentityIssuers(m, this.opts).some((e) => e.groups) ? { groups: [], claims: {}, groupsUnknown: true, unknownReason: NO_SIGN_IN_REASON } : { groups: [], claims: {} };
     const maxAge = m?.maxAge ? parseIdentityMaxAge(m.maxAge) : null;
     const age = this.clock.now() - s.capturedAt;
     if (maxAge !== null && age > maxAge) return { groups: [], claims: {}, groupsUnknown: true, unknownReason: `groups unknown: sign in again; last sign-in ${ageText(age)} ago (maxAge ${m!.maxAge})` };
@@ -108,6 +112,9 @@ export class IdentityService {
     return mapIdentity(m, snapshotClaims(verified, claimNamesFor([m], src, this.opts)), src, this.opts);
   }
 }
+
+/** Why a user without a stored sign-in has unknown groups. */
+export const NO_SIGN_IN_REASON = 'groups unknown: no IdP sign-in recorded; sign in to the console to record one';
 
 /** `3 days`, `5 hours`, `12 minutes`. */
 function ageText(ms: number): string {

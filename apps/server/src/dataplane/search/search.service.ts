@@ -91,9 +91,7 @@ export class ToolSearchService {
     const ranked = fused
       .map((c) => {
         const name = allowed.get(c.id) ?? '';
-        const words = stemWords(name).filter((w) => !NAME_STOP.has(w));
-        const hit = (w: string) => qWords.has(w) || [...qWords].some((q) => q.length >= 4 && w.length >= 4 && (q.startsWith(w) || w.startsWith(q)));
-        const covered = words.length ? words.filter(hit).length / words.length : 0;
+        const covered = nameCoverage(qWords, name);
         const forms = nameWords(name).filter((w) => !NAME_STOP.has(w));
         const sameForm = forms.length ? forms.filter((w) => qForms.has(w)).length / forms.length : 0;
         return { ...c, score: c.score + covered * 0.01 + sameForm * 0.001 };
@@ -106,6 +104,16 @@ export class ToolSearchService {
 
 /** Connector words that carry no meaning in tool names (`issues_list_for_repo`). */
 const NAME_STOP = new Set(['for', 'by', 'in', 'of', 'the', 'a', 'an', 'to', 'on', 'and', 'or', 'with', 'from']);
+
+/**
+ * The share of a tool name's words (stems, connector words left out) that the query words ask for: 1 when the query
+ * names every word of the tool (`delete a repository` → `repos_delete`). `queryWords`: `new Set(stemWords(query))`.
+ */
+export function nameCoverage(queryWords: ReadonlySet<string>, name: string): number {
+  const words = stemWords(name).filter((w) => !NAME_STOP.has(w));
+  const hit = (w: string) => queryWords.has(w) || [...queryWords].some((q) => q.length >= 4 && w.length >= 4 && (q.startsWith(w) || w.startsWith(q)));
+  return words.length ? words.filter(hit).length / words.length : 0;
+}
 
 /** Lower-cased words as written (`get_users` → get, users). */
 function nameWords(s: string): string[] {

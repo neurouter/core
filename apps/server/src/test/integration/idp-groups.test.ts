@@ -153,6 +153,24 @@ describe('IdP claims and groups: capture at sign-in, principals, API', () => {
     expect(await s().identity.forUser(DEFAULT_TENANT_ID, link.userId)).toEqual({ groups: [], claims: {} });
   });
 
+  it('no sign-in recorded: groups are unknown with the reason (users and API key owners), unless no issuer maps groups', async () => {
+    const owner = await t.user('nosnap@acme.dev', 'admin');
+    expect(await s().identity.snapshotOf(owner.id)).toBeNull();
+    const reason = 'groups unknown: no IdP sign-in recorded; sign in to the console to record one';
+    // the built-in mapping maps oidc and microsoft groups
+    expect(await principalOf(await accessToken(owner.id))).toEqual(expect.objectContaining({ groups: [], claims: {}, groupsUnknown: true, unknownReason: reason }));
+    const key = await t.json(owner, { method: 'POST', url: '/api/keys', payload: { name: 'nosnap-key', serverId: target.serverId, environmentId: target.environmentId, scopes: ['tools:read'] } }, 201);
+    expect(await principalOf(key.token)).toMatchObject({ type: 'api_key', owner: { groups: [], claims: {}, groupsUnknown: true, unknownReason: reason } });
+    expect(await t.json(owner, { url: '/api/me/identity' }, 200)).toMatchObject({ source: null, groups: [], groupsUnknown: true, unknownReason: reason });
+    // no issuer maps groups: none can exist, so "none" is known
+    await s().identity.setMapping(DEFAULT_TENANT_ID, { issuers: [{ issuer: 'oidc', groups: false }, { issuer: 'microsoft', groups: false }] }, null);
+    expect(await s().identity.forUser(DEFAULT_TENANT_ID, owner.id)).toEqual({ groups: [], claims: {} });
+    await s().identity.setMapping(DEFAULT_TENANT_ID, null, null);
+    // any sign-in records a snapshot: a GitHub sign-in (no claims) makes the groups known (none)
+    await s().identity.capture(owner.id, { kind: 'github', issuer: 'https://github.com' }, {});
+    expect(await s().identity.forUser(DEFAULT_TENANT_ID, owner.id)).toEqual({ groups: [], claims: {} });
+  });
+
   it('API keys carry nothing themselves; the owner\'s groups are under `owner`', async () => {
     await s().identity.capture(t.admin.id, { kind: 'oidc', issuer: ISSUER }, { groups: ['platform'] });
     const key = await t.json(t.admin, { method: 'POST', url: '/api/keys', payload: { name: 'groups-key', serverId: target.serverId, environmentId: target.environmentId, scopes: ['tools:read'] } }, 201);

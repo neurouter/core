@@ -3,6 +3,7 @@ import type { IdpAttributes } from '../../kernel/identity/claims.js';
 import type { CallTrace } from '../../kernel/observability/tracing.js';
 import type { RuntimeBundle } from '../../kernel/runtime-config.js';
 import type { TenantRef } from '../../kernel/tenancy/types.js';
+import type { PriorCall } from './legacy-policy.js';
 
 export type Principal =
   /** `owner`: the owning user's IdP groups and claims in this organization (the key itself has none). */
@@ -33,6 +34,9 @@ export function originOf(p: Principal): TrafficOrigin {
 }
 
 /** Fixed at authentication; never taken from tool arguments (§9.2). */
+/** A call in a dry run's own history. */
+export type RunCall = PriorCall & { planned?: true };
+
 export interface RunContext {
   tenantId: string;
   /** The resolved tenant (MCP route); absent on internal callers (console), which the pipeline resolves by id when it needs it. */
@@ -53,6 +57,12 @@ export interface RunContext {
   mode: 'tool' | 'code';
   scriptRunId?: string;
   dryRun?: boolean;
+  /**
+   * A script dry run's own calls, in order (`planned`: a write it planned, counted as made): its later calls see them
+   * in the data-flow history; the task's history gets only what the run executed, and only when its answer is the
+   * agent's (see `ScriptRunner`).
+   */
+  runHistory?: RunCall[];
   /** Execute run bound to an approved plan (prod code mode, §9.7): `${tool}|${argsHash}` → calls left (each call uses one). */
   approvedPlan?: Map<string, number>;
   traceparent: string | null;

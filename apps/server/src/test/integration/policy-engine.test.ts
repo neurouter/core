@@ -12,7 +12,8 @@ import { bootServer, keyFor, REPO_ROOT } from '../fakes/server.js';
  * T4: the same calls through `Pipeline.invoke` under `NEUROUTER_POLICY_ENGINE=legacy`, `cedar` and `shadow`, with
  * policies loaded through the config file: direct calls (contract 1 and 2), `call_tool` batches, script inner calls
  * (dry run and execute), a composite (Q5: a deny naming it never fires) and the data-flow rule. Agent-visible outcomes
- * (ok, error code, message) and the audit `policy_trail` policy steps must be identical; shadow records no mismatch.
+ * (ok, error code, message) and the audit `policy_trail` policy steps must be identical; shadow records no mismatch,
+ * counts every evaluation as `agree`, and puts Cedar's policy ids on the trail as cedar mode does.
  */
 const FIXTURES = resolve(REPO_ROOT, 'apps/server/src/test/fixtures');
 const POLICIES = `
@@ -123,7 +124,7 @@ async function scenario(s: RunningServer): Promise<{ answers: Step[]; trails: St
 const strip = (t: Step[]) => t.map((x) => ({ ...x, policy: x.policy ? { step: (x.policy as Step).step, result: (x.policy as Step).result, detail: (x.policy as Step).detail } : null })).sort((a, b) => (JSON.stringify(a) < JSON.stringify(b) ? -1 : 1));
 
 describe('T4: the pipeline answers the same under legacy, cedar and shadow', () => {
-  const runs: Record<string, { answers: Step[]; trails: Step[]; mismatches: number }> = {};
+  const runs: Record<string, { answers: Step[]; trails: Step[]; mismatches: number; evaluations: Record<string, number> }> = {};
   const servers: RunningServer[] = [];
   beforeAll(async () => {
     const file = config();
@@ -133,7 +134,8 @@ describe('T4: the pipeline answers the same under legacy, cedar and shadow', () 
       const out = await scenario(s);
       const metrics = await (await fetch(`${s.url}/metrics`)).text();
       const mismatches = metrics.split('\n').filter((l) => l.startsWith('neurouter_policy_shadow_mismatch_total')).reduce((n, l) => n + Number(l.split(' ').pop()), 0);
-      runs[engine] = { ...out, mismatches };
+      const evaluations = Object.fromEntries([...metrics.matchAll(/^neurouter_policy_shadow_evaluations_total\{outcome="(\w+)"\} (\d+)$/gm)].map((m) => [m[1]!, Number(m[2])]));
+      runs[engine] = { ...out, mismatches, evaluations };
     }
   }, 180_000);
   afterAll(async () => {
@@ -169,9 +171,15 @@ describe('T4: the pipeline answers the same under legacy, cedar and shadow', () 
     expect(allowed.policy).toEqual({ step: 'policy', result: 'pass' });
   });
 
-  it('shadow: legacy decides, no mismatch, no extra trail keys', () => {
+  it('shadow: legacy decides, no mismatch; the trails carry the ids Cedar determined, as in cedar mode', () => {
     expect(runs.shadow!.answers).toEqual(runs.legacy!.answers);
-    expect(runs.shadow!.trails).toEqual(runs.legacy!.trails);
+    expect(strip(runs.shadow!.trails)).toEqual(strip(runs.legacy!.trails));
+    expect(runs.shadow!.trails).toEqual(runs.cedar!.trails);
     expect(runs.shadow!.mismatches).toBe(0);
+    // every evaluation is counted, so a quiet shadow run still shows that Cedar ran
+    expect(runs.shadow!.evaluations.agree).toBeGreaterThanOrEqual(15);
+    expect(runs.shadow!.evaluations).toMatchObject({ mismatch: 0, error: 0 });
+    // the series exist (at 0) in every mode
+    expect(runs.legacy!.evaluations).toEqual({ agree: 0, mismatch: 0, error: 0 });
   });
 });

@@ -21,6 +21,8 @@ const POLICIES = `
           - { name: no-cancel, deny: { tools: [cancel_order] }, message: "Cancelling orders is off." }
           - { name: no-high-orders, deny: { tools: [get_order], when: { argMatches: { order_id: "^order_1\\\\d$" } } }, message: "Only orders 1-9." }
           - { name: no-count, deny: { tools: [count_orders] } }
+          - { name: no-refunds, deny: { tools: [create_refund] } }
+          - { name: few-customers, deny: { tools: [list_customers], when: { argMatches: { limit: "^[0-9]{3,}$" } } } }
 `;
 
 function configFile(withPolicies: boolean): string {
@@ -39,6 +41,8 @@ const SEARCHES: Array<[string, Record<string, string>, Record<string, unknown>]>
   ['v2 tool', { 'x-neurouter-contract': '2' }, { query: 'cancel an order' }],
   ['v2 python full', { 'x-neurouter-contract': '2' }, { query: 'get an order', format: 'python', detail: 'full' }],
   ['v2 batch', { 'x-neurouter-contract': '2' }, { queries: ['cancel an order', 'count orders by status'] }],
+  ['v1 json default message', {}, { query: 'refund an order', format: 'json' }],
+  ['v1 json default restricted', {}, { query: 'list customers', format: 'json' }],
 ];
 
 async function searches(s: RunningServer): Promise<Record<string, unknown>> {
@@ -82,7 +86,7 @@ describe('search_tools policy marks', () => {
     const env = assertEnvelope(res['marked-cedar']!['v2 tool'], 'v2 tool');
     const tools = env.data.tools as Array<Record<string, unknown>>;
     expect(tools.find((t) => t.name === 'cancel_order')).toMatchObject({ policy: { status: 'forbidden', reason: 'Cancelling orders is off.' } });
-    for (const t of tools.filter((x) => x.name !== 'cancel_order' && x.name !== 'get_order')) expect(t.policy, String(t.name)).toBeUndefined();
+    for (const t of tools.filter((x) => !['cancel_order', 'get_order', 'create_refund', 'list_customers'].includes(String(x.name)))) expect(t.policy, String(t.name)).toBeUndefined();
     const batch = assertEnvelope(res['marked-cedar']!['v2 batch'], 'v2 batch');
     const count = (batch.data.results as Array<{ tools: Array<Record<string, unknown>> }>).flatMap((r) => r.tools).find((t) => t.name === 'count_orders');
     expect(count?.policy).toBeUndefined();
@@ -103,6 +107,16 @@ describe('search_tools policy marks', () => {
     expect(py.content[0]!.text).toMatch(/Blocked by policy for you: Cancelling orders is off\./);
   });
 
+  it('a policy without a message of its own: the reason is its name, said once', () => {
+    const forbidden = res['marked-cedar']!['v1 json default message'] as { structuredContent: { tools: Array<Record<string, unknown>> }; content: Array<{ text: string }> };
+    expect(forbidden.structuredContent.tools.find((t) => t.name === 'create_refund')?.policy).toEqual({ status: 'forbidden', reason: 'no-refunds' });
+    expect(forbidden.content[0]!.text).toMatch(/create_refund\(.*\[Blocked by policy for you: no-refunds\]/);
+    const restricted = res['marked-cedar']!['v1 json default restricted'] as { structuredContent: { tools: Array<Record<string, unknown>> }; content: Array<{ text: string }> };
+    expect(restricted.structuredContent.tools.find((t) => t.name === 'list_customers')?.policy).toEqual({ status: 'restricted', reason: 'few-customers' });
+    expect(restricted.content[0]!.text).toMatch(/list_customers\(.*\[Some calls are blocked by policy: few-customers\]/);
+    for (const r of [forbidden, restricted]) expect(r.content[0]!.text).not.toMatch(/blocked by policy[^\]]*blocked by the/i);
+  });
+
   it('a forbidden tool keeps its place among the hits (marked, not hidden)', () => {
     const names = (r: unknown) => (assertEnvelope(r, 'x').data.tools as Array<{ name: string }>).map((t) => t.name);
     expect(names(res['marked-cedar']!['v2 tool'])).toContain('cancel_order');
@@ -112,12 +126,20 @@ describe('search_tools policy marks', () => {
 
 describe('demotion of forbidden hits', () => {
   const h = (name: string, score: number, status?: 'forbidden' | 'restricted') => ({ name, score, ...(status ? { policy: { status, reason: 'r' } } : {}) });
-  it('drops a forbidden hit below usable hits that match about as well, not below much worse ones', () => {
-    const out = demoteForbidden([h('forbidden_top', 0.033, 'forbidden'), h('close', 0.031), h('restricted', 0.0305, 'restricted'), h('far', 0.02)]);
-    expect(out.map((x) => x.name)).toEqual(['close', 'restricted', 'forbidden_top', 'far']);
+  const names = (xs: Array<{ name: string }>) => xs.map((x) => x.name);
+  it('drops a forbidden hit below usable hits that match about as well (within the band), not below worse ones', () => {
+    const out = demoteForbidden([h('get_forbidden', 0.033, 'forbidden'), h('get_close', 0.0315), h('get_restricted', 0.031, 'restricted'), h('get_far', 0.03)], 'fetch the thing');
+    expect(names(out)).toEqual(['get_close', 'get_restricted', 'get_forbidden', 'get_far']);
   });
-  it('an exact-name match (+1) stays first; restricted hits are not demoted; order is stable', () => {
-    expect(demoteForbidden([h('exact', 1.03, 'forbidden'), h('b', 0.033), h('c', 0.033)]).map((x) => x.name)).toEqual(['exact', 'b', 'c']);
-    expect(demoteForbidden([h('r', 0.033, 'restricted'), h('b', 0.032)]).map((x) => x.name)).toEqual(['r', 'b']);
+  it('a forbidden tool the query names keeps its place above tools that are not substitutes', () => {
+    // the live case: `repos_delete` (forbidden) fell from 1st to 4th below other repos_delete_* tools
+    const hits = [h('repos_delete', 0.045, 'forbidden'), h('repos_delete_deployment', 0.0445), h('repos_delete_webhook', 0.044), h('repos_delete_repo_ruleset', 0.0435)];
+    expect(names(demoteForbidden(hits, 'delete a repository'))).toEqual(['repos_delete', 'repos_delete_deployment', 'repos_delete_webhook', 'repos_delete_repo_ruleset']);
+    // the same hits for a query that does not name it: the usable near-ties go first
+    expect(names(demoteForbidden(hits, 'remove a repo webhook'))[0]).toBe('repos_delete_deployment');
+  });
+  it('an exact-name match stays first; restricted hits are not demoted; order is stable', () => {
+    expect(names(demoteForbidden([h('exact', 1.03, 'forbidden'), h('b', 0.033), h('c', 0.033)], 'exact'))).toEqual(['exact', 'b', 'c']);
+    expect(names(demoteForbidden([h('r', 0.033, 'restricted'), h('b', 0.032)], 'q'))).toEqual(['r', 'b']);
   });
 });

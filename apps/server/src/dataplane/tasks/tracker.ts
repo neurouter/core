@@ -6,6 +6,8 @@ import { toJsonColumn } from '../../kernel/lib/json.js';
 import type { PriorCall } from '../pipeline/legacy-policy.js';
 
 export const TASK_IDLE_MS = 10 * 60_000;
+/** Calls kept per task for data-flow policies (the most recent). */
+export const TASK_HISTORY_CALLS = 200;
 
 export interface TaskOwner {
   tenantId: string;
@@ -84,8 +86,10 @@ export class TaskTracker {
         .orderBy('last_activity_at', 'desc')
         .limit(1);
       q = o.clientName === null ? q.where('client_name', 'is', null) : q.where('client_name', '=', o.clientName);
-      // contract 2 (D1): a session's calls form its own task (two parallel sessions of one client are two tasks)
-      if (o.sessionKey) q = q.where('session_key', '=', o.sessionKey);
+      // contract 2 (D1): a session's calls form its own task (two parallel sessions of one client are two tasks);
+      // a request without a session (contract 1, or contract 2 with no MCP session id) only joins a task opened
+      // without one, never a session's task and its data-flow history
+      q = o.sessionKey ? q.where('session_key', '=', o.sessionKey) : q.where('session_key', 'is', null);
       const row = await q.executeTakeFirst();
       if (row) open = { id: row.id, framing: row.framing };
     }
@@ -249,7 +253,7 @@ export class TaskTracker {
     if (!taskId) return;
     const h = this.history.get(taskId) ?? [];
     h.push(call);
-    if (h.length > 200) h.shift();
+    if (h.length > TASK_HISTORY_CALLS) h.shift();
     this.history.set(taskId, h);
     if (this.history.size > 5000) this.history.delete(this.history.keys().next().value!);
   }

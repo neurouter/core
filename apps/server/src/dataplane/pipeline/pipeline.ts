@@ -48,7 +48,8 @@ import { BUDGET } from '../envelope/types.js';
 import { applyPosition, boundArgs, itemsOf, nextSignals, pagingPlan, splitArgs, type NextSignals, type PagingPlan } from '../paging/plan.js';
 import { nounOf, pathId } from '../envelope/relations.js';
 import { NO_RESULT, v1Result } from '../envelope/v1.js';
-import type { TaskTracker } from '../tasks/tracker.js';
+import { TASK_HISTORY_CALLS, type TaskTracker } from '../tasks/tracker.js';
+import type { PriorCall } from './legacy-policy.js';
 import { upstreamConnectUrl } from '../../kernel/connect-url.js';
 import type { UpstreamAuthDescriptor } from '../../kernel/runtime-config.js';
 import type { ArgValidator } from './arg-validate.js';
@@ -194,6 +195,11 @@ export function killSwitchFor(ctx: RunContext, tool: ToolDef | null, kinds: read
   return null;
 }
 
+/** The data-flow history a call is checked against: the task's executed calls, then a dry run's own (the last 200). */
+export function policyHistory(task: readonly PriorCall[], run: readonly PriorCall[] | undefined): readonly PriorCall[] {
+  return run?.length ? [...task, ...run].slice(-TASK_HISTORY_CALLS) : task;
+}
+
 /** Whether a write tool is enabled in the environment (§9.7, read-only by default). */
 export function writeEnabled(ctx: RunContext, tool: ToolDef): boolean {
   const w = ctx.bundle.environment.writes;
@@ -319,7 +325,13 @@ export class Pipeline {
       this.d.metrics?.toolCall(ctx.bundle.server.slug, ctx.bundle.environment.slug, tool?.name ?? name, ctx.via, decision, status, (this.d.now() - start) / 1000);
       const blocked = decision.startsWith('denied_');
       this.d.tracker.bump(ctx.taskId, { call_count: 1, ...(status !== 'ok' && !blocked ? { error_count: 1 } : {}), ...(blocked ? { blocked_count: 1 } : {}), ...(write && status === 'ok' && decision !== 'dry_run' ? { write_count: 1 } : {}) });
-      if (tool) this.d.tracker.remember(ctx.taskId, { tool: tool.name, tags: tool.tags, ok: status === 'ok' && !blocked });
+      // the task's data-flow history holds executed calls only: a dry run's calls go to its own run history (the
+      // script runner decides what reaches the task), and a planned or unconfirmed write (`dry_run`) was not made
+      if (tool) {
+        const call = { tool: tool.name, tags: tool.tags, ok: status === 'ok' && !blocked };
+        if (ctx.runHistory) ctx.runHistory.push(decision === 'dry_run' ? { ...call, planned: true } : call);
+        else if (decision !== 'dry_run' && !ctx.dryRun) this.d.tracker.remember(ctx.taskId, call);
+      }
     };
 
     const fail = async (decision: AuditDecision, status: AuditStatus, code: ErrorCode, message: string, detail: Record<string, unknown>, extra: { retryAfterMs?: number; nextTools?: string[]; audit?: Partial<AuditEventInput>; unknown?: boolean; meta?: Record<string, unknown>; spec?: Partial<ErrorSpec>; data?: unknown } = {}): Promise<ToolOutcome> => {
@@ -449,7 +461,7 @@ export class Pipeline {
     step('arguments', 'pass', check.coerced?.length ? `coerced ${check.coerced.join(', ')}` : undefined);
 
     // 6 policies (incl. built-in no-raw-urls and data-flow rules over the task history)
-    const { outcome: pol, trail: polTrail } = this.policies.evaluate(ctx.environment.id, ctx.bundle.environment.policies, { ctx, tool, args, history: this.d.tracker.callHistory(ctx.taskId), now: new Date(this.d.now()) });
+    const { outcome: pol, trail: polTrail } = this.policies.evaluate(ctx.environment.id, ctx.bundle.environment.policies, { ctx, tool, args, history: policyHistory(this.d.tracker.callHistory(ctx.taskId), ctx.runHistory), now: new Date(this.d.now()) });
     if (pol.kind === 'refuse') {
       trail.push({ step: 'policy', result: 'fail', detail: `refused ${pol.arg}`, ...polTrail });
       return fail('allowed', 'invalid_args', 'invalid_args', `Invalid arguments for ${tool.name}: ${pol.arg} ${pol.reason}.`, { errors: `${pol.arg} ${pol.reason}` }, { spec: { issues: [{ path: `/${pol.arg}`, keyword: 'policy', params: {}, message: pol.reason }] } });

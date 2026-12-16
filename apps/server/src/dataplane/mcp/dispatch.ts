@@ -7,7 +7,7 @@ import type { ArgValidator } from '../pipeline/arg-validate.js';
 import { resolveVisibleTool } from '../pipeline/pipeline.js';
 import { applyArgTransforms } from '../http/request-builder.js';
 import type { Confirmer, McpToolResult, Pipeline } from '../pipeline/pipeline.js';
-import type { ToolSearchService } from '../search/search.service.js';
+import { nameCoverage, stemWords, type ToolSearchService } from '../search/search.service.js';
 import type { PolicyMarkStatus } from '../pipeline/policy-marks.js';
 import { scriptApiFor, toolExample, type ScriptRunner } from '../code/run-script.js';
 import { firstSentence, pyCallText } from '@neurouter/compiler';
@@ -24,7 +24,7 @@ import { BATCH_MAX, readCallShape } from './call-shape.js';
 import type { ErrorInfo } from '../envelope/types.js';
 import { ARG_LIMITS, cutWellFormed, findIllFormed, illFormedText, pointerOf, printable } from '../../kernel/lib/well-formed.js';
 import { joinHints } from '../envelope/hint.js';
-import { adaptiveCount, coverage, matchCount, matchLabel, parseSearchArgs, scopeTie, SEARCH_DEPTH, searchPageTotal, SEARCH_MAX_LIMIT, serverWords, WEAK_COVERAGE, type MatchLabel } from './search-answer.js';
+import { ADAPTIVE_GAP, adaptiveCount, coverage, matchCount, matchLabel, parseSearchArgs, scopeTie, SEARCH_DEPTH, searchPageTotal, SEARCH_MAX_LIMIT, serverWords, WEAK_COVERAGE, type MatchLabel } from './search-answer.js';
 import { pagingPlan } from '../paging/plan.js';
 import type { ErrorEvents } from '../pipeline/errors.js';
 import { listFiltersOn } from '../paging/where.js';
@@ -77,14 +77,23 @@ export interface SearchItem {
   policy?: { status: PolicyMarkStatus; reason: string };
 }
 
-/** A forbidden hit ranks as if its score were this much lower: below usable tools that match about as well. */
-export const FORBIDDEN_RANK_FACTOR = 0.9;
+/**
+ * A forbidden hit ranks as if its fused score were this much lower: below usable tools that match about as well (a
+ * near-tie, half the adaptive cut's gap), never below clearly worse ones. Chosen on the 127-query labelled set with
+ * random policy sets: it never pushed a hit out of the top 8, where a factor of 0.9 did.
+ */
+export const FORBIDDEN_RANK_PENALTY = ADAPTIVE_GAP / 2;
 /** Longest policy reason shown in a search hit. */
 const POLICY_REASON_CHARS = 200;
 
-/** Ranked hits with forbidden ones scored `FORBIDDEN_RANK_FACTOR` lower (stable otherwise). */
-export function demoteForbidden<T extends Pick<SearchItem, 'score' | 'policy'>>(items: readonly T[]): T[] {
-  const rank = (h: T) => (h.policy?.status === 'forbidden' ? h.score * FORBIDDEN_RANK_FACTOR : h.score);
+/**
+ * Ranked hits with forbidden ones scored `FORBIDDEN_RANK_PENALTY` lower (stable otherwise). A forbidden hit the query
+ * names (every word of its name asked for, `delete a repository` → `repos_delete`) keeps its place: the agent asked
+ * for that tool, and the tools that would pass it are not substitutes.
+ */
+export function demoteForbidden<T extends Pick<SearchItem, 'name' | 'score' | 'policy'>>(items: readonly T[], query: string): T[] {
+  const words = new Set(stemWords(query));
+  const rank = (h: T) => (h.policy?.status === 'forbidden' && nameCoverage(words, h.name) < 1 ? h.score - FORBIDDEN_RANK_PENALTY : h.score);
   return items.map((h, i) => ({ h, i })).sort((a, b) => rank(b.h) - rank(a.h) || a.i - b.i).map((x) => x.h);
 }
 
@@ -614,7 +623,7 @@ export class Dispatcher {
         const m = marks.get(h.name);
         if (m) h.policy = { status: m.status, reason: m.reason.length > POLICY_REASON_CHARS ? `${m.reason.slice(0, POLICY_REASON_CHARS - 1)}…` : m.reason };
       }
-      items = demoteForbidden(items);
+      items = demoteForbidden(items, query);
     }
     // ops tools are searchable too ("neurouter" finds them all); contract 2 only finds the listed ones
     const q = query.toLowerCase();
