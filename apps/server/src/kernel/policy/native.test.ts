@@ -4,7 +4,7 @@ import { compile } from '@neurouter/compiler';
 import type { ToolDef } from '@neurouter/shared';
 import { cedarSchema, compileShorthand, NR_DEFAULT_ALLOW, NR_NO_RAW_URLS } from '@neurouter/shared/policy';
 import { PETSTORE } from '../../test/fakes/app-context.js';
-import { buildLayeredSet, failClosedSet, legacyCanEnforce, lintNative, MAX_CEDAR_NESTING, parseNative, precheckCedarText } from './native.js';
+import { buildLayeredSet, failClosedSet, lintNative, MAX_CEDAR_NESTING, parseNative, precheckCedarText } from './native.js';
 import { validateLayer, type BuildTarget } from './validate.js';
 import { policyWasm } from './wasm.js';
 
@@ -92,12 +92,6 @@ describe('buildLayeredSet', () => {
     expect(() => buildLayeredSet(cedar, { org: null, env: { shorthand: [], cedar: 'forbid (' }, defaultEffect: 'allow' })).toThrow(/do not parse/);
     const closed = failClosedSet('x');
     expect(Object.keys(closed.policies)).toEqual(['nr:policy-error']);
-  });
-
-  it('legacyCanEnforce: shorthand only, default allow', () => {
-    expect(legacyCanEnforce({ org: { shorthand: org.shorthand, cedar: null }, env: { shorthand: [], cedar: null }, defaultEffect: 'allow' })).toBe(true);
-    expect(legacyCanEnforce({ org: null, env, defaultEffect: 'allow' })).toBe(false);
-    expect(legacyCanEnforce({ org: null, env: { shorthand: [], cedar: null }, defaultEffect: 'deny' })).toBe(false);
   });
 });
 

@@ -12,7 +12,7 @@ describe('policy promotion gate', () => {
   let mockId: string;
   let firstBuild: string;
   beforeAll(async () => {
-    t = await createTestContext({ NEUROUTER_POLICY_ENGINE: 'cedar', NEUROUTER_CEDAR_AUTHORING: 'true' });
+    t = await createTestContext();
     serverId = (await importPetstore(t)).id;
     const mock = (await t.json(t.admin, { url: `/api/servers/${serverId}/environments` }, 200)).items.find((e: any) => e.slug === 'mock');
     mockId = mock.id;

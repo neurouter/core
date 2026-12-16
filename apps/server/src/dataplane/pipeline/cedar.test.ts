@@ -1,18 +1,15 @@
 import { describe, expect, it } from 'vitest';
 import { compileShorthand } from '@neurouter/shared/policy';
-import { Metrics } from '../../kernel/observability/metrics.js';
 import type { PolicySpec } from '../../kernel/runtime-config.js';
 import { callCtx, compare, input, tool } from '../../test/fakes/policy.js';
-import { CedarEngine, compiledFor, NO_POLICY_FIXES, policyFixes, policyMarks, PolicyEvaluator, withHash, withNativeCedar } from './cedar.js';
-import { buildRequest, type PolicyCallContext } from './cedar-request.js';
-import type { PriorCall } from './legacy-policy.js';
+import { CedarEngine, compiledFor, policyMarks, PolicyEvaluator, withHash, withNativeCedar } from './cedar.js';
+import { buildRequest, type PolicyCallContext, type PriorCall } from './cedar-request.js';
 import { cedarMark, PolicyMarksCache, shorthandMark } from './policy-marks.js';
-import { sameAnswer } from './cedar.js';
 
 const engine = new CedarEngine();
 const NOW = new Date('2026-12-16T10:00:00Z');
 
-/* ------------------------------------------------------------------ T1: fixture corpus (oracle = legacy evaluator) */
+/* ------------------------------------------------------------------ T1: fixture corpus (oracle = the test-only reference evaluator) */
 
 const push = tool('push_commit', { tags: ['write', 'git'], path: ['owner', 'repo'], write: true });
 const read = tool('get_file', { tags: ['read-sensitive'], path: ['owner', 'repo', 'path'] });
@@ -37,8 +34,8 @@ const fixtures: Fixture[] = [
   ['tools miss', [{ name: 'p', deny: { tools: ['other'] } }], push],
   ['tags match', [{ name: 'p', deny: { tags: ['git'] } }], push],
   ['tools OR tags', [{ name: 'p', deny: { tools: ['nope'], tags: ['write'] } }], push],
-  ['Q1: tools []', [{ name: 'all', deny: { tools: [] } }], read],
-  ['Q1: tags []', [{ name: 'all', deny: { tags: [] } }], read],
+  ['empty tools list names no tool', [{ name: 'all', deny: { tools: [] } }], read],
+  ['empty tags list names no tool', [{ name: 'all', deny: { tags: [] } }], read],
   ['tools [] with tags', [{ name: 't', deny: { tools: [], tags: ['nope'] } }], read],
   ['when only', [{ name: 'w', deny: { when: { argMatches: { branch: 'main' } } } }], push, { branch: 'main' }],
   ['custom message', [{ name: 'p', deny: { tools: ['push_commit'] }, message: 'No pushes.' }], push],
@@ -97,10 +94,10 @@ const fixtures: Fixture[] = [
   ['hours and args both', [{ name: 'h', deny: { when: { outsideHours: '08:00-18:00 UTC', argMatches: { x: 'y' } } } }], push, { x: 'y' }, [], new Date('2026-12-16T20:00:00Z')],
 ];
 
-describe('T1: compiled YAML policies answer exactly as the legacy evaluator', () => {
+describe('T1: compiled YAML policies answer exactly as the reference evaluator', () => {
   it.each(fixtures)('%s', (_label, rules, t, args = {}, history = [], now = NOW) => {
     const r = compare(engine, rules, input(t, args, history, now));
-    expect(r.cedar).toEqual(expect.objectContaining({ kind: r.legacy.kind }));
+    expect(r.cedar).toEqual(expect.objectContaining({ kind: r.reference.kind }));
     expect(r.same, JSON.stringify(r)).toBe(true);
   });
 
@@ -161,8 +158,8 @@ describe('fail closed', () => {
     expect(e.decide('t', set, input(read))).toMatchObject({ kind: 'allow' });
   });
 
-  it('an evaluator in cedar mode never re-grants: the engine runs on every call, with no policies too', () => {
-    const ev = new PolicyEvaluator({ mode: 'cedar', engine });
+  it('the evaluator never re-grants: the engine runs on every call, with no policies too', () => {
+    const ev = new PolicyEvaluator({ engine });
     expect(ev.evaluate('fc3', [], input(read, { owner: 'http://x' })).outcome).toMatchObject({ kind: 'deny', policy: 'no-raw-urls' });
     expect(ev.evaluate('fc3', [], input(read, { owner: 'a' })).outcome).toMatchObject({ kind: 'allow' });
   });
@@ -236,7 +233,7 @@ describe('IdP groups and claims (§5.1, §5.5)', () => {
     // an API key whose owner's groups are unknown; the default reason when the IdP gave none
     expect(engine.decide('g1', set, input(refund, { amount: 1 }, [], NOW, apiKey({ groups: [], claims: {}, groupsUnknown: true })))).toMatchObject({ kind: 'deny', groupsUnknown: expect.stringMatching(/identity provider/) });
     // the trail carries the reason
-    const ev = new PolicyEvaluator({ mode: 'cedar', engine });
+    const ev = new PolicyEvaluator({ engine });
     expect(ev.evaluate('g2', [], input(refund, { amount: 1 }, [], NOW, unknown), set).trail).toMatchObject({ groupsUnknown: reason, policies: ['env:finance-refunds'] });
   });
 
@@ -248,7 +245,7 @@ describe('IdP groups and claims (§5.1, §5.5)', () => {
   });
 
   it('discovery marks with unknown groups show what may be denied', () => {
-    const ev = new PolicyEvaluator({ mode: 'cedar', engine });
+    const ev = new PolicyEvaluator({ engine });
     const unknown = user({ groups: ['finance'], claims: {}, groupsUnknown: true, unknownReason: 'r' });
     const known = user({ groups: ['finance'], claims: { region: 'emea' } });
     const tools = [refund, read];
@@ -257,43 +254,31 @@ describe('IdP groups and claims (§5.1, §5.5)', () => {
   });
 });
 
-/* ------------------------------------------------------------------ shadow mode */
+/* ------------------------------------------------------------------ NEUROUTER_POLICIES=off */
 
-describe('shadow mode', () => {
-  it('legacy decides; a disagreement is logged, counted and put on the trail', () => {
-    const metrics = new Metrics({ defaultMetrics: false });
-    const warnings: unknown[] = [];
-    const ev = new PolicyEvaluator({ mode: 'shadow', engine, metrics, log: { warn: (o) => warnings.push(o), error: () => undefined } });
-    const rules: PolicySpec[] = [{ name: 'p', deny: { tools: ['push_commit'] } }];
-    // agreement: legacy's answer, with the ids Cedar determined on the trail (as cedar mode records them)
-    expect(ev.evaluate('sh', rules, input(push))).toEqual({ outcome: { kind: 'deny', policy: 'p', message: 'Blocked by the "p" policy.', policies: [] }, trail: { policies: ['env:p'] } });
-    // an agreeing allow decided by the default allow alone adds nothing
-    expect(ev.evaluate('sh', rules, input(read))).toEqual({ outcome: { kind: 'allow', policies: [] }, trail: {} });
-    // a set that disagrees (a native forbid legacy doesn't know)
-    const native = withNativeCedar(compiledFor(rules), '@id("no-reads") forbid (principal, action, resource) when { resource.name == "get_file" };', engine.host.cedar);
-    const r = ev.evaluate('sh2', rules, input(read), native);
-    expect(r.outcome).toMatchObject({ kind: 'allow' });
-    expect(r.trail.shadow).toEqual({ result: 'fail', policy: 'env:no-reads', message: 'Blocked by the "env:no-reads" policy.' });
-    expect(warnings).toHaveLength(1);
+describe('policies off', () => {
+  const rules: PolicySpec[] = [{ name: 'p', deny: { tools: ['push_commit'] } }];
+  const native = withNativeCedar(compiledFor(rules), '@id("never") @approval("role:admin") forbid (principal, action, resource);\n@id("no-scripts") forbid (principal, action == Action::"scripts/run", resource);', engine.host.cedar);
+  const off = new PolicyEvaluator({ enabled: false, native: () => native });
+
+  it('loads no engine and evaluates nothing: no policies, no history, no approvals, no marks', () => {
+    expect(off.enabled).toBe(false);
+    expect(off.engine).toBeNull();
+    expect(off.nativeSet('e', rules)).toBeNull();
+    expect(off.hasPolicies('e', rules)).toBe(false);
+    expect(off.readsHistory('e', [{ name: 's', deny: { sequence: { first: { tags: ['a'] }, then: { tags: ['b'] } } } }])).toBe(false);
+    expect(off.approvalSets('e', rules)).toBeNull();
+    expect(off.evaluate('off', rules, input(push)).outcome).toEqual({ kind: 'allow', policies: [] });
+    expect(off.evaluateScript(rules, { ctx: { ...callCtx(), mode: 'code' }, code: { hash: 'h', bytes: 1 }, namedTools: [], history: [], now: NOW }).outcome).toEqual({ kind: 'allow', policies: [] });
+    expect(policyMarks(off, new PolicyMarksCache(), { ctx: callCtx(), rules, tools: [push], buildHash: 'b' }).size).toBe(0);
   });
 
-  it('every comparison is counted by outcome; the series exist at 0 before the first one', async () => {
-    const metrics = new Metrics({ defaultMetrics: false });
-    const count = async () => {
-      const text = await metrics.registry.metrics();
-      return Object.fromEntries([...text.matchAll(/^neurouter_policy_shadow_evaluations_total\{outcome="(\w+)"\} (\d+)$/gm)].map((m) => [m[1], Number(m[2])]));
-    };
-    expect(await count()).toEqual({ agree: 0, mismatch: 0, error: 0 });
-    const ev = new PolicyEvaluator({ mode: 'shadow', engine, metrics });
-    const rules: PolicySpec[] = [{ name: 'p', deny: { tools: ['push_commit'] } }];
-    ev.evaluate('sh3', rules, input(push));
-    ev.evaluate('sh3', rules, input(read));
-    const native = withNativeCedar(compiledFor(rules), '@id("no-reads") forbid (principal, action, resource) when { resource.name == "get_file" };', engine.host.cedar);
-    ev.evaluate('sh4', rules, input(read), native);
-    // a policy that errors at evaluation: Cedar fails closed, legacy decides
-    const failing = withNativeCedar(compiledFor(rules), '@id("bad") forbid (principal, action, resource) when { context.nope == 1 };', engine.host.cedar);
-    ev.evaluate('sh5', rules, input(read), failing);
-    expect(await count()).toEqual({ agree: 2, mismatch: 1, error: 1 });
+  it('on (the default), the same evaluator decides with Cedar', () => {
+    const on = new PolicyEvaluator({ engine, native: () => native });
+    expect(on.enabled).toBe(true);
+    expect(on.evaluate('on', rules, input(push)).outcome).toMatchObject({ kind: 'deny', policy: 'p' });
+    expect(on.approvalSets('e', rules)).not.toBeNull();
+    expect(on.evaluateScript(rules, { ctx: { ...callCtx(), mode: 'code' }, code: { hash: 'h', bytes: 1 }, namedTools: [], history: [], now: NOW }).outcome).toMatchObject({ kind: 'deny', policy: 'env:no-scripts' });
   });
 });
 
@@ -314,48 +299,39 @@ describe('policy marks', () => {
     for (const t of tools.filter((x) => x.kind !== 'composite')) expect(cedarMark(engine.host.cedar, set, callCtx(), t), t.name).toEqual(shorthandMark(rules, t));
   });
 
-  it('marks forbidden and restricted tools; built-ins, composites and unaffected tools are unmarked', () => {
-    for (const mode of ['legacy', 'cedar'] as const) {
-      const marks = policyMarks(new PolicyEvaluator({ mode, engine, fixes: NO_POLICY_FIXES }), new PolicyMarksCache(), { ctx: callCtx(), rules, tools, buildHash: 'b' });
-      expect(Object.fromEntries(marks)).toEqual({
-        push_commit: { status: 'forbidden', reason: 'Pushing is off.' },
-        get_file: { status: 'restricted', reason: 'Only non-prod repos.' },
-        // no message of its own: the policy name (the renderings say "blocked by policy" around it)
-        send_email: { status: 'restricted', reason: 'flow' },
-        query_x: { status: 'restricted', reason: 'hours' },
-      });
-    }
-    expect(policyMarks(new PolicyEvaluator({ mode: 'cedar', engine }), new PolicyMarksCache(), { ctx: callCtx(), rules: [], tools, buildHash: 'b' }).size).toBe(0);
+  it('marks forbidden and restricted tools, composites included; built-ins and unaffected tools are unmarked', () => {
+    const marks = policyMarks(new PolicyEvaluator({ engine }), new PolicyMarksCache(), { ctx: callCtx(), rules, tools, buildHash: 'b' });
+    expect(Object.fromEntries(marks)).toEqual({
+      push_commit: { status: 'forbidden', reason: 'Pushing is off.' },
+      get_file: { status: 'restricted', reason: 'Only non-prod repos.' },
+      // no message of its own: the policy name (the renderings say "blocked by policy" around it)
+      send_email: { status: 'restricted', reason: 'flow' },
+      query_x: { status: 'restricted', reason: 'hours' },
+      // a composite's own call is checked, so it is marked like any tool
+      comp: { status: 'restricted', reason: 'Only non-prod repos.' },
+    });
+    expect(policyMarks(new PolicyEvaluator({ engine }), new PolicyMarksCache(), { ctx: callCtx(), rules: [], tools, buildHash: 'b' }).size).toBe(0);
   });
 
-  it('Q1: an empty tools list forbids every tool', () => {
-    expect(shorthandMark([{ name: 'all', deny: { tools: [] } }], read)).toEqual({ status: 'forbidden', reason: 'all' });
-    expect(cedarMark(engine.host.cedar, compiledFor([{ name: 'all', deny: { tools: [] } }]), callCtx(), read)).toEqual({ status: 'forbidden', reason: 'all' });
-  });
-
-  it('Q1 fix: an empty tools or tags list marks nothing (and the two classifiers still agree)', () => {
-    const q1 = { emptyListsNameNothing: true };
-    for (const r of [{ name: 'all', deny: { tools: [] } }, { name: 'all', deny: { tags: [] } }, { name: 'all', deny: { tools: [], tags: [] } }] as PolicySpec[]) {
-      expect(shorthandMark([r], read, q1)).toBeNull();
-      expect(cedarMark(engine.host.cedar, compiledFor([r], { emptyLists: true }), callCtx(), read)).toBeNull();
+  it('an empty tools or tags list marks nothing (and the two classifiers agree)', () => {
+    for (const r of [{ name: 'all', deny: { tools: [] } }, { name: 'all', deny: { tags: [] } }, { name: 'all', deny: { tools: [], tags: [] } }, { name: 'seq', deny: { sequence: { first: { tools: [] }, then: { tags: ['read-sensitive'] } } } }] as PolicySpec[]) {
+      expect(shorthandMark([r], read)).toBeNull();
+      expect(cedarMark(engine.host.cedar, compiledFor([r]), callCtx(), read)).toBeNull();
     }
     // with a non-empty list beside it, the rule applies by that list
     const tagged: PolicySpec = { name: 't', deny: { tools: [], tags: ['read-sensitive'] } };
-    expect(shorthandMark([tagged], read, q1)).toEqual({ status: 'forbidden', reason: 't' });
-    expect(cedarMark(engine.host.cedar, compiledFor([tagged], { emptyLists: true }), callCtx(), read)).toEqual({ status: 'forbidden', reason: 't' });
+    expect(shorthandMark([tagged], read)).toEqual({ status: 'forbidden', reason: 't' });
+    expect(cedarMark(engine.host.cedar, compiledFor([tagged]), callCtx(), read)).toEqual({ status: 'forbidden', reason: 't' });
   });
 
-  it('S1: composites are marked once their own calls are checked', () => {
-    const on = { ...NO_POLICY_FIXES, composites: true };
-    for (const mode of ['legacy', 'cedar'] as const) {
-      const marks = policyMarks(new PolicyEvaluator({ mode, engine, fixes: on }), new PolicyMarksCache(), { ctx: callCtx(), rules: [{ name: 'no-comp', deny: { tools: ['comp'] } }], tools, buildHash: 'b' });
-      expect(Object.fromEntries(marks)).toEqual({ comp: { status: 'forbidden', reason: 'no-comp' } });
-    }
+  it('S1: composites are marked (their own calls are checked)', () => {
+    const marks = policyMarks(new PolicyEvaluator({ engine }), new PolicyMarksCache(), { ctx: callCtx(), rules: [{ name: 'no-comp', deny: { tools: ['comp'] } }], tools, buildHash: 'b' });
+    expect(Object.fromEntries(marks)).toEqual({ comp: { status: 'forbidden', reason: 'no-comp' } });
   });
 
   it('native Cedar sets are classified by partial evaluation (principal-dependent)', () => {
     const native = withNativeCedar(compileShorthand([]), '@id("finance-only") @message("Refunds are for finance.") forbid (principal, action, resource) when { resource.name == "send_email" } unless { principal in Group::"finance" };', engine.host.cedar);
-    const ev = new PolicyEvaluator({ mode: 'cedar', engine });
+    const ev = new PolicyEvaluator({ engine });
     const cache = new PolicyMarksCache();
     const someone = policyMarks(ev, cache, { ctx: callCtx(), rules: [], tools, buildHash: 'b', native });
     expect(Object.fromEntries(someone)).toEqual({ send_email: { status: 'forbidden', reason: 'Refunds are for finance.' } });
@@ -366,7 +342,7 @@ describe('policy marks', () => {
   it('is cached per key and costs little on a cold cache', () => {
     const many = Array.from({ length: 200 }, (_, i) => tool(`t${i}`, { tags: [`tag${i % 7}`] }));
     const big: PolicySpec[] = Array.from({ length: 50 }, (_, i) => ({ name: `r${i}`, deny: { tags: [`tag${i % 7}`], when: { argMatches: { x: `^v${i}$` } } } }));
-    const ev = new PolicyEvaluator({ mode: 'cedar', engine });
+    const ev = new PolicyEvaluator({ engine });
     const cache = new PolicyMarksCache();
     const t0 = performance.now();
     const cold = policyMarks(ev, cache, { ctx: callCtx(), rules: big, tools: many, buildHash: 'b' });
@@ -382,7 +358,7 @@ describe('policy marks', () => {
 
 /* ------------------------------------------------------------------ phase 4 */
 
-describe('Q1 fix: an empty tools/tags list names no tool (both evaluators, behind a flag)', () => {
+describe('an empty tools/tags list names no tool', () => {
   const cases: Array<[string, PolicySpec[], ReturnType<typeof tool>, Record<string, unknown>?, PriorCall[]?]> = [
     ['tools []', [{ name: 'all', deny: { tools: [] } }], read],
     ['tags []', [{ name: 'all', deny: { tags: [] } }], push],
@@ -391,36 +367,19 @@ describe('Q1 fix: an empty tools/tags list names no tool (both evaluators, behin
     ['tools [] with a tag that matches', [{ name: 't', deny: { tools: [], tags: ['git'] } }], push],
     ['tools [] with a tag that misses', [{ name: 't', deny: { tools: [], tags: ['nope'] } }], push],
     ['a later rule still fires', [{ name: 'all', deny: { tools: [] } }, { name: 'p', deny: { tools: ['push_commit'] } }], push],
+    ['sequence.first of empty lists names no earlier call', [{ name: 's', deny: { sequence: { first: { tags: [] }, then: { tools: ['push_commit'] } } } }], push, {}, [{ tool: 'get_file', tags: ['read-sensitive'], ok: true }]],
+    ['sequence.then of empty lists names no tool', [{ name: 's', deny: { sequence: { first: { tools: ['get_file'] }, then: { tools: [] } } } }], push, {}, [{ tool: 'get_file', tags: [], ok: true }]],
   ];
   it.each(cases)('%s', (_label, rules, t, args = {}, history = []) => {
-    const i = input(t, args, history);
-    const off = new PolicyEvaluator({ mode: 'legacy', fixes: NO_POLICY_FIXES }).evaluate('q1', rules, i).outcome;
-    const on = { ...NO_POLICY_FIXES, emptyLists: true };
-    const legacy = new PolicyEvaluator({ mode: 'legacy', fixes: on }).evaluate('q1', rules, i).outcome;
-    const cedar = new PolicyEvaluator({ mode: 'cedar', engine, fixes: on }).evaluate('q1', rules, i).outcome;
-    expect(sameAnswer(legacy, cedar), JSON.stringify({ legacy, cedar })).toBe(true);
-    const onlyEmpty = rules.every((r) => (r.deny.tools?.length ?? 0) === 0 && (r.deny.tags?.length ?? 0) === 0);
-    // the bug (flag off): an empty list alone denies whatever the tool; fixed: only a non-empty list can match
-    if (onlyEmpty) {
-      expect(off.kind).toBe('deny');
-      expect(legacy.kind).toBe('allow');
-    }
+    const r = compare(engine, rules, input(t, args, history));
+    expect(r.same, JSON.stringify(r)).toBe(true);
+    // an empty list alone never denies; only a non-empty list can match
+    const onlyEmpty = rules.every((x) => (x.deny.tools?.length ?? 0) === 0 && (x.deny.tags?.length ?? 0) === 0 && (!x.deny.sequence || !x.deny.sequence.first?.tools?.length));
+    if (onlyEmpty) expect(r.cedar.kind).toBe('allow');
   });
 
-  it('the fix is a flag: off by default in every engine; the compiler warns about the dead rule', () => {
-    for (const mode of ['legacy', 'shadow', 'cedar'] as const) expect(policyFixes(mode).emptyLists).toBe(false);
-    expect(policyFixes('cedar', { emptyLists: true }).emptyLists).toBe(true);
-    expect(compileShorthand([{ name: 'all', deny: { tools: [] } }], { emptyListsNameNothing: true }).warnings).toEqual(['all: an empty tools/tags list names no tool; the rule never fires']);
-  });
-});
-
-describe('fix defaults: only the fixes that add denies default to on, and only in cedar mode', () => {
-  it('cedar: composites, replay check and persisted history on; legacy and shadow: all off; flags override', () => {
-    expect(policyFixes('cedar')).toEqual({ composites: true, replayCheck: true, persistHistory: true, emptyLists: false });
-    expect(policyFixes('legacy')).toEqual(NO_POLICY_FIXES);
-    expect(policyFixes('shadow')).toEqual(NO_POLICY_FIXES);
-    expect(policyFixes('cedar', { composites: false, persistHistory: false })).toEqual({ composites: false, replayCheck: true, persistHistory: false, emptyLists: false });
-    expect(policyFixes('legacy', { replayCheck: true })).toMatchObject({ replayCheck: true, composites: false });
+  it('the compiler warns about the dead rule', () => {
+    expect(compileShorthand([{ name: 'all', deny: { tools: [] } }]).warnings).toEqual(['all: an empty tools/tags list names no tool; the rule never fires']);
   });
 });
 
@@ -428,10 +387,12 @@ describe('Action::"scripts/run" (§8.4)', () => {
   const script = (ctx = callCtx(), bytes = 120, named: string[] = ['push_commit']) => ({ ctx: { ...ctx, mode: 'code' as const }, code: { hash: 'h1', bytes }, namedTools: named, history: [] as PriorCall[], now: NOW });
   const native = (text: string) => withNativeCedar(compiledFor([{ name: 'p', deny: { tools: ['push_commit'] } }]), text, engine.host.cedar);
 
-  it('YAML rules never apply to it (no native set: allowed without evaluating), in every engine', () => {
-    for (const mode of ['legacy', 'shadow', 'cedar'] as const) expect(new PolicyEvaluator({ mode, engine }).evaluateScript([{ name: 'all', deny: { tools: [] } }], script()).outcome).toEqual({ kind: 'allow', policies: [] });
+  it('YAML rules never apply to it (no native set: allowed without evaluating)', () => {
+    const everything: PolicySpec[] = [{ name: 'all', deny: {} }];
+    expect(new PolicyEvaluator({ engine }).evaluateScript(everything, script()).outcome).toEqual({ kind: 'allow', policies: [] });
     // the compiled rules are scoped to tools/call: even a deny-everything rule does not match a script run
-    expect(engine.decideScript('sr0', compiledFor([{ name: 'all', deny: { tools: [] } }]), script())).toMatchObject({ kind: 'allow' });
+    expect(engine.decideScript('sr0', compiledFor(everything), script())).toMatchObject({ kind: 'allow' });
+    expect(engine.decide('sr0', compiledFor(everything), input(read))).toMatchObject({ kind: 'deny', policy: 'all' });
   });
 
   it('native policies decide on the principal, the environment, the code size and the named tools', () => {
@@ -445,14 +406,10 @@ describe('Action::"scripts/run" (§8.4)', () => {
     expect(engine.decide('sr1', set, input(push))).toMatchObject({ kind: 'deny', policy: 'p' });
   });
 
-  it('cedar decides; shadow keeps legacy (allow) and counts the mismatch; legacy never loads native sets', () => {
+  it('the stored native set decides; with policies off it is never read', () => {
     const set = native('@id("never") forbid (principal, action == Action::"scripts/run", resource);');
-    const metrics = new Metrics();
-    expect(new PolicyEvaluator({ mode: 'cedar', engine, native: () => set }).evaluateScript([], script()).outcome).toMatchObject({ kind: 'deny', policy: 'env:never' });
-    const shadow = new PolicyEvaluator({ mode: 'shadow', engine, metrics, native: () => set }).evaluateScript([], script());
-    expect(shadow.outcome).toEqual({ kind: 'allow', policies: [] });
-    expect(shadow.trail.shadow).toMatchObject({ result: 'fail', policy: 'env:never' });
-    expect(new PolicyEvaluator({ mode: 'legacy', native: () => set }).evaluateScript([], script()).outcome).toEqual({ kind: 'allow', policies: [] });
+    expect(new PolicyEvaluator({ engine, native: () => set }).evaluateScript([], script()).outcome).toMatchObject({ kind: 'deny', policy: 'env:never' });
+    expect(new PolicyEvaluator({ enabled: false, native: () => set }).evaluateScript([], script()).outcome).toEqual({ kind: 'allow', policies: [] });
   });
 
   it('an unscoped native policy that reads a tool attribute fails closed on a script run (the resource is the server)', () => {

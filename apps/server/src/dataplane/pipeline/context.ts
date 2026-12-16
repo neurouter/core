@@ -3,7 +3,7 @@ import type { IdpAttributes } from '../../kernel/identity/claims.js';
 import type { CallTrace } from '../../kernel/observability/tracing.js';
 import type { RuntimeBundle } from '../../kernel/runtime-config.js';
 import type { TenantRef } from '../../kernel/tenancy/types.js';
-import type { PriorCall } from './legacy-policy.js';
+import type { PriorCall } from './cedar-request.js';
 
 /**
  * A member's account in the organization (gateway-set, Cedar `principal.role` / `principal.email_domain`): the

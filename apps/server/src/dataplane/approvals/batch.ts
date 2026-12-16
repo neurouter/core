@@ -226,7 +226,7 @@ export class BatchApprovals {
       return await this.resumeHeld(ctx, id, callAs, signal);
     } finally {
       release();
-      if (this.d.pipeline.policy.fixes.persistHistory) await this.d.tracker.flushHistory(ctx.taskId).catch(() => undefined);
+      await this.d.tracker.flushHistory(ctx.taskId).catch(() => undefined);
     }
   }
 

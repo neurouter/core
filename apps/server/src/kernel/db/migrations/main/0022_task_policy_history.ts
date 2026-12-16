@@ -3,7 +3,7 @@ import { dropTables, type DialectMigration } from '../types.js';
 
 /**
  * The data-flow history of a task for `sequence` policies (Cedar design §9), shared by every instance and kept across
- * restarts (`NEUROUTER_POLICY_PERSIST_HISTORY`): one row per tool the task called successfully, with the tool's tags
+ * restarts: one row per tool the task called successfully, with the tool's tags
  * at that call. A set, not a log: its size is bounded by the number of tools of the build, and a policy only asks
  * "did an earlier successful call use one of these tools or tags". Rows go when the task closes.
  *

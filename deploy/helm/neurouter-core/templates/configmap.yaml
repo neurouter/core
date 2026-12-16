@@ -12,6 +12,7 @@ data:
   {{- with .Values.issueUrl }}
   NEUROUTER_ISSUE_URL: {{ . | quote }}
   {{- end }}
+  NEUROUTER_POLICIES: {{ if eq (toString .Values.policies.enabled) "false" }}"off"{{ else }}"on"{{ end }}
   TRUST_PROXY: "true"
   SERVE_WEB: "true"
   DB_POOL_MAX: {{ .Values.database.poolMax | quote }}

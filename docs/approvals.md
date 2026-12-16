@@ -13,8 +13,8 @@ before it. The result lists what was `done`, what `failed`, and what was `not_ru
 
 ## Requirements
 
-- The Cedar engine: `NEUROUTER_POLICY_ENGINE=cedar`. See [Other engines](#other-engines) for what happens without it.
-- Native Cedar policies ([policies.md](policies.md); authoring them needs `NEUROUTER_CEDAR_AUTHORING`).
+- Policies on (`NEUROUTER_POLICIES=on`, the default). See [Policies off](#policies-off) for what happens without it.
+- Native Cedar policies ([policies.md](policies.md)).
 - Code mode, and an executor that can suspend scripts (executor 0.2.0 or later). This works with the embedded
   executor (the default) and with a remote executor of the same version. A remote executor that is too old is
   refused with "cannot suspend scripts", and nothing runs.
@@ -175,14 +175,11 @@ to all of these:
 Monty does not authenticate snapshots itself, so a changed byte, a swapped snapshot, or a resume under another
 credential fails to open.
 
-## Other engines
+## Policies off
 
-Approvals need `NEUROUTER_POLICY_ENGINE=cedar`. Without it, approval rules fail closed:
-
-- `legacy` and `shadow` do not enforce native Cedar. When an environment's stored policies hold an `@approval`
-  rule, every write in that environment is refused (`nr:approval-needs-cedar`). Reads work.
-- In `shadow`, if native policies are supplied to the engine, a call that an approval policy matches is refused
-  (`nr:approval-needs-cedar`) and not let through unapproved.
+With `NEUROUTER_POLICIES=off` the policy step is skipped, approval policies included: no approval is requested,
+and a script's writes run with their usual write confirmations (the read-only default, `writes.confirm`, confirm
+tokens) only. `neurouter_approval_status` is not listed, because no environment has approval policies in effect.
 
 ## Not in core
 

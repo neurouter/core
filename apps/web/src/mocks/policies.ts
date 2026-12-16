@@ -80,8 +80,7 @@ export function policyFixtures(db: MockDb) {
       config: s.managedBy === 'file' ? { path: 'neurouter.yaml', line: 58 } : null,
       published: pub,
       current: pub ? validation(db, c, key === 'org' ? 'org' : 'env', envId) : null,
-      engine: { mode: 'legacy', notEnforced: [] },
-      cedarAuthoring: false,
+      engine: { enabled: true, notEnforced: [] },
       ...(envId ? { promotionBlocked: null } : {}),
     };
   };
@@ -110,9 +109,9 @@ export function policyFixtures(db: MockDb) {
     const s = setOf(key);
     if (s.managedBy === 'file') return problem(409, 'config_managed', 'Managed by neurouter.yaml', 'These policies are defined in neurouter.yaml; change them there');
     const b = await json<{ shorthand?: Policy[]; cedar?: string | null; defaultEffect?: 'allow' | 'deny'; message?: string }>(ctx);
-    if (b.cedar || b.defaultEffect === 'deny' || (key === 'org' && b.shorthand?.length)) return problem(422, 'policy_invalid', 'Invalid policies', 'Cedar authoring is off on this server');
     const cur = s.revisions.at(-1);
-    const r = revision(db, key === 'org' ? 'org' : 'env', key === 'org' ? null : key.slice(4), { defaultEffect: cur?.defaultEffect ?? 'allow', shorthand: b.shorthand ?? cur?.shorthand ?? [], cedar: null }, (cur?.rev ?? 0) + 1, 'api', b.message ?? '', cur?.rev ?? null);
+    const cedar = b.cedar === undefined ? (cur?.cedar ?? null) : b.cedar || null;
+    const r = revision(db, key === 'org' ? 'org' : 'env', key === 'org' ? null : key.slice(4), { defaultEffect: b.defaultEffect ?? cur?.defaultEffect ?? 'allow', shorthand: b.shorthand ?? cur?.shorthand ?? [], cedar }, (cur?.rev ?? 0) + 1, 'api', b.message ?? '', cur?.rev ?? null);
     s.revisions.push(r);
     const e = key === 'org' ? null : envOf(key.slice(4));
     if (e) e.policies = r.shorthand;

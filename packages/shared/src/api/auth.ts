@@ -81,10 +81,8 @@ export const Features = z.object({
   externalAs: z.boolean(),
   events: z.boolean(),
   configMode: ConfigMode,
-  /** Native Cedar policies, the organization layer and `defaultEffect: deny` can be authored (`NEUROUTER_CEDAR_AUTHORING`). Absent from older servers: off. */
-  cedarAuthoring: z.boolean().optional(),
-  /** The policy engine that decides tool calls (`NEUROUTER_POLICY_ENGINE`). Absent from older servers: `legacy`. */
-  policyEngine: z.enum(['legacy', 'shadow', 'cedar']).optional(),
+  /** Policies are evaluated (`NEUROUTER_POLICIES=on`, the Cedar engine). Absent from older servers. */
+  policies: z.boolean().optional(),
 });
 export type Features = z.infer<typeof Features>;
 

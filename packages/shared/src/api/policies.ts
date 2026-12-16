@@ -65,10 +65,10 @@ export const PolicyValidation = z.object({
 });
 export type PolicyValidation = z.infer<typeof PolicyValidation>;
 
-/** What the server's engine does with the set (`NEUROUTER_POLICY_ENGINE`). */
+/** Whether the server enforces the set (`NEUROUTER_POLICIES`; the Cedar engine decides when on). */
 export const PolicyEngineState = z.object({
-  mode: z.enum(['legacy', 'shadow', 'cedar']),
-  /** Parts of the published sets this engine does not enforce (native Cedar and `defaultEffect: deny` need `cedar`). */
+  enabled: z.boolean(),
+  /** Why the published set is not enforced (policies are off on this server); empty when it is. */
   notEnforced: z.array(z.string()),
 });
 export type PolicyEngineState = z.infer<typeof PolicyEngineState>;
@@ -110,8 +110,6 @@ export const PolicySetView = z.object({
   /** The published layer checked now against the builds it applies to (the pinned build; for the org, every pinned build). */
   current: PolicyValidation.nullable(),
   engine: PolicyEngineState,
-  /** `features.cedarAuthoring`: native Cedar, the org layer and `defaultEffect: deny` can be published. */
-  cedarAuthoring: z.boolean(),
   /**
    * Environments only: the server's latest build was not promoted to this environment because its published policies
    * (org or environment layer) fail validation on it ("policies need attention"). Null: nothing held back.

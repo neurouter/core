@@ -174,3 +174,18 @@ describe('sign-in providers (AUTH_PROVIDERS)', () => {
     for (const n of ['GOOGLE_CLIENT_SECRET', 'GITHUB_CLIENT_SECRET', 'MICROSOFT_CLIENT_SECRET', 'GITHUB_CLIENT_ID', 'AUTH_PROVIDERS']) expect(isInternalEnvName(n)).toBe(true);
   });
 });
+
+describe('NEUROUTER_POLICIES', () => {
+  it('defaults to on, accepts on/off and boolean spellings, and refuses anything else', () => {
+    expect(loadConfig({ NODE_ENV: 'development' }).env.NEUROUTER_POLICIES).toBe('on');
+    for (const v of ['off', 'false', '0', 'no', 'OFF']) expect(loadConfig({ NODE_ENV: 'development', NEUROUTER_POLICIES: v }).env.NEUROUTER_POLICIES).toBe('off');
+    for (const v of ['on', 'true', '1', 'yes']) expect(loadConfig({ NODE_ENV: 'development', NEUROUTER_POLICIES: v }).env.NEUROUTER_POLICIES).toBe('on');
+    expect(() => loadConfig({ NODE_ENV: 'development', NEUROUTER_POLICIES: 'maybe' })).toThrow(ConfigError);
+  });
+
+  it('still parses the removed policy settings (so the boot warning can name them) without acting on them', () => {
+    const c = loadConfig({ NODE_ENV: 'development', NEUROUTER_POLICY_ENGINE: 'legacy', NEUROUTER_CEDAR_AUTHORING: 'false' });
+    expect(c.env.NEUROUTER_POLICIES).toBe('on');
+    expect(c.env.NEUROUTER_POLICY_ENGINE).toBe('legacy');
+  });
+});

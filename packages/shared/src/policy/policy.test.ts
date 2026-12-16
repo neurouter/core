@@ -98,9 +98,13 @@ describe('YAML → Cedar compiler', () => {
     expect(c.meta['env:no-main-pushes']).toMatchObject({ name: 'no-main-pushes', message: 'Never push to main.', order: 1 });
   });
 
-  it('reproduces the legacy quirks', () => {
-    // Q1: an empty tools list constrains nothing
-    expect(compileShorthand([{ name: 'all', deny: { tools: [] } }]).policies['env:all']).not.toContain('when');
+  it('compiles the shorthand semantics', () => {
+    // an empty tools list names no tool: the rule never fires, and the compiler says so
+    const empty = compileShorthand([{ name: 'all', deny: { tools: [] } }]);
+    expect(empty.policies['env:all']).toContain('when { false }');
+    expect(empty.warnings).toEqual(['all: an empty tools/tags list names no tool; the rule never fires']);
+    // ...and a sequence whose `first` is only empty lists names no earlier call
+    expect(compileShorthand([{ name: 'f', deny: { sequence: { first: { tags: [] }, then: { tools: ['x'] } } } }]).policies['env:f']).toContain('when { false }');
     // Q2: sequence ignores tools/tags
     const seq = compileShorthand([{ name: 's', deny: { tools: ['x'], sequence: { first: { tags: ['read-sensitive'] }, then: { tags: ['external-write'] } } } }]);
     expect(seq.policies['env:s']).toContain('resource.tags.containsAny(["external-write"])');

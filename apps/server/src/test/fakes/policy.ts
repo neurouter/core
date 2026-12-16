@@ -1,9 +1,9 @@
 /* Test helpers for the policy engine tests (not imported by production code). */
 import type { ToolDef } from '@neurouter/shared';
 import type { PolicySpec } from '../../kernel/runtime-config.js';
-import type { PolicyCallContext, PolicyInput } from '../../dataplane/pipeline/cedar-request.js';
-import { compiledFor, sameAnswer, type CedarEngine, type EngineSet, type PolicyOutcome } from '../../dataplane/pipeline/cedar.js';
-import { evaluatePolicies, type LegacyOptions, type PriorCall } from '../../dataplane/pipeline/legacy-policy.js';
+import type { PolicyCallContext, PolicyInput, PriorCall } from '../../dataplane/pipeline/cedar-request.js';
+import { compiledFor, type CedarEngine, type EngineSet, type PolicyOutcome } from '../../dataplane/pipeline/cedar.js';
+import { evaluateReference } from '../oracle/yaml-reference.js';
 
 export function tool(name: string, o: { tags?: string[]; path?: string[]; renamed?: Record<string, string>; write?: boolean; kind?: 'http' | 'graphql' | 'composite'; inputSchema?: Record<string, unknown> } = {}): ToolDef {
   const kind = o.kind ?? 'http';
@@ -56,15 +56,23 @@ export function input(t: ToolDef, args: Record<string, unknown> = {}, history: P
   return { ctx, tool: t, args, history, now };
 }
 
-export function legacy(rules: readonly PolicySpec[], i: PolicyInput, o: LegacyOptions = {}): PolicyOutcome {
-  const r = evaluatePolicies(rules, i.tool, i.args, i.history, i.now, o);
+/** The test-only reference evaluator's answer (test/oracle/yaml-reference.ts) as a policy outcome. */
+export function reference(rules: readonly PolicySpec[], i: PolicyInput): PolicyOutcome {
+  const r = evaluateReference(rules, i.tool, i.args, i.history, i.now);
   return r.deny ? { kind: 'deny', policy: r.policy, message: r.message, policies: [] } : { kind: 'allow', policies: [] };
 }
 
+/** True when both answer the same for the agent (allow/deny, policy name and message). */
+export function sameAnswer(a: PolicyOutcome, b: PolicyOutcome): boolean {
+  if (a.kind === 'allow' || b.kind === 'allow') return a.kind === b.kind;
+  if (a.kind === 'refuse' || b.kind === 'refuse') return false;
+  return a.policy === b.policy && a.message === b.message;
+}
+
 let slot = 0;
-/** Oracle vs Cedar on one input; returns both answers and whether they agree. */
-export function compare(engine: CedarEngine, rules: readonly PolicySpec[], i: PolicyInput, set: EngineSet = compiledFor(rules), o: LegacyOptions = {}): { legacy: PolicyOutcome; cedar: PolicyOutcome; same: boolean } {
-  const l = legacy(rules, i, o);
+/** Reference vs Cedar on one input; returns both answers and whether they agree. */
+export function compare(engine: CedarEngine, rules: readonly PolicySpec[], i: PolicyInput, set: EngineSet = compiledFor(rules)): { reference: PolicyOutcome; cedar: PolicyOutcome; same: boolean } {
+  const r = reference(rules, i);
   const c = engine.decide(`slot${slot++ % 4}`, set, i);
-  return { legacy: l, cedar: c, same: sameAnswer(l, c) };
+  return { reference: r, cedar: c, same: sameAnswer(r, c) };
 }

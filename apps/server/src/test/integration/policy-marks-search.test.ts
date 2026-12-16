@@ -10,7 +10,8 @@ import { bootServer, keyFor, REPO_ROOT } from '../fakes/server.js';
 
 /**
  * Policy marks in tool discovery: `search_tools` marks forbidden and restricted tools (contract 1 and 2, JSON and
- * Python formats), never hides them, and leaves the output byte-identical when the environment has no policies.
+ * Python formats), never hides them, and leaves the output byte-identical when the environment has no policies or
+ * policies are off (`NEUROUTER_POLICIES=off`). Composite tools are marked like any tool (their own call is checked).
  */
 const FIXTURES = resolve(REPO_ROOT, 'apps/server/src/test/fixtures');
 const BASE = readFileSync(join(FIXTURES, 'acme.neurouter.yaml'), 'utf8')
@@ -63,8 +64,8 @@ describe('search_tools policy marks', () => {
   beforeAll(async () => {
     const plain = configFile(false);
     const marked = configFile(true);
-    for (const [name, file, engine] of [['plain-legacy', plain, 'legacy'], ['plain-cedar', plain, 'cedar'], ['marked-legacy', marked, 'legacy'], ['marked-cedar', marked, 'cedar']] as const) {
-      const s = await bootServer({ NEUROUTER_CONFIG: file, NEUROUTER_POLICY_ENGINE: engine });
+    for (const [name, file, policies] of [['plain', plain, 'on'], ['plain-off', plain, 'off'], ['marked', marked, 'on'], ['marked-off', marked, 'off']] as const) {
+      const s = await bootServer({ NEUROUTER_CONFIG: file, NEUROUTER_POLICIES: policies });
       servers.push(s);
       res[name] = await searches(s);
     }
@@ -73,45 +74,47 @@ describe('search_tools policy marks', () => {
     for (const s of servers) await s.close();
   });
 
-  it('no policies: the output is byte-identical whatever the engine, and carries no mark', () => {
-    expect(JSON.stringify(res['plain-cedar'])).toBe(JSON.stringify(res['plain-legacy']));
-    expect(JSON.stringify(res['plain-legacy'])).not.toMatch(/"policy"|blocked by policy/i);
+  it('no policies: the output carries no mark, and is byte-identical with policies off', () => {
+    expect(JSON.stringify(res.plain)).not.toMatch(/"policy"|blocked by policy/i);
+    expect(JSON.stringify(res['plain-off'])).toBe(JSON.stringify(res.plain));
   });
 
-  it('both engines mark the same tools the same way', () => {
-    expect(res['marked-cedar']).toEqual(res['marked-legacy']);
+  it('policies off: the marks disappear (the output is that of an environment without policies)', () => {
+    expect(JSON.stringify(res['marked-off'])).not.toMatch(/"policy"|blocked by policy/i);
+    expect(JSON.stringify(res['marked-off'])).toBe(JSON.stringify(res.plain));
   });
 
-  it('contract 2: a compact policy field on marked hits; unaffected and composite tools unmarked', () => {
-    const env = assertEnvelope(res['marked-cedar']!['v2 tool'], 'v2 tool');
+  it('contract 2: a compact policy field on marked hits; unaffected tools unmarked', () => {
+    const env = assertEnvelope(res.marked!['v2 tool'], 'v2 tool');
     const tools = env.data.tools as Array<Record<string, unknown>>;
     expect(tools.find((t) => t.name === 'cancel_order')).toMatchObject({ policy: { status: 'forbidden', reason: 'Cancelling orders is off.' } });
     for (const t of tools.filter((x) => !['cancel_order', 'get_order', 'create_refund', 'list_customers'].includes(String(x.name)))) expect(t.policy, String(t.name)).toBeUndefined();
-    const batch = assertEnvelope(res['marked-cedar']!['v2 batch'], 'v2 batch');
+    const batch = assertEnvelope(res.marked!['v2 batch'], 'v2 batch');
     const count = (batch.data.results as Array<{ tools: Array<Record<string, unknown>> }>).flatMap((r) => r.tools).find((t) => t.name === 'count_orders');
-    expect(count?.policy).toBeUndefined();
+    // composites are not listed by a tool-mode search (their marks are checked in cedar.test.ts, S1)
+    expect(count).toBeUndefined();
   });
 
   it('code mode (python, full detail): the docstring gets one line, the hit the policy field', () => {
-    const env = assertEnvelope(res['marked-cedar']!['v2 python full'], 'v2 python full');
+    const env = assertEnvelope(res.marked!['v2 python full'], 'v2 python full');
     const get = (env.data.tools as Array<Record<string, unknown>>).find((t) => t.name === 'get_order')!;
     expect(get.policy).toEqual({ status: 'restricted', reason: 'Only orders 1-9.' });
     expect(String(get.doc)).toMatch(/\nSome calls are blocked by policy: Only orders 1-9\.$/);
   });
 
   it('contract 1: structured hits and the text say it', () => {
-    const json = res['marked-cedar']!['v1 json'] as { structuredContent: { tools: Array<Record<string, unknown>> }; content: Array<{ text: string }> };
+    const json = res.marked!['v1 json'] as { structuredContent: { tools: Array<Record<string, unknown>> }; content: Array<{ text: string }> };
     expect(json.structuredContent.tools.find((t) => t.name === 'cancel_order')?.policy).toEqual({ status: 'forbidden', reason: 'Cancelling orders is off.' });
     expect(json.content[0]!.text).toMatch(/cancel_order\(.*\[Blocked by policy for you: Cancelling orders is off\.\]/);
-    const py = res['marked-cedar']!['v1 python'] as { content: Array<{ text: string }> };
+    const py = res.marked!['v1 python'] as { content: Array<{ text: string }> };
     expect(py.content[0]!.text).toMatch(/Blocked by policy for you: Cancelling orders is off\./);
   });
 
   it('a policy without a message of its own: the reason is its name, said once', () => {
-    const forbidden = res['marked-cedar']!['v1 json default message'] as { structuredContent: { tools: Array<Record<string, unknown>> }; content: Array<{ text: string }> };
+    const forbidden = res.marked!['v1 json default message'] as { structuredContent: { tools: Array<Record<string, unknown>> }; content: Array<{ text: string }> };
     expect(forbidden.structuredContent.tools.find((t) => t.name === 'create_refund')?.policy).toEqual({ status: 'forbidden', reason: 'no-refunds' });
     expect(forbidden.content[0]!.text).toMatch(/create_refund\(.*\[Blocked by policy for you: no-refunds\]/);
-    const restricted = res['marked-cedar']!['v1 json default restricted'] as { structuredContent: { tools: Array<Record<string, unknown>> }; content: Array<{ text: string }> };
+    const restricted = res.marked!['v1 json default restricted'] as { structuredContent: { tools: Array<Record<string, unknown>> }; content: Array<{ text: string }> };
     expect(restricted.structuredContent.tools.find((t) => t.name === 'list_customers')?.policy).toEqual({ status: 'restricted', reason: 'few-customers' });
     expect(restricted.content[0]!.text).toMatch(/list_customers\(.*\[Some calls are blocked by policy: few-customers\]/);
     for (const r of [forbidden, restricted]) expect(r.content[0]!.text).not.toMatch(/blocked by policy[^\]]*blocked by the/i);
@@ -119,8 +122,8 @@ describe('search_tools policy marks', () => {
 
   it('a forbidden tool keeps its place among the hits (marked, not hidden)', () => {
     const names = (r: unknown) => (assertEnvelope(r, 'x').data.tools as Array<{ name: string }>).map((t) => t.name);
-    expect(names(res['marked-cedar']!['v2 tool'])).toContain('cancel_order');
-    expect(new Set(names(res['marked-cedar']!['v2 tool']))).toEqual(new Set(names(res['plain-legacy']!['v2 tool'])));
+    expect(names(res.marked!['v2 tool'])).toContain('cancel_order');
+    expect(new Set(names(res.marked!['v2 tool']))).toEqual(new Set(names(res.plain!['v2 tool'])));
   });
 });
 

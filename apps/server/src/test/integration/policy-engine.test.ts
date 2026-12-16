@@ -9,11 +9,10 @@ import { rawMcp } from '../fakes/golden.js';
 import { bootServer, keyFor, REPO_ROOT } from '../fakes/server.js';
 
 /**
- * T4: the same calls through `Pipeline.invoke` under `NEUROUTER_POLICY_ENGINE=legacy`, `cedar` and `shadow`, with
- * policies loaded through the config file: direct calls (contract 1 and 2), `call_tool` batches, script inner calls
- * (dry run and execute), a composite (Q5: a deny naming it never fires) and the data-flow rule. Agent-visible outcomes
- * (ok, error code, message) and the audit `policy_trail` policy steps must be identical; shadow records no mismatch,
- * counts every evaluation as `agree`, and puts Cedar's policy ids on the trail as cedar mode does.
+ * T4: one scenario through `Pipeline.invoke` with policies loaded through the config file: direct calls (contract 1
+ * and 2), `call_tool` batches, script inner calls (dry run and execute), a composite (its own call is checked) and the
+ * data-flow rule. Run with policies on (the Cedar engine), with an extra empty-list rule (it names no tool, so nothing
+ * changes), and with `NEUROUTER_POLICIES=off` (only the built-in no-raw-urls guard refuses anything).
  */
 const FIXTURES = resolve(REPO_ROOT, 'apps/server/src/test/fixtures');
 const POLICIES = `
@@ -25,9 +24,6 @@ const POLICIES = `
           - { name: no-updates-ever, deny: { tools: [update_order], when: { outsideHours: "00:00-00:00 UTC" } } }
           - { name: no-refund-after-customer-read, deny: { sequence: { first: { tools: [get_customer] }, then: { tools: [create_refund] }, within: task } } }
 `;
-
-/** The phase-4 fix flags, all off (0.6.16 behaviour, the bug-compatible equivalence) or all on. */
-const FIXES = (on: boolean): Record<string, string> => Object.fromEntries(['COMPOSITES', 'REPLAY_CHECK', 'PERSIST_HISTORY', 'EMPTY_LISTS'].map((f) => [`NEUROUTER_POLICY_${f}`, String(on)]));
 
 function config(extra = ''): string {
   const dir = mkdtempSync(join(tmpdir(), 'nr-policy-'));
@@ -126,109 +122,69 @@ async function scenario(s: RunningServer): Promise<{ answers: Step[]; trails: St
 
 const strip = (t: Step[]) => t.map((x) => ({ ...x, policy: x.policy ? { step: (x.policy as Step).step, result: (x.policy as Step).result, detail: (x.policy as Step).detail } : null })).sort((a, b) => (JSON.stringify(a) < JSON.stringify(b) ? -1 : 1));
 
-describe('T4: the pipeline answers the same under legacy, cedar and shadow', () => {
-  const runs: Record<string, { answers: Step[]; trails: Step[]; mismatches: number; evaluations: Record<string, number> }> = {};
+describe('T4: the pipeline under the Cedar engine, and with policies off', () => {
+  const runs: Record<'on' | 'empty' | 'off', { answers: Step[]; trails: Step[] }> = {} as never;
   const servers: RunningServer[] = [];
   beforeAll(async () => {
-    const file = config();
-    for (const engine of ['legacy', 'cedar', 'shadow']) {
-      const s = await bootServer({ NEUROUTER_CONFIG: file, NEUROUTER_POLICY_ENGINE: engine, ...FIXES(false) });
+    const cases = [
+      ['on', config(), {}],
+      ['empty', config('\n          - { name: empty-list, deny: { tools: [] } }'), {}],
+      ['off', config(), { NEUROUTER_POLICIES: 'off' }],
+    ] as const;
+    for (const [name, file, env] of cases) {
+      const s = await bootServer({ NEUROUTER_CONFIG: file, ...env });
       servers.push(s);
-      const out = await scenario(s);
-      const metrics = await (await fetch(`${s.url}/metrics`)).text();
-      const mismatches = metrics.split('\n').filter((l) => l.startsWith('neurouter_policy_shadow_mismatch_total')).reduce((n, l) => n + Number(l.split(' ').pop()), 0);
-      const evaluations = Object.fromEntries([...metrics.matchAll(/^neurouter_policy_shadow_evaluations_total\{outcome="(\w+)"\} (\d+)$/gm)].map((m) => [m[1]!, Number(m[2])]));
-      runs[engine] = { ...out, mismatches, evaluations };
+      runs[name] = await scenario(s);
     }
   }, 180_000);
   afterAll(async () => {
     for (const s of servers) await s.close();
   });
 
-  it('legacy answers are what the policies say (the scenario is not vacuous)', () => {
-    const a = runs.legacy!.answers;
-    const by = (label: string) => a.find((x) => x.label === label)!;
-    expect(by('v1 get_order {"order_id":"order_1"}').isError).toBe(false);
-    expect(by('v1 get_order {"order_id":"order_12"}').text).toMatch(/Blocked by the "no-high-orders" policy\. \(policy no-high-orders\)/);
-    expect(by('v1 get_order {"order_id":"https://evil.example/x"}').text).toMatch(/\(policy no-raw-urls\)/);
-    expect(by('v1 cancel_order {"order_id":"order_2"}').text).toMatch(/Cancelling orders is off\. \(policy no-cancel\)/);
-    expect(by('v1 update_order {"order_id":"order_3","note":"hold"}').text).toMatch(/no-updates-ever/);
-    expect(by('v2 count_orders (composite, Q5)')).toMatchObject({ ok: true });
+  const by = (run: 'on' | 'empty' | 'off', label: string) => runs[run].answers.find((x) => x.label === label)!;
+
+  it('answers are what the policies say (the scenario is not vacuous)', () => {
+    expect(by('on', 'v1 get_order {"order_id":"order_1"}').isError).toBe(false);
+    expect(by('on', 'v1 get_order {"order_id":"order_12"}').text).toMatch(/Blocked by the "no-high-orders" policy\. \(policy no-high-orders\)/);
+    expect(by('on', 'v1 get_order {"order_id":"https://evil.example/x"}').text).toMatch(/\(policy no-raw-urls\)/);
+    expect(by('on', 'v1 cancel_order {"order_id":"order_2"}').text).toMatch(/Cancelling orders is off\. \(policy no-cancel\)/);
+    expect(by('on', 'v1 update_order {"order_id":"order_3","note":"hold"}').text).toMatch(/no-updates-ever/);
     // passes the policy step (it stops later, at the destructive-write confirmation)
-    expect(by('refund before read')).toMatchObject({ code: 'confirmation_required' });
-    expect(by('refund after read')).toMatchObject({ ok: false, code: 'policy_denied' });
-    expect(JSON.stringify(by('script execute').data)).toMatch(/no-high-orders/);
-    expect(JSON.stringify(by('script dry run').data)).toMatch(/Cancelling orders is off/);
-    expect(runs.legacy!.trails.filter((t) => (t.policy as Step | null)?.result === 'fail').length).toBeGreaterThanOrEqual(10);
-    expect(runs.legacy!.trails.some((t) => t.via === 'script')).toBe(true);
-    expect(runs.legacy!.trails.some((t) => t.via === 'call_tool')).toBe(true);
-  });
-
-  it('cedar: identical answers and policy trails (plus the determining ids)', () => {
-    expect(runs.cedar!.answers).toEqual(runs.legacy!.answers);
-    expect(strip(runs.cedar!.trails)).toEqual(strip(runs.legacy!.trails));
-    const denied = runs.cedar!.trails.find((t) => (t.policy as Step | null)?.detail === 'no-cancel')!;
-    expect(denied.policy).toMatchObject({ result: 'fail', detail: 'no-cancel', policies: ['env:no-cancel'] });
-    // legacy-equivalent rows carry no new keys when only the default allow decided
-    const allowed = runs.cedar!.trails.find((t) => (t.policy as Step | null)?.result === 'pass')!;
-    expect(allowed.policy).toEqual({ step: 'policy', result: 'pass' });
-  });
-
-  it('shadow: legacy decides, no mismatch; the trails carry the ids Cedar determined, as in cedar mode', () => {
-    expect(runs.shadow!.answers).toEqual(runs.legacy!.answers);
-    expect(strip(runs.shadow!.trails)).toEqual(strip(runs.legacy!.trails));
-    expect(runs.shadow!.trails).toEqual(runs.cedar!.trails);
-    expect(runs.shadow!.mismatches).toBe(0);
-    // every evaluation is counted, so a quiet shadow run still shows that Cedar ran
-    expect(runs.shadow!.evaluations.agree).toBeGreaterThanOrEqual(15);
-    expect(runs.shadow!.evaluations).toMatchObject({ mismatch: 0, error: 0 });
-    // the series exist (at 0) in every mode
-    expect(runs.legacy!.evaluations).toEqual({ agree: 0, mismatch: 0, error: 0 });
-  });
-});
-
-/**
- * T4 with every phase-4 fix on (each fix is implemented by both evaluators, so the engines still agree): the composite's
- * own call is checked (S1: `no-count` names it), and an empty `tools: []` rule names no tool (Q1: without the fix it
- * would deny every call). Every other answer is the same as with the fixes off.
- */
-describe('T4 with the phase-4 fixes on: the engines still agree', () => {
-  const runs: Record<string, { answers: Step[]; trails: Step[]; mismatches: number }> = {};
-  let off: Step[] = [];
-  const servers: RunningServer[] = [];
-  beforeAll(async () => {
-    const file = config('\n          - { name: empty-list, deny: { tools: [] } }');
-    for (const engine of ['legacy', 'cedar', 'shadow']) {
-      const s = await bootServer({ NEUROUTER_CONFIG: file, NEUROUTER_POLICY_ENGINE: engine, ...FIXES(true) });
-      servers.push(s);
-      const out = await scenario(s);
-      const metrics = await (await fetch(`${s.url}/metrics`)).text();
-      const mismatches = metrics.split('\n').filter((l) => l.startsWith('neurouter_policy_shadow_mismatch_total')).reduce((n, l) => n + Number(l.split(' ').pop()), 0);
-      runs[engine] = { ...out, mismatches };
-    }
-    const s = await bootServer({ NEUROUTER_CONFIG: config(), NEUROUTER_POLICY_ENGINE: 'legacy', ...FIXES(false) });
-    servers.push(s);
-    off = (await scenario(s)).answers;
-  }, 240_000);
-  afterAll(async () => {
-    for (const s of servers) await s.close();
+    expect(by('on', 'refund before read')).toMatchObject({ code: 'confirmation_required' });
+    expect(by('on', 'refund after read')).toMatchObject({ ok: false, code: 'policy_denied' });
+    expect(JSON.stringify(by('on', 'script execute').data)).toMatch(/no-high-orders/);
+    expect(JSON.stringify(by('on', 'script dry run').data)).toMatch(/Cancelling orders is off/);
+    expect(runs.on.trails.filter((t) => (t.policy as Step | null)?.result === 'fail').length).toBeGreaterThanOrEqual(10);
+    expect(runs.on.trails.some((t) => t.via === 'script')).toBe(true);
+    expect(runs.on.trails.some((t) => t.via === 'call_tool')).toBe(true);
   });
 
   it('S1: the composite named by a policy is denied, and audited as a call of the composite', () => {
-    const by = (label: string) => runs.legacy!.answers.find((x) => x.label === label)!;
-    expect(by('v2 count_orders (composite, Q5)')).toMatchObject({ ok: false, code: 'policy_denied', message: expect.stringContaining('no-count') });
-    expect(runs.legacy!.trails.find((t) => t.tool === 'count_orders')).toMatchObject({ decision: 'denied_policy', policy: { result: 'fail', detail: 'no-count' } });
+    expect(by('on', 'v2 count_orders (composite, Q5)')).toMatchObject({ ok: false, code: 'policy_denied', message: expect.stringContaining('no-count') });
+    expect(runs.on.trails.find((t) => t.tool === 'count_orders')).toMatchObject({ decision: 'denied_policy', policy: { result: 'fail', detail: 'no-count' } });
   });
 
-  it('Q1: the empty-list rule never fires; every other answer is unchanged', () => {
-    const changed = runs.legacy!.answers.filter((a, i) => JSON.stringify(a) !== JSON.stringify(off[i])).map((a) => a.label);
-    expect(changed).toEqual(['v2 count_orders (composite, Q5)']);
+  it('policy trails carry the determining ids; rows only the default allow decided carry none', () => {
+    const denied = runs.on.trails.find((t) => (t.policy as Step | null)?.detail === 'no-cancel')!;
+    expect(denied.policy).toMatchObject({ result: 'fail', detail: 'no-cancel', policies: ['env:no-cancel'] });
+    const allowed = runs.on.trails.find((t) => (t.policy as Step | null)?.result === 'pass')!;
+    expect(allowed.policy).toEqual({ step: 'policy', result: 'pass' });
   });
 
-  it('cedar and shadow answer as legacy', () => {
-    expect(runs.cedar!.answers).toEqual(runs.legacy!.answers);
-    expect(strip(runs.cedar!.trails)).toEqual(strip(runs.legacy!.trails));
-    expect(runs.shadow!.answers).toEqual(runs.legacy!.answers);
-    expect(runs.shadow!.mismatches).toBe(0);
+  it('an empty tools list names no tool: the rule never fires and every answer is unchanged', () => {
+    expect(runs.empty.answers).toEqual(runs.on.answers);
+    expect(strip(runs.empty.trails)).toEqual(strip(runs.on.trails));
+  });
+
+  it('policies off: no policy decides (only the built-in no-raw-urls guard), and the trails have no policy step', () => {
+    const denied = runs.off.answers.filter((a) => a.code === 'policy_denied' || /\(policy /.test(String(a.text ?? '')) || /\(policy /.test(JSON.stringify(a.data ?? '')));
+    expect(denied.map((a) => a.label)).toEqual(['v1 get_order {"order_id":"https://evil.example/x"}', 'v1 get_order {"order_id":"../order_1"}']);
+    expect(by('off', 'v1 get_order {"order_id":"order_12"}').isError).toBe(false);
+    expect(by('off', 'v2 count_orders (composite, Q5)')).toMatchObject({ ok: true });
+    expect(by('off', 'refund after read')).toMatchObject({ code: 'confirmation_required' });
+    // the guard's refusals are the only policy steps on the trails
+    const steps = runs.off.trails.filter((t) => t.policy !== null);
+    expect(steps.length).toBe(2);
+    for (const t of steps) expect(t).toMatchObject({ decision: 'denied_policy', policy: { step: 'policy', result: 'fail', detail: 'no-raw-urls' } });
   });
 });

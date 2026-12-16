@@ -15,6 +15,11 @@ logLevel: info
 # Console "Report an issue" button target (NEUROUTER_ISSUE_URL): a new-issue URL, or "off" to hide the button.
 # Empty: the public repository's new-issue page.
 issueUrl: ""
+# Policies at pipeline step 6, decided by the Cedar engine (NEUROUTER_POLICIES). false skips the policy step
+# (shorthand rules, native Cedar, the org layer, the default effect and approvals); kill switches, scopes,
+# read-only and argument validation still apply.
+policies:
+  enabled: true
 
 database:
   # Postgres URL (pgvector extension required). Use existingSecret in production.

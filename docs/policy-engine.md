@@ -1,39 +1,56 @@
-# Policy engine: flags, script runs and dry-run plans
+# Policy engine: the switch, script runs and dry-run plans
 
-Neurouter checks every tool call against the environment's policies (pipeline step 6). This page covers the
-runtime switches of the policy engine, the fixes that ship behind them, the `scripts/run` action, the policy
-information in dry-run plans, and the principal attributes policies can read.
+Neurouter checks every tool call against the environment's policies (pipeline step 6) with the
+[Cedar](https://www.cedarpolicy.com/) engine. This page covers the on/off switch, the behaviour that used to sit
+behind flags, the `scripts/run` action, the policy information in dry-run plans, and the principal attributes
+policies can read.
 
-## Engines
+## Turning policies on or off
 
-`NEUROUTER_POLICY_ENGINE` selects the evaluator:
+Cedar is the only policy engine. One switch turns the policy step on or off:
 
-| Value | Decides | Notes |
-|---|---|---|
-| `legacy` (default) | The YAML evaluator | The Cedar engine is not loaded. |
-| `shadow` | The YAML evaluator | Cedar runs beside it; disagreements are logged and counted (`neurouter_policy_shadow_mismatch_total`). |
-| `cedar` | Cedar | YAML rules compile to Cedar. An evaluation error denies the call (`nr:policy-error`). |
+| `NEUROUTER_POLICIES` | What happens |
+|---|---|
+| `on` (default) | Cedar decides every call. Shorthand rules compile to Cedar; the built-ins, the organization and environment layers, native Cedar, `defaultEffect` and approval policies all apply. An evaluation error denies the call (`nr:policy-error`). |
+| `off` | The policy step is skipped. No shorthand rule, native Cedar policy, organization rule, `defaultEffect: deny` or approval policy is evaluated; the Cedar engine is not loaded. |
+
+With policies off, these still apply:
+
+- kill switches (tool, environment, code mode), credential scopes, the read-only default (writes off unless the
+  environment enables them) and write confirmations;
+- argument validation against the tool's schema;
+- the built-in `no-raw-urls` guard: a path argument holding an absolute URL or `..` is refused
+  (`policy_denied`, policy `no-raw-urls`), as with policies on.
+
+Also with policies off:
+
+- `search_tools` shows no policy marks, and dry-run plans carry no `policy`, `blocked` or `preflight` fields;
+- approvals are off: a script whose writes an approval policy names runs like any other script (with its usual
+  confirmations), and no approval is requested;
+- policies can still be published and validated (API, console, `neurouter.yaml`). The console and the API say that
+  they are not enforced (`engine.enabled: false`, `engine.notEnforced`), and a publish returns a `not_enforced`
+  warning.
+
+The server logs the state at startup (`policies on: …` or `policies off: …`). In Helm, set `policies.enabled`
+(default `true`).
+
+`NEUROUTER_POLICY_ENGINE`, `NEUROUTER_POLICY_COMPOSITES`, `NEUROUTER_POLICY_REPLAY_CHECK`,
+`NEUROUTER_POLICY_PERSIST_HISTORY`, `NEUROUTER_POLICY_EMPTY_LISTS` and `NEUROUTER_CEDAR_AUTHORING` were removed.
+If one of them is still set, the server logs one warning at startup and ignores it.
 
 Where policies are stored, the organization and environment layers, native Cedar authoring, revisions and the CLI are
-described in [policies.md](policies.md). Native Cedar and `defaultEffect: deny` are enforced only by `cedar`.
+described in [policies.md](policies.md).
 
-## Fix flags
+## Standard behaviour (formerly behind flags)
 
-Four known problems of the YAML policies are fixed behind their own flags. Each fix is implemented by both
-evaluators, so `shadow` still compares like with like, and each can be set explicitly in any engine mode
-(`true`/`false`). When a flag is unset:
+These fixes used to sit behind their own flags. They are now how the policy step always works:
 
-- the three fixes that can only **add** denies are **on** with `NEUROUTER_POLICY_ENGINE=cedar` and off otherwise;
-- the fix that **removes** denies (empty lists) is **off** in every mode.
-
-So a deployment that changes no setting behaves exactly as before.
-
-| Flag | Unset | What changes when on |
-|---|---|---|
-| `NEUROUTER_POLICY_COMPOSITES` | on in `cedar` | A composite tool's own call is checked before its script runs: a tool kill switch on the composite's name, and policies on its name, tags and arguments. Before, only its inner calls were checked, so a rule or kill switch naming a composite never applied. Composites also get discovery marks. |
-| `NEUROUTER_POLICY_REPLAY_CHECK` | on in `cedar` | When a script's execute pass answers a read from its dry run (read reuse), the read goes through the policy step again, at execute time and with the execute pass's history. Before, the dry run's decision was reused. A refused replay is audited and raised in the script like any refused call. |
-| `NEUROUTER_POLICY_PERSIST_HISTORY` | on in `cedar` | The data-flow history of a task (the tools and tags of its successful calls, used by `sequence` rules) is stored in the database. Another instance, or the same one after a restart, sees it. Before, it lived in one process's memory and held the last 200 calls. |
-| `NEUROUTER_POLICY_EMPTY_LISTS` | off | `tools: []` or `tags: []` in a rule names no tool. Before, an empty list was no constraint, so a rule with `tools: []` and nothing else denied every call. |
+| Behaviour | What it means |
+|---|---|
+| Composites are checked | A composite tool's own call is checked before its script runs: a tool kill switch on the composite's name, and policies on its name, tags and arguments. Its inner calls are checked as before. Composites get discovery marks like other tools. |
+| Replayed reads are checked again | When a script's execute pass answers a read from its dry run (read reuse), the read goes through the policy step again, at execute time and with the execute pass's history. A refused replay is audited and raised in the script like any refused call. |
+| Task history is persisted | The data-flow history of a task (the tools and tags of its successful calls, used by `sequence` rules) is stored in the database, so another instance, or the same one after a restart, sees it. |
+| An empty list names no tool | `tools: []` or `tags: []` in a rule names no tool. A rule whose only selector is empty lists never fires, and the compiler warns about it. A `sequence.first` of empty lists names no earlier call. |
 
 ### Persisted data-flow history
 
@@ -49,17 +66,15 @@ So a deployment that changes no setting behaves exactly as before.
 
 ### Empty lists
 
-With `NEUROUTER_POLICY_EMPTY_LISTS=true`:
-
 ```yaml
 - name: nothing
   deny: { tools: [] }                       # never fires (the compiler warns)
 - name: by-tag
-  deny: { tools: [], tags: [git] }          # applies to tools tagged git, as before
+  deny: { tools: [], tags: [git] }          # applies to tools tagged git
 ```
 
-Check existing rules before turning it on: a rule written as `tools: []` to mean "every tool" stops denying.
-Remove the empty list (`deny: { when: … }` applies to every tool).
+A rule written as `tools: []` to mean "every tool" denies nothing. Remove the empty list instead
+(`deny: { when: … }` applies to every tool).
 
 ## `Action::"scripts/run"`
 
@@ -75,7 +90,7 @@ Each `run_script` call is checked once, before quotas and before the script runs
 
 Only native Cedar policies can name this action. Compiled YAML rules are scoped to `Action::"tools/call"`, so the
 YAML shorthand has no way to target script runs (to turn code mode off, use the `code_mode` kill switch or the
-environment's `codeMode` setting). With the `legacy` engine, or without native policies, nothing is evaluated.
+environment's `codeMode` setting). Without native policies, or with policies off, nothing is evaluated.
 
 ```cedar
 @id("no-large-scripts") @message("Scripts over 8 KB are not allowed.")
@@ -88,8 +103,7 @@ when { principal.purpose == "eval" && context.env.kind == "prod" };
 ```
 
 A refusal answers `policy_denied` ("… (policy <id>) The script was not run.") and is audited as a `script_run` with
-decision `denied_policy`. Composite tools are tools, not script runs: their own call is checked as a tool call
-(`NEUROUTER_POLICY_COMPOSITES`).
+decision `denied_policy`. Composite tools are tools, not script runs: their own call is checked as a tool call.
 
 Scope tool policies with `action in Action::"tools/call"`. An unscoped policy that reads a tool attribute
 (`forbid (principal, action, resource) when { resource.destructive }`) errors on a script run, whose resource is a
@@ -98,13 +112,13 @@ server, and the error denies the run.
 ## Policy outcomes in dry-run plans
 
 When the environment has policies, a dry run tells the agent what the policies said before anything executes.
-Without policies the answers are unchanged.
+Without policies, or with policies off, the answers are unchanged.
 
 - **Each planned call** carries `policy`:
   - `{"decision": "allow"}`: it passed the policy step;
   - `{"decision": "restricted", "reason": "…"}`: it passed, but a policy may still deny it at execute time (by
     argument values, the time of day or the task's earlier calls);
-  - `policies`: the ids of the policies that decided (Cedar), when other than the default allow.
+  - `policies`: the ids of the policies that decided, when other than the default allow.
 - **`blocked`**: the calls a policy refused during the dry run, as `{fn, policy, message}`.
 - **`preflight`**: the functions the script names, by policy status: `forbidden` (denied whatever the arguments,
   with the reason), `restricted` (some calls may be denied) and `allowed`.

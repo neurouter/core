@@ -3,15 +3,16 @@ import { likeExpression } from './like.js';
 import type { ApprovalSpec } from './approval.js';
 
 /**
- * YAML `policies:` → Cedar (§10.1). One `forbid` per rule, in list order, plus the built-ins. Bug-compatible with the
- * legacy evaluator (§2 Q1–Q4): `tools: []` constrains nothing, `sequence` ignores `tools`/`tags`, `argMatches` reads
- * top-level args through the legacy string view, an unparseable `outsideHours` never fires.
+ * YAML `policies:` → Cedar (§10.1). One `forbid` per rule, in list order, plus the built-ins. Semantics of the
+ * shorthand: an empty `tools: []` / `tags: []` names no tool (a rule whose selector is only empty lists never fires),
+ * `sequence` ignores `tools`/`tags`, `argMatches` reads top-level args through their string view (strings as they
+ * are, anything else as JSON), an unparseable `outsideHours` never fires.
  *
  * Pure: request data never enters the text. Regexes that are not literals become `context.derived.<key>` booleans the
- * runtime computes with the legacy code; `outsideHours` zones become `context.time.local["<zone>"]` minutes of day.
+ * runtime computes in JS; `outsideHours` zones become `context.time.local["<zone>"]` minutes of day.
  */
 
-/** A shorthand rule as stored (`environments.policies`); the shape the legacy evaluator reads. */
+/** A shorthand rule as stored (`environments.policies`). */
 export interface ShorthandPolicy {
   name: string;
   deny: {
@@ -31,7 +32,7 @@ export interface DerivedRegex {
 }
 
 export interface PolicyMeta {
-  /** Name reported to agents and in `policy_trail.detail` (the legacy name for compiled rules). */
+  /** Name reported to agents and in `policy_trail.detail` (the rule's own name for compiled shorthand rules). */
   name: string;
   message: string;
   /** Precedence among denies: lower wins (built-ins, then org, then env in file order). */
@@ -75,10 +76,10 @@ export const NR_DEFAULT_DENY = 'nr:default-deny';
 export const NR_POLICY_ERROR = 'nr:policy-error';
 /** A call that depends on the principal while its IdP groups are unknown (fail closed). */
 export const NR_GROUPS_UNKNOWN = 'nr:groups-unknown';
-/** The legacy built-in's name (`policy_trail.detail`, agent message). */
-export const LEGACY_NO_RAW_URLS = 'no-raw-urls';
+/** The built-in's reported name (`policy_trail.detail`, agent message). */
+export const NO_RAW_URLS_NAME = 'no-raw-urls';
 
-/** The runtime parser of the legacy `outsideHours` (looser than the zod rule; §2 Q4). */
+/** The runtime parser of `outsideHours` (looser than the zod rule; §2 Q4). */
 export const OUTSIDE_HOURS_RUNTIME_RE = /^(\d{1,2}):(\d{2})-(\d{1,2}):(\d{2})(?:\s+(\S+))?$/;
 
 export function parseOutsideHours(spec: string): { start: number; end: number; zone: string } | null {
@@ -93,14 +94,14 @@ type Matcher = { tags?: string[]; tools?: string[] } | undefined;
 export const onlyEmptyLists = (sel: Matcher): boolean => Boolean(sel && !sel.tools?.length && !sel.tags?.length && (sel.tools !== undefined || sel.tags !== undefined));
 
 /**
- * Legacy `matches(sel, tool, tags)` over a tool name and tag set expression; null = always true. `emptyNamesNothing`
- * (the Q1 fix): an empty list names no tool instead of every tool, so a selector of empty lists only is `false`.
+ * A selector over a tool name and tag set expression; null = always true. An empty list names no tool, so a selector
+ * of empty lists only is `false`.
  */
-function matcherExpr(sel: Matcher, name: string, tags: string, needs: Set<string>, emptyNamesNothing = false): string | null {
+function matcherExpr(sel: Matcher, name: string, tags: string, needs: Set<string>): string | null {
   if (!sel) return null;
   const tools = sel.tools?.length ? sel.tools : null;
   const tagList = sel.tags?.length ? sel.tags : null;
-  if (!tools && !tagList) return emptyNamesNothing && onlyEmptyLists(sel) ? 'false' : null;
+  if (!tools && !tagList) return onlyEmptyLists(sel) ? 'false' : null;
   const parts: string[] = [];
   if (tools) {
     parts.push(`${cedarStringSet(tools)}.contains(${name})`);
@@ -114,20 +115,20 @@ function matcherExpr(sel: Matcher, name: string, tags: string, needs: Set<string
 }
 
 /**
- * Legacy `history.some((h) => h.ok && matches(first, h.tool, h.tags))` over the task summary: an ok call was one of
- * the tools or carried one of the tags; with no tools and no tags, any ok call.
+ * `history.some((h) => h.ok && selects(first, h.tool, h.tags))` over the task summary: an ok call was one of the tools
+ * or carried one of the tags; with no selector, any ok call; with only empty lists, none.
  */
-function historyExpr(sel: Matcher, emptyNamesNothing = false): string {
+function historyExpr(sel: Matcher): string {
   const tools = sel?.tools?.length ? sel.tools : null;
   const tags = sel?.tags?.length ? sel.tags : null;
-  if (!tools && !tags) return emptyNamesNothing && onlyEmptyLists(sel) ? 'false' : '!context.task.ok_tools.isEmpty()';
+  if (!tools && !tags) return onlyEmptyLists(sel) ? 'false' : '!context.task.ok_tools.isEmpty()';
   const parts: string[] = [];
   if (tools) parts.push(`context.task.ok_tools.containsAny(${cedarStringSet(tools)})`);
   if (tags) parts.push(`context.task.ok_tags.containsAny(${cedarStringSet(tags)})`);
   return parts.join(' || ');
 }
 
-/** Object.prototype member names: the legacy `args[k]` reads them through the prototype, so they stay on the JS path. */
+/** Object.prototype member names: `args[k]` reads them through the prototype in JS, so they stay on the JS path. */
 const INHERITED = (k: string) => k in Object.prototype;
 
 const isRegexValid = (re: string) => {
@@ -144,11 +145,6 @@ export interface CompileOptions {
   scope?: 'env' | 'org';
   /** First `order` value of this layer's rules. */
   orderBase?: number;
-  /**
-   * The Q1 fix (`NEUROUTER_POLICY_EMPTY_LISTS`): `tools: []` / `tags: []` name no tool. Off: bug-compatible with the
-   * legacy evaluator, where an empty list is no constraint (so `tools: []` alone denies every tool).
-   */
-  emptyListsNameNothing?: boolean;
   /** First index of this layer's `context.derived.re_<n>` keys (layers compiled apart share one `derived` record). */
   derivedBase?: number;
 }
@@ -157,7 +153,6 @@ export interface CompileOptions {
 export function compileShorthand(rules: readonly ShorthandPolicy[], o: CompileOptions = {}): CompiledPolicySet {
   const scope = o.scope ?? 'env';
   const base = o.orderBase ?? 1;
-  const q1 = o.emptyListsNameNothing === true;
   const policies: Record<string, string> = {};
   const meta: Record<string, PolicyMeta> = {};
   const derived: DerivedRegex[] = [];
@@ -168,7 +163,7 @@ export function compileShorthand(rules: readonly ShorthandPolicy[], o: CompileOp
   let task = false;
 
   policies[NR_NO_RAW_URLS] = `@id(${cedarString(NR_NO_RAW_URLS)})\nforbid (principal, action in Action::"tools/call", resource)\nwhen { context.derived.nr_raw_url };`;
-  meta[NR_NO_RAW_URLS] = { name: LEGACY_NO_RAW_URLS, message: '', order: 0, effect: 'forbid', source: 'builtin' };
+  meta[NR_NO_RAW_URLS] = { name: NO_RAW_URLS_NAME, message: '', order: 0, effect: 'forbid', source: 'builtin' };
 
   const used = new Set<string>();
   rules.forEach((p, i) => {
@@ -178,12 +173,12 @@ export function compileShorthand(rules: readonly ShorthandPolicy[], o: CompileOp
     const d = p.deny;
     const conds: string[] = [];
     if (d.sequence) {
-      const then = matcherExpr(d.sequence.then, 'resource.name', 'resource.tags', resource, q1);
+      const then = matcherExpr(d.sequence.then, 'resource.name', 'resource.tags', resource);
       if (then) conds.push(then);
-      conds.push(historyExpr(d.sequence.first, q1));
+      conds.push(historyExpr(d.sequence.first));
       task = true;
     } else {
-      const sel = matcherExpr({ ...(d.tools ? { tools: d.tools } : {}), ...(d.tags ? { tags: d.tags } : {}) }, 'resource.name', 'resource.tags', resource, q1);
+      const sel = matcherExpr({ ...(d.tools ? { tools: d.tools } : {}), ...(d.tags ? { tags: d.tags } : {}) }, 'resource.name', 'resource.tags', resource);
       if (sel) conds.push(sel);
       if (sel === 'false') warnings.push(`${p.name}: an empty tools/tags list names no tool; the rule never fires`);
     }
