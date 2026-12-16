@@ -15,7 +15,12 @@ Report vulnerabilities privately through GitHub security advisories on `neuroute
 - API keys and OAuth tokens are HMAC-SHA256 hashed with `HASH_PEPPER`; OAuth tokens are audience-bound
   to one `/mcp/{server}/{env}`; external JWTs are verified (iss, aud, exp, RS256/ES256/EdDSA only).
 - The audit log is hash-chained with HMAC-signed checkpoints; tool calls fail closed when it cannot
-  keep up.
+  keep up. Text that is not well-formed Unicode (a lone UTF-16 surrogate, `"\ud800"` in JSON) is refused in MCP
+  arguments (`invalid_args`) and console API bodies (422); where it can't be refused (upstream responses), audit
+  rows store and hash each lone surrogate as U+FFFD, so the stored row is the hashed row. A row the writer can't
+  store is replaced by an `audit.write_failed` record instead of blocking the others.
+- `/metrics` is open unless `NEUROUTER_METRICS_TOKEN` is set (then it needs `Authorization: Bearer <token>`):
+  set it wherever `/metrics` is reachable from outside a private network.
 
 ## Code mode threat model
 

@@ -47,9 +47,6 @@ data:
   {{- with .Values.archive.url }}
   AUDIT_ARCHIVE_URL: {{ . | quote }}
   {{- end }}
-  {{- with .Values.metrics.token }}
-  METRICS_TOKEN: {{ . | quote }}
-  {{- end }}
   OTEL_SDK_DISABLED: {{ not .Values.otel.enabled | quote }}
   OTEL_EXPORTER_OTLP_ENDPOINT: {{ .Values.otel.endpoint | quote }}
   OTEL_SERVICE_NAME: neurouter

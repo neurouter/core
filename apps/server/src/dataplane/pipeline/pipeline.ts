@@ -25,6 +25,7 @@ import type { AuditEventInput } from '../../kernel/audit/types.js';
 import type { QuotaEnforcer, QuotaOp } from '../../kernel/quotas/quotas.js';
 import type { TenantRef } from '../../kernel/tenancy/types.js';
 import { hashCanonical } from '../../kernel/lib/jcs.js';
+import { ARG_LIMITS, findIllFormed, illFormedText, pointerOf } from '../../kernel/lib/well-formed.js';
 import { newId } from '../../kernel/lib/ids.js';
 import type { Metrics } from '../../kernel/observability/metrics.js';
 import type { CredentialResolver } from '../http/credentials.js';
@@ -380,8 +381,17 @@ export class Pipeline {
     }
     step('read_only', tool.risk.write ? 'pass' : 'skip');
 
-    // 5 arguments. Contract 2 first takes out its own (cursor, limit, fields; contract-v2 §2.1, D6) and checks them;
-    // then overlay defaults and ajv against the upstream input schema (compiled per defHash)
+    // 5 arguments. Every string well-formed Unicode first (MCP calls are checked at the boundary, `Dispatcher.call`;
+    // this also covers script calls and other callers): one that is not can't be hashed, bound or sent faithfully.
+    // Contract 2 then takes out its own (cursor, limit, fields; contract-v2 §2.1, D6) and checks them; then overlay
+    // defaults and ajv against the upstream input schema (compiled per defHash)
+    const illFormed = findIllFormed(rawArgs, ARG_LIMITS);
+    if (illFormed) {
+      const at = pointerOf(illFormed.path);
+      const why = illFormedText(illFormed);
+      step('arguments', 'fail', `${at || '/'} ${illFormed.problem}`);
+      return fail('allowed', 'invalid_args', 'invalid_args', `Invalid arguments for ${tool.name}: ${at || 'the arguments'} ${why}; ${tool.name} was not called.`, { errors: `${at} ${why}` }, { spec: { args: {}, issues: [{ path: at, keyword: 'wellFormed', params: { problem: illFormed.problem }, message: why }], next: [] } });
+    }
     const plan: PagingPlan | null = ctx.contract === 2 && tool.kind !== 'composite' ? pagingPlan(tool) : null;
     const own = plan && ctx.via !== 'script' ? splitArgs(plan, rawArgs, { where: listFiltersOn(ctx) }) : null;
     const extraArgs: Record<string, unknown> = {};

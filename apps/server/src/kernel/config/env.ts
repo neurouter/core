@@ -228,6 +228,12 @@ export const EnvFields = z
     METRICS_ENABLED: zBool.default(true),
     /** `server`/`environment` labels on Prometheus series (spec §12.1; the cloud turns them off: slugs repeat across tenants). */
     METRICS_PER_SERVER_LABELS: zBool.default(true),
+    /**
+     * Optional bearer token for `/metrics`: when set, Prometheus must send `Authorization: Bearer <token>`; unset,
+     * `/metrics` stays open (expose it only on a private network). Multi-tenant and public deployments should set it.
+     */
+    NEUROUTER_METRICS_TOKEN: opt(z.string()),
+    /** The older name of NEUROUTER_METRICS_TOKEN (still read; NEUROUTER_METRICS_TOKEN wins). */
     METRICS_TOKEN: opt(z.string()),
     OTEL_SDK_DISABLED: zBool.default(true),
     /** Built web app. Relative paths resolve against the server package directory. */

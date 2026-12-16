@@ -12,18 +12,7 @@ spec:
     - port: http
       path: /metrics
       interval: {{ .Values.metrics.serviceMonitor.interval }}
-      {{- if .Values.metrics.token }}
-      bearerTokenSecret: { name: {{ include "neurouter-core.fullname" . }}-metrics, key: token }
+      {{- if or .Values.metrics.token .Values.metrics.existingSecret }}
+      bearerTokenSecret: { name: {{ include "neurouter-core.metricsSecret" . }}, key: NEUROUTER_METRICS_TOKEN }
       {{- end }}
----
-{{- if .Values.metrics.token }}
-apiVersion: v1
-kind: Secret
-metadata:
-  name: {{ include "neurouter-core.fullname" . }}-metrics
-  labels: {{- include "neurouter-core.labels" . | nindent 4 }}
-type: Opaque
-stringData:
-  token: {{ .Values.metrics.token | quote }}
-{{- end }}
 {{- end }}

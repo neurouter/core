@@ -102,7 +102,10 @@ otel:
   endpoint: http://otel-collector:4318
 
 metrics:
-  token: ""                   # optional bearer for /metrics
+  # Optional bearer token for /metrics (NEUROUTER_METRICS_TOKEN): when set, scrapers must send
+  # `Authorization: Bearer <token>` (the ServiceMonitor does). Empty: /metrics is open; keep it off public ingress.
+  token: ""                   # stored in a Secret
+  existingSecret: ""          # or a secret with key NEUROUTER_METRICS_TOKEN (wins over token)
   serviceMonitor:
     enabled: false
     interval: 30s

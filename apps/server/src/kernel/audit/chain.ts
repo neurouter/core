@@ -14,6 +14,11 @@ import { createHash } from 'node:crypto';
  *
  * Every tenant has its own chain: a row's `prev_hash` is the hash of the previous row of the same
  * tenant, so a tenant can verify and export its chain without seeing other tenants' hashes.
+ *
+ * Every string a row holds (text columns, and keys and strings inside JSON columns) is well-formed Unicode: the
+ * writer replaces each lone UTF-16 surrogate with U+FFFD (`toWellFormed`) before the row is stored and hashed
+ * (writer.ts `prepare`), and truncation never splits a surrogate pair. So `entry_body` always canonicalizes, and the
+ * row as stored (and read back for verification and export) is exactly the value that was hashed.
  */
 export const CHAIN_FIELDS = [
   'seq', 'id', 'ts', 'kind', 'request_id', 'user_id', 'api_key_id', 'oauth_client_id', 'client_name',

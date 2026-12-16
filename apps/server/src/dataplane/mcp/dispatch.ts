@@ -13,7 +13,7 @@ import { scriptApiFor, toolExample, type ScriptRunner } from '../code/run-script
 import { firstSentence, pyCallText } from '@neurouter/compiler';
 import { opFor, opsDefinition, reportEnabled, type OpsOp, type OpsTools } from '../ops/ops.js';
 import type { TaskTracker } from '../tasks/tracker.js';
-import { errorDraft, okDraft, type Draft } from '../envelope/draft.js';
+import { errorDraft, okDraft, type ArgIssue, type Draft } from '../envelope/draft.js';
 import { EnvelopeRenderer, errorInfoFor, TypedSchemaIssues } from '../envelope/render.js';
 import { closestNames, exampleArgs } from '../envelope/relations.js';
 import { TaskStateSource } from '../envelope/state.js';
@@ -22,6 +22,7 @@ import { v1Result, withExtraText } from '../envelope/v1.js';
 import { agentInputSchema, listedTools, visibleTools, type Surface } from './surface.js';
 import { BATCH_MAX, readCallShape } from './call-shape.js';
 import type { ErrorInfo } from '../envelope/types.js';
+import { ARG_LIMITS, cutWellFormed, findIllFormed, illFormedText, pointerOf, printable } from '../../kernel/lib/well-formed.js';
 import { joinHints } from '../envelope/hint.js';
 import { adaptiveCount, coverage, matchCount, matchLabel, parseSearchArgs, scopeTie, SEARCH_DEPTH, searchPageTotal, SEARCH_MAX_LIMIT, serverWords, WEAK_COVERAGE, type MatchLabel } from './search-answer.js';
 import { pagingPlan } from '../paging/plan.js';
@@ -92,6 +93,35 @@ export function policyNote(p: NonNullable<SearchItem['policy']>): string {
   return p.status === 'forbidden' ? `Blocked by policy for you: ${p.reason}` : `Some calls are blocked by policy: ${p.reason}`;
 }
 
+/**
+ * The MCP boundary check (every `tools/call`: API tools, `call_tool` and its batches, `run_script` code and inputs,
+ * `search_tools` queries, ops tools): a tool name or argument that is not well-formed Unicode (a lone UTF-16
+ * surrogate, which JSON can spell as `"\ud800"`), or arguments nested or sized past `ARG_LIMITS`, is `invalid_args`
+ * naming the path; nothing runs. Such a string has no UTF-8 form: it cannot be hashed (RFC 8785), audited as sent
+ * or passed upstream faithfully. Null when the call is fine.
+ */
+export function illFormedCall(name: string, args: Record<string, unknown>): { name: string; out: Routed } | null {
+  const shown = printable(name);
+  let at: string;
+  let why: string;
+  let issue: ArgIssue;
+  if (!name.isWellFormed()) {
+    at = 'the tool name';
+    why = 'is not valid Unicode text (it contains a lone UTF-16 surrogate)';
+    issue = { path: '', keyword: 'wellFormed', params: { field: 'name', problem: 'lone_surrogate' }, message: `the tool name ${why}` };
+  } else {
+    const f = findIllFormed(args, ARG_LIMITS);
+    if (!f) return null;
+    at = pointerOf(f.path) || 'the arguments';
+    why = illFormedText(f);
+    issue = { path: pointerOf(f.path), keyword: 'wellFormed', params: { problem: f.problem }, message: why };
+  }
+  const message = `Invalid arguments for ${shown}: ${at} ${why}`;
+  const text = `${message}; nothing was called. Send text as valid UTF-8 (in JSON, a \\uD800-\\uDFFF escape must be half of a surrogate pair).`;
+  const safe = name.toWellFormed();
+  return { name: safe, out: { kind: 'reply', result: errorResult(text, null, 'invalid_args'), draft: errorDraft({ code: 'invalid_args', message, text: text.length <= BUDGET.messageChars ? text : cutWellFormed(`${message}; nothing was called.`, BUDGET.messageChars), name: safe, args: {}, issues: [issue], next: [] }) } };
+}
+
 /** What a route produced before rendering: both renderings, or a protocol-level answer. */
 type Routed =
   | {
@@ -137,6 +167,8 @@ export class Dispatcher {
   }
 
   async call(ctx: RunContext, name: string, args: Record<string, unknown>, surface: Surface, confirmer: Confirmer | null, signal?: AbortSignal): Promise<DispatchResult> {
+    const refused = illFormedCall(name, args);
+    if (refused) return this.finish(ctx, refused.name, {}, refused.out);
     return this.finish(ctx, name, args, await this.route(ctx, name, args, surface, confirmer, signal));
   }
 

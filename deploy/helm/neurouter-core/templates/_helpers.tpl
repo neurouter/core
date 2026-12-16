@@ -19,6 +19,7 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- define "neurouter-core.dbSecret" -}}{{ .Values.database.existingSecret | default (printf "%s-db" (include "neurouter-core.fullname" .)) }}{{- end -}}
 {{- define "neurouter-core.cryptoSecret" -}}{{ .Values.crypto.existingSecret | default (printf "%s-crypto" (include "neurouter-core.fullname" .)) }}{{- end -}}
 {{- define "neurouter-core.executorSecret" -}}{{ .Values.executor.token.existingSecret | default (printf "%s-executor" (include "neurouter-core.fullname" .)) }}{{- end -}}
+{{- define "neurouter-core.metricsSecret" -}}{{ .Values.metrics.existingSecret | default (printf "%s-metrics" (include "neurouter-core.fullname" .)) }}{{- end -}}
 {{- define "neurouter-core.executorSelectorLabels" -}}
 app.kubernetes.io/name: {{ include "neurouter-core.name" . }}-executor
 app.kubernetes.io/instance: {{ .Release.Name }}
@@ -49,6 +50,10 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 - name: {{ $var }}
   valueFrom: { secretKeyRef: { name: {{ required "auth.existingSecret is required when auth.providers lists google, github or microsoft" $.Values.auth.existingSecret }}, key: {{ $var }} } }
 {{- end }}
+{{- end }}
+{{- if or .Values.metrics.token .Values.metrics.existingSecret }}
+- name: NEUROUTER_METRICS_TOKEN
+  valueFrom: { secretKeyRef: { name: {{ include "neurouter-core.metricsSecret" . }}, key: NEUROUTER_METRICS_TOKEN } }
 {{- end }}
 {{- if ne .Values.executor.mode "off" }}
 - name: NEUROUTER_EXECUTOR_TOKEN
