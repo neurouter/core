@@ -15,7 +15,8 @@ import { createTestDatabases, TEST_EMBEDDING_DIMS } from '../../test/fakes/test-
 import { pgliteKysely } from '../../test/fakes/pglite.js';
 import { SqlAuditStore, type SqlAuditStoreOptions } from './store.js';
 import type { AuditEventInput } from './types.js';
-import { auditErrorKind, AuditDataError, DEFAULT_WRITE_CONTEXT } from './writer.js';
+import { auditErrorKind, AuditDataError, DEFAULT_WRITE_CONTEXT, ISOLATE_AFTER, QUARANTINE_AFTER } from './writer.js';
+import { CanonicalJsonError, hashCanonical } from '../lib/jcs.js';
 
 const TENANT = '00000000-0000-7000-8000-0000000000a1';
 const USER = '00000000-0000-7000-8000-0000000000c1';
@@ -88,6 +89,81 @@ describe.each(['sqlite', 'postgres'] as const)('audit writer failures (%s)', (di
     await s.flush();
     expect((await rows()).map((r) => r.action)).toEqual(['audit.write_failed', 'ok.after']);
     expect(s.stats().quarantined).toBe(1);
+    await s.close();
+  });
+
+  it('lone UTF-16 surrogates (arguments, upstream output, error text, a key, a cut emoji) are stored and hashed as U+FFFD; the chain verifies', async () => {
+    const s = store({ context: async () => ({ ...DEFAULT_WRITE_CONTEXT, installId: 'test-install', storeFullOutput: true }) });
+    const output = { name: 'x\ud800', items: [{ ['k\udc00']: 'v' }] };
+    s.record(ev({ action: 'before' }));
+    s.record(ev({ kind: 'tool_call', action: 'lone', toolName: 'get_charges', params: { customer: 'cus_\ud800', ['k\udc00']: 1 }, output, errorMessage: `${'e'.repeat(1999)}😀 upstream \ud800`, clientName: 'agent \ud83d', decisionReason: 'r\udfff' }));
+    s.record(ev({ action: 'after' }));
+    await s.flush();
+    expect(s.stats()).toMatchObject({ state: 'ok', queueDepth: 0, quarantined: 0, lastError: null });
+    const got = await db.selectFrom('audit_log').select(['action', 'params_redacted', 'output_full', 'output_hash', 'error_message', 'client_name', 'decision_reason']).orderBy('seq').execute();
+    expect(got.map((r) => r.action)).toEqual(['before', 'lone', 'after']);
+    const row = got[1]!;
+    const json = (v: unknown) => (typeof v === 'string' ? JSON.parse(v) : v);
+    expect(json(row.params_redacted)).toEqual({ customer: 'cus_\ufffd', ['k\ufffd']: 1 });
+    expect(json(row.output_full)).toEqual({ name: 'x\ufffd', items: [{ ['k\ufffd']: 'v' }] });
+    expect(row.output_hash).toBe(hashCanonical({ name: 'x\ufffd', items: [{ ['k\ufffd']: 'v' }] }));
+    // cut at 2000 UTF-16 units: the emoji's high surrogate is dropped, never left alone
+    expect(row.error_message).toBe('e'.repeat(1999));
+    expect(row).toMatchObject({ client_name: 'agent \ufffd', decision_reason: 'r\ufffd' });
+    expect(await s.verify(TENANT, {})).toMatchObject({ ok: true, checked: 3 });
+    await s.close();
+  });
+
+  it('a row that fails to canonicalize (NaN) is a data error: quarantined at once, not retried', async () => {
+    const spy = logSpy();
+    const s = store({ log: spy.log });
+    const bad = ev({ action: 'nan.row', latencyMs: Number.NaN });
+    s.record(bad);
+    s.record(ev({ action: 'ok.after' }));
+    await s.flush();
+    const got = await rows();
+    expect(got.map((r) => r.action)).toEqual(['audit.write_failed', 'ok.after']);
+    expect(got[0]).toMatchObject({ target_id: bad.id, error_code: 'audit_invalid_event' });
+    expect(s.stats()).toMatchObject({ state: 'ok', queueDepth: 0, quarantined: 1, lastError: null });
+    expect(spy.lines.filter((l) => l.msg === 'audit flush failed; batch re-queued')).toEqual([]);
+    expect(await s.verify(TENANT, {})).toMatchObject({ ok: true, checked: 2 });
+    await s.close();
+  });
+
+  it('a row that keeps failing with an unclassified error is isolated (batch bisected): the rest of its batch is written', async () => {
+    const spy = logSpy();
+    const poison = ev({ action: 'poison' });
+    // fails every write that includes it, with an error that looks transient (no code)
+    const s = store({ log: spy.log, enrich: async (events) => {
+      if (events.includes(poison)) throw new Error('driver: cannot encode value');
+    } });
+    const before = [ev(), ev()];
+    const after = [ev(), ev(), ev()];
+    for (const e of [...before, poison, ...after]) s.record(e);
+    for (let i = 0; i < QUARANTINE_AFTER + 2 && s.stats().queueDepth > 0; i++) await s.flush();
+    const got = await rows();
+    expect(got.map((r) => r.action)).toEqual([...before.map((e) => e.action), 'audit.write_failed', ...after.map((e) => e.action)]);
+    expect(got[before.length]).toMatchObject({ target_id: poison.id, error_code: 'audit_invalid_event' });
+    expect(s.stats()).toMatchObject({ state: 'ok', queueDepth: 0, quarantined: 1, lastError: null });
+    // the batch was retried whole ISOLATE_AFTER times before it was bisected
+    expect(spy.lines.filter((l) => l.msg === 'audit flush failed; batch re-queued').length).toBeGreaterThanOrEqual(ISOLATE_AFTER);
+    expect(await s.verify(TENANT, {})).toMatchObject({ ok: true, checked: 6 });
+    await s.close();
+  });
+
+  it('during an outage the safety net quarantines nothing: every row stays queued', async () => {
+    let down = true;
+    const s = store({ enrich: async () => {
+      if (down) throw new Error('connection lost');
+    } });
+    const all = [ev(), ev(), ev()];
+    for (const e of all) s.record(e);
+    for (let i = 0; i < QUARANTINE_AFTER + 2; i++) await s.flush();
+    expect(await rows()).toEqual([]);
+    expect(s.stats()).toMatchObject({ state: 'degraded', queueDepth: 3, quarantined: 0 });
+    down = false;
+    await s.flush();
+    expect((await rows()).map((r) => r.action)).toEqual(all.map((e) => e.action));
     await s.close();
   });
 
@@ -177,6 +253,7 @@ describe('auditErrorKind', () => {
     expect(auditErrorKind(Object.assign(new Error('x'), { code: '23514' }))).toBe('data');
     expect(auditErrorKind(Object.assign(new Error('x'), { code: 'SQLITE_CONSTRAINT_CHECK' }))).toBe('data');
     expect(auditErrorKind(new AuditDataError('x'))).toBe('data');
+    expect(auditErrorKind(new CanonicalJsonError('x'))).toBe('data');
     expect(auditErrorKind(Object.assign(new Error('x'), { code: '57P01' }))).toBe('transient');
     expect(auditErrorKind(Object.assign(new Error('x'), { code: 'ECONNRESET' }))).toBe('transient');
     expect(auditErrorKind(Object.assign(new Error('x'), { code: 'SQLITE_BUSY' }))).toBe('transient');

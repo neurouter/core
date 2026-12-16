@@ -4,6 +4,15 @@ import { genesisPrev, hashRow, verifyCheckpointMac, type CheckpointKind } from '
 import type { AuditVerifyOutcome, BrokenReason } from './types.js';
 import { legacyChainEnd } from './writer.js';
 
+/** The hash a stored row should have; null when the row cannot be hashed at all (altered: not JSON, a lone surrogate). */
+function rehash(prevHash: string, row: Record<string, unknown>): string | null {
+  try {
+    return hashRow(prevHash, row);
+  } catch {
+    return null;
+  }
+}
+
 export interface VerifyDeps {
   db: Kysely<AuditDB>;
   installId: string;
@@ -110,7 +119,7 @@ export async function verifyTenantChain(d: VerifyDeps, tenantId: string, legacyS
       // a checkpoint at a seq the tenant has no row for: that row was deleted
       if (cpIdx < checkpoints.length && checkpoints[cpIdx]!.seq < seq) return fail(checkpoints[cpIdx]!.seq, null, 'gap', checkpoints[cpIdx]!.hash, null, checked, cpsVerified, from, to);
       if (r.prev_hash !== expectedPrev) return fail(seq, r.id, 'broken_link', expectedPrev, r.prev_hash, checked, cpsVerified, from, to);
-      const recomputed = hashRow(r.prev_hash, r as unknown as Record<string, unknown>);
+      const recomputed = rehash(r.prev_hash, r as unknown as Record<string, unknown>);
       if (recomputed !== r.hash) return fail(seq, r.id, 'hash_mismatch', recomputed, r.hash, checked, cpsVerified, from, to);
       while (cpIdx < checkpoints.length && checkpoints[cpIdx]!.seq === seq) {
         const cp = checkpoints[cpIdx++]!;
@@ -194,7 +203,7 @@ export async function verifyLegacyChain(d: VerifyDeps, legacy: { seq: number; ha
       if (seq !== nextSeq) return fail(nextSeq, null, 'gap', String(nextSeq), String(seq), checked, cpsVerified);
       if (expectedPrev === null) return fail(seq, r.id, 'gap', String(seq - 1), null, checked, cpsVerified);
       if (r.prev_hash !== expectedPrev) return fail(seq, r.id, 'broken_link', expectedPrev, r.prev_hash, checked, cpsVerified);
-      const recomputed = hashRow(r.prev_hash, r as unknown as Record<string, unknown>);
+      const recomputed = rehash(r.prev_hash, r as unknown as Record<string, unknown>);
       if (recomputed !== r.hash) return fail(seq, r.id, 'hash_mismatch', recomputed, r.hash, checked, cpsVerified);
       while (cpIdx < checkpoints.length && checkpoints[cpIdx]!.seq <= seq) {
         const cp = checkpoints[cpIdx]!;

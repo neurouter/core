@@ -248,6 +248,10 @@ Local dev uses SQLite (no Docker). Production uses Postgres with pgvector.
   (source in `deploy/helm/neurouter-core`; executor as a sidecar, or a separate Deployment with a deny-all
   egress NetworkPolicy, recommended for production). Model provider keys: `openai.existingSecret`,
   `anthropic.existingSecret`, `gemini.existingSecret`.
+- Prometheus `/metrics` is open by default (keep it on a private network). `NEUROUTER_METRICS_TOKEN` (Helm
+  `metrics.token`, or `metrics.existingSecret` with key `NEUROUTER_METRICS_TOKEN`) makes it require
+  `Authorization: Bearer <token>`; the chart's ServiceMonitor sends it. Set it on any public or multi-tenant
+  deployment. (`METRICS_TOKEN` is the older name, still read.)
 - Console "Report an issue" button: `NEUROUTER_ISSUE_URL` (Helm `issueUrl`) sets its target, default
   `https://github.com/neurouter/core/issues/new`; `off` hides it. The prefill carries only the version, the page's
   route template (`/servers/:id/tools`) and the browser, never names, slugs, ids or query strings.

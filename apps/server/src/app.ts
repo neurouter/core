@@ -4,6 +4,8 @@ import Fastify, { type FastifyBaseLogger, type FastifyInstance } from 'fastify';
 import { serializerCompiler, validatorCompiler } from 'fastify-type-provider-zod';
 import type { Logger } from 'pino';
 import { errorHandler, notFoundProblem } from './controlplane/api/problem.js';
+import { AppError } from './kernel/lib/errors.js';
+import { findIllFormed, illFormedText, printable, type WalkLimits } from './kernel/lib/well-formed.js';
 import type { AuditStore } from './kernel/audit/store.js';
 import type { Config } from './kernel/config/load.js';
 import type { Databases } from './kernel/db/index.js';
@@ -29,6 +31,28 @@ export interface AppDeps {
 }
 
 const REQUEST_ID_RE = /^[A-Za-z0-9._:-]{8,128}$/;
+
+/** Parsed request bodies (console API, OAuth, extension routes): bounded by the 12 MiB body limit anyway. */
+const BODY_LIMITS: WalkLimits = { maxDepth: 256, maxNodes: 4_000_000 };
+
+/**
+ * A parsed body (JSON, form) with a string that is not well-formed Unicode (a lone UTF-16 surrogate, `"\ud800"` in
+ * JSON) is refused with 422 naming the field: stored, audited (admin `changes`) or hashed, such a string would fail
+ * or be silently altered later. MCP bodies are raw strings here (their own parser; checked in `Dispatcher.call`).
+ */
+export function checkBodyWellFormed(body: unknown): void {
+  if (body === null || typeof body !== 'object' || Buffer.isBuffer(body)) return;
+  const f = findIllFormed(body, BODY_LIMITS);
+  if (!f) return;
+  const path = f.path.map((p) => printable(String(p)));
+  const message = illFormedText(f, BODY_LIMITS);
+  throw new AppError('validation_failed', `${path.length ? path.join('.') : 'The body'} ${message}`, { fieldErrors: [{ path, message, code: f.problem === 'lone_surrogate' ? 'invalid_unicode' : f.problem }] });
+}
+
+/** `NEUROUTER_METRICS_TOKEN` (or the older `METRICS_TOKEN`): when set, `/metrics` needs `Authorization: Bearer <token>`. */
+export function metricsToken(env: { NEUROUTER_METRICS_TOKEN?: string | undefined; METRICS_TOKEN?: string | undefined }): string | null {
+  return env.NEUROUTER_METRICS_TOKEN || env.METRICS_TOKEN || null;
+}
 
 /** `TRUST_PROXY`: 'true' / 'false' / hop count / comma list of IPs, CIDRs or 'loopback' (COPY Hub). */
 export function parseTrustProxy(value: string): boolean | string | ((addr: string, hop: number) => boolean) {
@@ -61,6 +85,8 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
   app.addHook('onSend', async (req, reply) => {
     reply.header('x-request-id', String(req.id));
   });
+  // after the auth gate (preValidation) and the schema: a refused body tells an unauthenticated caller nothing
+  app.addHook('preHandler', async (req) => checkBodyWellFormed(req.body));
   await app.register(helmet, {
     contentSecurityPolicy: { useDefaults: false, directives: WEB_CSP_DIRECTIVES },
     hsts: config.publicUrl.startsWith('https://') ? { maxAge: 31536000, includeSubDomains: true } : false,
@@ -73,10 +99,10 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
   if (config.env.METRICS_ENABLED && deps.metrics) {
     const m = deps.metrics;
     app.get('/metrics', { logLevel: 'warn' }, async (req, reply) => {
-      const token = config.env.METRICS_TOKEN;
+      const token = metricsToken(config.env);
       if (token) {
         const auth = req.headers.authorization ?? '';
-        if (!timingSafeEqualStr(auth, `Bearer ${token}`)) return reply.status(401).send({ error: 'unauthorized' });
+        if (!timingSafeEqualStr(auth, `Bearer ${token}`)) return reply.status(401).header('www-authenticate', 'Bearer realm="metrics"').send({ error: 'unauthorized' });
       }
       const out = await m.render();
       return reply.type(out.contentType).send(out.body);

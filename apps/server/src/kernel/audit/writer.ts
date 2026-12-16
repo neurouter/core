@@ -3,9 +3,10 @@ import { sql, type Kysely, type Transaction } from 'kysely';
 import type { AuditDB, AuditLogTable } from '../db/schema.js';
 import type { Dialect } from '../db/url.js';
 import type { Clock } from '../lib/clock.js';
-import { hashCanonical } from '../lib/jcs.js';
+import { CanonicalJsonError, hashCanonical } from '../lib/jcs.js';
 import { newId } from '../lib/ids.js';
 import { toJsonColumn } from '../lib/json.js';
+import { cutWellFormed, toWellFormedJson } from '../lib/well-formed.js';
 import { INSTANCE_SCOPE_ID } from '../tenancy/index.js';
 import { genesisPrev, hashRow, LEGACY_CHAIN_ID } from './chain.js';
 import { paramsText, Redactor } from './redact.js';
@@ -66,7 +67,7 @@ export class AuditDataError extends Error {
  * the same rows fail every time. Everything else (connection, timeout, lock, unknown) is `transient`.
  */
 export function auditErrorKind(err: unknown): 'data' | 'transient' {
-  if (err instanceof AuditDataError) return 'data';
+  if (err instanceof AuditDataError || err instanceof CanonicalJsonError) return 'data';
   const code = (err as { code?: unknown } | null)?.code;
   if (typeof code !== 'string') return 'transient';
   if (/^(22|23)[0-9A-Z]{3}$/.test(code) || code === '54000') return 'data';
@@ -76,7 +77,7 @@ export function auditErrorKind(err: unknown): 'data' | 'transient' {
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 /** Text that every backend stores (Postgres rejects NUL in text and jsonb). */
-const safeText = (v: unknown, max = 300): string | null => (typeof v === 'string' ? v.replaceAll('\u0000', '').slice(0, max) : null);
+const safeText = (v: unknown, max = 300): string | null => (typeof v === 'string' ? cutWellFormed(v.replaceAll('\u0000', ''), max) : null);
 
 export interface AuditWriterOptions {
   db: Kysely<AuditDB>;
@@ -127,6 +128,10 @@ export async function legacyChainEnd(db: Db): Promise<{ seq: number; hash: strin
 
 /** Backoff after consecutive transient flush failures: 1 s, 2 s, 4 s … capped. */
 const BACKOFF_MAX_MS = 30_000;
+/** A batch holding a row that failed this many flushes in a row is written in halves (bisected): see `isolate`. */
+export const ISOLATE_AFTER = 3;
+/** A row that failed this many flushes in a row, and fails alone while the database takes other writes, is quarantined. */
+export const QUARANTINE_AFTER = 5;
 /** The queue is "backed up" (loud log, degraded status) from this share of `queueMax` until it drains below half of it. */
 const HIGH_WATER = 0.5;
 
@@ -142,6 +147,13 @@ const HIGH_WATER = 0.5;
  * `audit.write_failed` record (same tenant, ts and kind of event; the original id in `target_id`), logged at error
  * and counted (`quarantined`). If even that record can't be written, the failure is treated as transient (the
  * database itself is broken) and the row stays at the head.
+ *
+ * Rows never fail on their data in the writer itself: every string is made well-formed Unicode before it is stored
+ * and hashed (`prepare`; chain.ts), and an error serializing or hashing a row is an `AuditDataError` (quarantined,
+ * never retried). As a last resort, a batch holding a row that failed `ISOLATE_AFTER` flushes in a row is bisected
+ * (`isolate`): the halves that write are written, and a single row that still fails after `QUARANTINE_AFTER` flushes,
+ * while the database takes its `audit.write_failed` record, is quarantined. During an outage the record fails too,
+ * so nothing is quarantined and the rows stay queued.
  *
  * Batches mix rows of many tenants, so the writes and `onCommitted` never run in the async context
  * (AsyncLocalStorage) of the request whose event happened to start the timer or that awaits `flush()`: they
@@ -162,6 +174,8 @@ export class AuditWriter {
   failingSince: number | null = null;
   private consecutiveFailures = 0;
   private backedUp = false;
+  /** Failed flushes per queued row (the safety net: `isolate`). */
+  private readonly attempts = new WeakMap<AuditEventInput, number>();
   /** Runs a function in the construction-time async context (detached from any request). */
   private readonly detached = AsyncLocalStorage.snapshot();
 
@@ -286,6 +300,7 @@ export class AuditWriter {
    * transient failure: the unwritten rows are back at the head of the queue.
    */
   private async writeOrIsolate(batch: AuditEventInput[]): Promise<boolean> {
+    if (batch.some((e) => (this.attempts.get(e) ?? 0) >= ISOLATE_AFTER)) return this.isolate(batch);
     try {
       await this.writeBatch(batch);
       return this.succeeded();
@@ -308,6 +323,40 @@ export class AuditWriter {
     }
   }
 
+  /**
+   * The safety net for a batch that keeps failing transiently: written in halves, recursively, in order. The rows of
+   * the halves that write are committed; at the first single row that still fails, the rest (that row and every row
+   * after it) go back to the head of the queue. A single row that fails on its data, or that failed
+   * `QUARANTINE_AFTER` flushes in a row, is quarantined when the database takes its `audit.write_failed` record (the
+   * proof that the row, not the database, is the problem); otherwise it stays queued.
+   */
+  private async isolate(batch: AuditEventInput[]): Promise<boolean> {
+    const out = await this.writeHalves(batch);
+    return out.ok ? this.succeeded() : this.failed(out.err, out.rest);
+  }
+
+  private async writeHalves(rows: AuditEventInput[]): Promise<{ ok: true } | { ok: false; err: unknown; rest: AuditEventInput[] }> {
+    try {
+      await this.writeBatch(rows);
+      return { ok: true };
+    } catch (err) {
+      if (rows.length === 1) {
+        const e = rows[0]!;
+        const failures = (this.attempts.get(e) ?? 0) + 1;
+        const data = auditErrorKind(err) === 'data';
+        if (data || failures >= QUARANTINE_AFTER) {
+          const why = data ? err : new AuditDataError(`audit event ${String(e.id)} failed ${failures} writes in a row while other writes succeed: ${(err as Error)?.message ?? String(err)}`, { cause: err });
+          if (await this.quarantine(e, why)) return { ok: true };
+        }
+        return { ok: false, err, rest: rows };
+      }
+      const mid = Math.ceil(rows.length / 2);
+      const left = await this.writeHalves(rows.slice(0, mid));
+      if (!left.ok) return { ok: false, err: left.err, rest: [...left.rest, ...rows.slice(mid)] };
+      return this.writeHalves(rows.slice(mid));
+    }
+  }
+
   private succeeded(): boolean {
     this.lastError = null;
     this.failingSince = null;
@@ -324,6 +373,7 @@ export class AuditWriter {
       this.droppedTotal += rows.length - room;
       for (let i = room; i < rows.length; i++) this.o.hooks?.dropped?.();
     }
+    for (const e of rows) this.attempts.set(e, (this.attempts.get(e) ?? 0) + 1);
     this.queue.unshift(...rows.slice(0, room));
     this.o.log.error({ err, rows: rows.length, attempt: this.consecutiveFailures, queueDepth: this.queue.length, retryInMs: this.backoffMs() }, 'audit flush failed; batch re-queued');
     return false;
@@ -365,9 +415,16 @@ export class AuditWriter {
     return false;
   }
 
+  /**
+   * The row to store and hash. Every string in it is well-formed Unicode (lone surrogates → U+FFFD, in JSON values
+   * and their keys too; text cut without splitting a surrogate pair): request and upstream data can hold lone
+   * surrogates, which RFC 8785 refuses and a database stores altered (text) or refuses (jsonb). Sanitizing before both storing and
+   * hashing keeps the stored row equal to the hashed one, so the chain verifies later.
+   */
   private prepare(e: AuditEventInput, ctx: AuditWriteContext): Omit<AuditLogTable, 'seq' | 'prev_hash' | 'hash'> {
-    const params = e.params === undefined || e.params === null ? null : ctx.redactor.redact(e.params).value;
-    const changes = e.changes ? ctx.redactor.redact({ before: e.changes.before ?? null, after: e.changes.after ?? null }).value : null;
+    const wf = toWellFormedJson;
+    const params = e.params === undefined || e.params === null ? null : wf(ctx.redactor.redact(e.params).value);
+    const changes = e.changes ? wf(ctx.redactor.redact({ before: e.changes.before ?? null, after: e.changes.after ?? null }).value) : null;
     let outputSize: number | null = null;
     let outputHash: string | null = null;
     let outputFull: unknown = null;
@@ -375,17 +432,18 @@ export class AuditWriter {
       const json = JSON.stringify(e.output);
       outputSize = Buffer.byteLength(json, 'utf8');
       try {
+        // of the output as received (a lone surrogate hashed as U+FFFD: hashCanonical)
         outputHash = hashCanonical(e.output);
       } catch {
         outputHash = null;
       }
-      if (ctx.storeFullOutput && outputSize <= ctx.fullOutputMaxBytes) outputFull = ctx.redactor.redact(e.output).value;
+      if (ctx.storeFullOutput && outputSize <= ctx.fullOutputMaxBytes) outputFull = wf(ctx.redactor.redact(e.output).value);
     }
     const previewSrc = e.outputPreview !== undefined ? e.outputPreview : e.output;
-    const outputPreview = previewSrc === undefined || previewSrc === null ? null : previewOf(ctx.redactor.redact(previewSrc).value);
-    const policyTrail = e.policyTrail ? ctx.redactor.redact(e.policyTrail).value : null;
-    const s = (v: string | null | undefined, max = 2000) => (v === undefined || v === null ? null : v.slice(0, max));
-    return {
+    const outputPreview = previewSrc === undefined || previewSrc === null ? null : previewOf(wf(ctx.redactor.redact(previewSrc).value));
+    const policyTrail = e.policyTrail ? wf(ctx.redactor.redact(e.policyTrail).value) : null;
+    const s = (v: string | null | undefined, max = 2000) => (v === undefined || v === null ? null : cutWellFormed(v, max));
+    const row: Omit<AuditLogTable, 'seq' | 'prev_hash' | 'hash'> = {
       id: e.id,
       ts: e.ts,
       kind: e.kind,
@@ -438,6 +496,9 @@ export class AuditWriter {
       ip: s(e.ip, 100),
       user_agent: s(e.userAgent, 512),
     };
+    // the columns taken as given (ids, enums): well-formed too
+    for (const [k, v] of Object.entries(row)) if (typeof v === 'string' && !v.isWellFormed()) (row as Record<string, unknown>)[k] = v.toWellFormed();
+    return row;
   }
 
   private async writeBatch(batch: AuditEventInput[]): Promise<void> {
@@ -464,7 +525,12 @@ export class AuditWriter {
         seq++;
         const head = heads.get(prepared[i]!.tenant_id)!;
         const row = { ...prepared[i]!, seq, prev_hash: head.hash, hash: '' } as AuditLogTable;
-        row.hash = hashRow(head.hash, row as unknown as Record<string, unknown>);
+        try {
+          row.hash = hashRow(head.hash, row as unknown as Record<string, unknown>);
+        } catch (err) {
+          // the same row fails every time (a value RFC 8785 refuses): never a transient failure
+          throw new AuditDataError(`audit event ${row.id} could not be hashed: ${(err as Error).message}`, { cause: err });
+        }
         heads.set(row.tenant_id, { seq, hash: row.hash });
         committed.push(row);
       }
