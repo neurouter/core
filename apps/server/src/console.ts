@@ -1,3 +1,4 @@
+import { accountOf } from './kernel/identity/account.js';
 import { GRAPHQL_ACCEPT, matchErrorBody } from '@neurouter/compiler';
 import type { FastifyInstance } from 'fastify';
 import type { ToolDef } from '@neurouter/shared';
@@ -100,8 +101,8 @@ export function buildApiContext(s: Services, opts: { oidcProvider?: OidcProvider
     tenantId: bundle.tenantId,
     server: { id: bundle.server.id, slug: bundle.server.slug },
     environment: { id: bundle.environment.id, slug: bundle.environment.slug, kind: bundle.environment.kind },
-    // the user's IdP groups and claims in this organization, as on their OAuth tokens
-    principal: { type: 'user', userId, oauthTokenId: null, oauthClientId: null, scopes: ['tools:read', 'tools:write', 'code:run'], familyId: `console:${userId}`, name: 'console', ...(await s.identity.forUser(bundle.tenantId, userId)) },
+    // the user's IdP groups and claims and account (role, email domain) in this organization, as on their OAuth tokens
+    principal: { type: 'user', userId, oauthTokenId: null, oauthClientId: null, scopes: ['tools:read', 'tools:write', 'code:run'], familyId: `console:${userId}`, name: 'console', ...(await s.identity.forUser(bundle.tenantId, userId)), account: await accountOf(s.dbs.main.db, bundle.tenantId, userId) },
     credentialKey: `console:${userId}`,
     origin: 'live',
     client: { name: 'neurouter-console', version: s.version, protocolVersion: null, era: 'modern', caps: null },

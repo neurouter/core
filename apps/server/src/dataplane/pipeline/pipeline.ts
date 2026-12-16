@@ -55,7 +55,8 @@ import type { UpstreamAuthDescriptor } from '../../kernel/runtime-config.js';
 import type { ArgValidator } from './arg-validate.js';
 import { principalUserId, traceIdOf, type RunContext } from './context.js';
 import { errorResult, type ErrorEvents } from './errors.js';
-import { PolicyEvaluator, policyMarks, type PolicyTrailExtra } from './cedar.js';
+import { POLICY_ERROR_MESSAGE, PolicyEvaluator, policyMarks, type PolicyTrailExtra } from './cedar.js';
+import { NR_DEFAULT_ALLOW, NR_POLICY_ERROR } from '@neurouter/shared/policy';
 import { PolicyMarksCache, type PolicyMark } from './policy-marks.js';
 import { readBackView, writePlan, type ConfirmProblem, type ConfirmTokens, type WritePlan } from './confirm-token.js';
 
@@ -68,6 +69,18 @@ export interface PolicyStep extends PolicyTrailExtra {
 import type { McpToolResult } from '../envelope/v1.js';
 export type { McpToolResult };
 
+/**
+ * What the policies said about a planned call (dry runs, when the environment has policies; §8.3): it passed the
+ * policy step (`allow`), or passed it but a policy may still deny it at execute time, by argument values, the time of
+ * day or the task's earlier calls (`restricted`, with the first such policy's reason). `policies`: the determining
+ * policy ids besides the default allow (Cedar).
+ */
+export interface PlannedPolicy {
+  decision: 'allow' | 'restricted';
+  reason?: string;
+  policies?: string[];
+}
+
 export interface PlannedChange {
   tool: string;
   method: string;
@@ -75,6 +88,7 @@ export interface PlannedChange {
   arguments: Record<string, unknown>;
   wouldConfirm: boolean;
   argsHash: string;
+  policy?: PlannedPolicy;
 }
 
 /** What the confirmation step asks the MCP layer (§9.7). */
@@ -100,6 +114,13 @@ export interface InvokeOptions {
    * `fields` do (P3b-01/02); the script projects the value itself.
    */
   selection?: string[];
+  /**
+   * Run steps 1–6 only (resolve, kill switch, scopes, arguments, policies): a call that passes them returns
+   * `{ok: true, checked: true}` with nothing called or recorded; one that fails is answered and audited as usual.
+   * A composite's own call (S1) and a read replayed from a dry run (S3). A composite skips the write scope and the
+   * read-only step (its inner calls are checked against them).
+   */
+  policyOnly?: boolean;
 }
 
 export interface ToolOutcome {
@@ -120,6 +141,10 @@ export interface ToolOutcome {
   draft: Draft;
   /** contract 2, list tools: where the upstream's next page starts (scripts page with it) */
   paging?: { more: boolean; next: Exclude<CursorPayload, { k: 'r' }> | null };
+  /** A policy denied the call: the reported policy and its message (dry-run plans list these as `blocked`). */
+  denial?: { policy: string; message: string };
+  /** `policyOnly`: steps 1–6 passed; nothing was called or recorded. */
+  checked?: true;
 }
 
 export interface PipelineDeps {
@@ -195,9 +220,13 @@ export function killSwitchFor(ctx: RunContext, tool: ToolDef | null, kinds: read
   return null;
 }
 
-/** The data-flow history a call is checked against: the task's executed calls, then a dry run's own (the last 200). */
-export function policyHistory(task: readonly PriorCall[], run: readonly PriorCall[] | undefined): readonly PriorCall[] {
-  return run?.length ? [...task, ...run].slice(-TASK_HISTORY_CALLS) : task;
+/**
+ * The data-flow history a call is checked against: the task's executed calls, then a dry run's own (the last 200;
+ * `window: false` keeps all, for a history that includes the task's stored calls).
+ */
+export function policyHistory(task: readonly PriorCall[], run: readonly PriorCall[] | undefined, window = true): readonly PriorCall[] {
+  if (!run?.length) return task;
+  return window ? [...task, ...run].slice(-TASK_HISTORY_CALLS) : [...task, ...run];
 }
 
 /** Whether a write tool is enabled in the environment (§9.7, read-only by default). */
@@ -248,6 +277,23 @@ export class Pipeline {
     return policyMarks(this.policies, this.marks, { ctx, rules: ctx.bundle.environment.policies, tools, buildHash: ctx.bundle.build.hash });
   }
 
+  /** The policy step (engine, fixes, native sets): the script runner and dispatch read it. */
+  get policy(): PolicyEvaluator {
+    return this.policies;
+  }
+
+  /**
+   * A planned call's policy view (§8.3), when the environment has policies: it passed the policy step; `restricted`
+   * when a policy may still deny it at execute time (its discovery mark). Null without policies (plans unchanged).
+   */
+  plannedPolicy(ctx: RunContext, tool: ToolDef, determining: readonly string[]): PlannedPolicy | null {
+    const rules = ctx.bundle.environment.policies;
+    if (!this.policies.hasPolicies(ctx.environment.id, rules)) return null;
+    const mark = this.policyMarks(ctx, [tool]).get(tool.name);
+    const policies = determining.filter((id) => id !== NR_DEFAULT_ALLOW);
+    return { decision: mark ? 'restricted' : 'allow', ...(mark ? { reason: mark.reason } : {}), ...(policies.length ? { policies } : {}) };
+  }
+
   /**
    * The connect URL when the environment signs each user in upstream (login_exchange, OAuth broker) and the
    * API just rejected that user's token; the token is expired so the next call refreshes or asks again.
@@ -295,6 +341,14 @@ export class Pipeline {
   }
 
   async invoke(ctx: RunContext, name: string, rawArgs: Record<string, unknown>, opts: InvokeOptions = {}): Promise<ToolOutcome> {
+    const out = await this.invokeSteps(ctx, name, rawArgs, opts);
+    // the stored data-flow history (when on) is written before the answer goes back, so the agent's next call sees
+    // this one on any instance
+    if (this.policies.fixes.persistHistory) await this.d.tracker.flushHistory(ctx.taskId);
+    return out;
+  }
+
+  private async invokeSteps(ctx: RunContext, name: string, rawArgs: Record<string, unknown>, opts: InvokeOptions): Promise<ToolOutcome> {
     const start = this.d.now();
     const auditId = newId();
     const trail: PolicyStep[] = [];
@@ -330,11 +384,11 @@ export class Pipeline {
       if (tool) {
         const call = { tool: tool.name, tags: tool.tags, ok: status === 'ok' && !blocked };
         if (ctx.runHistory) ctx.runHistory.push(decision === 'dry_run' ? { ...call, planned: true } : call);
-        else if (decision !== 'dry_run' && !ctx.dryRun) this.d.tracker.remember(ctx.taskId, call);
+        else if (decision !== 'dry_run' && !ctx.dryRun) this.d.tracker.remember(ctx.taskId, call, ctx.tenantId);
       }
     };
 
-    const fail = async (decision: AuditDecision, status: AuditStatus, code: ErrorCode, message: string, detail: Record<string, unknown>, extra: { retryAfterMs?: number; nextTools?: string[]; audit?: Partial<AuditEventInput>; unknown?: boolean; meta?: Record<string, unknown>; spec?: Partial<ErrorSpec>; data?: unknown } = {}): Promise<ToolOutcome> => {
+    const fail = async (decision: AuditDecision, status: AuditStatus, code: ErrorCode, message: string, detail: Record<string, unknown>, extra: { retryAfterMs?: number; nextTools?: string[]; audit?: Partial<AuditEventInput>; unknown?: boolean; meta?: Record<string, unknown>; spec?: Partial<ErrorSpec>; data?: unknown; denial?: { policy: string; message: string } } = {}): Promise<ToolOutcome> => {
       let errorId: string | null = null;
       try {
         errorId = await this.d.errors.record({ tenantId: ctx.tenantId, taskId: ctx.taskId, auditId, toolName: tool?.name ?? name, code, detail: { tool: tool?.name ?? name, environment: ctx.environment.slug, ...detail }, scope: { serverId: ctx.server.id, environmentId: ctx.environment.id, credentialKey: ctx.credentialKey } });
@@ -346,7 +400,7 @@ export class Pipeline {
       const r = errorResult(message, errorId, code, { ...(extra.retryAfterMs !== undefined ? { retryAfterMs: extra.retryAfterMs } : {}), ...(extra.nextTools ? { nextTools: extra.nextTools } : {}), meta: { ...metaBase(), ...(extra.meta ?? {}) } });
       const spec: ErrorSpec = { code, message, errorId, ...(extra.retryAfterMs !== undefined ? { retryAfterMs: extra.retryAfterMs } : {}), tool, name, args: rawArgs, ...(extra.spec ?? {}) };
       const draft = errorDraft(spec, { meta: metaBase(), ...(extra.data !== undefined ? { data: extra.data } : {}) });
-      return { ok: false, unknown: extra.unknown ?? false, decision, status, result: r, error: { code, message, errorId }, auditId, draft, ...(tool ? { tool } : {}) };
+      return { ok: false, unknown: extra.unknown ?? false, decision, status, result: r, error: { code, message, errorId }, auditId, draft, ...(tool ? { tool } : {}), ...(extra.denial ? { denial: extra.denial } : {}) };
     };
 
     // 0 audit admission (fail closed, not audited)
@@ -378,14 +432,16 @@ export class Pipeline {
       step('acl', 'fail', 'tools:read');
       return fail('denied_acl', 'blocked', 'not_permitted', `Your credential may not call tools (missing scope tools:read).`, { scope: 'tools:read' });
     }
-    if (tool.risk.write && !scopes.includes('tools:write')) {
+    // a composite's own check (S1): its inner calls meet the write scope and the read-only default themselves
+    const ownCheck = opts.policyOnly === true && tool.kind === 'composite';
+    if (tool.risk.write && !ownCheck && !scopes.includes('tools:write')) {
       step('acl', 'fail', 'tools:write');
       return fail('denied_acl', 'blocked', 'not_permitted', `${tool.name} changes data and your credential lacks the tools:write scope.`, { scope: 'tools:write' });
     }
     step('acl', 'pass');
 
     // 4 read-only default
-    if (tool.risk.write && !writeEnabled(ctx, tool)) {
+    if (tool.risk.write && !ownCheck && !writeEnabled(ctx, tool)) {
       step('read_only', 'fail');
       const w = ctx.bundle.environment.writes;
       const allowList = w.enabled && w.tools ? ` (writes are enabled only for: ${w.tools.join(', ') || 'no tools'})` : ' (read-only)';
@@ -460,17 +516,32 @@ export class Pipeline {
     if (check.value) args = check.value;
     step('arguments', 'pass', check.coerced?.length ? `coerced ${check.coerced.join(', ')}` : undefined);
 
-    // 6 policies (incl. built-in no-raw-urls and data-flow rules over the task history)
-    const { outcome: pol, trail: polTrail } = this.policies.evaluate(ctx.environment.id, ctx.bundle.environment.policies, { ctx, tool, args, history: policyHistory(this.d.tracker.callHistory(ctx.taskId), ctx.runHistory), now: new Date(this.d.now()) });
+    // 6 policies (incl. built-in no-raw-urls and data-flow rules over the task history; with the persisted history,
+    // the calls this task made on other instances or before a restart too, read only when a policy may need them)
+    const rules = ctx.bundle.environment.policies;
+    let history: readonly PriorCall[];
+    try {
+      const stored = this.policies.fixes.persistHistory && ctx.taskId !== null && this.policies.readsHistory(ctx.environment.id, rules);
+      history = stored ? policyHistory(await this.d.tracker.policyHistory(ctx.taskId, ctx.tenantId), ctx.runHistory, false) : policyHistory(this.d.tracker.callHistory(ctx.taskId), ctx.runHistory);
+    } catch (err) {
+      // the task's history can't be read: fail closed, as for any evaluation error
+      this.d.log.warn({ err }, 'task data-flow history unavailable (denied)');
+      this.d.metrics?.policyErrors.inc({ kind: 'history' });
+      trail.push({ step: 'policy', result: 'fail', detail: NR_POLICY_ERROR, errors: ['task history unavailable'] });
+      return fail('denied_policy', 'blocked', 'policy_denied', `${POLICY_ERROR_MESSAGE} (policy ${NR_POLICY_ERROR})`, { policy: NR_POLICY_ERROR, message: POLICY_ERROR_MESSAGE }, { audit: { decisionReason: 'policy_error' }, denial: { policy: NR_POLICY_ERROR, message: POLICY_ERROR_MESSAGE } });
+    }
+    const { outcome: pol, trail: polTrail } = this.policies.evaluate(ctx.environment.id, rules, { ctx, tool, args, history, now: new Date(this.d.now()) });
     if (pol.kind === 'refuse') {
       trail.push({ step: 'policy', result: 'fail', detail: `refused ${pol.arg}`, ...polTrail });
       return fail('allowed', 'invalid_args', 'invalid_args', `Invalid arguments for ${tool.name}: ${pol.arg} ${pol.reason}.`, { errors: `${pol.arg} ${pol.reason}` }, { spec: { issues: [{ path: `/${pol.arg}`, keyword: 'policy', params: {}, message: pol.reason }] } });
     }
     if (pol.kind !== 'allow') {
       trail.push({ step: 'policy', result: 'fail', detail: pol.policy, ...polTrail });
-      return fail('denied_policy', 'blocked', 'policy_denied', `${pol.message} (policy ${pol.policy})`, { policy: pol.policy, message: pol.message }, pol.kind === 'error' ? { audit: { decisionReason: 'policy_error' } } : {});
+      return fail('denied_policy', 'blocked', 'policy_denied', `${pol.message} (policy ${pol.policy})`, { policy: pol.policy, message: pol.message }, { ...(pol.kind === 'error' ? { audit: { decisionReason: 'policy_error' } } : {}), denial: { policy: pol.policy, message: pol.message } });
     }
     trail.push({ step: 'policy', result: 'pass', ...polTrail });
+    // steps 1–6 only (a composite's own call, a replayed read): nothing is called or recorded
+    if (opts.policyOnly) return { ok: true, unknown: false, decision: 'allowed', status: 'ok', result: NO_RESULT, auditId, tool, draft: okDraft(null, { meta: metaBase() }), checked: true };
 
     // 7 rate limits (principal, principal × tool); an eval reference session computes ground truth (harness work,
     // not agent traffic: a long-workflow reference script walks every item) and is not throttled. The built-in mock
@@ -527,7 +598,8 @@ export class Pipeline {
     // 8a contract 2: `dry_run: true` returns the plan; outside prod a destructive tool's plan carries the confirmed call
     if (own?.dryRun && tool.risk.write) {
       step('dry_run', 'pass', 'dry_run argument');
-      const p = await this.labelled(ctx, tool, agentArgs, writePlan(tool, agentArgs, ctx.bundle.build.tools));
+      const pp = this.plannedPolicy(ctx, tool, pol.policies);
+      const p = { ...(await this.labelled(ctx, tool, agentArgs, writePlan(tool, agentArgs, ctx.bundle.build.tools))), ...(pp ? { policy: pp } : {}) };
       const value = { plan: p, ...(tokenGate && confirmName ? { next: { tool: tool.name, args: { ...bound, [confirmName]: this.d.confirms!.mint(binding) } } } : {}) };
       record('dry_run', 'ok', { output: value });
       return { ok: true, unknown: false, decision: 'dry_run', status: 'ok', value, result: v1Result(compactJson(value), value, { ...metaBase(), [META_DRY_RUN]: true }), auditId, tool, draft: okDraft(value, { flags: ['dry_run'], write: true, meta: metaBase() }) };
@@ -537,6 +609,8 @@ export class Pipeline {
     if (ctx.dryRun && tool.risk.write) {
       step('dry_run', 'pass');
       const planned = this.plannedChange(tool, args, wouldConfirm, argsHash);
+      const pp = this.plannedPolicy(ctx, tool, pol.policies);
+      if (pp) planned.policy = pp;
       opts.planned?.push(planned);
       const value = { dry_run: true, planned: { tool: planned.tool, method: planned.method, path: planned.path, arguments: planned.arguments } };
       record('dry_run', 'ok', { output: value });

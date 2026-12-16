@@ -2,12 +2,24 @@ import { sql, type Kysely } from 'kysely';
 import type { TaskFraming, TaskOutcome } from '@neurouter/shared';
 import type { MainDB } from '../../kernel/db/schema.js';
 import { newId } from '../../kernel/lib/ids.js';
-import { toJsonColumn } from '../../kernel/lib/json.js';
+import { parseJsonColumn, toJsonColumn } from '../../kernel/lib/json.js';
 import type { PriorCall } from '../pipeline/legacy-policy.js';
+
+/** Stored tags (a JSON array of strings; anything else reads as none). */
+function tagsOf(v: unknown): string[] {
+  try {
+    const parsed = parseJsonColumn<unknown>(v);
+    return Array.isArray(parsed) ? parsed.filter((t): t is string => typeof t === 'string') : [];
+  } catch {
+    return [];
+  }
+}
 
 export const TASK_IDLE_MS = 10 * 60_000;
 /** Calls kept per task for data-flow policies (the most recent). */
 export const TASK_HISTORY_CALLS = 200;
+/** Distinct tools stored per task for data-flow policies (`task_policy_history`; a build has at most a few thousand). */
+export const TASK_HISTORY_TOOLS = 5000;
 
 export interface TaskOwner {
   tenantId: string;
@@ -43,11 +55,17 @@ export type CounterField = 'call_count' | 'error_count' | 'write_count' | 'block
  * Task framing (§11.2, §12.1; idle-gap logic ADAPT Hub observability/sessions.ts):
  * explicit `_meta` task id (same credential only) → the open task of (credential, client) active in
  * the last 10 min → a new inferred task. One indexed read per request, cached 5 s per credential.
- * Also keeps a bounded in-memory call history per task for data-flow policies.
+ * Also keeps a bounded in-memory call history per task for data-flow policies; with `persistHistory` the tools and tags
+ * of its successful calls are stored too (`task_policy_history`), so every instance, and a restarted one, sees them.
  */
 export class TaskTracker {
   private readonly cache = new Map<string, { at: number; taskId: string | null }>();
   private readonly history = new Map<string, PriorCall[]>();
+  /** `NEUROUTER_POLICY_PERSIST_HISTORY`: store each task's successful calls (tool, tags) for data-flow policies. */
+  persistHistory = false;
+  /** Per task: the tools already stored by this instance (skips repeat writes), and the write in flight. */
+  private readonly stored = new Map<string, Set<string>>();
+  private readonly writes = new Map<string, Promise<void>>();
 
   constructor(
     private readonly db: Kysely<MainDB>,
@@ -163,6 +181,10 @@ export class TaskTracker {
     await this.db.updateTable('tasks').set({ status: 'closed', outcome, notes, ended_at: t, last_activity_at: t }).where('id', '=', taskId).where('tenant_id', '=', row.tenant_id).where('status', '=', 'open').execute();
     for (const [k, v] of this.cache) if (v.taskId === taskId) this.cache.delete(k);
     this.history.delete(taskId);
+    this.stored.delete(taskId);
+    // the data-flow history ends with the task (`within: task`); rows of tasks closed while the flag was off go too
+    await this.writes.get(taskId);
+    await this.db.deleteFrom('task_policy_history').where('tenant_id', '=', row.tenant_id).where('task_id', '=', taskId).execute();
     this.onChange?.(taskId, row.tenant_id);
   }
 
@@ -245,17 +267,67 @@ export class TaskTracker {
     return Number(res.numUpdatedRows) > 0;
   }
 
+  /** This instance's in-memory history of a task (the last {@link TASK_HISTORY_CALLS} calls, in order). */
   callHistory(taskId: string | null): PriorCall[] {
     return taskId ? (this.history.get(taskId) ?? []) : [];
   }
 
-  remember(taskId: string | null, call: PriorCall): void {
+  /**
+   * The history data-flow policies check: this instance's calls, and (with `persistHistory`) every successful call the
+   * task made on any instance or before a restart. Stored calls this instance does not hold come first, as one
+   * successful call per tool (a policy only asks whether an earlier successful call used a tool or tag). Throws when
+   * the store can't be read (the caller fails closed).
+   */
+  async policyHistory(taskId: string | null, tenantId: string): Promise<PriorCall[]> {
+    const mem = this.callHistory(taskId);
+    if (!taskId || !this.persistHistory) return mem;
+    await this.writes.get(taskId);
+    const rows = await this.db.selectFrom('task_policy_history').select(['tool', 'tags']).where('tenant_id', '=', tenantId).where('task_id', '=', taskId).limit(TASK_HISTORY_TOOLS).execute();
+    if (!rows.length) return mem;
+    const seen = new Set(mem.filter((h) => h.ok).map((h) => h.tool));
+    const stored: PriorCall[] = [];
+    for (const r of rows) if (!seen.has(r.tool)) stored.push({ tool: r.tool, tags: tagsOf(r.tags), ok: true });
+    return stored.length ? [...stored, ...mem] : mem;
+  }
+
+  /** A call joins the task's data-flow history (`tenantId`: also stored, with `persistHistory`, when it succeeded). */
+  remember(taskId: string | null, call: PriorCall, tenantId?: string): void {
     if (!taskId) return;
     const h = this.history.get(taskId) ?? [];
     h.push(call);
     if (h.length > TASK_HISTORY_CALLS) h.shift();
     this.history.set(taskId, h);
     if (this.history.size > 5000) this.history.delete(this.history.keys().next().value!);
+    if (this.persistHistory && call.ok && tenantId) this.store(taskId, tenantId, call);
+  }
+
+  /** Waits for the task's stored-history write in flight, if any (before an answer goes back: other instances see it). */
+  async flushHistory(taskId: string | null): Promise<void> {
+    if (taskId) await this.writes.get(taskId);
+  }
+
+  /** Stores a successful call's tool and tags once per task (insert-or-ignore; writes of one task are serialized). */
+  private store(taskId: string, tenantId: string, call: PriorCall): void {
+    let tools = this.stored.get(taskId);
+    if (!tools) {
+      tools = new Set();
+      this.stored.set(taskId, tools);
+      if (this.stored.size > 5000) this.stored.delete(this.stored.keys().next().value!);
+    }
+    if (tools.has(call.tool) || tools.size >= TASK_HISTORY_TOOLS) return;
+    tools.add(call.tool);
+    const prev = this.writes.get(taskId) ?? Promise.resolve();
+    const write = prev
+      .then(() => this.db.insertInto('task_policy_history').values({ tenant_id: tenantId, task_id: taskId, tool: call.tool, tags: toJsonColumn([...call.tags].slice(0, 100)), created_at: this.now() }).onConflict((oc) => oc.columns(['task_id', 'tool']).doNothing()).execute())
+      .then(
+        () => undefined,
+        // not stored (e.g. the task row is gone): try again on the tool's next call
+        () => void tools.delete(call.tool),
+      );
+    this.writes.set(taskId, write);
+    void write.then(() => {
+      if (this.writes.get(taskId) === write) this.writes.delete(taskId);
+    });
   }
 
   /** Job `tasks.close-idle`: explicit → abandoned, inferred/script → unknown. */

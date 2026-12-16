@@ -26,7 +26,10 @@ const POLICIES = `
           - { name: no-refund-after-customer-read, deny: { sequence: { first: { tools: [get_customer] }, then: { tools: [create_refund] }, within: task } } }
 `;
 
-function config(): string {
+/** The phase-4 fix flags, all off (0.6.16 behaviour, the bug-compatible equivalence) or all on. */
+const FIXES = (on: boolean): Record<string, string> => Object.fromEntries(['COMPOSITES', 'REPLAY_CHECK', 'PERSIST_HISTORY', 'EMPTY_LISTS'].map((f) => [`NEUROUTER_POLICY_${f}`, String(on)]));
+
+function config(extra = ''): string {
   const dir = mkdtempSync(join(tmpdir(), 'nr-policy-'));
   const file = join(dir, 'neurouter.yaml');
   writeFileSync(
@@ -45,7 +48,7 @@ servers:
         kind: dev
         baseUrl: "mock:"
         writes: { enabled: true }
-        codeMode: true${POLICIES}`,
+        codeMode: true${POLICIES}${extra}`,
   );
   return file;
 }
@@ -129,7 +132,7 @@ describe('T4: the pipeline answers the same under legacy, cedar and shadow', () 
   beforeAll(async () => {
     const file = config();
     for (const engine of ['legacy', 'cedar', 'shadow']) {
-      const s = await bootServer({ NEUROUTER_CONFIG: file, NEUROUTER_POLICY_ENGINE: engine });
+      const s = await bootServer({ NEUROUTER_CONFIG: file, NEUROUTER_POLICY_ENGINE: engine, ...FIXES(false) });
       servers.push(s);
       const out = await scenario(s);
       const metrics = await (await fetch(`${s.url}/metrics`)).text();
@@ -181,5 +184,51 @@ describe('T4: the pipeline answers the same under legacy, cedar and shadow', () 
     expect(runs.shadow!.evaluations).toMatchObject({ mismatch: 0, error: 0 });
     // the series exist (at 0) in every mode
     expect(runs.legacy!.evaluations).toEqual({ agree: 0, mismatch: 0, error: 0 });
+  });
+});
+
+/**
+ * T4 with every phase-4 fix on (each fix is implemented by both evaluators, so the engines still agree): the composite's
+ * own call is checked (S1: `no-count` names it), and an empty `tools: []` rule names no tool (Q1: without the fix it
+ * would deny every call). Every other answer is the same as with the fixes off.
+ */
+describe('T4 with the phase-4 fixes on: the engines still agree', () => {
+  const runs: Record<string, { answers: Step[]; trails: Step[]; mismatches: number }> = {};
+  let off: Step[] = [];
+  const servers: RunningServer[] = [];
+  beforeAll(async () => {
+    const file = config('\n          - { name: empty-list, deny: { tools: [] } }');
+    for (const engine of ['legacy', 'cedar', 'shadow']) {
+      const s = await bootServer({ NEUROUTER_CONFIG: file, NEUROUTER_POLICY_ENGINE: engine, ...FIXES(true) });
+      servers.push(s);
+      const out = await scenario(s);
+      const metrics = await (await fetch(`${s.url}/metrics`)).text();
+      const mismatches = metrics.split('\n').filter((l) => l.startsWith('neurouter_policy_shadow_mismatch_total')).reduce((n, l) => n + Number(l.split(' ').pop()), 0);
+      runs[engine] = { ...out, mismatches };
+    }
+    const s = await bootServer({ NEUROUTER_CONFIG: config(), NEUROUTER_POLICY_ENGINE: 'legacy', ...FIXES(false) });
+    servers.push(s);
+    off = (await scenario(s)).answers;
+  }, 240_000);
+  afterAll(async () => {
+    for (const s of servers) await s.close();
+  });
+
+  it('S1: the composite named by a policy is denied, and audited as a call of the composite', () => {
+    const by = (label: string) => runs.legacy!.answers.find((x) => x.label === label)!;
+    expect(by('v2 count_orders (composite, Q5)')).toMatchObject({ ok: false, code: 'policy_denied', message: expect.stringContaining('no-count') });
+    expect(runs.legacy!.trails.find((t) => t.tool === 'count_orders')).toMatchObject({ decision: 'denied_policy', policy: { result: 'fail', detail: 'no-count' } });
+  });
+
+  it('Q1: the empty-list rule never fires; every other answer is unchanged', () => {
+    const changed = runs.legacy!.answers.filter((a, i) => JSON.stringify(a) !== JSON.stringify(off[i])).map((a) => a.label);
+    expect(changed).toEqual(['v2 count_orders (composite, Q5)']);
+  });
+
+  it('cedar and shadow answer as legacy', () => {
+    expect(runs.cedar!.answers).toEqual(runs.legacy!.answers);
+    expect(strip(runs.cedar!.trails)).toEqual(strip(runs.legacy!.trails));
+    expect(runs.shadow!.answers).toEqual(runs.legacy!.answers);
+    expect(runs.shadow!.mismatches).toBe(0);
   });
 });

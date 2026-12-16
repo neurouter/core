@@ -198,24 +198,16 @@ export interface SchemaOptions {
 
 const CLAIM_TEXT: Record<ClaimType, string> = { string: 'String', long: 'Long', bool: 'Bool', set: 'Set<String>' };
 
+/** Context attributes every action shares (§5.4): how the call came in, the environment, clock, task and client. */
+function sharedContextText(o: SchemaOptions): string[] {
+  const local = (o.zones ?? []).map((z) => `${cedarString(z)}: Long`).join(', ');
+  return ['mode: String', 'via: String', 'dry_run: Bool', 'env: Env', 'origin: String', `time: { now: datetime, utc_minute: Long, local: { ${local} } }`, 'task: Task', 'client: { name?: String }', 'ip?: ipaddr'];
+}
+
 /** Context attributes every per-tool action shares (§5.4); `args` is added per tool. */
 function contextText(o: SchemaOptions, args: string | null): string {
-  const local = (o.zones ?? []).map((z) => `${cedarString(z)}: Long`).join(', ');
   const derived = ['nr_raw_url', ...(o.derived ?? [])].map((d) => `${cedarString(d)}: Bool`).join(', ');
-  return [
-    ...(args ? [`args: ${args}`] : []),
-    'call: Call',
-    'mode: String',
-    'via: String',
-    'dry_run: Bool',
-    'env: Env',
-    'origin: String',
-    `time: { now: datetime, utc_minute: Long, local: { ${local} } }`,
-    'task: Task',
-    'client: { name?: String }',
-    'ip?: ipaddr',
-    `derived: { ${derived} }`,
-  ].join(', ');
+  return [...(args ? [`args: ${args}`] : []), 'call: Call', ...sharedContextText(o), `derived: { ${derived} }`].join(', ');
 }
 
 /**
@@ -227,8 +219,9 @@ export function cedarSchema(tools: readonly ToolDef[], o: SchemaOptions = {}): s
   const lines = [
     `type Claims = { ${claims} };`,
     'entity Group;',
-    // an API key's owner (`ApiKey.owner`) is known only by id, claims and groups: name and scopes are optional
-    'entity User in [Group] = { name?: String, scopes?: Set<String>, claims: Claims, client_id?: String };',
+    // an API key's owner (`ApiKey.owner`) is known only by id, account, claims and groups: name and scopes are optional;
+    // `role` and `email_domain` only for an active member of the organization
+    'entity User in [Group] = { name?: String, role?: String, email_domain?: String, scopes?: Set<String>, claims: Claims, client_id?: String };',
     'entity Customer in [Group] = { name: String, environment: String, scopes: Set<String>, claims: Claims };',
     'entity ApiKey = { name: String, purpose: String, profile?: String, scopes: Set<String>, owner: User };',
     'entity External in [Group] = { name: String, issuer: String, subject: String, scopes: Set<String>, claims: Claims };',
@@ -238,6 +231,8 @@ export function cedarSchema(tools: readonly ToolDef[], o: SchemaOptions = {}): s
     'type Env = { slug: String, kind: String };',
     'type Task = { present: Bool, ok_tools: Set<String>, ok_tags: Set<String>, calls: Long };',
     'action "tools/call";',
+    // a script run (§8.4), once before the script runs: the code as its hash and size, the tools it names
+    `action "scripts/run" appliesTo { principal: [User, Customer, ApiKey, External], resource: [Server], context: { code_hash: String, code_bytes: Long, named_tools: Set<String>, ${sharedContextText(o).join(', ')} } };`,
   ];
   const visible = tools.filter((t) => !t.hidden).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
   for (const t of visible) {

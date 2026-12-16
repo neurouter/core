@@ -3,7 +3,7 @@ import type { ToolDef } from '@neurouter/shared';
 import type { PolicySpec } from '../../kernel/runtime-config.js';
 import type { PolicyCallContext, PolicyInput } from '../../dataplane/pipeline/cedar-request.js';
 import { compiledFor, sameAnswer, type CedarEngine, type EngineSet, type PolicyOutcome } from '../../dataplane/pipeline/cedar.js';
-import { evaluatePolicies, type PriorCall } from '../../dataplane/pipeline/legacy-policy.js';
+import { evaluatePolicies, type LegacyOptions, type PriorCall } from '../../dataplane/pipeline/legacy-policy.js';
 
 export function tool(name: string, o: { tags?: string[]; path?: string[]; renamed?: Record<string, string>; write?: boolean; kind?: 'http' | 'graphql' | 'composite'; inputSchema?: Record<string, unknown> } = {}): ToolDef {
   const kind = o.kind ?? 'http';
@@ -56,15 +56,15 @@ export function input(t: ToolDef, args: Record<string, unknown> = {}, history: P
   return { ctx, tool: t, args, history, now };
 }
 
-export function legacy(rules: readonly PolicySpec[], i: PolicyInput): PolicyOutcome {
-  const r = evaluatePolicies(rules, i.tool, i.args, i.history, i.now);
+export function legacy(rules: readonly PolicySpec[], i: PolicyInput, o: LegacyOptions = {}): PolicyOutcome {
+  const r = evaluatePolicies(rules, i.tool, i.args, i.history, i.now, o);
   return r.deny ? { kind: 'deny', policy: r.policy, message: r.message, policies: [] } : { kind: 'allow', policies: [] };
 }
 
 let slot = 0;
 /** Oracle vs Cedar on one input; returns both answers and whether they agree. */
-export function compare(engine: CedarEngine, rules: readonly PolicySpec[], i: PolicyInput, set: EngineSet = compiledFor(rules)): { legacy: PolicyOutcome; cedar: PolicyOutcome; same: boolean } {
-  const l = legacy(rules, i);
+export function compare(engine: CedarEngine, rules: readonly PolicySpec[], i: PolicyInput, set: EngineSet = compiledFor(rules), o: LegacyOptions = {}): { legacy: PolicyOutcome; cedar: PolicyOutcome; same: boolean } {
+  const l = legacy(rules, i, o);
   const c = engine.decide(`slot${slot++ % 4}`, set, i);
   return { legacy: l, cedar: c, same: sameAnswer(l, c) };
 }

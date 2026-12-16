@@ -9,7 +9,7 @@ import type { ToolDef } from '@neurouter/shared';
 import { REPO_ROOT } from '../../test/fakes/server.js';
 import { callCtx, input } from '../../test/fakes/policy.js';
 import { ArgValidator } from './arg-validate.js';
-import { buildRequest } from './cedar-request.js';
+import { buildRequest, buildScriptRequest } from './cedar-request.js';
 import type { PolicyCallContext } from './cedar-request.js';
 
 /**
@@ -42,6 +42,8 @@ const principals: Array<[string, PolicyCallContext['principal']]> = [
   ['user with groups', { type: 'user', userId: 'u3', oauthTokenId: null, oauthClientId: null, scopes: [], familyId: 'f', name: 'G', groups: ['finance', 'eng'], claims: { region: 'emea', roles: ['a', 'b'] } }],
   ['api key with owner', { type: 'api_key', userId: 'u4', apiKeyId: 'k4', scopes: [], profile: 'p', purpose: 'user', name: 'K', rateLimit: null, owner: { groups: ['finance'], claims: { region: 'emea' } } }],
   ['external, groups unknown', { type: 'external', subject: 's2', issuer: 'https://idp.example', scopes: [], bearer: 'x', name: 'E', groups: ['g'], claims: { roles: ['a'] }, groupsUnknown: true, unknownReason: 'r' }],
+  ['member with account', { type: 'user', userId: 'u7', oauthTokenId: 't', oauthClientId: null, scopes: ['tools:read'], familyId: 'f', name: 'M', account: { role: 'viewer', emailDomain: 'example.com' } }],
+  ['api key, owner with account', { type: 'api_key', userId: 'u8', apiKeyId: 'k8', scopes: [], profile: null, purpose: 'eval', name: 'K', rateLimit: null, account: { role: 'owner', emailDomain: 'example.org' } }],
 ];
 
 describe('T5: requests conform to the generated schema', () => {
@@ -73,6 +75,14 @@ describe('T5: requests conform to the generated schema', () => {
         const errs = a.type === 'success' ? a.response.diagnostics.errors.map((e) => e.error.message) : a.errors.map((e) => e.message);
         if (errs.length && failures.length < 5) failures.push(`${t.name} (${who}): ${errs.join('; ')}`);
       }
+    }
+    // a script run (`Action::"scripts/run"`) of every principal, naming some of the build's tools
+    for (const [who, principal] of principals) {
+      const ctx = callCtx({ principal, server: { id: 's', slug: ns }, mode: 'code', via: 'direct' });
+      const b = buildScriptRequest(set, { ctx, code: { hash: 'abc', bytes: 42 }, namedTools: tools.slice(0, 3).map((t) => t.name), history: [{ tool: 'x', tags: ['a'], ok: true }], now: new Date('2026-03-29T00:30:00Z') });
+      const a = cedar.statefulIsAuthorized({ ...b.request, preparsedPolicySetId: 't5', preparsedSchemaName: `t5-${ns}-${tools.length}`, validateRequest: true } as unknown as CedarWasm.StatefulAuthorizationCall);
+      const errs = a.type === 'success' ? a.response.diagnostics.errors.map((e) => e.error.message) : a.errors.map((e) => e.message);
+      if (errs.length && failures.length < 5) failures.push(`scripts/run (${who}): ${errs.join('; ')}`);
     }
     expect(failures).toEqual([]);
     expect(checked).toBe((tools.length - skipped) * principals.length);

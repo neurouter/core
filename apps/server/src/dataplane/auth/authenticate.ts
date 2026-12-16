@@ -3,6 +3,7 @@ import type { Kysely } from 'kysely';
 import { OAUTH_SCOPE_MAP, Scope, type OAuthScope } from '@neurouter/shared';
 import type { CoordinationStore } from '../../kernel/coordination/types.js';
 import type { IdentityService } from '../../kernel/identity/service.js';
+import { accountOf } from '../../kernel/identity/account.js';
 import type { MainDB } from '../../kernel/db/schema.js';
 import type { Clock } from '../../kernel/lib/clock.js';
 import { hmacSha256, sha256, timingSafeEqualBuf } from '../../kernel/lib/crypto.js';
@@ -79,7 +80,7 @@ export class McpAuthenticator {
       else if (token.startsWith('nrk_at_')) outcome = await this.oauthToken(token, target, now);
       else if (this.opts.external && token.split('.').length === 3) outcome = await this.opts.external.verify(token, target.resourceUri);
       else outcome = { ok: false, error: 'invalid_token', reason: 'unknown token format' };
-      if (outcome.ok) outcome = await this.withIdentity(outcome, target.tenantId);
+      if (outcome.ok) outcome = await this.withAccount(await this.withIdentity(outcome, target.tenantId), target.tenantId);
       if (this.cache.size > 10_000) this.cache.clear();
       this.cache.set(key, { at: now, outcome });
     }
@@ -149,6 +150,18 @@ export class McpAuthenticator {
     if (p.type === 'external') return { ...out, principal: { ...p, ...(await id.forExternal(tenantId, p.issuer, verifiedClaims ?? {})) } };
     if (p.type === 'user') return p.customer ? out : { ...out, principal: { ...p, ...(await id.forUser(tenantId, p.userId)) } };
     return { ...out, principal: { ...p, owner: await id.forUser(tenantId, p.userId) } };
+  }
+
+  /**
+   * The account behind a member principal (Cedar `principal.role`, `principal.email_domain`; an API key's are its
+   * owner's): the organization role and the email domain. Customers and external principals have none.
+   */
+  private async withAccount(o: AuthOutcome, tenantId: string): Promise<AuthOutcome> {
+    if (!o.ok) return o;
+    const p = o.principal;
+    if (p.type === 'external' || (p.type === 'user' && p.customer)) return o;
+    const account = await accountOf(this.db, tenantId, p.userId);
+    return { ...o, principal: { ...p, account } };
   }
 
   /** `last_used_at` updated asynchronously, at most once a minute per credential. */

@@ -42,7 +42,7 @@ import { MockNamespaceBinder } from './dataplane/mock/namespace.js';
 import { ArgValidator } from './dataplane/pipeline/arg-validate.js';
 import { ErrorEvents } from './dataplane/pipeline/errors.js';
 import { Pipeline } from './dataplane/pipeline/pipeline.js';
-import { PolicyEvaluator } from './dataplane/pipeline/cedar.js';
+import { PolicyEvaluator, policyFixes } from './dataplane/pipeline/cedar.js';
 import { RateLimiter } from './dataplane/rate-limit/limiter.js';
 import { LeaseRateLimitStore, MemoryRateLimitStore, PgBucketExecutor } from './dataplane/rate-limit/stores.js';
 import { ResultPages } from './dataplane/shaping/result-pages.js';
@@ -350,7 +350,9 @@ export function createServices(input: ServiceInputs) {
   const http = new HttpInvoker(upstreamFetchFor, now);
   const confirms = new ConfirmTokens(db, keyring, now);
   const cursors = CursorCodec.fromKeyring(keyring, now);
-  const policies = new PolicyEvaluator({ mode: config.env.NEUROUTER_POLICY_ENGINE, metrics, log: logger });
+  const pe = config.env;
+  const policies = new PolicyEvaluator({ mode: pe.NEUROUTER_POLICY_ENGINE, metrics, log: logger, fixes: policyFixes(pe.NEUROUTER_POLICY_ENGINE, { composites: pe.NEUROUTER_POLICY_COMPOSITES, replayCheck: pe.NEUROUTER_POLICY_REPLAY_CHECK, persistHistory: pe.NEUROUTER_POLICY_PERSIST_HISTORY, emptyLists: pe.NEUROUTER_POLICY_EMPTY_LISTS }) });
+  tracker.persistHistory = policies.fixes.persistHistory;
   const pipeline = new Pipeline({
     policies,
     audit,
@@ -523,7 +525,7 @@ export function createServices(input: ServiceInputs) {
     extensions: ext, tenancy, quotas, usage, secretRefs, modelKeys, envRefs, entitlementsOf, codeModeFor,
     settings, identity, keyring, metrics, auditStore, audit, sinkDispatcher, redactionRules: redactionRules!, envelope, secretProvider, namedSecrets, jobs, postCommit,
     outboundFetch, upstreamFetchFor, embedder, vectorIndex, indexer: indexer!, search,
-    runtime, bus, limiter, authenticator, tracker, errors, pages, mock, mockStore, mockNamespaces, credentials, http, pipeline, ops, scripts, dispatcher,
+    runtime, bus, limiter, authenticator, tracker, errors, pages, mock, mockStore, mockNamespaces, credentials, http, pipeline, ops, scripts, dispatcher, policies,
     executor: () => executor, executorHealth, startExecutor,
     builds, servers, compilerUpgrade, fetchSpec, introspectGraphql, configSync, apiKeys, users, invites,
     oauthClients, oauthTokens, authorization, consoleSessions, upstreamOAuth, customers,

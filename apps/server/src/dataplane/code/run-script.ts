@@ -22,6 +22,9 @@ import { closestNames } from '../envelope/relations.js';
 import type { Call, EnvelopeErrorCode, ErrorInfo, Truncated } from '../envelope/types.js';
 import { NO_RESULT, v1Result } from '../envelope/v1.js';
 import { envLabel, killSwitchFor, resolveVisibleTool, writeEnabled, type Confirmer, type InvokeOptions, type McpToolResult, type Pipeline, type PlannedChange, type ToolOutcome } from '../pipeline/pipeline.js';
+import { POLICY_ERROR_MESSAGE, type PolicyTrailExtra } from '../pipeline/cedar.js';
+import type { PriorCall } from '../pipeline/legacy-policy.js';
+import { NR_POLICY_ERROR } from '@neurouter/shared/policy';
 import type { OpsTools } from '../ops/ops.js';
 import { opFor, reportEnabled } from '../ops/ops.js';
 import { validateScript } from './validate.js';
@@ -268,7 +271,7 @@ export class ScriptRunner {
     const mode = args.mode === 'dry_run' ? 'dry_run' : 'execute';
     const inputs = args.inputs && typeof args.inputs === 'object' && !Array.isArray(args.inputs) ? (args.inputs as Record<string, unknown>) : {};
     const callAs = opts.callAs ?? { name: 'run_script', args };
-    const early = (message: string, code_: 'script_rejected' | 'executor_unavailable' | 'executor_busy' | 'quota_exceeded', spec: Partial<ErrorSpec> = {}, extra: { retryAfterMs?: number } = {}): ScriptReply => ({
+    const early = (message: string, code_: 'script_rejected' | 'executor_unavailable' | 'executor_busy' | 'quota_exceeded' | 'policy_denied', spec: Partial<ErrorSpec> = {}, extra: { retryAfterMs?: number } = {}): ScriptReply => ({
       result: errorResult(message, null, code_, extra),
       draft: errorDraft({ code: code_, message, name: callAs.name, args: callAs.args, next: [], ...(extra.retryAfterMs !== undefined ? { retryAfterMs: extra.retryAfterMs } : {}), ...spec }),
     });
@@ -276,6 +279,13 @@ export class ScriptRunner {
     if (Buffer.byteLength(code, 'utf8') > 16 * 1024) return early('Script larger than 16 KiB', 'script_rejected', { code: 'too_large', text: 'The script is larger than 16 KiB; nothing was run.' });
     const executor = this.d.executor();
     if (!executor || !(opts.allowWithoutScope ? this.d.healthy() && ctx.bundle.codeModeEnabled && !killSwitchFor(ctx, null, ['code_mode', 'all']) : codeModeAvailable(ctx, this.d.healthy()))) return early('Code mode is not available in this environment.', 'executor_unavailable', { text: 'Code mode is not available in this environment; call the API tools directly. Nothing was run.' });
+
+    // `Action::"scripts/run"` (§8.4): once per run_script call, before quotas and before anything runs. A composite
+    // is a tool (its own call is checked at dispatch, S1), so its script is not a script run here.
+    if (!opts.callAs) {
+      const denied = await this.scriptPolicy(ctx, code, mode);
+      if (denied) return early(denied.text, 'policy_denied', { text: denied.text, next: [] });
+    }
 
     // quotas (extensions.quotas, spec §6.2): `script_start`, before anything runs; a denial is a `quota_exceeded`
     // tool error like the pipeline's `tool_call` denial (nothing was run)
@@ -321,7 +331,7 @@ export class ScriptRunner {
               const planned = dry.planned.map((p) => ({ tool: p.tool, method: p.method, path: p.path, arguments: p.arguments }));
               const r = await this.finishRejected(ctx, code, 'execute', 'confirm_declined', `Not executed: this client cannot ask the user to confirm writes in ${where}. The dry run planned ${planned.length} change(s), none made:\n${listed}\nShow them to the user; they can approve the script from a client with MCP elicitation support.`, 'confirmation_unsupported');
               const report = ctx.contract === 2 && ctx.bundle.server.opsTools.end_task ? [{ tool: 'neurouter_report', args: { kind: 'blocked', text: `needs approval for a script with ${planned.length} change(s) in ${where}` } }] : [];
-              const draft = errorDraft({ code: 'confirmation_unsupported', message: '', text: `The script makes ${planned.length} change(s) that need your user's approval in ${where}, and this client cannot ask; nothing changed. Show data.plan to the user.`, name: callAs.name, args: callAs.args, next: report }, { write: true, data: { plan: this.planOf(ctx, dry.planned) } });
+              const draft = errorDraft({ code: 'confirmation_unsupported', message: '', text: `The script makes ${planned.length} change(s) that need your user's approval in ${where}, and this client cannot ask; nothing changed. Show data.plan to the user.`, name: callAs.name, args: callAs.args, next: report }, { write: true, data: { plan: this.planOf(ctx, dry.planned), ...(dry.policy ?? {}) } });
               return { result: { ...r, _meta: { ...(r._meta ?? {}), [META_PLANNED_CHANGES]: planned } }, draft };
             }
             const message = out.status === 'unsupported' ? `This client cannot ask the user to confirm writes in ${where}; the script was not run.` : 'The user declined the planned changes.';
@@ -336,7 +346,63 @@ export class ScriptRunner {
       return mode === 'dry_run' ? this.answeredByDryRun(run) : { result: run.result, draft: run.draft };
     } finally {
       this.running.set(key, (this.running.get(key) ?? 1) - 1);
+      // the run's stored data-flow history (replayed reads, a dry run's reads) is written before the answer goes back
+      if (this.d.pipeline.policy.fixes.persistHistory) await this.d.tracker.flushHistory(ctx.taskId).catch(() => undefined);
     }
+  }
+
+  /** A dry run's policy view (§8.3): null when the environment has no policies (the answer is unchanged then). */
+  private dryRunPolicy(ctx: RunContext, code: string, blocked: BlockedCall[]): DryRunPolicy | null {
+    if (!this.d.pipeline.policy.hasPolicies(ctx.environment.id, ctx.bundle.environment.policies)) return null;
+    const named = scriptFunctions(code, allowedTools(ctx));
+    const marks = this.d.pipeline.policyMarks(ctx, named);
+    const forbidden: Array<{ fn: string; reason: string }> = [];
+    const restricted: Array<{ fn: string; reason: string }> = [];
+    const allowed: string[] = [];
+    for (const t of named) {
+      const m = marks.get(t.name);
+      if (!m) allowed.push(t.pyName);
+      else (m.status === 'forbidden' ? forbidden : restricted).push({ fn: t.pyName, reason: m.reason });
+    }
+    const seen = new Set<string>();
+    const unique = blocked.filter((b) => {
+      const k = `${b.fn}|${b.policy}|${b.message}`;
+      if (seen.has(k)) return false;
+      seen.add(k);
+      return true;
+    });
+    return { blocked: unique.slice(0, 20), preflight: { ...(forbidden.length ? { forbidden } : {}), ...(restricted.length ? { restricted } : {}), ...(allowed.length ? { allowed } : {}) } };
+  }
+
+  /**
+   * `Action::"scripts/run"`: the principal, the environment, the code's hash and size and the tools the script names
+   * (`scriptFunctions`). Only native Cedar policies name this action, so without them nothing is evaluated. A deny is
+   * audited (`script_run`, `denied_policy`) and answered as `policy_denied`; null when the run may go on.
+   */
+  private async scriptPolicy(ctx: RunContext, code: string, mode: 'dry_run' | 'execute'): Promise<{ text: string } | null> {
+    const ev = this.d.pipeline.policy;
+    const rules = ctx.bundle.environment.policies;
+    if (!ev.nativeSet(ctx.environment.id, rules)) return null;
+    const named = scriptFunctions(code, allowedTools(ctx)).map((t) => t.name);
+    let history: PriorCall[];
+    try {
+      history = ev.fixes.persistHistory ? await this.d.tracker.policyHistory(ctx.taskId, ctx.tenantId) : this.d.tracker.callHistory(ctx.taskId);
+    } catch {
+      return this.scriptDenied(ctx, code, mode, NR_POLICY_ERROR, POLICY_ERROR_MESSAGE, { errors: ['task history unavailable'] });
+    }
+    const input = { ctx: { ...ctx, mode: 'code' as const, dryRun: mode === 'dry_run' }, code: { hash: sha256Hex(code), bytes: Buffer.byteLength(code, 'utf8') }, namedTools: named, history, now: new Date(this.d.now()) };
+    const { outcome, trail } = ev.evaluateScript(rules, input);
+    if (outcome.kind === 'allow') return null;
+    const policy = outcome.kind === 'refuse' ? NR_POLICY_ERROR : outcome.policy;
+    const message = outcome.kind === 'refuse' ? POLICY_ERROR_MESSAGE : outcome.message;
+    return this.scriptDenied(ctx, code, mode, policy, message, trail);
+  }
+
+  private scriptDenied(ctx: RunContext, code: string, mode: 'dry_run' | 'execute', policy: string, message: string, trail: PolicyTrailExtra): { text: string } {
+    const text = `${message} (policy ${policy}) The script was not run.`;
+    this.d.audit.record({ ...this.d.pipeline.auditBase(ctx), kind: 'script_run', toolName: 'run_script', decision: 'denied_policy', status: 'blocked', params: { code_hash: sha256Hex(code), mode }, errorCode: 'policy_denied', errorMessage: `${message} (policy ${policy})`, decisionReason: policy === NR_POLICY_ERROR ? 'policy_error' : 'policy_denied', policyTrail: [{ step: 'policy', result: 'fail', detail: policy, ...trail }] });
+    this.d.tracker.bump(ctx.taskId, { blocked_count: 1 });
+    return { text };
   }
 
   /**
@@ -376,7 +442,7 @@ export class ScriptRunner {
     const why = problem === 'expired' ? 'The confirm token expired (5 minutes). ' : problem === 'used' ? 'The confirm token was already used. ' : problem === 'missing' ? '' : 'The confirm token is for another script or plan. ';
     const text = `${why}The script makes ${destructive.length} destructive change(s); nothing changed yet. Repeat with the confirm token to run it.`;
     const next = { tool: callAs.name, args: { ...withoutConfirm(callAs.args), confirm: this.d.confirms.mint(binding) } };
-    return { result: dry.result, draft: errorDraft({ code: 'confirmation_required', message: text, text, name: callAs.name, args: callAs.args, next: [next] }, { data: { plan: this.planOf(ctx, dry.planned) }, flags: ['dry_run'], write: true, ...(dry.draft.meta ? { meta: dry.draft.meta } : {}) }) };
+    return { result: dry.result, draft: errorDraft({ code: 'confirmation_required', message: text, text, name: callAs.name, args: callAs.args, next: [next] }, { data: { plan: this.planOf(ctx, dry.planned), ...(dry.policy ?? {}) }, flags: ['dry_run'], write: true, ...(dry.draft.meta ? { meta: dry.draft.meta } : {}) }) };
   }
 
   /**
@@ -386,7 +452,7 @@ export class ScriptRunner {
    * leads to a plan or to an execute pass (which makes or replays the reads itself) adds nothing.
    */
   private answeredByDryRun(dry: RunOnce): ScriptReply {
-    for (const { planned, ...call } of dry.history) if (!planned) this.d.tracker.remember(dry.taskId, call);
+    for (const { planned, ...call } of dry.history) if (!planned) this.d.tracker.remember(dry.taskId, call, dry.tenantId);
     return { result: dry.result, draft: dry.draft };
   }
 
@@ -400,7 +466,8 @@ export class ScriptRunner {
   private planOf(ctx: RunContext, planned: PlannedChange[]): unknown[] {
     return planned.map((p) => {
       const t = ctx.contract === 2 ? ctx.bundle.build.tools.find((x) => x.name === p.tool) : undefined;
-      return t ? writePlan(t, p.arguments, ctx.bundle.build.tools) : { tool: p.tool, method: p.method, path: p.path, args: p.arguments };
+      const policy = p.policy ? { policy: p.policy } : {};
+      return t ? { ...writePlan(t, p.arguments, ctx.bundle.build.tools), ...policy } : { tool: p.tool, method: p.method, path: p.path, args: p.arguments, ...policy };
     });
   }
 
@@ -464,6 +531,7 @@ export class ScriptRunner {
     innerErrors: Map<string, InnerError>,
     meta: Record<string, unknown>,
     src: { code: string; inputs: Record<string, unknown> },
+    dryPolicy: DryRunPolicy | null = null,
   ): Draft {
     const scriptCode = src.code;
     const scriptInputs = src.inputs;
@@ -476,7 +544,7 @@ export class ScriptRunner {
       const next = mode === 'dry_run' && destructive.length ? { tool: callAs.name, args: { ...withoutConfirm(callAs.args), mode: 'execute', confirm: this.d.confirms!.mint(this.scriptBinding(ctx, scriptCode, scriptInputs, callAs, destructive)) } } : null;
       const cut = body.agentCut ?? null;
       const shownValue = cut ? cut.value : value;
-      const data = mode === 'dry_run' ? { result: shownValue, plan, ...(next ? { next } : {}) } : shownValue;
+      const data = mode === 'dry_run' ? { result: shownValue, plan, ...(dryPolicy ?? {}), ...(next ? { next } : {}) } : shownValue;
       // over the agent budget (B3): the first part, `truncated` with the stored whole value, and how to need less
       // lists the script read only in part: said in the hint (the return value may be incomplete)
       const listHint = body.listNotes?.length ? body.listNotes.join(' ') : undefined;
@@ -486,7 +554,7 @@ export class ScriptRunner {
       const whole = typeof body.preview === 'string' ? body.preview : '';
       const preview = body.resultChars && JSON.stringify(whole).length > body.resultChars ? cutJsonText(whole, body.resultChars) : whole;
       const shown = Buffer.byteLength(preview);
-      return okDraft(mode === 'dry_run' ? { result: preview, plan, ...(next ? { next } : {}) } : preview, {
+      return okDraft(mode === 'dry_run' ? { result: preview, plan, ...(dryPolicy ?? {}), ...(next ? { next } : {}) } : preview, {
         ...extra,
         truncated: { omitted_bytes: Math.max(0, (body.valueBytes ?? shown) - shown), next: { tool: callAs.name, args: callAs.args } },
         hint: `The return value (${body.valueBytes ?? '?'} bytes) is over the script result limit; data is its first part. Return less: filter, count or slice inside the script.`,
@@ -712,7 +780,9 @@ export class ScriptRunner {
       this.d.metrics?.scriptRuns.inc({ server: ctx.server.slug, environment: ctx.environment.slug, mode, status });
       this.d.metrics?.scriptDuration.observe({ status }, (ended - started) / 1000);
       this.d.metrics?.scriptToolCalls.observe(calls);
-      const structured: Record<string, unknown> = { status, result: value ?? null, stats, ...(mode === 'dry_run' || planned.length ? { planned_changes: planned.map(({ argsHash: _h, ...p }) => p) } : {}), ...(body.error ? { error: body.error } : {}), ...(body.stdout ? { stdout: body.stdout.slice(0, 16384) } : {}) };
+      // a dry run in an environment with policies: the calls policies refused, and the named functions' marks (§8.3)
+      const dryPolicy = mode === 'dry_run' ? this.dryRunPolicy(ctx, code, blockedCalls) : null;
+      const structured: Record<string, unknown> = { status, result: value ?? null, stats, ...(mode === 'dry_run' || planned.length ? { planned_changes: planned.map(({ argsHash: _h, ...p }) => p) } : {}), ...(dryPolicy ?? {}), ...(body.error ? { error: body.error } : {}), ...(body.stdout ? { stdout: body.stdout.slice(0, 16384) } : {}) };
       const meta: Record<string, unknown> = { [META_CALL_ID]: auditId, [META_TASK_ID]: taskId, 'dev.neurouter/script-run-id': runId };
       if (handle) {
         meta[META_RESULT_HANDLE] = handle;
@@ -722,11 +792,13 @@ export class ScriptRunner {
       const text = JSON.stringify(structured);
       const resultChars = lim.resultChars ?? SCRIPT_RESULT_CHARS;
       const agentCut = ctx.contract === 2 && status === 'ok' && !body.truncated ? await this.agentCut(ctx, value ?? null, resultChars) : null;
-      const draft = this.scriptDraft(ctx, status, { ...body, agentCut, resultChars, listNotes: lists.notes() }, value ?? null, mode, planned, callAs, { calls, left: { calls: Math.max(0, lim.maxToolCalls - calls), seconds: Math.max(0, Math.floor((lim.wallTimeSec * 1000 - (ended - started)) / 1000)) } }, innerErrors, { [META_CALL_ID]: auditId, [META_TASK_ID]: taskId, 'dev.neurouter/script-run-id': runId }, { code, inputs });
-      return { status, planned, runId, taskId, history: runHistory, result: v1Result(text.length > resultChars ? `${text.slice(0, resultChars - 42)}… (truncated preview)` : text, structured, meta, isError), draft };
+      const draft = this.scriptDraft(ctx, status, { ...body, agentCut, resultChars, listNotes: lists.notes() }, value ?? null, mode, planned, callAs, { calls, left: { calls: Math.max(0, lim.maxToolCalls - calls), seconds: Math.max(0, Math.floor((lim.wallTimeSec * 1000 - (ended - started)) / 1000)) } }, innerErrors, { [META_CALL_ID]: auditId, [META_TASK_ID]: taskId, 'dev.neurouter/script-run-id': runId }, { code, inputs }, dryPolicy);
+      return { status, planned, runId, taskId, tenantId: ctx.tenantId, history: runHistory, ...(dryPolicy ? { policy: dryPolicy } : {}), result: v1Result(text.length > resultChars ? `${text.slice(0, resultChars - 42)}… (truncated preview)` : text, structured, meta, isError), draft };
     };
     /** contract 2: the error objects raised into the script (by JSON message), so an uncaught one becomes the run's error */
     const innerErrors = new Map<string, InnerError>();
+    /** calls a policy refused, in order (a dry run's plan lists them as `blocked`) */
+    const blockedCalls: BlockedCall[] = [];
     // R1: inner calls wait for a rate-limit token within the script's wall time (max wait per call: limits.code.rateLimitWaitSec)
     const pace = newPaceBudget({ now: started, wallMs: lim.wallTimeSec * 1000, maxWaitMs: (lim.rateLimitWaitSec ?? DEFAULT_RATE_LIMIT_WAIT_SEC) * 1000 });
     let calls = 0;
@@ -766,24 +838,36 @@ export class ScriptRunner {
     const sem = new Semaphore(lim.maxConcurrentCalls);
     // B1: reads answered from this call's dry run (none after the first write); the dry run records its reads
     const invoke: InvokeFn = async (t, args, opts) => {
+      const denied = (out: ToolOutcome): ToolOutcome => {
+        if (out.denial && blockedCalls.length < 50) blockedCalls.push({ fn: t.pyName, policy: out.denial.policy, message: out.denial.message });
+        return out;
+      };
       if (t.risk.write) {
         o.replay?.use.stop();
         const w = await this.d.pipeline.invoke(ctx, t.name, args, opts);
         if (!w.ok) innerFailed = true;
-        return w;
+        return denied(w);
       }
       const key = ReadReplay.key(t.name, opts.selection ? { ...args, '\u0000fields': opts.selection } : args, opts.position);
       const hit = o.replay?.use.take(key);
       if (hit) {
+        // S3: the dry run's decision was made then, as a dry run; the policies decide the replayed read again, now
+        if (this.d.pipeline.policy.fixes.replayCheck) {
+          const check = await this.d.pipeline.invoke(ctx, t.name, args, { ...opts, policyOnly: true });
+          if (!check.ok) {
+            innerFailed = true;
+            return denied(check);
+          }
+        }
         replayed++;
         // a replayed read is this run's call: it enters the task's data-flow history here, in the script's order
-        this.d.tracker.remember(taskId, { tool: t.name, tags: t.tags, ok: true });
+        this.d.tracker.remember(taskId, { tool: t.name, tags: t.tags, ok: true }, ctx.tenantId);
         return hit;
       }
       const out = await this.d.pipeline.invoke(ctx, t.name, args, opts);
       if (out.ok) o.record?.put(key, out);
       else innerFailed = true;
-      return out;
+      return denied(out);
     };
 
     const host = {
@@ -903,6 +987,27 @@ interface RunOnce {
   taskId: string;
   /** A dry run's calls in order (data-flow history; empty for an execute run). */
   history: RunCall[];
+  tenantId: string;
+  /** A dry run in an environment with policies: `blocked` and `preflight` (§8.3). */
+  policy?: DryRunPolicy;
+}
+
+/** A call a policy refused during a run (the reported policy and its message). */
+export interface BlockedCall {
+  fn: string;
+  policy: string;
+  message: string;
+}
+
+/**
+ * What a dry run says about policies (§8.3), when the environment has any: `blocked`, the calls a policy refused
+ * during the run; `preflight`, the functions the script names by their discovery marks (`forbidden`: denied whatever
+ * the arguments; `restricted`: some calls may be denied; `allowed`: no policy applies). Planned calls carry their own
+ * `policy`.
+ */
+export interface DryRunPolicy {
+  blocked: BlockedCall[];
+  preflight: { forbidden?: Array<{ fn: string; reason: string }>; restricted?: Array<{ fn: string; reason: string }>; allowed?: string[] };
 }
 
 /** A script's tool call through the pipeline (scripts: `planned`, `pace`, `position`, `signal`). */

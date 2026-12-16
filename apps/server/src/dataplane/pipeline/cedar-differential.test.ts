@@ -77,6 +77,35 @@ describe('T2: randomized differential (legacy oracle vs Cedar)', () => {
   }, 600_000);
 });
 
+describe('T2 with the Q1 fix (NEUROUTER_POLICY_EMPTY_LISTS): both evaluators still agree', () => {
+  const runs = Math.max(200, Math.floor(RUNS / 5));
+  it(`agrees on ${runs} random cases`, () => {
+    let emptyOnly = 0;
+    fc.assert(
+      fc.property(fc.array(rule, { maxLength: 5 }), fc.array(fc.tuple(theTool, args, history, time), { minLength: 1, maxLength: 3 }), (rules, calls) => {
+        const set = compiledFor(rules, { emptyLists: true });
+        if (rules.some((r) => !r.deny.sequence && (r.deny.tools ?? r.deny.tags) && !r.deny.tools?.length && !r.deny.tags?.length)) emptyOnly++;
+        for (const [t, a, h, now] of calls) {
+          const r = compare(engine, rules, input(t, a, h, now), set, { emptyListsNameNothing: true });
+          if (!r.same) throw new Error(`mismatch: ${JSON.stringify({ rules, tool: t.name, tags: t.tags, args: a, history: h, now, legacy: r.legacy, cedar: r.cedar })}`);
+        }
+      }),
+      { numRuns: runs },
+    );
+    // the generators must produce rules whose lists are all empty
+    expect(emptyOnly).toBeGreaterThan(runs / 20);
+  }, 600_000);
+
+  it('the YAML classifier equals partial evaluation with the fix too', () => {
+    fc.assert(
+      fc.property(fc.array(rule, { maxLength: 5 }), theTool, (rules, t) => {
+        expect(cedarMark(engine.host.cedar, compiledFor(rules, { emptyLists: true }), callCtx(), t), JSON.stringify({ rules, tool: t.name })).toEqual(shorthandMark(rules, t, { emptyListsNameNothing: true }));
+      }),
+      { numRuns: Math.min(RUNS, 500) },
+    );
+  }, 300_000);
+});
+
 describe('discovery marks: the YAML classifier equals partial evaluation of the compiled set', () => {
   it('random policy lists and tools', () => {
     fc.assert(

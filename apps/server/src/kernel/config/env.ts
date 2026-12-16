@@ -224,6 +224,19 @@ export const EnvFields = z
      * beside it and disagreements are logged and counted), `cedar` (Cedar decides; YAML rules compile to Cedar).
      */
     NEUROUTER_POLICY_ENGINE: z.preprocess((v) => (v === '' ? undefined : typeof v === 'string' ? v.trim().toLowerCase() : v), z.enum(['legacy', 'shadow', 'cedar']).default('legacy')),
+    /**
+     * Policy fixes (each applies to every engine, so shadow mode compares like with like). The three that can only add
+     * denies default to on with `NEUROUTER_POLICY_ENGINE=cedar` and off otherwise; the one that removes denies (an
+     * empty `tools: []` / `tags: []`) is off unless set. See docs/policy-engine.md.
+     * - COMPOSITES: a composite tool's own call is checked (kill switch on its name, policies on its name and tags).
+     * - REPLAY_CHECK: a read a script's execute pass answers from its dry run is checked again.
+     * - PERSIST_HISTORY: the data-flow history of a task is stored, so it survives restarts and other instances.
+     * - EMPTY_LISTS: `tools: []` or `tags: []` in a rule names no tool (it used to name every tool).
+     */
+    NEUROUTER_POLICY_COMPOSITES: opt(zBool),
+    NEUROUTER_POLICY_REPLAY_CHECK: opt(zBool),
+    NEUROUTER_POLICY_PERSIST_HISTORY: opt(zBool),
+    NEUROUTER_POLICY_EMPTY_LISTS: opt(zBool),
 
     METRICS_ENABLED: zBool.default(true),
     /** `server`/`environment` labels on Prometheus series (spec §12.1; the cloud turns them off: slugs repeat across tenants). */
