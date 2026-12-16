@@ -102,7 +102,14 @@ export class BuildsService {
     private readonly dialect: Dialect,
     private readonly clock: Clock,
     private readonly coord: CoordinationStore,
-    private readonly opts: { onBuild?: (buildId: string) => void } = {},
+    private readonly opts: {
+      onBuild?: (buildId: string) => void;
+      /**
+       * Promotion gate (Cedar design §6): the environments (of those about to follow the new build) whose published
+       * policies fail validation against it. They keep their current build; the check is recorded on the build.
+       */
+      policyGate?: (serverId: string, buildId: string, environmentIds: string[]) => Promise<Set<string>>;
+    } = {},
   ) {}
 
   async specBytes(specRevisionId: string): Promise<{ bytes: Buffer; format: SpecFormat; hash: string }> {
@@ -283,12 +290,17 @@ export class BuildsService {
     await this.db.updateTable('servers').set({ latest_build_id: buildId, updated_at: this.clock.now() }).where('id', '=', serverId).execute();
     // tenant-scope: child-of-scoped (build just written for a tenant-scoped server)
     const envs = await this.db.selectFrom('environments').select(['id', 'kind', 'auto_promote', 'build_id']).where('server_id', '=', serverId).execute();
+    const follows = (e: (typeof envs)[number]) => !(e.kind === 'prod' && !(e.auto_promote === 1));
+    // environments already on a build keep it when their policies fail on the new one (an unpinned one gets it anyway)
+    const moving = envs.filter((e) => follows(e) && e.build_id && e.build_id !== buildId).map((e) => e.id);
+    const blocked = moving.length && this.opts.policyGate ? await this.opts.policyGate(serverId, buildId, moving) : new Set<string>();
     for (const e of envs) {
-      if (e.kind === 'prod' && !(e.auto_promote === 1)) {
+      if (!follows(e)) {
         // tenant-scope: child-of-scoped (environments of a tenant-scoped server)
         if (!e.build_id) await this.db.updateTable('environments').set({ build_id: buildId }).where('id', '=', e.id).execute();
         continue;
       }
+      if (blocked.has(e.id)) continue;
       // tenant-scope: child-of-scoped (environments of a tenant-scoped server)
       await this.db.updateTable('environments').set({ build_id: buildId, updated_at: this.clock.now() }).where('id', '=', e.id).execute();
     }
@@ -319,7 +331,7 @@ export class BuildsService {
 }
 
 /** `builds` columns but the stored blobs (stubs, mock model: megabytes for a large spec). */
-export const BUILD_COLUMNS_WITHOUT_BLOBS = ['id', 'tenant_id', 'server_id', 'spec_revision_id', 'overlay_revision_id', 'temporary', 'compiler_version', 'hash', 'status', 'diagnostics', 'tool_count', 'visible_count', 'write_tool_count', 'hidden_count', 'lint', 'lint_score', 'orphaned_overlay_keys', 'profiles', 'created_at'] as const satisfies ReadonlyArray<Exclude<keyof BuildRow, 'python_stubs' | 'mock_model'>>;
+export const BUILD_COLUMNS_WITHOUT_BLOBS = ['id', 'tenant_id', 'server_id', 'spec_revision_id', 'overlay_revision_id', 'temporary', 'compiler_version', 'hash', 'status', 'diagnostics', 'tool_count', 'visible_count', 'write_tool_count', 'hidden_count', 'lint', 'lint_score', 'orphaned_overlay_keys', 'profiles', 'created_at', 'policy_check'] as const satisfies ReadonlyArray<Exclude<keyof BuildRow, 'python_stubs' | 'mock_model'>>;
 
 /** What `build` stores, from a compile result or from a `BuildPack`. */
 interface BuildSource {

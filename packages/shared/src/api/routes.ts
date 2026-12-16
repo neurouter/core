@@ -7,6 +7,7 @@ import { inboxEndpoints } from './inbox.js';
 import { keyEndpoints, oauthClientEndpoints, oauthGrantEndpoints } from './keys.js';
 import { metricsEndpoints } from './metrics.js';
 import { overlayEndpoints } from './overlays.js';
+import { policyEndpoints } from './policies.js';
 import { publicEndpoints } from './public.js';
 import { opsToolEndpoints, serverEndpoints } from './servers.js';
 import {
@@ -34,6 +35,7 @@ export const api = {
   overlays: overlayEndpoints,
   environments: environmentEndpoints,
   writeSwitches: writeSwitchEndpoints,
+  policies: policyEndpoints,
   keys: keyEndpoints,
   oauthClients: oauthClientEndpoints,
   oauthGrants: oauthGrantEndpoints,

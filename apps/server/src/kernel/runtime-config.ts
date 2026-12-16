@@ -23,6 +23,8 @@ import type { EnvironmentsTable, MainDB } from './db/schema.js';
 import type { Clock } from './lib/clock.js';
 import { hashCanonical } from './lib/jcs.js';
 import { parseJsonColumn, toBool } from './lib/json.js';
+import type { PolicyLayers } from './policy/native.js';
+import { loadPublishedLayers, type PublishedLayers } from './policy/store.js';
 
 /* ------------------------------------------------------------------ bundle types (§2) */
 
@@ -102,6 +104,26 @@ export interface PolicySpec {
   message?: string;
 }
 
+/** Published policy layers of an environment, with their revisions (in the bundle hash, so a publish invalidates). */
+export interface PolicyLayersRuntime extends PolicyLayers {
+  orgRev: number | null;
+  envRev: number | null;
+}
+
+/**
+ * Puts the published layers on an environment: `policies` = org shorthand + env shorthand (legacy order: org first),
+ * and `policyLayers` when the org layer, native Cedar or a default deny is present.
+ */
+export function applyPublishedLayers(env: EnvironmentRuntime, layers: PublishedLayers): EnvironmentRuntime {
+  const envShorthand = layers.env ? (layers.env.shorthand as PolicySpec[]) : env.policies;
+  const org = layers.org && (layers.org.shorthand.length || layers.org.cedar) ? { shorthand: layers.org.shorthand, cedar: layers.org.cedar } : null;
+  const envCedar = layers.env?.cedar ?? null;
+  const defaultEffect = layers.env?.defaultEffect ?? 'allow';
+  const out: EnvironmentRuntime = { ...env, policies: [...((org?.shorthand ?? []) as PolicySpec[]), ...envShorthand] };
+  if (org || envCedar || defaultEffect === 'deny') out.policyLayers = { org, env: { shorthand: envShorthand, cedar: envCedar }, defaultEffect, orgRev: layers.org?.rev ?? null, envRev: layers.env?.rev ?? null };
+  return out;
+}
+
 export interface WritesConfig {
   enabled: boolean;
   /** Allow-list of write tools; null = all write tools. */
@@ -121,7 +143,16 @@ export interface EnvironmentRuntime {
   writes: WritesConfig;
   codeMode: boolean;
   limits: EnvLimits;
+  /**
+   * Shorthand rules the legacy evaluator runs, in order: the org layer's, then the environment's (the published
+   * revision; `environments.policies` when the environment has no policy set yet).
+   */
   policies: PolicySpec[];
+  /**
+   * The published layers, when more than the environment's shorthand is in play (org rules, native Cedar,
+   * `defaultEffect: deny`). The Cedar engine evaluates them as one set; absent: `policies` alone.
+   */
+  policyLayers?: PolicyLayersRuntime;
   allowedHosts: string[];
   allowHttp: boolean;
   status: 'active' | 'disabled' | 'removed_from_config';
@@ -173,6 +204,11 @@ export interface RuntimeConfigSource {
   invalidate(): void;
   /** Same bundle with another (e.g. temporary) build of the same server — eval verify runs only. */
   withBuild(bundle: RuntimeBundle, buildId: string): Promise<RuntimeBundle | null>;
+  /**
+   * The published policy layers of an environment as of its last loaded bundle (org layer, native Cedar, default
+   * effect), or undefined when it has only shorthand rules. Read by the policy engine's `native` hook.
+   */
+  policyLayersOf?(environmentId: string): PolicyLayersRuntime | undefined;
 }
 
 export const CONFIG_CHANGED = 'config.changed';
@@ -282,6 +318,8 @@ interface CacheEntry {
 export class DbRuntimeConfigSource implements RuntimeConfigSource {
   private readonly cache = new Map<string, CacheEntry>();
   private readonly builds = new Map<string, RuntimeBuild>();
+  /** Policy layers per environment id, replaced by each bundle load (bundles load before any call is evaluated). */
+  private readonly layers = new Map<string, PolicyLayersRuntime>();
   private readonly listeners = new Set<(e: { tenantId: string; serverId: string; environmentId: string }) => void>();
 
   constructor(
@@ -347,13 +385,19 @@ export class DbRuntimeConfigSource implements RuntimeConfigSource {
     if (!build) return null;
     const ks = await this.db.selectFrom('kill_switches').selectAll().where('tenant_id', '=', tenantId).execute();
     const killSwitches: KillSwitch[] = ks.map((k) => ({ scope: k.scope, target: k.target, kind: k.kind, reason: k.reason }));
-    const environment = environmentRuntime(e);
+    const environment = applyPublishedLayers(environmentRuntime(e), await loadPublishedLayers(this.db, tenantId, e.id));
+    if (environment.policyLayers) this.layers.set(e.id, environment.policyLayers);
+    else this.layers.delete(e.id);
     // the instance cap wins over per-environment code limits (§10.5)
     if (this.opts.codeLimitsCap) environment.limits = { ...environment.limits, code: clampCodeLimits(environment.limits.code, await this.opts.codeLimitsCap()).limits };
     const server = { id: s.id, slug: s.slug, name: s.name, description: s.description, kind: s.kind, opsTools: parseOpsTools(s.ops_tools), exposure: parseExposure(s.exposure), status: s.status };
     const codeModeEnabled = await this.opts.codeModeEnabled(tenantId);
     const bundleHash = hashCanonical({ server, environment, build: build.hash, killSwitches, codeModeEnabled });
     return { bundleHash, tenantId, server, environment, build, killSwitches, codeModeEnabled };
+  }
+
+  policyLayersOf(environmentId: string): PolicyLayersRuntime | undefined {
+    return this.layers.get(environmentId);
   }
 
   async withBuild(bundle: RuntimeBundle, buildId: string): Promise<RuntimeBundle | null> {

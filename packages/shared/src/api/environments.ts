@@ -180,7 +180,11 @@ export const SetToolWriteBody = z.object({
 });
 export type SetToolWriteBody = z.infer<typeof SetToolWriteBody>;
 
-export const PinBuildBody = z.object({ buildId: Id });
+export const PinBuildBody = z.object({
+  buildId: Id,
+  /** Pin even though the environment's published policies do not validate against the build (audited). */
+  acknowledgePolicyErrors: z.boolean().optional(),
+});
 export const SetSecretBody = z.object({ value: z.string().min(1).max(8192) });
 export type SetSecretBody = z.infer<typeof SetSecretBody>;
 
@@ -274,7 +278,7 @@ export const environmentEndpoints = {
   }),
   pinBuild: endpoint({
     method: 'PUT', path: '/api/environments/:id/build', kind: 'json', access: ['environments:write'],
-    summary: 'Pin a build (422 build of another server or failed build)', params: IdParams, body: PinBuildBody, response: EnvironmentDetail,
+    summary: 'Pin a build (422 build of another server or failed build; 422 policy_invalid when the published policies fail on it, unless acknowledgePolicyErrors)', params: IdParams, body: PinBuildBody, response: EnvironmentDetail,
   }),
   setSecret: endpoint({
     method: 'PUT', path: '/api/environments/:id/secrets/:name', kind: 'json', access: ['environments:write'],

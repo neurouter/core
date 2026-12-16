@@ -13,6 +13,7 @@ import {
   DAY, HOUR, MIN, auditRows, buildRow, createDb, draftChanges, effectiveEntry, entryYaml, generateTask, keyOf, matrixFrom, overlayYaml, parseToolId, readinessFor, serverDetail, serverRow, shapingPreview,
   taskDetail, taskResults, tickRun, tokens, toolDetail, toolId, toolName, toolRow, toolVisible, visibleCount, type Entry, type MockDb, type RunState, type ServerState, type SuggestionState,
 } from './db';
+import { policyFixtures } from './policies';
 import { ACME_TENANT, activeMemberships, capabilitiesOf, inviteRow, inviteStatus, keepsAnOwner, memberRows, nameFromEmail, resolveTenant, summary, type MockInvite, type TenancyState } from './tenancy';
 import { ACME_BASELINE_BREAKDOWN, ACME_BREAKDOWN, ACME_LINT, BLUEFIN_LINT, EVAL_TASK_PROMPTS, INSTANCE, MODELS, PEOPLE, iso, type RUNS, type ToolSeed } from './demo-data';
 
@@ -1546,6 +1547,7 @@ export function contractFixtures(db: MockDb, opts: { demo?: boolean; me?: Me } =
       const r = readinessFor(db, s.seed.id);
       return { server: { name: s.name, slug: s.seed.slug, description: s.description }, score: r.score, band: r.band, confidence: r.confidence, recommendedMode: r.recommendedMode, modeScores: r.modeScores, models: MODELS.map((m) => ({ model: m, toolScore: 80, codeScore: 90 })), measuredAt: r.measuredAt ?? iso(Date.now()), specTitle: s.seed.specTitle, toolCount: visibleCount(s) };
     },
+    ...policyFixtures(db),
   };
   return fixtures;
 }

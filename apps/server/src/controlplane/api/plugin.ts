@@ -6,6 +6,7 @@ import { serverRoutes } from './routes/servers.js';
 import { toolRoutes } from './routes/tools.js';
 import { overlayRoutes } from './routes/overlays.js';
 import { environmentRoutes } from './routes/environments.js';
+import { policyRoutes } from './routes/policies.js';
 import { keyRoutes } from './routes/keys.js';
 import { taskRoutes } from './routes/tasks.js';
 import { inboxRoutes } from './routes/inbox.js';
@@ -24,7 +25,7 @@ export type ApiRouteModule = (app: FastifyInstance, c: ApiContext) => Promise<vo
  * follow a dynamic `import()` of a computed relative path, so a module loaded that way silently
  * vanished from the image (the evals routes, 0.2.0–0.3.5).
  */
-export const ROUTE_MODULES: ApiRouteModule[] = [authRoutes, serverRoutes, toolRoutes, overlayRoutes, environmentRoutes, keyRoutes, taskRoutes, inboxRoutes, metricsRoutes, auditRoutes, settingsRoutes, memberRoutes, publicRoutes, evalsRoutes];
+export const ROUTE_MODULES: ApiRouteModule[] = [authRoutes, serverRoutes, toolRoutes, overlayRoutes, environmentRoutes, policyRoutes, keyRoutes, taskRoutes, inboxRoutes, metricsRoutes, auditRoutes, settingsRoutes, memberRoutes, publicRoutes, evalsRoutes];
 
 /** Console REST API (§14): session/CSRF/access gate, then every route module. */
 export async function apiPlugin(app: FastifyInstance, c: ApiContext): Promise<void> {

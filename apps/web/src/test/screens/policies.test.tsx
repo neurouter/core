@@ -1,0 +1,48 @@
+import { screen, within } from '@testing-library/react';
+import { describe, expect, it } from 'vitest';
+import { contractFixtures, meFixture, type Resolver } from '@/mocks/fixtures';
+import { createDb } from '@/mocks/db';
+import { renderRoute } from '@/test/render';
+
+const ENV = 'env_acme-orders_prod';
+
+/** Publishes a revision of the prod environment's layer straight through the mock (the console has no editor). */
+async function publish(db: ReturnType<typeof createDb>, shorthand: unknown[], message: string) {
+  const put = contractFixtures(db)['policies.putEnv'] as Resolver;
+  const request = new Request(`http://mock/api/environments/${ENV}/policies`, { method: 'PUT', body: JSON.stringify({ shorthand, message }), headers: { 'content-type': 'application/json' } });
+  return put({ request, params: { id: ENV } });
+}
+
+/** Read-only policies view (Cedar design §14): published revision, validation, revisions and revert. */
+describe('policies view', () => {
+  it('shows both layers with validation, "applies to" and revisions; reverts an environment revision', async () => {
+    const db = createDb({ speed: 0 });
+    await publish(db, [{ name: 'no-refunds', deny: { tools: ['create_refund'] }, message: 'Refunds go through support.' }], 'Block refunds in prod');
+    const { user } = await renderRoute('/servers/srv_acme_orders/policies?env=prod', { db });
+    const org = await screen.findByRole('region', { name: 'Organization policies' });
+    expect(await within(org).findByText('org:no-deletes')).toBeInTheDocument();
+    expect(within(org).getByText('valid')).toBeInTheDocument();
+    expect(within(org).getByText('Block destructive tools everywhere')).toBeInTheDocument();
+
+    const env = screen.getByRole('region', { name: 'Environment policies' });
+    expect(await within(env).findByText('env:no-refunds')).toBeInTheDocument();
+    expect(within(env).getByText('applies to 1 tool')).toBeInTheDocument();
+    expect(within(env).getByText('Block refunds in prod')).toBeInTheDocument();
+    expect(within(env).getByText('migration')).toBeInTheDocument();
+    expect(within(env).getByText('Compiled Cedar')).toBeInTheDocument();
+
+    await user.click(within(env).getByRole('button', { name: /revert to this/i }));
+    await user.click(await screen.findByRole('button', { name: 'Revert' }));
+    expect(await within(env).findByText('Revert to v1')).toBeInTheDocument();
+    expect(within(env).queryByText('env:no-refunds')).toBeNull();
+  });
+
+  it('viewers see the view; revert is disabled for them', async () => {
+    const db = createDb({ speed: 0 });
+    await publish(db, [], 'Clear');
+    await renderRoute('/servers/srv_acme_orders/policies?env=prod', { db, me: meFixture('viewer') });
+    const env = await screen.findByRole('region', { name: 'Environment policies' });
+    expect(await within(env).findByText('Clear')).toBeInTheDocument();
+    expect(within(env).getByRole('button', { name: /revert to this/i })).toBeDisabled();
+  });
+});

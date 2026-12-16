@@ -6,9 +6,10 @@ import { CLI_VERSION } from './version.js';
 // commands load lazily: `serve` starts OpenTelemetry before the server modules are imported
 const compileCmd = () => import('./commands/compile.js');
 const serveCmd = () => import('./commands/serve.js');
+const policyCmd = () => import('./commands/policy.js');
 
 /**
- * `npx neurouter serve|validate|eval|mock|compile|keys|console-link` (§15.8). Exit codes: 0 ok,
+ * `npx neurouter serve|validate|eval|mock|compile|policy|keys|console-link` (§15.8). Exit codes: 0 ok,
  * 1 failed check (validation errors, score below --min-score), 2 error.
  */
 export function buildProgram(): Command {
@@ -98,6 +99,23 @@ export function buildProgram(): Command {
     .option('--judge-model <model>', 'with --regrade: model for new judge and answer-equivalence calls (default: none, recorded verdicts only)')
     .option('--max-judge-tokens <n>', 'with --regrade: cap for judge tokens', '300000')
     .action(async (o) => (await import('./commands/eval.js')).cmdEval(o));
+
+  const policy = program.command('policy').description('Check policy layers offline (shorthand rules and native Cedar)');
+  const layerOptions = (c: Command) =>
+    c
+      .option('--rules <file>', 'shorthand rules (YAML or JSON list)')
+      .option('--cedar <file>', 'native Cedar policies')
+      .option('--scope <scope>', 'env or org', 'env')
+      .option('--default-effect <effect>', 'allow or deny (environment layers)', 'allow')
+      .option('--tools <file>', 'tools.json from `neurouter compile --out`')
+      .option('--schema <file>', 'exported Cedar schema (GET /api/servers/:id/builds/:buildId/cedar-schema)');
+  layerOptions(policy.command('validate').description('Lint and validate a policy layer against a build; exit 1 on errors')).action(async (o) => (await policyCmd()).cmdPolicyValidate(o));
+  layerOptions(policy.command('compile').description('Print the Cedar a policy layer compiles to')).action(async (o) => (await policyCmd()).cmdPolicyCompile(o));
+  layerOptions(policy.command('test').description('Run a YAML table of requests against the layers and compare the decisions'))
+    .requiredOption('--cases <file>', 'YAML list of { tool, args, principal, expect: allow|deny, policy }')
+    .option('--org-rules <file>', 'organization shorthand rules')
+    .option('--org-cedar <file>', 'organization Cedar policies')
+    .action(async (o) => (await policyCmd()).cmdPolicyTest(o));
 
   const keys = program.command('keys').description('Crypto keys and API keys');
   keys

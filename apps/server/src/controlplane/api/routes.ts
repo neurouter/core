@@ -66,7 +66,7 @@ export function registerEndpoint<D extends EndpointDef>(
 }
 
 /** Path parameters that hold row ids (UUIDs); others (`:name`, `:toolName`, `:tenant`) are names. */
-const ID_PARAMS = new Set(['id', 'auditId', 'groupId', 'reportId', 'taskRunId']);
+const ID_PARAMS = new Set(['id', 'auditId', 'groupId', 'reportId', 'taskRunId', 'buildId']);
 /** Routes whose `:id` is not a row id (model providers are addressed by kind-derived ids). */
 const NON_UUID_ID_ROUTES = [/^\/api\/settings\/model-providers\//];
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;

@@ -59,6 +59,9 @@ const SPEC_KEYS = [
   'audit.status',
   // 0.5.2: multi-provider sign-in
   'auth.providerStart', 'auth.providerCallback',
+  // Cedar policy sets (storage and authoring)
+  'policies.getEnv', 'policies.putEnv', 'policies.envRevisions', 'policies.envRevision', 'policies.revertEnv',
+  'policies.getOrg', 'policies.putOrg', 'policies.orgRevisions', 'policies.orgRevision', 'policies.revertOrg', 'policies.validate', 'policies.cedarSchema',
 ] as const;
 
 /** Keys of §14 that are aliases of another key (registered once). */
@@ -119,7 +122,7 @@ describe('endpoint registry', () => {
       for (const a of def.access) expect(allowed.has(a), `${key}: ${a}`).toBe(true);
     }
     // documented exceptions: read-only computations behind POST
-    const readPosts = new Set(['environments.test', 'overlays.validate', 'overlays.preview', 'config.validate', 'audit.verify']);
+    const readPosts = new Set(['environments.test', 'overlays.validate', 'overlays.preview', 'config.validate', 'audit.verify', 'policies.validate']);
     for (const { key, def } of ALL_ENDPOINTS) {
       if (def.method === 'GET' || readPosts.has(key) || def.access.includes('public') || def.access.includes('user')) continue;
       expect(def.access.some((a) => a.endsWith(':read')), key).toBe(false);

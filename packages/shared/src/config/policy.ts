@@ -45,3 +45,28 @@ export type Policy = z.infer<typeof Policy>;
 
 /** Built-in policy on every environment (§9.8). */
 export const BUILTIN_POLICY_NO_RAW_URLS = 'no-raw-urls';
+
+/**
+ * What an environment answers when no policy decides (Cedar engine): `allow` (the default; rules are `forbid`s) or
+ * `deny` (opt-in; calls need a `permit`). Org rules and built-ins apply either way.
+ */
+export const DefaultEffect = z.enum(['allow', 'deny']);
+export type DefaultEffect = z.infer<typeof DefaultEffect>;
+
+/** Largest native Cedar text accepted for one policy layer (bytes, UTF-8). */
+export const MAX_CEDAR_TEXT_BYTES = 64 * 1024;
+
+/** Native Cedar policies in neurouter.yaml: a file next to the config (`path`) or the text itself (`inline`). */
+export const CedarSource = z.union([
+  z.strictObject({ path: z.string().min(1).max(1024) }),
+  z.strictObject({ inline: z.string().max(MAX_CEDAR_TEXT_BYTES) }),
+]);
+export type CedarSource = z.infer<typeof CedarSource>;
+
+/** The policy layer of the organization (neurouter.yaml `org.policies`): shorthand rules and native Cedar. */
+export const YamlOrgPolicies = z.strictObject({
+  /** Shorthand deny rules, evaluated before every environment's own rules. */
+  rules: z.array(Policy).optional(),
+  cedar: CedarSource.optional(),
+});
+export type YamlOrgPolicies = z.infer<typeof YamlOrgPolicies>;

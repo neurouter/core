@@ -4,7 +4,7 @@ import { ContractVersion, DiscoveryMode, EnvironmentKind, ExposureMode, ConfirmM
 import { OPS_TOOLS } from '../mcp/tool-names.js';
 import { LimitsInput } from './limits.js';
 import { LoginExchangeConfig } from './login-exchange.js';
-import { Policy } from './policy.js';
+import { CedarSource, DefaultEffect, Policy, YamlOrgPolicies } from './policy.js';
 import { SecretRefString } from './secret-ref.js';
 import { IdentityMapping } from './identity.js';
 
@@ -89,6 +89,10 @@ export const YamlEnvironment = z
     codeMode: z.boolean().default(true),
     limits: LimitsInput.optional(),
     policies: z.array(Policy).default([]),
+    /** What the environment answers when no policy decides (Cedar engine; `deny` needs `features.cedarAuthoring`). */
+    defaultEffect: DefaultEffect.optional(),
+    /** Native Cedar policies of the environment, evaluated after `policies` (needs `features.cedarAuthoring`). */
+    cedar: CedarSource.optional(),
     /** Outbound host allow-list (default: the baseUrl host only). */
     allowedHosts: z.array(z.string().min(1).max(253)).optional(),
     /** Allow plain http for prod when the host is in a private network (§9.9). */
@@ -229,6 +233,8 @@ export const NeurouterYaml = z
     settings: YamlSettings.optional(),
     /** IdP claims and groups mapping of the organization (Cedar design §5.5); see docs/sign-in.md. */
     identity: IdentityMapping.optional(),
+    /** Organization-wide settings: the org policy layer (applies to every environment; needs `features.cedarAuthoring`). */
+    org: z.strictObject({ policies: YamlOrgPolicies.optional() }).optional(),
     servers: z.array(YamlServer).default([]),
   })
   .superRefine((f, ctx) => {

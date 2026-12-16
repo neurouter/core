@@ -63,7 +63,14 @@ export async function environmentRoutes(app: FastifyInstance, c: ApiContext): Pr
   route(app, 'environments.update', api.environments.update, async (req) => {
     assertWithinCodeCap(req.body.limits, await c.settings.get('codeLimitsCap'));
     await assertEnvRefsAllowed(c.envRefs, req, req.body.auth, ['auth']);
-    return detail(req, await envsFor(req).update(req.params.id, req.body));
+    const { policies, ...rest } = req.body;
+    if (policies !== undefined) {
+      // kept for compatibility: the shorthand rules become a new revision of the environment's policy set (validated; 422)
+      const e = await envsFor(req).get(req.params.id);
+      assertConsoleManaged(c.config, e, 'This environment');
+      await c.policies.publish(tenantOf(req), { scope: 'environment', environmentId: e.id }, { shorthand: policies }, { source: 'api', actorUserId: requireUser(req).id });
+    }
+    return detail(req, await envsFor(req).update(req.params.id, rest));
   });
   route(app, 'environments.delete', api.environments.delete, async (req) => {
     await envsFor(req).delete(req.params.id, req.query.confirm);
@@ -76,6 +83,15 @@ export async function environmentRoutes(app: FastifyInstance, c: ApiContext): Pr
   route(app, 'environments.pinBuild', api.environments.pinBuild, async (req) => {
     const e = await envsFor(req).get(req.params.id);
     if (e.kind === 'prod') assertConsoleManaged(c.config, { ...e, managed_by: 'console' }, 'This environment');
+    // promotion gate (Cedar design §6): the published policies must validate against the build, unless acknowledged
+    const b = await db.selectFrom('builds').select(['server_id', 'status']).where('tenant_id', '=', e.tenant_id).where('id', '=', req.body.buildId).executeTakeFirst();
+    if (b && b.server_id === e.server_id && b.status === 'ok' && req.body.buildId !== e.build_id) {
+      const failed = (await c.policies.checkBuild(e.tenant_id, e.server_id, req.body.buildId, [e.id], { record: false })).get(e.id) ?? [];
+      if (failed.length && !req.body.acknowledgePolicyErrors) {
+        throw new AppError('policy_invalid', `The environment's published policies have ${failed.length} error(s) on this build; fix them or pin with acknowledgePolicyErrors`, { fieldErrors: failed.slice(0, 50).map((i) => ({ path: [i.policyId ?? 'policies'], message: i.message, code: i.code })) });
+      }
+      if (failed.length) c.audit.admin({ tenantId: e.tenant_id, actorUserId: requireUser(req).id, action: 'policy.pin_acknowledged', targetType: 'environment', targetId: e.id, serverId: e.server_id, after: { buildId: req.body.buildId, errors: failed.slice(0, 20).map((i) => i.message) } });
+    }
     return detail(req, await envsFor(req).pinBuild(e.id, req.body.buildId));
   });
   route(app, 'environments.setSecret', api.environments.setSecret, async (req) => {

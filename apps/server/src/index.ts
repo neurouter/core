@@ -7,3 +7,5 @@ export { taskFromRow, EvalsService } from './controlplane/evals/evals.service.js
 export { mintConsoleLink } from './console.js';
 export * from './extensions.js';
 export { scoped, GLOBAL_TABLES, isTenantTable, type TenantTable, type GlobalTable } from './kernel/db/tenant-scope.js';
+export { checkPolicyLayer, parsePolicyCases, parsePolicyRules, runPolicyCases, type OfflineLayer, type PolicyCase, type PolicyCaseResult } from './policy-tools.js';
+export { errorCount as policyErrorCount, type LayerValidation } from './kernel/policy/validate.js';

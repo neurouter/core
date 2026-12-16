@@ -21,6 +21,7 @@ import type { ApiKeysService } from '../keys/api-keys.service.js';
 import type { BuildsService } from '../servers/builds.service.js';
 import type { CustomersService } from '../customers/customers.service.js';
 import type { ServersService } from '../servers/servers.service.js';
+import type { PoliciesService } from '../policies/policies.service.js';
 import type { GraphqlIntrospector, SpecFetcher } from '../servers/fetch-spec.js';
 import type { UsersService } from '../users/users.service.js';
 import type { InvitesService } from '../members/invites.service.js';
@@ -60,6 +61,8 @@ export interface ApiContext {
   runtime: RuntimeConfigSource;
   servers: ServersService;
   builds: BuildsService;
+  /** Policy sets, revisions and validation (Cedar design §12, §14). */
+  policies: PoliciesService;
   /** Customers of environments open to customers. */
   customers: Pick<CustomersService, 'list' | 'signOut' | 'setBlocked'>;
   fetchSpec: SpecFetcher;

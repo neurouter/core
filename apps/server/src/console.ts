@@ -268,6 +268,7 @@ export function buildApiContext(s: Services, opts: { oidcProvider?: OidcProvider
     runtime: s.runtime,
     servers: s.servers,
     builds: s.builds,
+    policies: s.policySets,
     customers: s.customers,
     fetchSpec: s.fetchSpec,
     introspectGraphql: s.introspectGraphql,
