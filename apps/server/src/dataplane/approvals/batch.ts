@@ -19,13 +19,13 @@ import { literalNames } from './static-check.js';
 /** The mark a planned write's placeholder carries in a batch-approval dry run (`nr:pending:<tool>`). */
 export const PENDING_MARK = 'nr:pending:';
 
-/** The ops tool that tells an approval's state (listed in code mode when the environment has approval policies). */
+/** The ops tool that tells an approval's state (listed when the environment has approval policies). */
 export const APPROVAL_STATUS_TOOL = opsMcpName('approval_status');
 
 export const APPROVAL_STATUS_DEFINITION = {
   name: APPROVAL_STATUS_TOOL,
-  title: 'Batch approval status',
-  description: 'The state of a batch approval run_script asked for (pending, approved, declined, expired) and the call that resumes the script once it is approved.',
+  title: 'Approval status',
+  description: 'The state of an approval a write asked for (pending, approved, declined, expired) and the call that goes on once it is approved: the same call again, or run_script(resume) for a script.',
   inputSchema: { type: 'object', properties: { approval_id: { type: 'string', minLength: 1, maxLength: 64 } }, required: ['approval_id'], additionalProperties: false },
   annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
 };
@@ -85,6 +85,10 @@ export class BatchApprovals {
     const names = literalNames(code);
     const dyn = names.dynamic[0];
     if (dyn) {
+      // a script that is invalid anyway (syntax, validation, the type check) gets that error first: the computed name
+      // may only be a wrong call form (`ops.parallel([lambda: …])`), not a way around the approval
+      const check = await this.r.runOnce(executor, ctx, code, 'execute', inputs, callAs, signal, { checkOnly: true });
+      if (!check.checked) return { result: check.result, draft: check.draft };
       const text = `Line ${dyn.line}: ${dyn.call}(…) picks a function by a computed name. This environment has approval policies: name the function literally (ns.fn, or a string literal). Nothing was run.`;
       return { result: await this.r.finishRejected(ctx, code, 'execute', 'rejected', text, 'script_rejected'), draft: errorDraft({ code: 'script_rejected', message: text, text: text.slice(0, 200), name: callAs.name, args: callAs.args, line: dyn.line, next: [] }) };
     }
@@ -238,6 +242,9 @@ export class BatchApprovals {
     const peek = await approvals.peek(ctx0.tenantId, id, ctx0.credentialKey);
     if (!peek.ok) return this.refuse(ctx0, callAs, 'invalid_args', 'not_found', `No batch approval ${id} for this credential.`);
     const { view, row } = peek;
+    // a one-call approval (a direct tool call) has no script to resume: the call itself is repeated
+    const call = oneCall(view, row.binding);
+    if (call) return this.refuse(ctx0, callAs, 'invalid_args', 'invalid_args', `Approval ${id} is for one call, not a script: call ${call.tool} again with the same arguments${view.status === 'pending' ? ' once it is approved' : ''}. Nothing was run.`, { next: [call] });
     if (view.status === 'pending') return this.pending(ctx0, view, callAs);
     if (view.status !== 'approved' || row.status !== 'approved') return this.refuse(ctx0, callAs, 'confirmation_declined', 'confirmation_declined', finalText(view, row.status, row.reason));
     const ctx: RunContext = { ...ctx0, taskId: row.task_id ?? ctx0.taskId };
@@ -296,10 +303,20 @@ export class BatchApprovals {
     const { view, row } = peek;
     const data = { approval_id: view.id, status: view.status, script: row.status, link: this.d.approvals!.link(view.id), expires_at: new Date(view.expiresAt).toISOString(), writes: view.writeCount, approvals: view.decisions.filter((x) => x.decision === 'approve').length, quorum: view.quorum, ...(row.reason ? { reason: row.reason } : {}) };
     const ready = view.status === 'approved' && row.status === 'approved';
-    const hint = ready ? `Approved: resume it with run_script(resume="${view.id}").` : view.status === 'pending' ? 'Still waiting for the approver; nothing changed yet.' : finalText(view, row.status, row.reason);
-    const next = ready ? [{ tool: 'run_script', args: { resume: view.id } }] : view.status === 'pending' ? [{ tool: APPROVAL_STATUS_TOOL, args: { approval_id: view.id } }] : [];
+    const call = oneCall(view, row.binding);
+    const go = call ? { tool: call.tool, args: call.args } : { tool: 'run_script', args: { resume: view.id } };
+    const hint = ready ? (call ? `Approved: make the call now, with the same arguments (${call.tool}).` : `Approved: resume it with run_script(resume="${view.id}").`) : view.status === 'pending' ? 'Still waiting for the approver; nothing changed yet.' : finalText(view, row.status, row.reason);
+    const next = ready ? [go] : view.status === 'pending' ? [{ tool: APPROVAL_STATUS_TOOL, args: { approval_id: view.id } }] : [];
     return { result: v1Result(`${hint}\n${JSON.stringify(data)}`, data), draft: okDraft({ ...data, next }, { hint }) };
   }
+}
+
+/** The call a one-call approval covers (docs/approvals.md), or null for a batch (a suspended script). */
+function oneCall(v: ApprovalView, binding: unknown): { tool: string; args: Record<string, unknown> } | null {
+  const b = (typeof binding === 'string' ? JSON.parse(binding) : binding) as Partial<SuspensionBinding> | null;
+  if (b?.kind !== 'call') return null;
+  const item = v.plan[0];
+  return item ? { tool: item.tool, args: item.arguments } : null;
 }
 
 function finalText(v: ApprovalView, script: string, reason: string | null): string {

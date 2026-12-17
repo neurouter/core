@@ -104,6 +104,11 @@ export function negotiateContract(b: Pick<RuntimeBundle, 'server' | 'environment
   return contractSetting(b);
 }
 
+/** A conversation id for a client that sent none (`Mcp-Session-Id`, MCP 2025-11-25 streamable HTTP). */
+export function newSessionId(): string {
+  return `nrs_${randomBytes(18).toString('base64url')}`;
+}
+
 function header(req: FastifyRequest, name: string): string | undefined {
   const v = req.headers[name];
   return Array.isArray(v) ? v[0] : v;
@@ -146,8 +151,9 @@ async function runContext(d: McpRouteDeps, rc: RequestCtx, c: ServerContext, ser
     oauthClientId: p.type === 'user' ? p.oauthClientId : null,
     traceId: traceIdOf(tp),
     origin: rc.origin,
-    // contract 2 (D1): tasks are inferred per (credential, client, MCP session) with the idle gap
-    ...(contract === 2 && rc.sessionId ? { sessionKey: rc.sessionId.slice(0, 200) } : {}),
+    // tasks are inferred per (credential, client, MCP session) with the idle gap (D1; both contracts since 0.6.20: the
+    // session is the conversation, and data-flow rules are scoped to it)
+    ...(rc.sessionId ? { sessionKey: rc.sessionId.slice(0, 200) } : {}),
   };
   const task = await d.tracker.resolve(owner, metaTask, { create: createTask });
   return {
@@ -162,6 +168,8 @@ async function runContext(d: McpRouteDeps, rc: RequestCtx, c: ServerContext, ser
     bundle: b,
     taskId: task.taskId,
     framing: task.framing,
+    ...(owner.sessionKey ? { sessionKey: owner.sessionKey } : {}),
+    ...(task.attributed ? {} : { unattributed: true }),
     via: rc.origin === 'eval' ? 'eval' : 'direct',
     mode: 'tool',
     traceparent: tp,
@@ -413,8 +421,12 @@ export async function mcpRoutes(app: FastifyInstance, d: McpRouteDeps): Promise<
 
       const ua = header(req, 'user-agent');
       const body = req.method === 'POST' ? ((req.body as string | undefined) ?? '') : undefined;
-      const sessionId = header(req, 'mcp-session-id') ?? null;
       const rpc = inspectJsonRpc(body);
+      // a 2025-era `initialize` without a session id gets one (`Mcp-Session-Id`), which the client sends on every
+      // later request of this connection: each conversation is its own task (data-flow rules are scoped to it). The
+      // server stays stateless (no session store): the id is only the conversation's task key.
+      const issued = rpc.initialize && !header(req, 'mcp-session-id') ? newSessionId() : null;
+      const sessionId = header(req, 'mcp-session-id') ?? issued;
       if (rpc.initialize) legacyClients.remember(auth.credentialKey, sessionId, rpc.initialize);
       for (const id of rpc.cancels) void inflight.cancel(auth.credentialKey, id).catch(() => {});
       const origin = originOf(auth.principal);
@@ -472,6 +484,7 @@ export async function mcpRoutes(app: FastifyInstance, d: McpRouteDeps): Promise<
       res.headers.forEach((value, key) => {
         if (key !== 'content-length') reply.header(key, value);
       });
+      if (issued && res.ok) reply.header('mcp-session-id', issued);
       if ((res.headers.get('content-type') ?? '').includes('text/event-stream')) reply.header('x-accel-buffering', 'no').header('cache-control', 'no-cache, no-transform');
       if (!res.body) {
         release();

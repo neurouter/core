@@ -32,10 +32,38 @@ const isRegexValid = (re: string) => {
 
 /**
  * The reason a mark gives: the policy's own message, else its name. Renderings put it after "Blocked by policy for
- * you: " or "Some calls are blocked by policy: ", so the default message ("Blocked by the … policy.") would say it twice.
+ * you: " or "May be blocked by policy: ", so the default message ("Blocked by the … policy.") would say it twice.
  */
 export function markReason(name: string, message: string | undefined): string {
   return message === undefined || message === `Blocked by the "${name}" policy.` ? name : message;
+}
+
+/** How a `restricted` mark starts: some calls may be denied, depending on the call (it is not blocked now). */
+export const RESTRICTED_PREFIX = 'May be blocked by policy: ';
+/** A restricted mark's text stays within this (search shows up to 200 characters of a reason). */
+const RESTRICTED_CHARS = 200;
+const RULE_CHARS = 100;
+
+/**
+ * A `restricted` mark's reason: conditional ("May be blocked by policy: …"), naming every rule that may apply, in policy
+ * order, as many as fit in 200 characters (each cut at 100), then how many more. A forbid that depends on the
+ * arguments, the time or the task's earlier calls says what it blocks, not that the call is blocked now.
+ */
+export function restrictedReason(reasons: readonly string[]): string {
+  const unique = [...new Set(reasons)];
+  const cut = (r: string) => (r.length > RULE_CHARS ? `${r.slice(0, RULE_CHARS - 1)}…` : r);
+  let text = RESTRICTED_PREFIX;
+  let shown = 0;
+  for (const r of unique) {
+    const more = unique.length - shown - 1;
+    const next = `${shown ? text.replace(/\.$/, '') + '; ' : text}${cut(r)}`;
+    const tail = more ? ` (+${more} more)` : '';
+    if (shown && next.length + tail.length > RESTRICTED_CHARS) break;
+    text = next;
+    shown++;
+  }
+  const left = unique.length - shown;
+  return left ? `${text} (+${left} more)` : text;
 }
 
 /**
@@ -55,7 +83,7 @@ export function selects(sel: { tags?: string[]; tools?: string[] } | undefined, 
  * `sequence.first` of empty lists) marks nothing.
  */
 export function shorthandMark(rules: readonly PolicySpec[], tool: ToolDef): PolicyMark | null {
-  let restricted: PolicyMark | null = null;
+  const restricted: string[] = [];
   for (const p of rules) {
     const d = p.deny;
     let conditional = false;
@@ -74,9 +102,9 @@ export function shorthandMark(rules: readonly PolicySpec[], tool: ToolDef): Poli
       conditional = true;
     }
     if (!conditional) return { status: 'forbidden', reason: markReason(p.name, p.message) };
-    restricted ??= { status: 'restricted', reason: markReason(p.name, p.message) };
+    restricted.push(markReason(p.name, p.message));
   }
-  return restricted;
+  return restricted.length ? { status: 'restricted', reason: restrictedReason(restricted) } : null;
 }
 
 type Cedar = CedarHost['cedar'];
@@ -120,8 +148,8 @@ function markOf(cedar: Cedar, set: CompiledPolicySet, req: ReturnType<typeof par
     if (first) return { status: 'forbidden', reason: reason(first) };
   }
   const all = [...new Set([...res.mayBeDetermining, ...res.nontrivialResiduals, ...res.mustBeDetermining])];
-  const maybe = byOrder(all, false)[0];
-  if (maybe) return { status: 'restricted', reason: reason(maybe) };
+  const maybe = byOrder(all, false);
+  if (maybe.length) return { status: 'restricted', reason: restrictedReason(maybe.map(reason)) };
   const approval = byOrder(all, true)[0];
   return approval ? { status: 'approval', reason: reason(approval) } : null;
 }
@@ -149,7 +177,7 @@ export function cedarMark(cedar: Cedar, set: CompiledPolicySet, ctx: PolicyCallC
   const same = (a: PolicyMark | null, b: PolicyMark | null) => a?.status === b?.status && a?.reason === b?.reason;
   if (marks.every((m) => same(m, marks[0]!))) return marks[0]!;
   const some = marks.find((m) => m !== null)!;
-  return { status: 'restricted', reason: some.reason };
+  return { status: 'restricted', reason: some.status === 'restricted' ? some.reason : restrictedReason([some.reason]) };
 }
 
 /**

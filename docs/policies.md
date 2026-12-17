@@ -14,7 +14,8 @@ You can write policies two ways:
 Shorthand rules compile to Cedar. Both kinds can live in the same policy set: the shorthand rules come first, then
 the native policies.
 
-A native `forbid` with `@approval` asks for a batch approval instead of refusing: see [approvals.md](approvals.md).
+A native `forbid` with `@approval` asks for an approval instead of refusing (a batch approval for a script, a one-call
+approval for a direct tool call): see [approvals.md](approvals.md).
 
 ## Layers
 
@@ -108,6 +109,36 @@ with `GET /api/servers/:id/builds/:buildId/cedar-schema` (any member can) to use
 | `context.client`, `context.ip` | Asserted by the agent's client: don't grant access on them (validation warns on a `permit` that reads them). |
 | `principal.role`, `principal.email_domain` | The member's organization role and email domain (guard with `has`); see [policy-engine.md](policy-engine.md#principal-attributes-role-and-email_domain). |
 | `Action::"scripts/run"` | A `run_script` call, checked once before the script runs; native Cedar only. See [policy-engine.md](policy-engine.md#actionscriptsrun). Organization rules may name it. |
+
+## Data-flow rules and conversations
+
+A data-flow rule (`sequence`, or Cedar on `context.task`) looks at the calls made earlier in the same task. A task is
+one conversation of an agent:
+
+- **MCP session.** Neurouter gives every 2025-era `initialize` its own session id (`Mcp-Session-Id`), and clients
+  send it on every later request. Each session is its own task, so two conversations on one key don't share history.
+  The server stays stateless: the id only keys the task. A client may also send its own `Mcp-Session-Id`.
+- **`_meta` task id.** A request whose `_meta["dev.neurouter/task-id"]` names an open task of the same credential
+  belongs to that task (every result carries the id).
+- **Neither.** A request with no session id and no task id can't say which conversation it belongs to. It is put in
+  an inferred task as before (per credential and client, 10-minute idle gap), but data-flow rules check it against
+  the history of **every** open task of the credential in the environment that was active in the last 10 minutes
+  (any client, any session). This fails closed: a call may be denied for a read made in another conversation on
+  the same key, and is never allowed because the client dropped its session id. To keep conversations apart, send
+  the session id the server issues, or the task id; `neurouter_end_task` closes a task and its history.
+
+What a client can and cannot do:
+
+- Dropping the session id, or changing the client name, never shortens the history a rule sees.
+- Starting a new conversation (a new `initialize`, or a session id of its own) starts a new task with an empty
+  history. That is what a conversation is: the agent's context starts empty too. A client that controls its own
+  transport can always do this, so a data-flow rule protects an agent's conversation (for example from a prompt
+  injection that reads data and then writes it out), not against the credential's holder. Limit what the
+  credential may do at all with plain rules and scopes.
+
+Search marks a tool that a data-flow, argument or time rule may deny as `restricted`, with every such rule:
+`May be blocked by policy: <rule>; <rule>` (up to 200 characters, then how many more). The mark does not mean the
+call is blocked now: in a fresh task, a "no write after a read" rule allows the write.
 
 ## Fail-closed semantics
 

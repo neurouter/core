@@ -4,7 +4,7 @@ import type { PolicySpec } from '../../kernel/runtime-config.js';
 import { callCtx, compare, input, tool } from '../../test/fakes/policy.js';
 import { CedarEngine, compiledFor, policyMarks, PolicyEvaluator, withHash, withNativeCedar } from './cedar.js';
 import { buildRequest, type PolicyCallContext, type PriorCall } from './cedar-request.js';
-import { cedarMark, PolicyMarksCache, shorthandMark } from './policy-marks.js';
+import { cedarMark, PolicyMarksCache, restrictedReason, shorthandMark } from './policy-marks.js';
 
 const engine = new CedarEngine();
 const NOW = new Date('2026-12-16T10:00:00Z');
@@ -308,14 +308,29 @@ describe('policy marks', () => {
     const marks = policyMarks(new PolicyEvaluator({ engine }), new PolicyMarksCache(), { ctx: callCtx(), rules, tools, buildHash: 'b' });
     expect(Object.fromEntries(marks)).toEqual({
       push_commit: { status: 'forbidden', reason: 'Pushing is off.' },
-      get_file: { status: 'restricted', reason: 'Only non-prod repos.' },
+      get_file: { status: 'restricted', reason: 'May be blocked by policy: Only non-prod repos.' },
       // no message of its own: the policy name (the renderings say "blocked by policy" around it)
-      send_email: { status: 'restricted', reason: 'flow' },
-      query_x: { status: 'restricted', reason: 'hours' },
+      send_email: { status: 'restricted', reason: 'May be blocked by policy: flow' },
+      query_x: { status: 'restricted', reason: 'May be blocked by policy: hours' },
       // a composite's own call is checked, so it is marked like any tool
-      comp: { status: 'restricted', reason: 'Only non-prod repos.' },
+      comp: { status: 'restricted', reason: 'May be blocked by policy: Only non-prod repos.' },
     });
     expect(policyMarks(new PolicyEvaluator({ engine }), new PolicyMarksCache(), { ctx: callCtx(), rules: [], tools, buildHash: 'b' }).size).toBe(0);
+  });
+
+  it('a restricted mark is conditional and names every rule that may apply (a data-flow rule and a channel rule), bounded', () => {
+    const both: PolicySpec[] = [
+      { name: 'no-post-after-lookup', deny: { sequence: { first: { tags: ['read-sensitive'] }, then: { tools: ['send_email'] } } }, message: "After reading user profiles, this task can't post messages." },
+      { name: 'only-deploys', deny: { tools: ['send_email'], when: { argMatches: { to: '^(?!deploys@)' } } }, message: 'Mail goes to deploys@ only.' },
+    ];
+    const want = { status: 'restricted', reason: "May be blocked by policy: After reading user profiles, this task can't post messages; Mail goes to deploys@ only." };
+    expect(shorthandMark(both, send)).toEqual(want);
+    expect(cedarMark(engine.host.cedar, compiledFor(both), callCtx(), send)).toEqual(want);
+    // many long rules: within 200 characters, with how many more
+    const many = restrictedReason(Array.from({ length: 6 }, (_, i) => `Rule ${i} ${'x'.repeat(120)}`));
+    expect(many.length).toBeLessThanOrEqual(200 + ' (+5 more)'.length);
+    expect(many).toMatch(/^May be blocked by policy: Rule 0 x+… \(\+5 more\)$/);
+    expect(restrictedReason(['a', 'a', 'b'])).toBe('May be blocked by policy: a; b');
   });
 
   it('an empty tools or tags list marks nothing (and the two classifiers agree)', () => {

@@ -161,7 +161,8 @@ Tool results follow one of two contracts, chosen per session:
   A `search_tools` result over 8,192 characters (`limits.searchResultChars`, split evenly between queries) keeps
   the full detail (`doc`, schema, example) for the top 3 hits only, then drops the last hits; `truncated` says what
   was cut and `truncated.next` is `search_tools` for one tool by name with its full detail.
-  There is no task framing: Neurouter infers tasks per credential, client and MCP session (10-minute idle gap),
+  There is no task framing: Neurouter infers tasks per credential, client and MCP session (10-minute idle gap; each
+  2025-era `initialize` gets its own `Mcp-Session-Id`),
   counts `state.call`/`streak` in the task row (the same on every instance), and shows `state.left` when a
   rate limit is down to 20%. One ops tool is listed, `neurouter_report(kind: done|blocked|unmet_need|tool_problem|
   decision, text)`; the v1 names still answer. Write tools take `dry_run: true` (the plan: target, effect,

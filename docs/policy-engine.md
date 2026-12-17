@@ -60,6 +60,8 @@ These fixes used to sit behind their own flags. They are now how the policy step
 - The history is read from the database only when the environment has a `sequence` rule (or native Cedar
   policies), and is merged with the instance's in-memory history, which stays the cache for its own calls.
 - Rows are deleted when the task closes (`within: task`).
+- A request with no MCP session id and no `_meta` task id is checked against the history of every open task of its
+  credential in the environment (see [policies.md](policies.md#data-flow-rules-and-conversations)).
 - If the history can't be read, the call is denied (`nr:policy-error`), as for any evaluation error.
 - Two calls of one task that run at the same moment on two instances can still miss each other; a call sees every
   successful call that finished before it started.

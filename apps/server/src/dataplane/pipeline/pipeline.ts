@@ -1,3 +1,4 @@
+import type { ApprovalRequirement } from '@neurouter/shared/policy';
 import { GRAPHQL_ACCEPT, MOCK_PAGING_HEADER, matchErrorBody, shapeResponse, wrapStructured } from '@neurouter/compiler';
 import { classifyCallFailure } from './call-failure.js';
 import { graphqlCallUrl, graphqlDocument, graphqlVariables } from './graphql-url.js';
@@ -47,7 +48,7 @@ import { applyWhere, listFiltersOn, pageFilter, whereHint, type Where, type Wher
 import { BUDGET } from '../envelope/types.js';
 import { applyPosition, boundArgs, itemsOf, nextSignals, pagingPlan, splitArgs, type NextSignals, type PagingPlan } from '../paging/plan.js';
 import { nounOf, pathId } from '../envelope/relations.js';
-import { NO_RESULT, v1Result } from '../envelope/v1.js';
+import { NO_RESULT, v1Result, withStructured } from '../envelope/v1.js';
 import { TASK_HISTORY_CALLS, type TaskTracker } from '../tasks/tracker.js';
 import { rawUrlArg, type PriorCall } from './cedar-request.js';
 import { upstreamConnectUrl } from '../../kernel/connect-url.js';
@@ -55,7 +56,7 @@ import type { UpstreamAuthDescriptor } from '../../kernel/runtime-config.js';
 import type { ArgValidator } from './arg-validate.js';
 import { principalUserId, traceIdOf, type RunContext } from './context.js';
 import { errorResult, type ErrorEvents } from './errors.js';
-import { NR_APPROVAL_NOT_COVERED, NR_APPROVAL_TOOL_MODE, POLICY_ERROR_MESSAGE, PolicyEvaluator, policyMarks, type PolicyOutcome, type PolicyTrailExtra } from './cedar.js';
+import { NR_APPROVAL_NOT_COVERED, NR_APPROVAL_UNAVAILABLE, POLICY_ERROR_MESSAGE, PolicyEvaluator, policyMarks, type PolicyOutcome, type PolicyTrailExtra } from './cedar.js';
 import { NO_RAW_URLS_NAME, NR_DEFAULT_ALLOW, NR_POLICY_ERROR } from '@neurouter/shared/policy';
 import { approvalPrecheck, PolicyMarksCache, type PolicyMark } from './policy-marks.js';
 import { readBackView, writePlan, type ConfirmProblem, type ConfirmTokens, type WritePlan } from './confirm-token.js';
@@ -72,7 +73,7 @@ export type { McpToolResult };
 /**
  * What the policies said about a planned call (dry runs, when the environment has policies; §8.3): it passed the
  * policy step (`allow`), or passed it but a policy may still deny it at execute time, by argument values, the time of
- * day or the task's earlier calls (`restricted`, with the first such policy's reason). `policies`: the determining
+ * day or the task's earlier calls (`restricted`, with every such policy's reason, bounded). `policies`: the determining
  * policy ids besides the default allow (Cedar).
  */
 export interface PlannedPolicy {
@@ -179,6 +180,22 @@ export interface PipelineDeps {
   log: { warn: (o: object, m: string) => void };
   /** Step 6 (`NEUROUTER_POLICIES`); default: policies on (the Cedar engine). */
   policies?: PolicyEvaluator;
+  /** One-call approvals (docs/approvals.md): absent, a direct write an approval policy matches is refused. */
+  callApprovals?: CallApprovalGate;
+}
+
+/** What a one-call approval says about a direct write that needs one (docs/approvals.md). */
+export type CallGate =
+  | { kind: 'pending'; approvalId: string; approval: Record<string, unknown>; plan: unknown[]; text: string; long: string; next: Array<{ tool: string; args: Record<string, unknown> }> }
+  /** Approved and its seal opened for this call: `claim` takes it (once) just before the call is made. */
+  | { kind: 'approved'; approvalId: string; approved: ReadonlySet<string>; claim(auditId: string): Promise<boolean>; refuse(reason: string): Promise<void> }
+  /** `client` assurance only: the user confirms the call in the MCP client. */
+  | { kind: 'client' }
+  | { kind: 'refused'; text: string };
+
+/** One-call approvals: a direct write (tool call, `call_tool`) an approval policy matches asks for an approval of exactly that call. */
+export interface CallApprovalGate {
+  gate(ctx: RunContext, tool: ToolDef, args: Record<string, unknown>, argsHash: string, requirements: readonly ApprovalRequirement[], policyHash: string): Promise<CallGate>;
 }
 
 const PREVIEW_TEXT_BYTES = 8192;
@@ -542,6 +559,9 @@ export class Pipeline {
     /** The policy ids that determined the call (plans list them). */
     let determining: string[] = [];
     const batch = ctx.via === 'script' && !ctx.dryRun ? ctx.batch : undefined;
+    /** A direct write under its one-call approval (claimed at the confirmation step), or confirmed in the client. */
+    let callApproval: Extract<CallGate, { kind: 'approved' }> | null = null;
+    let clientApproval: string | null = null;
     if (!this.policies.enabled) {
       const raw = rawUrlArg(tool, args);
       if (raw !== null) {
@@ -553,8 +573,12 @@ export class Pipeline {
       const rules = ctx.bundle.environment.policies;
       let history: readonly PriorCall[];
       try {
-        const stored = ctx.taskId !== null && this.policies.readsHistory(ctx.environment.id, rules);
-        history = stored ? policyHistory(await this.d.tracker.policyHistory(ctx.taskId, ctx.tenantId), ctx.runHistory, false) : policyHistory(this.d.tracker.callHistory(ctx.taskId), ctx.runHistory);
+        const reads = this.policies.readsHistory(ctx.environment.id, rules);
+        const stored = ctx.taskId !== null && reads;
+        // a request that names no conversation (no session id, no `_meta` task): every open task of the credential (fail closed)
+        history = reads && ctx.unattributed
+          ? policyHistory(await this.d.tracker.credentialHistory({ tenantId: ctx.tenantId, environmentId: ctx.environment.id, credentialKey: ctx.credentialKey }, ctx.taskId), ctx.runHistory, false)
+          : stored ? policyHistory(await this.d.tracker.policyHistory(ctx.taskId, ctx.tenantId), ctx.runHistory, false) : policyHistory(this.d.tracker.callHistory(ctx.taskId), ctx.runHistory);
       } catch (err) {
         // the task's history can't be read: fail closed, as for any evaluation error
         this.d.log.warn({ err }, 'task data-flow history unavailable (denied)');
@@ -565,33 +589,69 @@ export class Pipeline {
       // a resumed batch: the approval it holds satisfies its own approval policies, and the hard set decides again (docs/approvals.md)
       const { outcome: evaluated, trail: polTrail } = this.policies.evaluate(ctx.environment.id, rules, { ctx, tool, args, history, now: new Date(this.d.now()) }, undefined, batch ? { approved: batch.approved } : {});
       let pol = evaluated;
+      let polTrailNow = polTrail;
       if (pol.kind === 'approval') {
         const plannedWrite = tool.risk.write && ((ctx.dryRun && ctx.via === 'script') || own?.dryRun === true);
+        // a direct write (any exposure, call_tool too): the approval of exactly this call (docs/approvals.md)
+        const gate = tool.risk.write && !plannedWrite && ctx.via !== 'script' && !ctx.dryRun && !opts.policyOnly ? this.d.callApprovals : undefined;
         if (plannedWrite) {
           needsApproval = pol;
           pol = { kind: 'allow', policies: pol.policies };
-        } else {
+        } else if (gate) {
+          const sets = this.policies.approvalSets(ctx.environment.id, rules);
+          const g = await gate.gate(ctx, tool, args, argsHashOf(tool.name, args), pol.requirements, sets?.full.hash ?? '');
+          if (g.kind === 'pending') {
+            trail.push({ step: 'policy', result: 'fail', detail: `approval ${g.approvalId}`, ...polTrail });
+            const out = await fail('denied_policy', 'blocked', 'approval_pending', g.long, { policy: pol.policy, message: g.text }, { nextTools: [g.next[0]!.tool], spec: { text: g.text, retry: 'after_wait', next: g.next }, data: { approval: g.approval, plan: g.plan } });
+            return { ...out, result: withStructured(out.result, { approval: g.approval, plan: g.plan }), draft: { ...out.draft, write: true } };
+          }
+          if (g.kind === 'refused') {
+            trail.push({ step: 'policy', result: 'fail', detail: pol.policy, ...polTrail });
+            return fail('denied_policy', 'blocked', 'policy_denied', `${g.text} (policy ${pol.policy})`, { policy: pol.policy, message: g.text }, { denial: { policy: pol.policy, message: g.text } });
+          }
+          if (g.kind === 'client') {
+            clientApproval = pol.message;
+            pol = { kind: 'allow', policies: pol.policies };
+          } else {
+            // approved: the policies of now decide again, with only the approved approval policies satisfied
+            const again = this.policies.evaluate(ctx.environment.id, rules, { ctx, tool, args, history, now: new Date(this.d.now()) }, undefined, { approved: g.approved });
+            polTrailNow = again.trail;
+            if (again.outcome.kind === 'allow') {
+              callApproval = g;
+              pol = again.outcome;
+            } else {
+              const why = again.outcome.kind === 'approval' ? 'another approval policy now applies' : again.outcome.kind === 'refuse' ? `${again.outcome.arg} ${again.outcome.reason}` : `${again.outcome.message} (policy ${again.outcome.policy})`;
+              await g.refuse(`The call was checked again when it was repeated: ${why}.`);
+              pol = again.outcome;
+            }
+          }
+        }
+        if (pol.kind === 'approval') {
           const reason = !tool.risk.write
             ? `${pol.message} Approval policies apply to writes; a read can't wait for one.`
             : batch
               ? `${pol.message} The approval this batch runs under does not cover it; run the script again to ask for one.`
               : ctx.via === 'script'
                 ? `${pol.message} This run holds no approval for it; run the script again (run_script) to ask for one.`
-                : `${pol.message} Writes that need an approval run as a batch: call it from run_script, which returns an approval link.`;
-          const id = !tool.risk.write ? pol.policy : ctx.via === 'script' ? NR_APPROVAL_NOT_COVERED : NR_APPROVAL_TOOL_MODE;
-          trail.push({ step: 'policy', result: 'fail', detail: id, ...polTrail });
+                : gate
+                  ? `${pol.message} The approval this call holds does not cover it; repeat the call to ask for a new one.`
+                  : this.d.callApprovals
+                    ? `${pol.message} This call can't wait for an approval; make the write itself (a direct call or run_script) to ask for one.`
+                    : `${pol.message} This deployment cannot ask for approvals, so the write can't run here.`;
+          const id = !tool.risk.write ? pol.policy : ctx.via === 'script' || gate ? NR_APPROVAL_NOT_COVERED : NR_APPROVAL_UNAVAILABLE;
+          trail.push({ step: 'policy', result: 'fail', detail: id, ...polTrailNow });
           return fail('denied_policy', 'blocked', 'policy_denied', `${reason} (policy ${id})`, { policy: id, message: reason }, { denial: { policy: id, message: reason } });
         }
       }
       if (pol.kind === 'refuse') {
-        trail.push({ step: 'policy', result: 'fail', detail: `refused ${pol.arg}`, ...polTrail });
+        trail.push({ step: 'policy', result: 'fail', detail: `refused ${pol.arg}`, ...polTrailNow });
         return fail('allowed', 'invalid_args', 'invalid_args', `Invalid arguments for ${tool.name}: ${pol.arg} ${pol.reason}.`, { errors: `${pol.arg} ${pol.reason}` }, { spec: { issues: [{ path: `/${pol.arg}`, keyword: 'policy', params: {}, message: pol.reason }] } });
       }
       if (pol.kind !== 'allow') {
-        trail.push({ step: 'policy', result: 'fail', detail: pol.policy, ...polTrail });
+        trail.push({ step: 'policy', result: 'fail', detail: pol.policy, ...polTrailNow });
         return fail('denied_policy', 'blocked', 'policy_denied', `${pol.message} (policy ${pol.policy})`, { policy: pol.policy, message: pol.message }, { ...(pol.kind === 'error' ? { audit: { decisionReason: 'policy_error' } } : {}), denial: { policy: pol.policy, message: pol.message } });
       }
-      trail.push({ step: 'policy', result: 'pass', ...polTrail });
+      trail.push({ step: 'policy', result: 'pass', ...polTrailNow });
       determining = pol.policies;
     }
     // steps 1–6 only (a composite's own call, a replayed read): nothing is called or recorded
@@ -688,7 +748,14 @@ export class Pipeline {
     // a resumed batch (docs/approvals.md): every write is one of the approved plan's, in its count; any other is refused (the script
     // gets a catchable ConfirmationRequired) and the batch is marked deviated. The approval stands in for the
     // confirmations below (a human approval of the whole plan is at least the client confirmation of prod).
-    if (batch && tool.risk.write) {
+    if (callApproval) {
+      // a one-call approval: taken once, here, just before the call is made (a concurrent repeat finds it taken)
+      if (!(await callApproval.claim(auditId))) {
+        step('confirm', 'fail', `approval ${callApproval.approvalId} already used`);
+        return fail('denied_confirmation', 'blocked', 'confirmation_declined', `The approval of this call was already used or has expired; ${tool.name} was not called. An approval runs once: repeat the call to ask for a new one.`, {});
+      }
+      step('confirm', 'pass', `call approval ${callApproval.approvalId}`);
+    } else if (batch && tool.risk.write) {
       const taken = takeApproved(ctx.approvedPlan, `${tool.name}|${argsHash}`);
       if (taken !== 'ok') {
         const why = taken === 'exceeded' ? `This write exceeds its count in the approved plan; ${tool.name} was not called.` : `This write is not in the approved plan; ${tool.name} was not called.`;
@@ -710,8 +777,8 @@ export class Pipeline {
 
     // 9 write confirmation on prod (§9.7); contract-2 confirm tokens are never accepted here (D5)
     let decision: AuditDecision = 'allowed';
-    if (batch && tool.risk.write) decision = 'confirmed';
-    else if (wouldConfirm) {
+    if ((batch || callApproval) && tool.risk.write) decision = 'confirmed';
+    else if (wouldConfirm || clientApproval !== null) {
       if (ctx.via === 'script' && ctx.approvedPlan) {
         const taken = takeApproved(ctx.approvedPlan, `${tool.name}|${argsHash}`);
         if (taken !== 'ok') {
@@ -721,7 +788,9 @@ export class Pipeline {
         decision = 'confirmed';
         step('confirm', 'pass', 'approved plan');
       } else {
-        const msg = ctx.contract === 2 ? this.confirmMessageV2(ctx, tool, args) : this.confirmMessage(ctx, tool, args);
+        const base = ctx.contract === 2 ? this.confirmMessageV2(ctx, tool, args) : this.confirmMessage(ctx, tool, args);
+        // an approval policy with `client` assurance: the user approves this call in the MCP client
+        const msg = clientApproval !== null ? `${clientApproval}\n${base}` : base;
         const out = opts.confirmer ? await opts.confirmer.confirm({ tool, args, argsHash, message: msg }) : ({ status: 'unsupported' } as const);
         if (out.status === 'pending') {
           step('confirm', 'skip', 'elicitation sent');

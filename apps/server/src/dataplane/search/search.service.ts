@@ -110,10 +110,27 @@ const NAME_STOP = new Set(['for', 'by', 'in', 'of', 'the', 'a', 'an', 'to', 'on'
  * names every word of the tool (`delete a repository` → `repos_delete`). `queryWords`: `new Set(stemWords(query))`.
  */
 export function nameCoverage(queryWords: ReadonlySet<string>, name: string): number {
-  const words = stemWords(name).filter((w) => !NAME_STOP.has(w));
-  const hit = (w: string) => queryWords.has(w) || [...queryWords].some((q) => q.length >= 4 && w.length >= 4 && (q.startsWith(w) || w.startsWith(q)));
+  const all = stemWords(name).filter((w) => !NAME_STOP.has(w));
+  // a word the name repeats (`get_topups_topup`) counts once
+  const words = [...new Set(all)];
+  // the HTTP verb a name starts with (`post_customers`): the intent words agents use ask for it
+  const verb = all[0];
+  const intent = (w: string) => w === verb && (HTTP_VERB_INTENTS[w]?.some((i) => queryWords.has(i)) ?? false);
+  const hit = (w: string) => queryWords.has(w) || intent(w) || [...queryWords].some((q) => q.length >= 4 && w.length >= 4 && (q.startsWith(w) || w.startsWith(q)));
   return words.length ? words.filter(hit).length / words.length : 0;
 }
+
+/**
+ * HTTP-verb-prefixed names (`post_customers`, `delete_customers_customer`): the verb a name starts with is asked for
+ * by the intent words agents use ("create a customer" → post_customers). Stems (`stemWords`). Not `get`: many
+ * catalogs use it as an ordinary verb (`get_customer`), and "find orders of a customer" must stay `list_orders`.
+ */
+const HTTP_VERB_INTENTS: Readonly<Record<string, readonly string[]>> = {
+  post: ['create', 'add', 'new', 'make', 'send', 'submit', 'insert'],
+  put: ['update', 'replace', 'set', 'edit', 'change', 'modify', 'upsert'],
+  patch: ['update', 'edit', 'change', 'modify', 'set'],
+  delete: ['remove', 'destroy', 'erase', 'drop'],
+};
 
 /** Lower-cased words as written (`get_users` → get, users). */
 function nameWords(s: string): string[] {

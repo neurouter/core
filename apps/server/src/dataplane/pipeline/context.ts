@@ -63,6 +63,14 @@ export interface RunContext {
   taskId: string | null;
   /** Framing of the resolved task (one-time begin_task tip for inferred tasks). */
   framing?: TaskFraming | null;
+  /** The MCP session id the client sent (the task key of its conversation). */
+  sessionKey?: string;
+  /**
+   * The request names no conversation: no MCP session id and no `_meta` task id. Its data-flow history is every open
+   * task of the credential in the environment, not only the task it was put in: a client can't escape a data-flow rule
+   * by dropping its session id (docs/policies.md).
+   */
+  unattributed?: boolean;
   via: Via;
   mode: 'tool' | 'code';
   scriptRunId?: string;

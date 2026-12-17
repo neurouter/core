@@ -283,9 +283,10 @@ export function buildSurface(ctx: RunContext, opts: { approvals?: boolean; execu
   const out: McpToolEntry[] = [];
   const code = mode !== 'tools';
   const search = v2 ? SEARCH_TOOLS_DEFINITION_V2 : SEARCH_TOOLS_DEFINITION;
-  // batch approvals (docs/approvals.md): run_script takes `resume`, and the approval status tool is listed
+  // approvals (docs/approvals.md): run_script takes `resume` (batch approvals, code mode); the approval status tool is
+  // listed in every mode (a direct write that needs an approval asks for a one-call approval)
   const approvals = opts.approvals === true && mode !== 'tools';
-  const statusTool = approvals ? [meta(APPROVAL_STATUS_DEFINITION as unknown as McpToolEntry)] : [];
+  const statusTool = opts.approvals === true ? [meta(APPROVAL_STATUS_DEFINITION as unknown as McpToolEntry)] : [];
   if (mode === 'code') {
     out.push(meta(search), meta(runScriptEntry(ctx, approvals) as unknown as McpToolEntry), ...statusTool, ...pinnedOps);
     return { mode, discovery, code, tools: out };
@@ -301,6 +302,7 @@ export function buildSurface(ctx: RunContext, opts: { approvals?: boolean; execu
     out.push(meta(where ? searchWithWhere(search) : search), meta(v2 ? callToolDefinitionV2(ctx) : CALL_TOOL_DEFINITION));
   }
   out.push(...pinnedOps);
+  if (mode === 'tools') out.push(...statusTool);
   if (discovery === 'full' && !native) {
     for (const o of ops.filter((x) => OPS_VISIBILITY[x] === 'search')) out.push(meta(opsEntry(o)));
     if (!v2) out.push(opsEntry(READ_RESULT));

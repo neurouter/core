@@ -170,16 +170,16 @@ describe('dry-run plans show policy outcomes', () => {
     const c = await client(s, key, `plan-${engine}`);
     const out = await c.call('run_script', { code: PLAN_CODE, mode: 'dry_run' });
     expect(out.ok, JSON.stringify(out.error)).toBe(true);
-    expect(out.data.plan).toEqual([expect.objectContaining({ tool: 'update_order', policy: { decision: 'restricted', reason: 'notes-only' } })]);
+    expect(out.data.plan).toEqual([expect.objectContaining({ tool: 'update_order', policy: { decision: 'restricted', reason: 'May be blocked by policy: notes-only' } })]);
     expect(out.data.blocked).toEqual([{ fn: 'acme.cancel_order', policy: 'no-cancel', message: 'Cancelling orders is off.' }]);
-    expect(out.data.preflight).toEqual({ forbidden: [{ fn: 'acme.cancel_order', reason: 'Cancelling orders is off.' }], restricted: [{ fn: 'acme.update_order', reason: 'notes-only' }], allowed: ['acme.list_orders'] });
+    expect(out.data.preflight).toEqual({ forbidden: [{ fn: 'acme.cancel_order', reason: 'Cancelling orders is off.' }], restricted: [{ fn: 'acme.update_order', reason: 'May be blocked by policy: notes-only' }], allowed: ['acme.list_orders'] });
   });
 
   it('contract 1: planned_changes[].policy, blocked and preflight in the structured result', async () => {
     const c = await client(s, key, `plan1-${engine}`, 1);
     const out = await c.v1('run_script', { code: PLAN_CODE, mode: 'dry_run' });
     expect(out.isError, out.text).toBe(false);
-    expect(out.structured.planned_changes).toEqual([expect.objectContaining({ tool: 'update_order', policy: { decision: 'restricted', reason: 'notes-only' } })]);
+    expect(out.structured.planned_changes).toEqual([expect.objectContaining({ tool: 'update_order', policy: { decision: 'restricted', reason: 'May be blocked by policy: notes-only' } })]);
     expect(out.structured.blocked).toEqual([{ fn: 'acme.cancel_order', policy: 'no-cancel', message: 'Cancelling orders is off.' }]);
     expect(out.structured.preflight).toMatchObject({ forbidden: [{ fn: 'acme.cancel_order' }], allowed: ['acme.list_orders'] });
   });
@@ -187,7 +187,7 @@ describe('dry-run plans show policy outcomes', () => {
   it('a tool-mode dry_run plan carries the policy too', async () => {
     const c = await client(s, key, `plan-tool-${engine}`);
     const out = await c.call('update_order', { order_id: 'order_3', note: 'x', dry_run: true });
-    expect(out.data.plan).toMatchObject({ tool: 'update_order', policy: { decision: 'restricted', reason: 'notes-only' } });
+    expect(out.data.plan).toMatchObject({ tool: 'update_order', policy: { decision: 'restricted', reason: 'May be blocked by policy: notes-only' } });
   });
 
   it('no policies: the plan is unchanged (no policy, blocked or preflight keys)', async () => {
@@ -276,6 +276,19 @@ describe.each([['sqlite', ''], ...(PG ? [['postgres', PG]] : [])])('the data-flo
     expect(await a.services.dbs.main.db.selectFrom('task_policy_history').select('tool').where('tenant_id', '=', DEFAULT_TENANT_ID).where('task_id', '=', task).execute()).toEqual([]);
   });
 
+  it('a request with no session id on instance B is checked against the stored history of every open task of the key', async () => {
+    const { a, b, key } = await boot('sessionless');
+    const ca = await client(a, key, 'conversation-1');
+    expect((await ca.call('list_orders', { status: 'paid' })).ok).toBe(true);
+    // B has none of it in memory: the credential's open tasks come from the database
+    const v1 = rawMcp(`${b.url}/mcp/acme/mock`, key);
+    await v1.initialize();
+    const r = (await v1.call('update_order', { order_id: 'order_3', note: 'b' })) as { result: { isError?: boolean; content?: Array<{ text?: string }> } };
+    expect(r.result.isError, r.result.content?.[0]?.text).toBe(true);
+    expect(r.result.content?.[0]?.text).toMatch(/no-update-after-list/);
+    // another conversation (its own session) starts clean
+    expect((await (await client(b, key, 'conversation-2')).call('update_order', { order_id: 'order_3', note: 'c' })).ok).toBe(true);
+  });
 });
 
 /* ------------------------------------------------------------------ principal role and email_domain */

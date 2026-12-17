@@ -3,7 +3,7 @@ import type { Kysely } from 'kysely';
 import type { MainDB } from '../../kernel/db/schema.js';
 import { FakeEmbedder } from '../../test/fakes/fake-embedder.js';
 import type { KeywordIndex } from './keyword-index.js';
-import { ToolSearchService } from './search.service.js';
+import { nameCoverage, stemWords, ToolSearchService } from './search.service.js';
 import type { VectorIndex } from './vector-index.js';
 
 const allowed = new Map([
@@ -57,6 +57,44 @@ describe('ToolSearchService: singular and plural (P1b-10)', () => {
     expect((await svc.search('who am I (current user)', users, 5)).ranked.map((r) => r.name).slice(0, 2)).toEqual(['get_user', 'get_users']);
     const list = new ToolSearchService(db, kw, vectors([{ toolId: 'u1', distance: 0.15 }, { toolId: 'u3', distance: 0.18 }]), new FakeEmbedder());
     expect((await list.search('list users', users, 5)).ranked[0]!.name).toBe('get_users');
+  });
+});
+
+/**
+ * F5: Stripe-style names start with the HTTP verb and repeat the resource for one record (`post_customers` creates,
+ * `post_customers_customer` updates, `get_topups_topup` retrieves one). "create a customer" never asked for `post`,
+ * and the repeated word counted twice, so the one-record tools outranked the collection ones.
+ */
+describe('ToolSearchService: HTTP-verb names (F5)', () => {
+  const stripe = new Map([
+    ['c1', 'post_customers_customer'],
+    ['c2', 'delete_customers_customer'],
+    ['c3', 'get_customers_customer'],
+    ['c4', 'post_customers'],
+    ['c5', 'get_customers'],
+  ]);
+  // the fused lists put the asked-for tool just ahead (a near-tie), and the update tool right behind it
+  const svcFor = (first: string, second: string) => {
+    const rest = ['c1', 'c2', 'c3', 'c4', 'c5'].filter((id) => id !== first && id !== second);
+    const order = [first, second, ...rest];
+    return new ToolSearchService(db, keyword(order), vectors(order.map((toolId, i) => ({ toolId, distance: 0.2 + i / 100 }))), new FakeEmbedder());
+  };
+  const top = async (q: string, first: string, second: string) => (await svcFor(first, second).search(q, stripe, 5)).ranked[0]!.name;
+
+  it('intent verbs ask for the HTTP verb a name starts with (create → post, remove → delete); a repeated word counts once', async () => {
+    // master: `post` asked for nothing and `customer` counted twice, so the update tool's name won the near-tie
+    expect(await top('create a customer', 'c4', 'c1')).toBe('post_customers');
+    expect(await top('Create a new customer', 'c4', 'c1')).toBe('post_customers');
+    expect(await top('list customers', 'c5', 'c3')).toBe('get_customers');
+    expect(await top('remove a customer', 'c2', 'c1')).toBe('delete_customers_customer');
+  });
+
+  it('a word a name repeats counts once; a verb inside a name is not an HTTP verb', () => {
+    const words = new Set(stemWords('list top-ups'));
+    expect(nameCoverage(words, 'get_topups_topup')).toBe(nameCoverage(words, 'get_topups'));
+    expect(nameCoverage(new Set(stemWords('create a customer')), 'post_customers')).toBe(1);
+    // GitHub-style: `get` in the middle of a name is the operation's own word, not an HTTP verb
+    expect(nameCoverage(new Set(stemWords('list repositories')), 'orgs_get_immutable_releases_settings')).toBe(0);
   });
 });
 

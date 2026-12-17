@@ -251,6 +251,17 @@ return "no extra write"`;
     expect(r.error).toMatchObject({ code: 'script_error', message: expect.stringMatching(/name the function literally/) });
   });
 
+  it('static pre-check: a script that is invalid anyway gets its real error first, not the computed-name refusal', async () => {
+    const c = await client(s, key, 'ba-dyn-invalid');
+    const r = await c.call('run_script', { code: 'r = ops.parallel([lambda: acme.get_order(order_id="order_1"), lambda: acme.get_order(order_id="order_2")])\nreturn r' });
+    expect(r.error.code, JSON.stringify(r.error)).toBe('script_error');
+    expect(r.error.message).toMatch(/^Type error: .*parallel/);
+    expect(r.error.message).not.toMatch(/approval policies|name the function literally/);
+    // a valid script that picks a function by a computed name is still refused, and nothing ran
+    const ok = await c.call('run_script', { code: 'calls = [("acme.get_order", {"order_id": "order_" + str(i)}) for i in range(2)]\nreturn ops.parallel(calls)' });
+    expect(ok.error).toMatchObject({ code: 'script_error', message: expect.stringMatching(/name the function literally/) });
+  });
+
   it('static pre-check: a named write the hard set forbids fails fast', async () => {
     useNative(s, `${POLICY}\n@id("no-cancel") forbid (principal, action == Action::"cancel_order", resource);`);
     try {
@@ -262,10 +273,11 @@ return "no extra write"`;
     }
   });
 
-  it('outside scripts, a write an approval policy matches is refused with the way on', async () => {
+  it('a direct write an approval policy matches asks for an approval of that call (no run_script needed)', async () => {
     const c = await client(s, key, 'ba-tool');
     const r = await c.call('update_order', { order_id: 'order_21', note: 'x' });
-    expect(r.error).toMatchObject({ code: 'policy_denied', message: expect.stringMatching(/run_script.*nr:approval-in-scripts-only/) });
+    expect(r).toMatchObject({ ok: false, error: { code: 'approval_pending', retry: 'after_wait' }, data: { approval: { writes: 1, link: expect.stringMatching(/\/approvals\//) } } });
+    expect(JSON.stringify(r)).not.toMatch(/run_script/);
   });
 
   it('lists the approval status tool and run_script resume', async () => {
@@ -329,4 +341,135 @@ describe('batch approvals: client assurance and other engines', () => {
       await s.close();
     }
   }, 60_000);
+});
+
+/**
+ * One-call approvals (docs/approvals.md): in tool mode (no run_script), a write an approval policy matches asks for an
+ * approval of exactly that call; the agent repeats the call once it is approved. Same properties as a batch: approved
+ * out of band by someone else, bound to the call and the credential, single use, and the hard set decides again.
+ */
+describe('one-call approvals (tool mode)', () => {
+  let s: RunningServer;
+  let key: string;
+  let other: string;
+  beforeAll(async () => {
+    s = await bootServer({ NEUROUTER_CONFIG: config() });
+    key = await keyFor(s, 'acme', 'mock', [...ALL]);
+    other = await keyFor(s, 'acme', 'mock', [...ALL]);
+    useNative(s, POLICY);
+  }, 60_000);
+  afterAll(async () => {
+    await s?.close();
+  });
+
+  async function tools(k: string, session: string, headers: Record<string, string> = {}) {
+    const c = rawMcp(`${s.url}/mcp/acme/mock`, k, { headers: { 'x-neurouter-contract': '2', 'x-neurouter-exposure': 'tools', 'mcp-session-id': session, ...headers } });
+    await c.initialize();
+    return { call: async (name: string, args: Record<string, unknown> = {}): Promise<Env> => assertEnvelope((await c.call(name, args)).result, name), raw: c };
+  }
+  const note = async (c: Awaited<ReturnType<typeof tools>>, id: string) => { const r = await c.call("get_order", { order_id: id }); if (!r.ok) throw new Error(JSON.stringify(r)); return r.data.note; };
+
+  it('tool mode lists the approval status tool, and no run_script', async () => {
+    const names = (await (await tools(key, 'oc-list')).raw.list()).map((t) => t.name);
+    expect(names).toContain('neurouter_approval_status');
+    expect(names).not.toContain('run_script');
+  });
+
+  it('pending → approved by another member → the same call runs once; a second repeat needs a new approval', async () => {
+    const c = await tools(key, 'oc-1');
+    const args = { order_id: 'order_2', note: 'approved-2' };
+    const out = await c.call('update_order', args);
+    expect(out, JSON.stringify(out)).toMatchObject({ ok: false, error: { code: 'approval_pending', retry: 'after_wait' }, data: { approval: { status: 'pending', writes: 1, assurance: 'human', policies: [{ policy: 'env:update-needs-admin', approver: 'role:admin' }] } } });
+    const id = out.data.approval.approval_id as string;
+    expect(out.data.plan).toMatchObject([{ tool: 'update_order', args, count: 1 }]);
+    expect(out.error.next).toEqual([{ tool: 'neurouter_approval_status', args: { approval_id: id } }, { tool: 'update_order', args }]);
+    expect(out.error.message).not.toMatch(/run_script/);
+    expect(await note(c, 'order_2')).not.toBe('approved-2');
+    // pending: the same call answers the same approval; other arguments are another approval
+    expect((await c.call('update_order', args)).data.approval.approval_id).toBe(id);
+    expect((await c.call('update_order', { ...args, note: 'other' })).data.approval.approval_id).not.toBe(id);
+    expect((await c.call('neurouter_approval_status', { approval_id: id })).data).toMatchObject({ status: 'pending' });
+    // run_script(resume) is not the way on for a one-call approval (and tool mode has no run_script)
+    const v = (await s.services.approvals.get(DEFAULT_TENANT_ID, id))!;
+    const owner = (await s.services.users.ensureBootstrapAdmin())!;
+    await expect(s.services.approvals.decide(DEFAULT_TENANT_ID, id, { userId: owner.id, email: owner.email, name: owner.name, role: 'admin', groups: [] }, 'approve', v.planHash)).rejects.toMatchObject({ code: 'self_approval' });
+    expect((await s.services.approvals.decide(DEFAULT_TENANT_ID, id, OTHER_ADMIN, 'approve', v.planHash)).status).toBe('approved');
+    expect((await c.call('neurouter_approval_status', { approval_id: id })).data.next).toEqual([{ tool: 'update_order', args }]);
+    const run = await c.call('update_order', args);
+    expect(run.ok, JSON.stringify(run.error)).toBe(true);
+    expect(await note(c, 'order_2')).toBe('approved-2');
+    expect((await db(s).selectFrom('script_suspensions').select(['status', 'resumed_run_id']).where('approval_id', '=', id).executeTakeFirstOrThrow())).toMatchObject({ status: 'resumed', resumed_run_id: expect.any(String) });
+    // single use: the same call again asks for a new approval
+    const again = await c.call('update_order', args);
+    expect(again.error.code).toBe('approval_pending');
+    expect(again.data.approval.approval_id).not.toBe(id);
+  });
+
+  it('call_tool (search discovery) gets the same one-call approval', async () => {
+    const c = await tools(key, 'oc-calltool');
+    const out = await c.call('call_tool', { name: 'update_order', arguments: { order_id: 'order_3', note: 'x' } });
+    expect(out).toMatchObject({ ok: false, error: { code: 'approval_pending' }, data: { approval: { writes: 1 } } });
+  });
+
+  it('another credential never uses the approval: its repeat is a new approval', async () => {
+    const c = await tools(key, 'oc-cred');
+    const args = { order_id: 'order_4', note: 'mine' };
+    const id = await approve(s, await c.call('update_order', args));
+    const o = await tools(other, 'oc-cred-2');
+    const theirs = await o.call('update_order', args);
+    expect(theirs.error.code).toBe('approval_pending');
+    expect(theirs.data.approval.approval_id).not.toBe(id);
+    expect((await o.call('neurouter_approval_status', { approval_id: id })).error.code).toBe('not_found');
+    expect(await note(c, 'order_4')).not.toBe('mine');
+  });
+
+  it('a hard forbid added after the approval refuses the repeat; nothing is written and the approval is not used', async () => {
+    const c = await tools(key, 'oc-forbid');
+    const args = { order_id: 'order_5', note: 'frozen?' };
+    const id = await approve(s, await c.call('update_order', args));
+    useNative(s, `${POLICY}\n@id("freeze") @message("Order changes are frozen.") forbid (principal, action == Action::"update_order", resource) when { context.args.order_id == "order_5" };`);
+    try {
+      expect((await c.call('update_order', args)).error).toMatchObject({ code: 'policy_denied', message: expect.stringMatching(/frozen/) });
+    } finally {
+      useNative(s, POLICY);
+    }
+    expect(await note(c, 'order_5')).not.toBe('frozen?');
+    // the forbid decides before any approval is looked at: the approval stays unused (a forbid always wins)
+    expect((await db(s).selectFrom('script_suspensions').select('status').where('approval_id', '=', id).executeTakeFirstOrThrow()).status).toBe('approved');
+  });
+
+  it('a tampered sealed call is refused, and a declined approval never runs', async () => {
+    const c = await tools(key, 'oc-tamper');
+    const args = { order_id: 'order_6', note: 'tampered' };
+    const id = await approve(s, await c.call('update_order', args));
+    const row = await db(s).selectFrom('script_suspensions').select(['id', 'sealed']).where('approval_id', '=', id).executeTakeFirstOrThrow();
+    const bad = Buffer.from(row.sealed);
+    bad[Math.floor(bad.length / 2)]! ^= 0x01;
+    await db(s).updateTable('script_suspensions').set({ sealed: bad }).where('id', '=', row.id).execute();
+    expect((await c.call('update_order', args)).error).toMatchObject({ code: 'policy_denied', message: expect.stringMatching(/could not be opened/) });
+    expect(await note(c, 'order_6')).not.toBe('tampered');
+    const d = { order_id: 'order_7', note: 'declined' };
+    const v = await approvalOf(s, await c.call('update_order', d));
+    await s.services.approvals.decide(DEFAULT_TENANT_ID, v.id, OTHER_ADMIN, 'decline', v.planHash);
+    // a declined approval is closed: the repeat asks again, it never runs
+    expect((await c.call('update_order', d)).error.code).toBe('approval_pending');
+    expect(await note(c, 'order_7')).not.toBe('declined');
+  });
+
+  it('run_script(resume) on a one-call approval points back to the call', async () => {
+    const c = await client(s, key, 'oc-resume');
+    const out = await c.call('update_order', { order_id: 'order_8', note: 'x' });
+    const r = await c.call('run_script', { resume: out.data.approval.approval_id });
+    expect(r.error).toMatchObject({ code: 'invalid_args', message: expect.stringMatching(/for one call.*update_order/) });
+  });
+
+  it('a read an approval policy matches is still refused (approvals apply to writes)', async () => {
+    useNative(s, `${POLICY}\n@id("read-needs-admin") @approval("role:admin") forbid (principal, action == Action::"get_order", resource);`);
+    try {
+      const c = await tools(key, 'oc-read');
+      expect((await c.call('get_order', { order_id: 'order_1' })).error).toMatchObject({ code: 'policy_denied', message: expect.stringMatching(/a read can't wait/) });
+    } finally {
+      useNative(s, POLICY);
+    }
+  });
 });

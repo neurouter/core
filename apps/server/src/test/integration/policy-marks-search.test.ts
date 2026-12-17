@@ -98,8 +98,8 @@ describe('search_tools policy marks', () => {
   it('code mode (python, full detail): the docstring gets one line, the hit the policy field', () => {
     const env = assertEnvelope(res.marked!['v2 python full'], 'v2 python full');
     const get = (env.data.tools as Array<Record<string, unknown>>).find((t) => t.name === 'get_order')!;
-    expect(get.policy).toEqual({ status: 'restricted', reason: 'Only orders 1-9.' });
-    expect(String(get.doc)).toMatch(/\nSome calls are blocked by policy: Only orders 1-9\.$/);
+    expect(get.policy).toEqual({ status: 'restricted', reason: 'May be blocked by policy: Only orders 1-9.' });
+    expect(String(get.doc)).toMatch(/\nMay be blocked by policy: Only orders 1-9\.$/);
   });
 
   it('contract 1: structured hits and the text say it', () => {
@@ -115,8 +115,8 @@ describe('search_tools policy marks', () => {
     expect(forbidden.structuredContent.tools.find((t) => t.name === 'create_refund')?.policy).toEqual({ status: 'forbidden', reason: 'no-refunds' });
     expect(forbidden.content[0]!.text).toMatch(/create_refund\(.*\[Blocked by policy for you: no-refunds\]/);
     const restricted = res.marked!['v1 json default restricted'] as { structuredContent: { tools: Array<Record<string, unknown>> }; content: Array<{ text: string }> };
-    expect(restricted.structuredContent.tools.find((t) => t.name === 'list_customers')?.policy).toEqual({ status: 'restricted', reason: 'few-customers' });
-    expect(restricted.content[0]!.text).toMatch(/list_customers\(.*\[Some calls are blocked by policy: few-customers\]/);
+    expect(restricted.structuredContent.tools.find((t) => t.name === 'list_customers')?.policy).toEqual({ status: 'restricted', reason: 'May be blocked by policy: few-customers' });
+    expect(restricted.content[0]!.text).toMatch(/list_customers\(.*\[May be blocked by policy: few-customers\]/);
     for (const r of [forbidden, restricted]) expect(r.content[0]!.text).not.toMatch(/blocked by policy[^\]]*blocked by the/i);
   });
 
@@ -140,6 +140,14 @@ describe('demotion of forbidden hits', () => {
     expect(names(demoteForbidden(hits, 'delete a repository'))).toEqual(['repos_delete', 'repos_delete_deployment', 'repos_delete_webhook', 'repos_delete_repo_ruleset']);
     // the same hits for a query that does not name it: the usable near-ties go first
     expect(names(demoteForbidden(hits, 'remove a repo webhook'))[0]).toBe('repos_delete_deployment');
+  });
+  it('an HTTP-verb name is named by its intent verb: "create a customer" keeps a forbidden post_customers first', () => {
+    // F5: `post` was never asked for, so the forbidden create tool fell below the update tools, and the agent
+    // tried those instead of learning that creating customers is blocked
+    const hits = [h('post_customers', 0.045, 'forbidden'), h('post_customers_customer_cards', 0.0445), h('post_customers_customer', 0.044)];
+    expect(names(demoteForbidden(hits, 'create a new Stripe customer with name and email'))[0]).toBe('post_customers');
+    // a query that names another tool (an update is not `post`'s intent): the usable near-ties go first
+    expect(names(demoteForbidden(hits, 'update the card of a customer'))[0]).toBe('post_customers_customer_cards');
   });
   it('an exact-name match stays first; restricted hits are not demoted; order is stable', () => {
     expect(names(demoteForbidden([h('exact', 1.03, 'forbidden'), h('b', 0.033), h('c', 0.033)], 'exact'))).toEqual(['exact', 'b', 'c']);
