@@ -784,12 +784,19 @@ export class ScriptRunner {
     /** What the run is recorded as: a probe that planned no write was the execute (B1). */
     const recordedMode = (): 'dry_run' | 'execute' => (o.probe && mode === 'dry_run' && !planned.length ? 'execute' : mode);
     let replayed = 0;
-    await this.d.db.insertInto('script_runs').values({ id: runId, tenant_id: ctx.tenantId, task_id: taskId, server_id: ctx.server.id, environment_id: ctx.environment.id, user_id: ctx.principal.type === 'external' ? null : ctx.principal.userId, credential_key: ctx.credentialKey, code: await this.storedCode(code), code_hash: codeHash, mode, status: 'running', started_at: started }).execute();
+    let inserted = false;
+    const insertRun = async () => {
+      inserted = true;
+      await this.d.db.insertInto('script_runs').values({ id: runId, tenant_id: ctx.tenantId, task_id: taskId, server_id: ctx.server.id, environment_id: ctx.environment.id, user_id: ctx.principal.type === 'external' ? null : ctx.principal.userId, credential_key: ctx.credentialKey, code: await this.storedCode(code), code_hash: codeHash, mode, status: 'running', started_at: started }).execute();
+    };
+    // a check-only run is recorded only when it fails the checks (as any run that fails them)
+    if (!o.checkOnly) await insertRun();
 
     const ns = ctx.server.slug.replace(/-/g, '_');
     // contract 2: list reads that stopped while the API had more (a direct call's first page, a .pages()/.page() walk left open)
     const lists = new ListReads();
     const finish = async (status: ScriptStatus, body: { value?: unknown; error?: Record<string, unknown>; stats?: Record<string, unknown>; stdout?: string; truncated?: boolean; preview?: unknown; valueBytes?: number }): Promise<RunOnce> => {
+      if (!inserted) await insertRun();
       const ended = this.d.now();
       const mode = recordedMode();
       // the run shows on the request's gateway span; each inner upstream call gets its own client span
@@ -921,6 +928,11 @@ export class ScriptRunner {
 
     const host = {
       call: async (fn: string, kwargs: Record<string, unknown>): Promise<HostCallResult> => {
+        // check only: the type check passed (the script is running); stop before anything is called
+        if (o.checkOnly) {
+          wall.abort(new Error('check only'));
+          return { ok: false, error: { code: 'cancelled', message: 'check only: nothing is called' } };
+        }
         if (!o.checkpoint || checkpointAtMs !== undefined) return call(fn, kwargs);
         // batch approvals: the answer to the call that planned the first write asks the executor for the snapshot
         // (taken paused at that call, before it sees the answer: a resumed run makes it again, for real)
@@ -1034,6 +1046,8 @@ export class ScriptRunner {
       clearTimeout(timer);
       signal?.removeEventListener('abort', onAbort);
     }
+    // check only: past the type check, nothing to answer or record (the caller goes on)
+    if (o.checkOnly && res.status !== 'type_error' && res.status !== 'syntax_error') return { status: 'ok', checked: true, planned, runId, taskId, tenantId: ctx.tenantId, history: runHistory, elapsedMs: this.d.now() - started, result: NO_RESULT, draft: okDraft(null) };
     if (wall.signal.aborted && res.status === 'cancelled' && !signal?.aborted) res = { ...res, status: 'limit_exceeded', error: { type: 'TimeoutError', message: `wall time ${lim.wallTimeSec}s exceeded` } };
     if (res.status === 'crashed') this.d.metrics?.executorCrashes.inc();
     const execMs = this.d.now() - t1;
@@ -1055,10 +1069,17 @@ export interface RunOnceOptions {
   checkpoint?: boolean;
   /** A resumed batch: the snapshot, the dry run's clock and seed, and the wall time it had used. */
   resume?: { snapshot: Uint8Array; osPolicy: { datetime: string; seed: number }; elapsedMs: number };
+  /**
+   * Validation and the type check only: the run stops at its first host call (nothing is called). A script that fails
+   * them is answered and recorded as any run that does; one that passes is not recorded, and comes back `checked`.
+   */
+  checkOnly?: boolean;
 }
 
 export interface RunOnce {
   status: ScriptStatus;
+  /** `checkOnly`: the script passed validation and the type check (nothing ran, nothing was recorded). */
+  checked?: true;
   /** Wall time of the run (ms). */
   elapsedMs: number;
   /** A batch-approval dry run: the executor's snapshot at the first planned write (or why there is none). */

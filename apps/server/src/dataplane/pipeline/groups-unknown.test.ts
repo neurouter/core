@@ -82,7 +82,7 @@ describe('B1: unknown groups deny only what depends on them', () => {
 
   it('discovery marks: only the group-governed tool is marked as depending on the call', () => {
     const marks = policyMarks(new PolicyEvaluator({ engine }), new PolicyMarksCache(), { ctx: unknown, rules: [], tools: [listProducts, createRefund, createCustomer], buildHash: 'b', native: set });
-    expect(Object.fromEntries(marks)).toEqual({ create_refund: { status: 'restricted', reason: 'env:big-refunds-finance' }, create_customer: { status: 'forbidden', reason: 'env:is-apikey-scope' } });
+    expect(Object.fromEntries(marks)).toEqual({ create_refund: { status: 'restricted', reason: 'May be blocked by policy: env:big-refunds-finance' }, create_customer: { status: 'forbidden', reason: 'env:is-apikey-scope' } });
   });
 
   it('the approval pre-check of a script write is not forbidden by an unrelated policy', () => {

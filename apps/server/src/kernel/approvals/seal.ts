@@ -13,6 +13,8 @@ import type { Keyring } from '../secrets/keyring.js';
  */
 export interface SuspensionBinding {
   v: 1;
+  /** `call`: a one-call approval (a direct tool call; no script, no snapshot). Absent: a suspended script. */
+  kind?: 'call';
   approvalId: string;
   runId: string;
   tenantId: string;

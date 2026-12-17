@@ -100,7 +100,7 @@ export function demoteForbidden<T extends Pick<SearchItem, 'name' | 'score' | 'p
 
 /** The one-line note a search hit carries for a policy mark (text renderings and docstrings). */
 export function policyNote(p: NonNullable<SearchItem['policy']>): string {
-  return p.status === 'forbidden' ? `Blocked by policy for you: ${p.reason}` : p.status === 'approval' ? `Some calls need an approval (run them in run_script): ${p.reason}` : `Some calls are blocked by policy: ${p.reason}`;
+  return p.status === 'forbidden' ? `Blocked by policy for you: ${p.reason}` : p.status === 'approval' ? `Some calls need an approval (the call returns an approval link): ${p.reason}` : p.reason;
 }
 
 /**
@@ -328,8 +328,10 @@ export class Dispatcher {
   private async batch(ctx: RunContext, args: Record<string, unknown>, calls: Array<{ name: string; arguments: Record<string, unknown> }>, confirmer: Confirmer | null, signal?: AbortSignal): Promise<Routed> {
     const outs: Routed[] = new Array(calls.length);
     const isWrite = (n: string) => Boolean(resolveVisibleTool(ctx, n)?.risk.write);
+    // a one-call approval inside a batch answers its item (approval_pending); the batch is not turned into an elicitation
+    const { approvalLink: _link, ...itemCtx } = ctx;
     const run = async (i: number) => {
-      outs[i] = await this.callOne(ctx, calls[i]!.name, calls[i]!.arguments, confirmer, signal);
+      outs[i] = await this.callOne(itemCtx, calls[i]!.name, calls[i]!.arguments, confirmer, signal);
     };
     const writes = calls.map((c, i) => (isWrite(c.name) ? i : -1)).filter((i) => i >= 0);
     const reads = calls.map((_, i) => i).filter((i) => !writes.includes(i));

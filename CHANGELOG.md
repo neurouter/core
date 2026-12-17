@@ -46,9 +46,31 @@
 ### Changed
 
 - Contract 2: the error codes include `approval_pending`.
+- **A direct write that an approval policy matches asks for a one-call approval** instead of being refused
+  ([docs/approvals.md](docs/approvals.md#one-call-approvals-direct-tool-calls)). In tool mode (no `run_script`), with
+  `call_tool`, or a direct call in code mode, the call answers `approval_pending` with the approval link; once a
+  member approves it, the agent repeats the same call and it runs once. The approval is bound to the tool, its
+  arguments and the credential, is single use, and the policies of now decide again (a plain `forbid` still wins).
+  `neurouter_approval_status` is listed in every exposure when an environment has approval policies. The refusal
+  `nr:approval-in-scripts-only` is gone; `nr:approval-unavailable` remains for a composite tool's own call and for
+  deployments without approvals.
+- **Each 2025-era `initialize` gets an `Mcp-Session-Id`**, and tasks are keyed by MCP session in both contracts
+  (contract 1 too). Separate conversations on one key no longer share data-flow history. A request with no session
+  id and no `_meta` task id is checked against the data-flow history of every open task of its credential in the
+  environment (fail closed), so dropping the session id never escapes a data-flow rule
+  ([docs/policies.md](docs/policies.md#data-flow-rules-and-conversations)).
+- Search marks: a `restricted` tool reads `May be blocked by policy: <rule>; <rule>`, naming every rule that may
+  apply (up to 200 characters), instead of the first rule's message alone, which read as a current block.
+- Search ranking: a word a tool name repeats counts once (`get_topups_topup`), and the HTTP verb a write's name starts
+  with is matched by intent words (`create a customer` → `post_customers`, `remove` → `delete_…`, `update` → `put_…`).
+  A forbidden create tool the query asks for this way keeps its place in the results (marked forbidden), instead of
+  falling below the update tools.
 
 ### Fixed
 
+- Batch approvals: a script that names a function by a computed value and is invalid anyway (for example
+  `ops.parallel([lambda: …])`) gets its real syntax, validation or type error, not the approval-policy refusal.
+- `neurouter_begin_task` in an MCP session keeps the new task in that session.
 - **Unknown IdP groups no longer deny calls that no group policy governs.** When a set named a group and also had a
   policy scoped to `principal is ApiKey` (even for another tool), every call from a key whose owner had no sign-in
   record was denied, and the denial named the unrelated policy. Such calls are now decided with the principal known

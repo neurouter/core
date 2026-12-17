@@ -78,13 +78,17 @@ export class TaskTracker {
     return `${o.environmentId}|${o.credentialKey}|${o.clientName ?? ''}|${o.sessionKey ?? ''}`;
   }
 
-  /** Resolves the request's task; `create: false` only looks (tools/list does not open tasks). */
-  async resolve(o: TaskOwner, metaTaskId: string | null, opts: { create: boolean; framing?: TaskFraming } = { create: true }): Promise<{ taskId: string | null; created: boolean; framing: TaskFraming | null }> {
+  /**
+   * Resolves the request's task; `create: false` only looks (tools/list does not open tasks). `attributed`: the request
+   * named its conversation (an MCP session id, or a `_meta` task id of this credential's open task).
+   */
+  async resolve(o: TaskOwner, metaTaskId: string | null, opts: { create: boolean; framing?: TaskFraming } = { create: true }): Promise<{ taskId: string | null; created: boolean; framing: TaskFraming | null; attributed: boolean }> {
     const t = this.now();
     if (metaTaskId) {
       const row = await this.db.selectFrom('tasks').select(['id', 'credential_key', 'status', 'framing']).where('id', '=', metaTaskId).where('tenant_id', '=', o.tenantId).executeTakeFirst();
-      if (row && row.credential_key === o.credentialKey && row.status === 'open') return { taskId: row.id, created: false, framing: row.framing };
+      if (row && row.credential_key === o.credentialKey && row.status === 'open') return { taskId: row.id, created: false, framing: row.framing, attributed: true };
     }
+    const attributed = Boolean(o.sessionKey);
     const k = this.key(o);
     const hit = this.cache.get(k);
     let open: { id: string; framing: TaskFraming } | null = null;
@@ -113,11 +117,11 @@ export class TaskTracker {
     }
     if (open) {
       this.cache.set(k, { at: t, taskId: open.id });
-      return { taskId: open.id, created: false, framing: open.framing };
+      return { taskId: open.id, created: false, framing: open.framing, attributed };
     }
-    if (!opts.create) return { taskId: null, created: false, framing: null };
+    if (!opts.create) return { taskId: null, created: false, framing: null, attributed };
     const id = await this.create(o, opts.framing ?? 'inferred', null);
-    return { taskId: id, created: true, framing: opts.framing ?? 'inferred' };
+    return { taskId: id, created: true, framing: opts.framing ?? 'inferred', attributed };
   }
 
   async create(o: TaskOwner, framing: TaskFraming, goal: string | null): Promise<string> {
@@ -288,6 +292,35 @@ export class TaskTracker {
     const stored: PriorCall[] = [];
     for (const r of rows) if (!seen.has(r.tool)) stored.push({ tool: r.tool, tags: tagsOf(r.tags), ok: true });
     return stored.length ? [...stored, ...mem] : mem;
+  }
+
+  /**
+   * The data-flow history of a request that names no conversation (no MCP session id, no `_meta` task id): the
+   * history of every open task of the credential in the environment that was active in the idle window (any client,
+   * any session), its own task included. Such a request may belong to any of them, so it is checked against all of
+   * them (fail closed): dropping the session id never shortens the history a data-flow rule sees. Throws when the
+   * store can't be read (the caller fails closed).
+   */
+  async credentialHistory(o: { tenantId: string; environmentId: string; credentialKey: string }, taskId: string | null): Promise<PriorCall[]> {
+    const rows = await this.db
+      .selectFrom('tasks')
+      .select('id')
+      .where('tenant_id', '=', o.tenantId)
+      .where('environment_id', '=', o.environmentId)
+      .where('credential_key', '=', o.credentialKey)
+      .where('status', '=', 'open')
+      .where('last_activity_at', '>', this.now() - TASK_IDLE_MS)
+      .orderBy('last_activity_at', 'desc')
+      .limit(50)
+      .execute();
+    const ids = [...new Set([...rows.map((r) => r.id).filter((id) => id !== taskId), ...(taskId ? [taskId] : [])])];
+    const out: PriorCall[] = [];
+    // the other tasks first (one successful call per tool is all a rule asks of them), then this request's own task in order
+    for (const id of ids) {
+      const h = await this.policyHistory(id, o.tenantId);
+      out.push(...(id === taskId ? h : h.filter((c) => c.ok)));
+    }
+    return out;
   }
 
   /** A call joins the task's data-flow history (`tenantId`: also stored, with `persistHistory`, when it succeeded). */

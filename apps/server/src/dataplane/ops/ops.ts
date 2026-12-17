@@ -244,6 +244,8 @@ export class OpsTools {
       oauthClientId: p.type === 'user' ? p.oauthClientId : null,
       traceId: null,
       origin: ctx.origin,
+      // a task begun in an MCP session belongs to that session (its later calls find it)
+      ...(ctx.sessionKey ? { sessionKey: ctx.sessionKey } : {}),
     };
   }
 

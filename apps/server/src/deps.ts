@@ -29,6 +29,7 @@ import { NamedSecrets } from './kernel/secrets/named-secrets.js';
 import { SETTING_DEFAULTS, SettingsService } from './kernel/settings/settings.service.js';
 import { IdentityService } from './kernel/identity/service.js';
 import { ApprovalsService, type ApprovalView } from './kernel/approvals/service.js';
+import { CallApprovals } from './dataplane/approvals/call.js';
 import { EnvRefGate } from './kernel/secrets/env-refs.js';
 import { SingleTenantResolver, type TenantRef, type TenantResolver } from './kernel/tenancy/index.js';
 import { DEFAULT_MODEL_KEYS, DEFAULT_QUOTAS, DEFAULT_SECRET_REFS, DEFAULT_USAGE, type NeurouterExtensions, type TenantEntitlements } from './extensions.js';
@@ -358,8 +359,17 @@ export function createServices(input: ServiceInputs) {
   const policies: PolicyEvaluator = new PolicyEvaluator({ enabled: config.env.NEUROUTER_POLICIES === 'on', metrics, log: logger, native: publishedNativeSets(() => policies, (id) => runtime.policyLayersOf(id), logger) });
   // the data-flow history of a task is stored, so another instance or a restart sees it
   tracker.persistHistory = policies.enabled;
+  const approvalsExt = ext.approvals;
+  const approvals = new ApprovalsService({
+    db, audit, now, publicUrl: config.publicUrl, log: logger,
+    ...(approvalsExt?.maxQuorum ? { maxQuorum: approvalsExt.maxQuorum } : {}),
+    ...(approvalsExt?.stepUp ? { stepUp: true } : {}),
+    ...(approvalsExt?.deliver ? { deliver: (a: ApprovalView, link: string) => approvalsExt.deliver!({ id: a.id, tenantId: a.tenantId, environmentId: a.environmentId, writes: a.writeCount, requirements: a.requirements.map((r) => ({ policy: r.policy, approver: r.approver, quorum: r.quorum })), expiresAt: a.expiresAt }, link) } : {}),
+  });
   const pipeline = new Pipeline({
     policies,
+    // one-call approvals (docs/approvals.md): a direct write an approval policy matches asks for an approval of that call
+    callApprovals: new CallApprovals({ approvals, keyring, now }),
     audit,
     tracker,
     limiter,
@@ -414,13 +424,6 @@ export function createServices(input: ServiceInputs) {
     else logger.error({ err: r.error, mode }, 'code-mode executor failed to start; code mode is unavailable');
     await executorHealth.check();
   };
-  const approvalsExt = ext.approvals;
-  const approvals = new ApprovalsService({
-    db, audit, now, publicUrl: config.publicUrl, log: logger,
-    ...(approvalsExt?.maxQuorum ? { maxQuorum: approvalsExt.maxQuorum } : {}),
-    ...(approvalsExt?.stepUp ? { stepUp: true } : {}),
-    ...(approvalsExt?.deliver ? { deliver: (a: ApprovalView, link: string) => approvalsExt.deliver!({ id: a.id, tenantId: a.tenantId, environmentId: a.environmentId, writes: a.writeCount, requirements: a.requirements.map((r) => ({ policy: r.policy, approver: r.approver, quorum: r.quorum })), expiresAt: a.expiresAt }, link) } : {}),
-  });
   const scripts = new ScriptRunner({ db, executor: () => executor, pipeline, ops, tracker, audit, pages, metrics, now, log: logger, healthy: () => executorHealth.healthy, confirms, cursors, approvals, keyring, redactor: () => redactionRules!.redactor(), ...(ext.quotas ? { quotas: ext.quotas, tenantRef: (id: string) => tenancy.byId(id) } : {}) });
   const argValidator = new ArgValidator();
   const dispatcher = new Dispatcher({

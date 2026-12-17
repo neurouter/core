@@ -32,8 +32,11 @@ export type PolicyOutcome =
    */
   | { kind: 'approval'; policy: string; message: string; policies: string[]; requirements: ApprovalRequirement[] };
 
-/** An approval policy matched a call that is not part of a script batch (tool mode, `call_tool`): refused. */
-export const NR_APPROVAL_TOOL_MODE = 'nr:approval-in-scripts-only';
+/**
+ * An approval policy matched a write that can't wait for an approval here (no approvals on this deployment, or a
+ * composite tool's own call): refused. Direct writes elsewhere get a one-call approval (docs/approvals.md).
+ */
+export const NR_APPROVAL_UNAVAILABLE = 'nr:approval-unavailable';
 /** A call needs an approval the running batch does not hold. */
 export const NR_APPROVAL_NOT_COVERED = 'nr:approval-not-covered';
 

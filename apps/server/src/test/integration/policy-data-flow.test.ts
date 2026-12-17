@@ -13,7 +13,9 @@ import { bootServer, keyFor, REPO_ROOT } from '../fakes/server.js';
  *   and join the task's history only when the dry run's answer goes to the agent (`mode: "dry_run"`, a failed run, a
  *   probe that planned no write): a dry run that leads to a plan or an execute pass adds nothing;
  * - a read the execute pass answers from the dry run (B1 replay) counts once, where the script makes it;
- * - a request without an MCP session never joins a session's task (and so never inherits its history).
+ * - a request without an MCP session never joins a session's task, but its data-flow history is every open task of the
+ *   credential (it can't say which conversation it belongs to; dropping the session id never escapes a rule);
+ * - each 2025-era `initialize` gets its own session id, so separate conversations on one key are separate tasks.
  */
 const FIXTURES = resolve(REPO_ROOT, 'apps/server/src/test/fixtures');
 const POLICIES = `
@@ -134,16 +136,52 @@ describe('data-flow history: executed calls only', () => {
     expect(history).toEqual(['list_shipments:true', 'update_order:true', 'list_customers:false']);
   });
 
-  it('a request without a session does not join a session task (or inherit its history)', async () => {
+  it('a request without a session id does not join a session task, but is checked against every open task of the key', async () => {
     const t = await session();
     expect((await t.call('list_orders', { status: 'paid' })).ok).toBe(true);
-    // contract 1, same key and client: no MCP session
+    // contract 1, same key and client, no MCP session id: it can't say which conversation it is in, so the session's
+    // read counts (dropping the session id is no way around a data-flow rule)
     const v1 = rawMcp(`${s.url}/mcp/acme/mock`, key);
     await v1.initialize();
     const r = (await v1.call('update_order', { order_id: 'order_5', note: 'g' })) as { result: { isError?: boolean; content?: Array<{ text?: string }> } };
-    expect(r.result.isError ?? false, r.result.content?.[0]?.text).toBe(false);
-    // and the session task did not get the contract-1 call
+    expect(r.result.isError, r.result.content?.[0]?.text).toBe(true);
+    expect(r.result.content?.[0]?.text).toMatch(/no-update-after-list/);
+    // another client name changes nothing either
+    const other = rawMcp(`${s.url}/mcp/acme/mock`, key, { headers: V2 });
+    await other.rpc('initialize', { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'another-agent', version: '1' } });
+    expect(assertEnvelope((await other.call('update_order', { order_id: 'order_5', note: 'h' })).result, 'other')).toMatchObject({ ok: false, error: { code: 'policy_denied' } });
+    // and the session task did not get the sessionless calls
     expect((await t.call('get_order', { order_id: 'order_1' })).ok).toBe(true);
     expect(s.services.tracker.callHistory(await t.task()).map((h) => h.tool)).toEqual(['list_orders', 'get_order']);
+  });
+
+  it('each initialize gets its own MCP session id: separate conversations on one key do not share data-flow history', async () => {
+    // a 2025-era client that echoes the session id it was given (as the MCP SDK does)
+    const conversation = async () => {
+      const res = await fetch(`${s.url}/mcp/acme/mock`, { method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream', authorization: `Bearer ${key}`, 'mcp-protocol-version': '2025-11-25', ...V2 }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'golden-agent', version: '1.0.0' } } }) });
+      await res.text();
+      const sid = res.headers.get('mcp-session-id');
+      expect(sid).toMatch(/^nrs_/);
+      const c = rawMcp(`${s.url}/mcp/acme/mock`, key, { headers: { ...V2, 'mcp-session-id': sid! } });
+      return { sid, call: async (name: string, args: Record<string, unknown> = {}): Promise<Env> => assertEnvelope((await c.call(name, args)).result, name) };
+    };
+    const one = await conversation();
+    expect((await one.call('list_orders', { status: 'paid' })).ok).toBe(true);
+    const two = await conversation();
+    expect(two.sid).not.toBe(one.sid);
+    // the second conversation read nothing: its write is allowed; the first one's is not
+    expect((await two.call('update_order', { order_id: 'order_6', note: 'i' })).ok).toBe(true);
+    expect(await one.call('update_order', { order_id: 'order_6', note: 'j' })).toMatchObject({ ok: false, error: { code: 'policy_denied' } });
+  });
+
+  it('contract 1 keys tasks by MCP session too', async () => {
+    const c1 = rawMcp(`${s.url}/mcp/acme/mock`, key, { headers: { 'mcp-session-id': 'v1-a' } });
+    const c2 = rawMcp(`${s.url}/mcp/acme/mock`, key, { headers: { 'mcp-session-id': 'v1-b' } });
+    await c1.initialize();
+    await c2.initialize();
+    const isError = async (c: typeof c1, name: string, args: Record<string, unknown>) => Boolean(((await c.call(name, args)) as { result: { isError?: boolean } }).result.isError);
+    expect(await isError(c1, 'list_orders', { status: 'paid' })).toBe(false);
+    expect(await isError(c2, 'update_order', { order_id: 'order_7', note: 'k' })).toBe(false);
+    expect(await isError(c1, 'update_order', { order_id: 'order_7', note: 'l' })).toBe(true);
   });
 });
