@@ -1,7 +1,8 @@
 import type { ToolDef } from '@neurouter/shared';
 import { NR_NO_RAW_URLS, parseOutsideHours, type CompiledPolicySet } from '@neurouter/shared/policy';
 import type { PolicySpec } from '../../kernel/runtime-config.js';
-import { buildRequest, groupsUnknownReason, principalEntities, principalUid, type PolicyCallContext } from './cedar-request.js';
+import { buildRequest, groupsUnknownReason, principalEntities, principalUid, type EntityJson, type PolicyCallContext } from './cedar-request.js';
+import { assignments, groupHolder, groupIndexOf, relevantGroups, withGroups } from './groups-unknown.js';
 import type { CedarHost } from './cedar.js';
 
 /**
@@ -81,26 +82,35 @@ export function shorthandMark(rules: readonly PolicySpec[], tool: ToolDef): Poli
 type Cedar = CedarHost['cedar'];
 const unknown = (name: string) => ({ __extn: { fn: 'unknown', arg: name } });
 
-/**
- * Marks from the Cedar policy set by partial evaluation: the principal, action and tool are known; the arguments, the
- * derived booleans, the task history and the time are unknown. A deny regardless of them is `forbidden`; a forbid
- * that may still apply (a residual) is `restricted`. Null on an evaluation failure (no mark; the call itself still
- * fails closed).
- */
-export function cedarMark(cedar: Cedar, set: CompiledPolicySet, ctx: PolicyCallContext, tool: ToolDef): PolicyMark | null {
+/** At most 2^3 partial evaluations (~2 ms each) per tool for a principal whose groups are unknown. */
+export const MAX_MARK_GROUPS = 3;
+
+/** What a mark or a pre-check evaluates: the request with the call-time values unknown. */
+function partialRequest(set: CompiledPolicySet, ctx: PolicyCallContext, tool: ToolDef) {
   const built = buildRequest(set, { ctx, tool, args: {}, history: [], now: new Date(0) });
   const context: Record<string, unknown> = { ...built.request.context, derived: unknown('derived'), call: unknown('call'), task: unknown('task'), time: unknown('time') };
   if (set.needs.full) Object.assign(context, { args: unknown('args'), dry_run: unknown('dry_run') });
-  const r = cedar.isAuthorizedPartial({
-    // groups unknown: mark what may be denied to someone (the call itself is decided the same way)
-    principal: set.needs.groups && groupsUnknownReason(ctx.principal) ? null : principalUid(ctx.principal),
-    action: built.request.action,
-    resource: built.request.resource,
-    context: context as never,
-    entities: built.request.entities.filter((e) => e.uid.type !== 'Call') as never,
-    policies: { staticPolicies: set.policies },
-  });
-  if (r.type !== 'residuals') return null;
+  return { request: built.request, context, entities: built.request.entities.filter((e) => e.uid.type !== 'Call') };
+}
+
+/**
+ * The principal variants a mark or a pre-check is evaluated under. Groups known (or no policy names one): the principal
+ * as it is. Groups unknown: the principal otherwise known, once per assignment of the relevant named groups
+ * (`groups-unknown.ts`), so unknown groups change only what group policies decide; with too many groups, the principal
+ * unknown as a whole (conservative: may over-mark).
+ */
+function variantsOf(cedar: Cedar, set: CompiledPolicySet, ctx: PolicyCallContext, req: ReturnType<typeof partialRequest>): Array<{ principal: ReturnType<typeof principalUid> | null; entities: EntityJson[] }> {
+  if (!set.needs.groups || !groupsUnknownReason(ctx.principal)) return [{ principal: req.request.principal, entities: req.entities }];
+  const groups = relevantGroups(groupIndexOf(cedar, set), req.request.action, req.entities);
+  if (groups.length > MAX_MARK_GROUPS) return [{ principal: null, entities: req.entities }];
+  const holder = groupHolder(ctx);
+  return assignments(groups).map((g) => ({ principal: req.request.principal, entities: withGroups(req.entities, holder, g) }));
+}
+
+/** The mark under one principal variant (null: none, or an evaluation failure). */
+function markOf(cedar: Cedar, set: CompiledPolicySet, req: ReturnType<typeof partialRequest>, v: ReturnType<typeof variantsOf>[number]): PolicyMark | null | 'failed' {
+  const r = cedar.isAuthorizedPartial({ principal: v.principal, action: req.request.action, resource: req.request.resource, context: req.context as never, entities: v.entities as never, policies: { staticPolicies: set.policies } });
+  if (r.type !== 'residuals') return 'failed';
   const res = r.response;
   // plain forbids first: an approval policy (`@approval`) asks for an approval, it never forbids
   const byOrder = (ids: readonly string[], approval: boolean) => ids.filter((id) => id !== NR_NO_RAW_URLS && set.meta[id]?.effect === 'forbid' && Boolean(set.meta[id]!.approval) === approval).sort((a, b) => set.meta[a]!.order - set.meta[b]!.order);
@@ -117,35 +127,57 @@ export function cedarMark(cedar: Cedar, set: CompiledPolicySet, ctx: PolicyCallC
 }
 
 /**
+ * Marks from the Cedar policy set by partial evaluation: the principal, action and tool are known; the arguments, the
+ * derived booleans, the task history and the time are unknown. A deny regardless of them is `forbidden`; a forbid
+ * that may still apply (a residual) is `restricted`. Null on an evaluation failure (no mark; the call itself still
+ * fails closed).
+ *
+ * Groups unknown: marked under every relevant group assignment (`variantsOf`). Forbidden under one is forbidden (each
+ * call is then denied, by that policy or because its answer depends on the groups); marks that differ otherwise mean
+ * some calls depend on the groups: restricted.
+ */
+export function cedarMark(cedar: Cedar, set: CompiledPolicySet, ctx: PolicyCallContext, tool: ToolDef): PolicyMark | null {
+  const req = partialRequest(set, ctx, tool);
+  const marks: Array<PolicyMark | null> = [];
+  for (const v of variantsOf(cedar, set, ctx, req)) {
+    const m = markOf(cedar, set, req, v);
+    if (m === 'failed') return null;
+    marks.push(m);
+  }
+  const forbidden = marks.find((m) => m?.status === 'forbidden');
+  if (forbidden) return forbidden;
+  const same = (a: PolicyMark | null, b: PolicyMark | null) => a?.status === b?.status && a?.reason === b?.reason;
+  if (marks.every((m) => same(m, marks[0]!))) return marks[0]!;
+  const some = marks.find((m) => m !== null)!;
+  return { status: 'restricted', reason: some.reason };
+}
+
+/**
  * The static pre-check of one write a script names (batch approvals, docs/approvals.md): partial evaluation with the arguments,
  * history and time unknown. `forbid`: the hard set denies it whatever the arguments (fail fast); `approval`: some call
  * may need an approval (the requirements of the approval policies that may apply); `permit`: neither. A failed
- * evaluation is `forbid` (fail closed).
+ * evaluation is `forbid` (fail closed). Groups unknown: checked under every relevant group assignment; forbidden under
+ * one is forbidden (each call is then denied), an approval under any is an approval.
  */
 export function approvalPrecheck(cedar: Cedar, full: CompiledPolicySet, hard: CompiledPolicySet, ctx: PolicyCallContext, tool: ToolDef): { outcome: 'forbid'; reason: string; policy: string } | { outcome: 'approval'; policies: string[] } | { outcome: 'permit' } {
-  const partial = (set: CompiledPolicySet) => {
-    const built = buildRequest(set, { ctx, tool, args: {}, history: [], now: new Date(0) });
-    const context: Record<string, unknown> = { ...built.request.context, derived: unknown('derived'), call: unknown('call'), task: unknown('task'), time: unknown('time') };
-    if (set.needs.full) Object.assign(context, { args: unknown('args'), dry_run: unknown('dry_run') });
-    return cedar.isAuthorizedPartial({
-      principal: set.needs.groups && groupsUnknownReason(ctx.principal) ? null : principalUid(ctx.principal),
-      action: built.request.action,
-      resource: built.request.resource,
-      context: context as never,
-      entities: built.request.entities.filter((e) => e.uid.type !== 'Call') as never,
-      policies: { staticPolicies: set.policies },
-    });
-  };
-  const h = partial(hard);
-  if (h.type !== 'residuals' || h.response.errored.length) return { outcome: 'forbid', reason: 'The policies could not be evaluated.', policy: 'nr:policy-error' };
-  // a forbid that holds whatever the arguments, history and time (it is determining already): the call is forbidden
-  const first = h.response.mustBeDetermining.filter((id) => hard.meta[id]?.effect === 'forbid' && id !== NR_NO_RAW_URLS).sort((a, b) => hard.meta[a]!.order - hard.meta[b]!.order)[0];
-  if (h.response.decision === 'deny' && first) return { outcome: 'forbid', reason: hard.meta[first]!.message, policy: hard.meta[first]!.name };
-  if (h.response.decision === 'deny' && !h.response.nontrivialResiduals.length) return { outcome: 'forbid', reason: 'No policy allows this call for this credential.', policy: 'nr:default-deny' };
-  const f = partial(full);
-  if (f.type !== 'residuals') return { outcome: 'forbid', reason: 'The policies could not be evaluated.', policy: 'nr:policy-error' };
-  const ids = [...new Set([...f.response.mustBeDetermining, ...f.response.mayBeDetermining, ...f.response.nontrivialResiduals])].filter((id) => full.meta[id]?.approval);
-  return ids.length ? { outcome: 'approval', policies: ids.sort((a, b) => full.meta[a]!.order - full.meta[b]!.order) } : { outcome: 'permit' };
+  const failed = { outcome: 'forbid', reason: 'The policies could not be evaluated.', policy: 'nr:policy-error' } as const;
+  const hReq = partialRequest(hard, ctx, tool);
+  for (const v of variantsOf(cedar, hard, ctx, hReq)) {
+    const h = cedar.isAuthorizedPartial({ principal: v.principal, action: hReq.request.action, resource: hReq.request.resource, context: hReq.context as never, entities: v.entities as never, policies: { staticPolicies: hard.policies } });
+    if (h.type !== 'residuals' || h.response.errored.length) return failed;
+    // a forbid that holds whatever the arguments, history and time (it is determining already): the call is forbidden
+    const first = h.response.mustBeDetermining.filter((id) => hard.meta[id]?.effect === 'forbid' && id !== NR_NO_RAW_URLS).sort((a, b) => hard.meta[a]!.order - hard.meta[b]!.order)[0];
+    if (h.response.decision === 'deny' && first) return { outcome: 'forbid', reason: hard.meta[first]!.message, policy: hard.meta[first]!.name };
+    if (h.response.decision === 'deny' && !h.response.nontrivialResiduals.length) return { outcome: 'forbid', reason: 'No policy allows this call for this credential.', policy: 'nr:default-deny' };
+  }
+  const fReq = partialRequest(full, ctx, tool);
+  const ids = new Set<string>();
+  for (const v of variantsOf(cedar, full, ctx, fReq)) {
+    const f = cedar.isAuthorizedPartial({ principal: v.principal, action: fReq.request.action, resource: fReq.request.resource, context: fReq.context as never, entities: v.entities as never, policies: { staticPolicies: full.policies } });
+    if (f.type !== 'residuals') return failed;
+    for (const id of [...f.response.mustBeDetermining, ...f.response.mayBeDetermining, ...f.response.nontrivialResiduals]) if (full.meta[id]?.approval) ids.add(id);
+  }
+  return ids.size ? { outcome: 'approval', policies: [...ids].sort((a, b) => full.meta[a]!.order - full.meta[b]!.order) } : { outcome: 'permit' };
 }
 
 /** Principal attributes the marks of a set depend on (none for shorthand-only sets: their rules don't read the principal). */

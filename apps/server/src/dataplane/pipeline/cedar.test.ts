@@ -226,8 +226,12 @@ describe('IdP groups and claims (§5.1, §5.5)', () => {
     const out = engine.decide('g1', set, input(refund, { amount: 1 }, [], NOW, unknown));
     expect(out).toMatchObject({ kind: 'deny', policy: 'env:finance-refunds', groupsUnknown: reason });
     expect(out.kind === 'deny' && out.message).toContain(reason);
-    // get_order's policy reads claims, not groups, but the principal is unknown as a whole: still fail closed
-    expect(engine.decide('g1', set, input(read, {}, [], NOW, unknown))).toMatchObject({ kind: 'deny', groupsUnknown: reason });
+    // get_order's policy reads claims, not groups: unknown groups don't change it (B1: it used to be denied)
+    expect(engine.decide('g1', set, input(read, {}, [], NOW, unknown))).toMatchObject({ kind: 'allow' });
+    const apac = user({ groups: [], claims: { region: 'apac' }, groupsUnknown: true, unknownReason: reason });
+    const denied = engine.decide('g1', set, input(read, {}, [], NOW, apac));
+    expect(denied).toMatchObject({ kind: 'deny', policy: 'env:emea-only' });
+    expect((denied as { groupsUnknown?: string }).groupsUnknown).toBeUndefined();
     // a tool no principal-dependent policy applies to
     expect(engine.decide('g1', set, input(tool('list_orders', {}), {}, [], NOW, unknown))).toMatchObject({ kind: 'allow' });
     // an API key whose owner's groups are unknown; the default reason when the IdP gave none
@@ -250,7 +254,8 @@ describe('IdP groups and claims (§5.1, §5.5)', () => {
     const known = user({ groups: ['finance'], claims: { region: 'emea' } });
     const tools = [refund, read];
     expect(policyMarks(ev, new PolicyMarksCache(), { ctx: known, rules: [], tools, buildHash: 'b', native: set }).size).toBe(0);
-    expect([...policyMarks(ev, new PolicyMarksCache(), { ctx: unknown, rules: [], tools, buildHash: 'b', native: set }).keys()].sort()).toEqual(['create_refund', 'get_order']);
+    // get_order's policy names no group: not marked for a caller without the claim
+    expect([...policyMarks(ev, new PolicyMarksCache(), { ctx: unknown, rules: [], tools, buildHash: 'b', native: set }).keys()].sort()).toEqual(['create_refund']);
   });
 });
 

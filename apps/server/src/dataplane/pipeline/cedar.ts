@@ -6,6 +6,7 @@ import type { Metrics } from '../../kernel/observability/metrics.js';
 import type { PolicySpec } from '../../kernel/runtime-config.js';
 import type { ToolDef } from '@neurouter/shared';
 import { buildRequest, buildScriptRequest, groupsUnknownReason, type BuiltRequest, type PolicyCallContext, type PolicyInput, type ScriptPolicyInput } from './cedar-request.js';
+import { assignments, groupHolder, groupIndexOf, groupsUnknownMessage, MAX_ENUMERATED_GROUPS, relevantGroups, withGroups, type GroupIndex } from './groups-unknown.js';
 import { cedarMark, principalKey, shorthandMark, type PolicyMark, type PolicyMarksCache } from './policy-marks.js';
 
 /**
@@ -224,14 +225,8 @@ export class CedarEngine {
       const built = build();
       if (built.refused) return { kind: 'refuse', ...built.refused };
       const unknownGroups = set.needs.groups ? groupsUnknownReason(ctx.principal) : null;
-      if (unknownGroups) return this.decideWithoutPrincipal(set, built, unknownGroups);
-      this.ensure(slotId, set);
-      const r = this.host.cedar.statefulIsAuthorized({ ...built.request, preparsedPolicySetId: slotId } as Parameters<Cedar['statefulIsAuthorized']>[0]);
-      if (r.type !== 'success') return this.error('failure', r.errors.map((e) => e.message));
-      const { decision, diagnostics } = r.response;
-      if (diagnostics.errors.length) return this.error('policy', diagnostics.errors.map((e) => `${e.policyId}: ${e.error.message}`));
-      if (decision === 'allow') return { kind: 'allow', policies: diagnostics.reason };
-      return denyOf(set, diagnostics.reason, built.rawUrlArg);
+      if (unknownGroups) return this.decideGroupsUnknown(slotId, set, ctx, built, unknownGroups);
+      return this.exact(slotId, set, built);
     } catch (err) {
       if ((err as Error)?.name === 'RuntimeError') {
         this.o.log?.error({ err }, 'policy engine trapped; reloading it');
@@ -247,27 +242,78 @@ export class CedarEngine {
   }
 
   /**
-   * The principal's groups are unknown (the IdP did not send the whole list) and some policy names a group: decide
-   * with the principal unknown (partial evaluation). Only an answer that holds for any principal stands; a call
-   * whose answer depends on the principal is denied with the reason (fail closed, §5.5).
+   * The principal's groups are unknown (the IdP did not send the whole list) and some policy names a group. Unknown
+   * groups change only what depends on them (docs/groups-and-claims.md): the call is decided with the principal known
+   * and its membership in each relevant named group tried both ways (`groups-unknown.ts`). An answer every assignment
+   * gives stands; one that depends on the groups is denied with the reason, citing a group policy (fail closed, §5.5).
    */
-  private decideWithoutPrincipal(set: EngineSet, built: BuiltRequest, reason: string): PolicyOutcome {
+  private decideGroupsUnknown(slotId: string, set: EngineSet, ctx: PolicyCallContext, built: BuiltRequest, reason: string): PolicyOutcome {
     const req = built.request;
-    const r = this.host.cedar.isAuthorizedPartial({
-      principal: null,
-      action: req.action,
-      resource: req.resource,
-      context: req.context as never,
-      entities: req.entities as never,
-      policies: { staticPolicies: set.policies },
-    });
-    if (r.type !== 'residuals') return this.error('failure', r.errors.map((e) => e.message));
-    const res = r.response;
-    if (res.errored.length) return this.error('policy', res.errored.map((id) => `${id}: evaluation error`));
-    if (res.decision === 'allow' && !res.nontrivialResiduals.length) return { kind: 'allow', policies: res.mustBeDetermining };
-    if (res.decision === 'deny' && res.mustBeDetermining.some((id) => set.meta[id]?.effect === 'forbid')) return denyOf(set, res.mustBeDetermining, built.rawUrlArg);
-    const forbids = [...new Set([...res.nontrivialResiduals, ...res.mayBeDetermining])].filter((id) => set.meta[id]?.effect === 'forbid').sort((a, b) => set.meta[a]!.order - set.meta[b]!.order);
-    return { kind: 'deny', policy: forbids[0] ? set.meta[forbids[0]]!.name : NR_GROUPS_UNKNOWN, message: `Your groups are unknown (${reason}), and the answer to this call depends on them.`, policies: forbids, groupsUnknown: reason };
+    const ix = groupIndexOf(this.host.cedar, set);
+    const groups = relevantGroups(ix, req.action, req.entities);
+    if (groups.length > MAX_ENUMERATED_GROUPS) return this.decideSplit(set, built, ix, reason);
+    const holder = groupHolder(ctx);
+    const outcomes: PolicyOutcome[] = [];
+    for (const g of assignments(groups)) {
+      const o = this.exact(slotId, set, { ...built, request: { ...req, entities: withGroups(req.entities, holder, g) } });
+      if (o.kind === 'error') return o;
+      outcomes.push(o);
+    }
+    return combineAssignments(set, ix, outcomes, reason);
+  }
+
+  /** One request with everything known, on the set's pre-parsed slot. */
+  private exact(slotId: string, set: EngineSet, built: BuiltRequest): PolicyOutcome {
+    this.ensure(slotId, set);
+    const r = this.host.cedar.statefulIsAuthorized({ ...built.request, preparsedPolicySetId: slotId } as Parameters<Cedar['statefulIsAuthorized']>[0]);
+    if (r.type !== 'success') return this.error('failure', r.errors.map((e) => e.message));
+    const { decision, diagnostics } = r.response;
+    if (diagnostics.errors.length) return this.error('policy', diagnostics.errors.map((e) => `${e.policyId}: ${e.error.message}`));
+    if (decision === 'allow') return { kind: 'allow', policies: diagnostics.reason };
+    return denyOf(set, diagnostics.reason, built.rawUrlArg);
+  }
+
+  /**
+   * Too many relevant named groups to try every assignment: a conservative split. The policies that name no group are
+   * evaluated exactly (groups can't change them); the group policies with the principal unknown. A group forbid that
+   * may apply, or a group permit the answer would rest on, denies with the reason.
+   */
+  private decideSplit(set: EngineSet, built: BuiltRequest, ix: GroupIndex, reason: string): PolicyOutcome {
+    const req = built.request;
+    const ids = Object.keys(set.policies);
+    const pick = (list: readonly string[]) => Object.fromEntries(list.map((id) => [id, set.policies[id]!]));
+    const isForbid = (id: string) => set.meta[id]?.effect === 'forbid';
+    const plain = ids.filter((id) => !ix.byPolicy.has(id));
+    const satisfied = (list: string[]): string[] | PolicyOutcome => {
+      if (!list.length) return [];
+      const r = this.host.cedar.isAuthorized({ principal: req.principal, action: req.action, resource: req.resource, context: req.context as never, entities: req.entities as never, policies: { staticPolicies: pick(list) } });
+      if (r.type !== 'success') return this.error('failure', r.errors.map((e) => e.message));
+      if (r.response.diagnostics.errors.length) return this.error('policy', r.response.diagnostics.errors.map((e) => `${e.policyId}: ${e.error.message}`));
+      return r.response.diagnostics.reason;
+    };
+    const nForbids = satisfied(plain.filter(isForbid));
+    if (!Array.isArray(nForbids)) return nForbids;
+    const nPermits = satisfied(plain.filter((id) => !isForbid(id)));
+    if (!Array.isArray(nPermits)) return nPermits;
+    const grouped = ids.filter((id) => ix.byPolicy.has(id));
+    let gSure: string[] = [];
+    let gMaybe: string[] = [];
+    if (grouped.length) {
+      const r = this.host.cedar.isAuthorizedPartial({ principal: null, action: req.action, resource: req.resource, context: req.context as never, entities: req.entities as never, policies: { staticPolicies: pick(grouped) } });
+      if (r.type !== 'residuals') return this.error('failure', r.errors.map((e) => e.message));
+      if (r.response.errored.length) return this.error('policy', r.response.errored.map((id) => `${id}: evaluation error`));
+      gSure = r.response.satisfied;
+      gMaybe = r.response.nontrivialResiduals.filter((id) => !gSure.includes(id));
+    }
+    const sureForbids = [...nForbids, ...gSure.filter(isForbid)];
+    const maybeForbids = gMaybe.filter(isForbid);
+    if (sureForbids.some((id) => !set.meta[id]?.approval)) return denyOf(set, sureForbids, built.rawUrlArg);
+    if (maybeForbids.length) return groupsUnknownDeny(set, maybeForbids, reason);
+    if (sureForbids.length) return denyOf(set, sureForbids, built.rawUrlArg);
+    const surePermits = [...nPermits, ...gSure.filter((id) => !isForbid(id))];
+    if (surePermits.length) return { kind: 'allow', policies: surePermits };
+    if (gMaybe.length) return groupsUnknownDeny(set, gMaybe, reason);
+    return denyOf(set, [], built.rawUrlArg);
   }
 
   private error(kind: string, errors: string[]): PolicyOutcome {
@@ -293,6 +339,46 @@ function denyOf(set: CompiledPolicySet, reason: readonly string[], rawUrlArg: st
   const m = set.meta[first]!;
   const message = first === NR_NO_RAW_URLS ? `Argument "${rawUrlArg ?? ''}" must be an identifier, not a URL or relative path.` : m.message;
   return { kind: 'deny', policy: m.name, message, policies: forbids };
+}
+
+/**
+ * Combines the outcomes of every group assignment (none is an error). The same outcome everywhere stands (an allow
+ * keeps the permits every assignment shares). Denies by different policies are still a deny, but the deciding policy
+ * depends on the groups; any other disagreement depends on them too. Both are denied with the reason, citing the group
+ * policies among the deciding ones.
+ */
+export function combineAssignments(set: CompiledPolicySet, ix: GroupIndex, outcomes: readonly PolicyOutcome[], reason: string): PolicyOutcome {
+  const first = outcomes[0]!;
+  const sig = (o: PolicyOutcome) => (o.kind === 'allow' ? 'allow' : o.kind === 'deny' || o.kind === 'approval' ? `${o.kind}|${o.policy}|${[...o.policies].sort().join(',')}` : o.kind);
+  if (outcomes.every((o) => sig(o) === sig(first))) {
+    if (first.kind !== 'allow') return first;
+    const shared = first.policies.filter((id) => outcomes.every((o) => o.kind === 'allow' && o.policies.includes(id)));
+    return { kind: 'allow', policies: shared };
+  }
+  if (outcomes.every((o) => o.kind === 'deny')) {
+    if (outcomes.every((o) => (o as { policy: string }).policy === (first as { policy: string }).policy)) return first;
+    // a forbid that denies under every assignment decides whatever the groups
+    const common = (first as { policies: string[] }).policies.filter((id) => outcomes.every((o) => (o as { policies: string[] }).policies.includes(id)));
+    if (common.length) return denyOf(set, common, null);
+  }
+  if (outcomes.every((o) => o.kind === 'approval')) {
+    // an approval under every assignment, by policies that depend on the groups: require all of them (an approval
+    // that satisfies each covers whichever applies)
+    const ids = [...new Set(outcomes.flatMap((o) => (o as { policies: string[] }).policies))].sort((a, b) => set.meta[a]!.order - set.meta[b]!.order);
+    const m = set.meta[ids[0]!]!;
+    return { kind: 'approval', policy: m.name, message: m.message, policies: ids, requirements: requirementsOf(set, ids) };
+  }
+  const deciding = new Set<string>();
+  for (const o of outcomes) if (o.kind === 'allow' || o.kind === 'deny' || o.kind === 'approval') for (const id of o.policies) deciding.add(id);
+  return groupsUnknownDeny(set, [...deciding].filter((id) => ix.byPolicy.has(id)), reason);
+}
+
+/** A deny because the answer depends on the unknown groups: group forbids first (by precedence), then group permits. */
+function groupsUnknownDeny(set: CompiledPolicySet, ids: readonly string[], reason: string): PolicyOutcome {
+  const rank = (id: string) => (set.meta[id]?.effect === 'forbid' ? 0 : 1);
+  const sorted = [...new Set(ids)].filter((id) => set.meta[id]).sort((a, b) => rank(a) - rank(b) || set.meta[a]!.order - set.meta[b]!.order);
+  const forbids = sorted.filter((id) => set.meta[id]!.effect === 'forbid');
+  return { kind: 'deny', policy: sorted[0] ? set.meta[sorted[0]]!.name : NR_GROUPS_UNKNOWN, message: groupsUnknownMessage(reason), policies: forbids.length ? forbids : sorted, groupsUnknown: reason };
 }
 
 /* ------------------------------------------------------------------ evaluator (the switch) */

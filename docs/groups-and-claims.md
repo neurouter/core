@@ -115,8 +115,12 @@ any. A local link also replaces an earlier OIDC sign-in's groups (see [When](#id
 "deny members of group X" rule does not apply to a user whose latest sign-in was a local link. Use `maxAge` to
 bound how long any sign-in, local links included, counts.
 
-Unknown groups only change decisions of policies that name a group: such a call is decided without the principal,
-and denied, with the reason, when the answer depends on who is calling.
+Unknown groups only change decisions of policies that name a group. The call is decided with everything else about
+the principal known (its type, role, email domain, claims), trying each way the principal could be in or out of the
+groups the applicable policies name. If every way gives the same answer, that answer stands; if the answer depends on
+the groups, the call is denied with the reason and a group policy is named. A policy that names no group decides as
+if the groups were known, and a group policy for another action changes nothing. (With more than 5 named groups
+applying to one call, the group policies are decided with the principal unknown instead, which may deny more.)
 
 ## Limits and validation
 

@@ -94,6 +94,17 @@ describe('batch approvals (cedar)', () => {
     await s?.close();
   });
 
+  it('approval_pending shape: contract 2 puts the details in `data`; contract 1 keeps them next to `error` (docs/approvals.md)', async () => {
+    const k = await keyFor(s, 'acme', 'mock', [...ALL]);
+    const v2 = await (await client(s, k, 'ba-shape-2')).call('run_script', { code: SCRIPT });
+    expect(v2).toMatchObject({ ok: false, error: { code: 'approval_pending', retry: 'after_wait' }, data: { approval: { approval_id: expect.any(String), link: expect.any(String), expires_at: expect.any(String) }, plan: expect.any(Array) } });
+    const c1 = rawMcp(`${s.url}/mcp/acme/mock`, k, { headers: { 'x-neurouter-contract': '1', 'mcp-session-id': 'ba-shape-1' } });
+    await c1.initialize();
+    const sc = ((await c1.call('run_script', { code: SCRIPT })).result as { structuredContent: Env }).structuredContent;
+    expect(sc).toMatchObject({ error: { code: 'approval_pending' }, approval: { approval_id: expect.any(String), link: expect.any(String), expires_at: expect.any(String) }, plan: expect.any(Array) });
+    expect(sc.data).toBeUndefined();
+  });
+
   it('suspends at the first write, asks for one approval of the whole plan, resumes once approved', async () => {
     const c = await client(s, key, 'ba-1');
     const out = await c.call('run_script', { code: SCRIPT });

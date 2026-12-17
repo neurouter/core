@@ -47,6 +47,17 @@
 
 - Contract 2: the error codes include `approval_pending`.
 
+### Fixed
+
+- **Unknown IdP groups no longer deny calls that no group policy governs.** When a set named a group and also had a
+  policy scoped to `principal is ApiKey` (even for another tool), every call from a key whose owner had no sign-in
+  record was denied, and the denial named the unrelated policy. Such calls are now decided with the principal known
+  and each relevant named group tried both ways: only answers that depend on the groups are denied (fail closed),
+  citing a group policy. Discovery marks, the batch-approval pre-check and the policy simulator follow the same rule.
+- Docs: the native Cedar examples compare `number` arguments with `.greaterThan(decimal("…"))` (they failed strict
+  validation with `>`), and every `cedar` block in `docs/` is now validated in the test suite. `approvals.md` says
+  where the `approval_pending` details are in each contract.
+
 ### Database
 
 - Migration `0024_batch_approvals`: `script_suspensions` and `approvals`.
