@@ -66,7 +66,7 @@ What only native Cedar can say, for example:
 // Refunds over 500 need the finance group (typed arguments of one tool)
 @id("big-refunds") @message("Refunds over 500 need someone in finance.")
 forbid (principal, action == Action::"create_refund", resource)
-when { context.args.amount > 500 }
+when { context.args has amount && context.args.amount.greaterThan(decimal("500.0")) }
 unless { principal in Group::"oidc:finance" };
 
 // Production writes only from API keys made for production use
@@ -99,7 +99,7 @@ with `GET /api/servers/:id/builds/:buildId/cedar-schema` (any member can) to use
 | `Group::"<issuer>:<group>"` | An IdP group, e.g. `Group::"oidc:finance"`. |
 | `action` | `Action::"tools/call"` is the group of every tool; `Action::"<tool name>"` is one tool. |
 | `resource` | The `Tool`: `name`, `kind`, `tags`, `read_only`, `write`, `destructive`, `idempotent`, `open_world`, `deprecated`, `pinned`, `method`, `path_template`, `operation`, `path_args`. It is `in` its `Server` (`slug`). |
-| `context.args` | The call's arguments, typed per tool (agent-visible names). |
+| `context.args` | The call's arguments, typed per tool (agent-visible names). JSON Schema `integer` is `Long` (`context.args.count > 10`); `number` is `decimal`, compared with its methods (`context.args.amount.greaterThan(decimal("500.0"))`, also `lessThan`, `greaterThanOrEqual`, `lessThanOrEqual`; `>` and `<` don't apply to decimals). `string` is `String`, `boolean` is `Bool`, an array is a `Set`, an object a record. Optional arguments need `context.args has <name>` first. |
 | `context.call` | The arguments as text tags: `context.call.hasTag("x") && context.call.getTag("x") == "…"`. Use these in organization rules. |
 | `context.env` | `{ slug, kind }` of the environment (`kind`: `dev`, `qa`, `prod`). |
 | `context.mode`, `context.via`, `context.dry_run`, `context.origin` | Tool call or script (`tool`, `code`), how the call came in, whether it is a dry run, `live` or `eval` traffic. |
@@ -113,8 +113,9 @@ with `GET /api/servers/:id/builds/:buildId/cedar-schema` (any member can) to use
 
 - A call is allowed only when the engine answers `allow`. If the engine can't evaluate the set (an internal error,
   a stored set that no longer parses), the call is denied (`nr:policy-error`).
-- A policy that reads an IdP group of a user whose groups are unknown is decided without the principal, so a
-  `forbid … unless { principal in Group::… }` denies (see [groups and claims](groups-and-claims.md)).
+- When a user's IdP groups are unknown, a call whose answer depends on the groups is denied, so a
+  `forbid … unless { principal in Group::… }` denies. Policies that name no group decide as usual (see
+  [groups and claims](groups-and-claims.md)).
 - An argument number a policy compares that can't be represented exactly is refused as an invalid argument, not
   rounded.
 - An invalid set is never published: saving runs the checks below and refuses (HTTP 422) on any error.

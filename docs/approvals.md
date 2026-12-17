@@ -29,7 +29,7 @@ An approval policy is a `forbid` with an `@approval` annotation. It does not ref
 @ttl("PT2H")
 @message("Refunds over 100 EUR need a finance approval.")
 forbid (principal, action == Action::"create_refund", resource)
-when { context.args has amount && context.args.amount > 100 };
+when { context.args has amount && context.args.amount.greaterThan(decimal("100.0")) };
 ```
 
 | Annotation | Values | Default |
@@ -76,13 +76,17 @@ The agent calls `run_script` with `mode: "execute"` (the default). In an environ
 2. **Dry run.** The script runs with every write simulated. Reads are real. The executor takes a snapshot of the run
    at its first write. The dry run continues to the end, so the plan lists every write and how many times it runs.
    If no write needs an approval, the script runs as usual.
-3. **`approval_pending`.** The agent gets an error with code `approval_pending`. Its `data` holds:
-   - `approval.approval_id`, `approval.link`, `approval.expires_at`;
-   - the policies that asked for the approval;
-   - the `plan`.
+3. **`approval_pending`.** The agent gets an error with code `approval_pending` (`retry: after_wait`). The details
+   are:
+   - `approval`: `approval_id`, `status`, `link`, `expires_at`, `writes`, `assurance`, and `policies` (the policies
+     that asked for the approval);
+   - `plan`: the writes, each with its arguments and count.
 
-   The `next` calls are `neurouter_approval_status(approval_id)` and `run_script(resume=approval_id)`. Nothing has
-   been written yet.
+   Where they are depends on the [agent contract](../README.md#agent-contract). In contract 2 they are in the
+   envelope's `data` (`data.approval`, `data.plan`), next to `error`, as for every error that carries a payload.
+   In contract 1 they are top-level keys of `structuredContent`, next to `error` (`structuredContent.approval`,
+   `structuredContent.plan`). The `next` calls (contract 2: `error.next`) are `neurouter_approval_status(approval_id)`
+   and `run_script(resume=approval_id)`. Nothing has been written yet.
 4. **The link.** If the MCP client supports URL elicitation, Neurouter asks it to open the approval page (`-32042`).
    When the client retries the same call, it gets the same pending approval, or the resumed run once the batch is
    approved. Every client also gets the link in the tool result, to pass to its user.
@@ -96,7 +100,7 @@ and random seed as in the dry run.
 The wall-time limit pauses while the approval is pending: the resumed run gets the time the dry run had left at its
 first write. The CPU budget carries over in the snapshot.
 
-The result is the script's return value plus `batch`:
+The result is the script's return value plus `batch` (contract 2: `data.batch`; contract 1: `structuredContent.batch`):
 
 ```json
 {
