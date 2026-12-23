@@ -68,6 +68,11 @@
 
 ### Fixed
 
+- Per-user sign-in (`oauth_passthrough`) with Slack: a user-scope install answers the user token under
+  `authed_user`, with no top-level `access_token`, and the connection was refused ("token endpoint answered 200").
+  The user token is now read from `authed_user` when the top level has none, and stored and refreshed like any other.
+- Logs carry a `severity` (`DEBUG`, `INFO`, `WARNING`, `ERROR`, `CRITICAL`) next to the numeric `level`, so log
+  collectors that read it, such as Google Cloud Logging, can filter warnings and errors.
 - Batch approvals: a script that names a function by a computed value and is invalid anyway (for example
   `ops.parallel([lambda: …])`) gets its real syntax, validation or type error, not the approval-policy refusal.
 - `neurouter_begin_task` in an MCP session keeps the new task in that session.

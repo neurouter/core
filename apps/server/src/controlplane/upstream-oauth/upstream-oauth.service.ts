@@ -43,6 +43,17 @@ interface TokenResponse {
 }
 
 /**
+ * The user's token in a token response. Most servers answer at the top level; Slack's `oauth.v2.access` with only
+ * `user_scope` puts the user token under `authed_user` (no top-level `access_token`). A top-level token wins.
+ */
+export function userTokenOf(json: Partial<TokenResponse> & { authed_user?: Partial<TokenResponse> }): TokenResponse | null {
+  if (typeof json.access_token === 'string' && json.access_token) return json as TokenResponse;
+  const u = json.authed_user;
+  if (u && typeof u.access_token === 'string' && u.access_token) return { access_token: u.access_token, refresh_token: u.refresh_token, expires_in: u.expires_in, scope: u.scope, token_type: u.token_type };
+  return null;
+}
+
+/**
  * Upstream OAuth broker (§13.5 `oauth_passthrough`, broker mode; ADAPT Hub upstream-oauth service):
  * the end user connects once per environment (authorization code + PKCE against the API's own AS
  * configured on the environment), tokens are stored encrypted in `upstream_tokens` and refreshed on
@@ -291,9 +302,10 @@ export class UpstreamOAuthService {
     const secret = await this.clientSecret(env, auth);
     if (secret) body.set('client_secret', secret);
     const res = await this.d.fetch(allowHttp)(auth.tokenUrl!, { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json' }, body: body.toString() });
-    const json = (await res.json().catch(() => ({}))) as TokenResponse & { error?: string };
-    if (!res.ok || !json.access_token) throw Object.assign(new Error(`token endpoint answered ${res.status}${json.error ? ` (${json.error})` : ''}`), { oauthError: json.error ?? null });
-    return json;
+    const json = (await res.json().catch(() => ({}))) as Partial<TokenResponse> & { error?: string; authed_user?: Partial<TokenResponse> };
+    const token = res.ok ? userTokenOf(json) : null;
+    if (!token) throw Object.assign(new Error(`token endpoint answered ${res.status}${json.error ? ` (${json.error})` : res.ok ? ' without an access token' : ''}`), { oauthError: json.error ?? null });
+    return token;
   }
 
   /** Encrypts and upserts the user's tokens (keeps the old refresh token when the AS does not rotate). */

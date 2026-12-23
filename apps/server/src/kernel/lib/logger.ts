@@ -26,9 +26,13 @@ export interface LoggerConfig {
   instanceId?: string;
 }
 
+/** `severity` for log collectors that read it (Google Cloud Logging, among others); `level` stays numeric. */
+const SEVERITY: Readonly<Record<string, string>> = { trace: 'DEBUG', debug: 'DEBUG', info: 'INFO', warn: 'WARNING', error: 'ERROR', fatal: 'CRITICAL' };
+
 export function loggerOptions(cfg: LoggerConfig): LoggerOptions {
   const opts: LoggerOptions = {
     level: cfg.level,
+    formatters: { level: (label, number) => ({ level: number, severity: SEVERITY[label] ?? 'DEFAULT' }) },
     redact: { paths: REDACT_PATHS, censor: '[REDACTED]' },
     base: cfg.instanceId ? { instance: cfg.instanceId } : {},
     timestamp: pino.stdTimeFunctions.isoTime,
