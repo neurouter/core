@@ -9,7 +9,7 @@ import { EnvelopeService } from '../../kernel/secrets/envelope.service.js';
 import { EnvKeyring } from '../../kernel/secrets/keyring.js';
 import { FakeClock } from '../../test/fakes/context.js';
 import { createTestDatabases } from '../../test/fakes/test-db.js';
-import { UpstreamOAuthService } from './upstream-oauth.service.js';
+import { UpstreamOAuthService, userTokenOf } from './upstream-oauth.service.js';
 
 const AS = 'https://auth.api.test';
 
@@ -19,12 +19,15 @@ describe('upstream OAuth broker (oauth_passthrough, §13.5)', () => {
   let svc: UpstreamOAuthService;
   let tokenCalls: Array<Record<string, string>>;
   let nextExpiresIn: number;
+  /** Slack's `oauth.v2.access` shape for a user-scope install: the user token under `authed_user`. */
+  let slackShape: boolean;
 
   beforeEach(async () => {
     dbs = await createTestDatabases();
     clock = new FakeClock(Date.now());
     tokenCalls = [];
     nextExpiresIn = 30;
+    slackShape = false;
     const db = dbs.main.db;
     const now = clock.now();
     await db.insertInto('users').values({ id: 'u1', tenant_id: DEFAULT_TENANT_ID, email: 'a@x.test', created_at: now, updated_at: now }).execute();
@@ -51,6 +54,7 @@ describe('upstream OAuth broker (oauth_passthrough, §13.5)', () => {
         tokenCalls.push(body);
         if (body.grant_type === 'refresh_token' && body.refresh_token === 'bad') return new Response(JSON.stringify({ error: 'invalid_grant' }), { status: 400 });
         n++;
+        if (slackShape) return new Response(JSON.stringify({ ok: true, app_id: 'A1', authed_user: { id: 'U1', scope: 'channels:read,chat:write', access_token: `xoxe.xoxp-${n}`, token_type: 'user', refresh_token: `xoxe-1-${n}`, expires_in: nextExpiresIn }, team: { id: 'T1' }, enterprise: null, is_enterprise_install: false }), { status: 200, headers: { 'content-type': 'application/json' } });
         return new Response(JSON.stringify({ access_token: `at-${n}`, refresh_token: `rt-${n}`, expires_in: nextExpiresIn, token_type: 'Bearer' }), { status: 200, headers: { 'content-type': 'application/json' } });
       },
       publicUrl: 'https://nr.test',
@@ -85,6 +89,27 @@ describe('upstream OAuth broker (oauth_passthrough, §13.5)', () => {
     expect(row.access_ciphertext.toString('utf8')).not.toContain('at-1');
     expect(await svc.token(DEFAULT_TENANT_ID, 'e1', 'u1')).toBe('at-1');
     expect(await svc.token(DEFAULT_TENANT_ID, 'e1', 'u2')).toBeNull();
+  });
+
+  it('Slack: a user-scope install answers the user token under authed_user; it is stored and refreshed like any other', async () => {
+    slackShape = true;
+    nextExpiresIn = 43200;
+    const state = await connect();
+    expect(await svc.callback({ state, code: 'c1' }, { id: 'u1' })).toBe('/servers/s1?connected=e1');
+    expect(await svc.token(DEFAULT_TENANT_ID, 'e1', 'u1')).toBe('xoxe.xoxp-1');
+    const row = await dbs.main.db.selectFrom('upstream_tokens').selectAll().executeTakeFirstOrThrow();
+    expect(row.scopes).toBe('channels:read,chat:write');
+    expect(Number(row.expires_at)).toBe(clock.now() + 43200 * 1000);
+    clock.advance(43200 * 1000);
+    expect(await svc.token(DEFAULT_TENANT_ID, 'e1', 'u1')).toBe('xoxe.xoxp-2');
+    expect(tokenCalls[1]).toMatchObject({ grant_type: 'refresh_token', refresh_token: 'xoxe-1-1' });
+  });
+
+  it('userTokenOf: a top-level token wins; no token anywhere is null', () => {
+    expect(userTokenOf({ access_token: 'a', authed_user: { access_token: 'b' } })?.access_token).toBe('a');
+    expect(userTokenOf({ authed_user: { access_token: 'b', refresh_token: 'r', expires_in: 5 } })).toMatchObject({ access_token: 'b', refresh_token: 'r', expires_in: 5 });
+    expect(userTokenOf({ authed_user: {} })).toBeNull();
+    expect(userTokenOf({})).toBeNull();
   });
 
   it('PKCE: the challenge equals S256(verifier) used at the token endpoint', async () => {
