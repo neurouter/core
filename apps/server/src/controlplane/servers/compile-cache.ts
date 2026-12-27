@@ -17,13 +17,17 @@ export interface CompileKeyInput {
   namespace: string;
   discovery?: string | undefined;
   pinned?: string[] | undefined;
+  /** MCP upstreams: how tool annotations are trusted (`verify` default; part of the key only when another value). */
+  annotationTrust?: string | undefined;
 }
 
 const sha256 = (b: Uint8Array | string) => createHash('sha256').update(b).digest('hex');
 
 /** The cache key of a compile; `discovery`/`pinned` default as in `lint` (auto, none). No namespace (see above). */
 export function compileKey(i: CompileKeyInput, specHash = sha256(i.bytes)): string {
-  return sha256(JSON.stringify([specHash, i.format ?? '', i.graphql ?? null, i.overlay ?? '', i.discovery ?? 'auto', i.pinned ?? []]));
+  const parts: unknown[] = [specHash, i.format ?? '', i.graphql ?? null, i.overlay ?? '', i.discovery ?? 'auto', i.pinned ?? []];
+  if (i.annotationTrust && i.annotationTrust !== 'verify') parts.push({ annotationTrust: i.annotationTrust });
+  return sha256(JSON.stringify(parts));
 }
 
 /** What validating an overlay shows (the Overlay page): read without unpacking the whole result. */

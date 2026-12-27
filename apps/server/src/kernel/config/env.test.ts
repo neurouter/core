@@ -175,6 +175,15 @@ describe('sign-in providers (AUTH_PROVIDERS)', () => {
   });
 });
 
+describe('NEUROUTER_MCP_UPSTREAMS', () => {
+  it('is off by default and reads the usual switch spellings', () => {
+    expect(loadConfig({ NODE_ENV: 'development' }).env.NEUROUTER_MCP_UPSTREAMS).toBe('off');
+    for (const v of ['on', 'true', '1', 'yes', 'ON']) expect(loadConfig({ NODE_ENV: 'development', NEUROUTER_MCP_UPSTREAMS: v }).env.NEUROUTER_MCP_UPSTREAMS).toBe('on');
+    for (const v of ['off', 'false', '0', 'no']) expect(loadConfig({ NODE_ENV: 'development', NEUROUTER_MCP_UPSTREAMS: v }).env.NEUROUTER_MCP_UPSTREAMS).toBe('off');
+    expect(() => loadConfig({ NODE_ENV: 'development', NEUROUTER_MCP_UPSTREAMS: 'maybe' })).toThrow(ConfigError);
+  });
+});
+
 describe('NEUROUTER_POLICIES', () => {
   it('defaults to on, accepts on/off and boolean spellings, and refuses anything else', () => {
     expect(loadConfig({ NODE_ENV: 'development' }).env.NEUROUTER_POLICIES).toBe('on');

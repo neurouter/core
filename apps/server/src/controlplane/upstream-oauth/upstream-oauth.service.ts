@@ -16,6 +16,7 @@ import { s256 } from '../oauth/pkce.js';
 import { exchangeLogin, exchangeRefresh, LoginRejected } from './login-exchange.js';
 import { CustomerBlocked, customerSubject, type CustomersService } from '../customers/customers.service.js';
 import { isCustomerAccess } from '../../kernel/connect-url.js';
+import type { McpOAuthService } from './mcp-oauth.service.js';
 
 export const UPSTREAM_STATE_TTL_MS = 10 * 60_000;
 /** Refresh on use when the access token expires within this window. */
@@ -26,6 +27,7 @@ export const REFRESH_SKEW_MS = 60_000;
 export function usesPerUserConnection(auth: UpstreamAuthDescriptor | null | undefined): boolean {
   if (!auth) return false;
   if (auth.type === 'login_exchange') return Boolean(auth.login);
+  if (auth.type === 'mcp_oauth') return auth.mode !== 'shared';
   return auth.type === 'oauth_passthrough' && !auth.forwardInboundToken && Boolean(auth.authorizationUrl && auth.tokenUrl && auth.clientId);
 }
 
@@ -77,8 +79,16 @@ export class UpstreamOAuthService {
       /** Customer access: finds or creates the customer for a sign-in. */
       customers?: Pick<CustomersService, 'signIn' | 'isActiveCustomer'>;
       log: { warn: (o: object, m: string) => void; info: (o: object, m: string) => void };
+      /** MCP upstreams: a user's legacy upstream sessions end with their sign-out. */
+      sessionsGone?: (tenantId: string, environmentId: string, ownerKey: string) => Promise<unknown>;
     },
   ) {}
+
+  /** MCP upstreams (`mcp_oauth`): sign-ins it runs share this service's connect page and callback. */
+  private mcp: McpOAuthService | null = null;
+  attachMcp(m: McpOAuthService): void {
+    this.mcp = m;
+  }
 
   get callbackUrl(): string {
     return `${this.d.publicUrl}/oauth/upstream/callback`;
@@ -206,6 +216,11 @@ export class UpstreamOAuthService {
 
   /** Whether the user has a usable upstream connection (an active token that is unexpired or refreshable). */
   async connected(tenantId: string, environmentId: string, userId: string): Promise<boolean> {
+    if (this.mcp) {
+      // tenant-scope: tenant-from-row (filtered by the caller's resolved tenant)
+      const e = await this.d.db.selectFrom('environments').select(['auth']).where('id', '=', environmentId).where('tenant_id', '=', tenantId).executeTakeFirst();
+      if (parseJsonColumn<UpstreamAuthDescriptor>(e?.auth)?.type === 'mcp_oauth') return this.mcp.connected(tenantId, environmentId, userId);
+    }
     const row = await this.d.db.selectFrom('upstream_tokens').select(['status', 'expires_at', 'refresh_ciphertext']).where('tenant_id', '=', tenantId).where('environment_id', '=', environmentId).where('user_id', '=', userId).executeTakeFirst();
     if (!row || row.status !== 'active') return false;
     return row.expires_at === null || Number(row.expires_at) > this.d.clock.now() || row.refresh_ciphertext !== null;
@@ -229,9 +244,13 @@ export class UpstreamOAuthService {
   }
 
   /** Starts a connection: single-use state bound to the user (10 min) + PKCE S256. Returns the upstream authorize URL. */
-  async authorizeUrl(environmentId: string, viewer: { id: string }, returnTo: string | undefined): Promise<string> {
+  async authorizeUrl(environmentId: string, viewer: { id: string }, returnTo: string | undefined, opts: { stepUp?: boolean } = {}): Promise<string> {
     // membership of the environment's tenant first (spec §3.5): another tenant's environment reads exactly like an unknown one
     const env = await this.environmentFor(environmentId, viewer);
+    if (env.auth.type === 'mcp_oauth') {
+      if (!this.mcp) throw AppError.conflict('MCP upstreams are turned off on this deployment');
+      return this.mcp.authorizeUrl(environmentId, viewer, returnTo, opts.stepUp ? 'step_up' : 'connect');
+    }
     if (env.auth.type !== 'oauth_passthrough' || !env.auth.authorizationUrl || !env.auth.tokenUrl || !env.auth.clientId) throw AppError.conflict('This environment does not use per-user OAuth (oauth_passthrough broker mode)');
     const state = randomToken(32);
     const verifier = randomToken(48);
@@ -269,6 +288,8 @@ export class UpstreamOAuthService {
       return `${u.pathname}${u.search}`;
     };
     if (!q.state) return fail('/connect', 'invalid_state');
+    // an MCP sign-in's state lives in its own table (it carries the issuer, resource and client)
+    if (this.mcp && (await this.mcp.ownsState(q.state))) return this.mcp.callback(q, viewer);
     const hash = hmacSha256(this.d.pepper, q.state);
     // tenant-scope: by-secret-hash
     const row = await this.d.db.selectFrom('upstream_oauth_states').selectAll().where('state_hash', '=', hash).executeTakeFirst();
@@ -389,6 +410,7 @@ export class UpstreamOAuthService {
   }
 
   async disconnect(tenantId: string, environmentId: string, userId: string): Promise<void> {
+    if (this.mcp) await this.d.sessionsGone?.(tenantId, environmentId, `user:${userId}`);
     await this.d.db.deleteFrom('upstream_tokens').where('tenant_id', '=', tenantId).where('environment_id', '=', environmentId).where('user_id', '=', userId).execute();
     this.d.audit.auth({ tenantId, userId, action: 'upstream_oauth.disconnect', reason: `environment ${environmentId}` });
   }
@@ -396,6 +418,6 @@ export class UpstreamOAuthService {
   async cleanupStates(now = this.d.clock.now()): Promise<number> {
     // tenant-scope: system-job (expired states of every tenant)
     const res = await this.d.db.deleteFrom('upstream_oauth_states').where('expires_at', '<', now).executeTakeFirst();
-    return Number(res.numDeletedRows);
+    return Number(res.numDeletedRows) + (this.mcp ? await this.mcp.cleanupStates(now) : 0);
   }
 }

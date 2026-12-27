@@ -210,7 +210,7 @@ export class Views {
 
   async serverDetail(s: Srv): Promise<ServerDetail> {
     const row = await this.serverRow(s);
-    const src = parseJsonColumn<{ url?: string; path?: string; upload?: boolean; graphqlEndpoint?: string }>(s.spec_source) ?? {};
+    const src = parseJsonColumn<{ url?: string; path?: string; upload?: boolean; graphqlEndpoint?: string; mcp?: { url?: string } }>(s.spec_source) ?? {};
     const spec = s.current_spec_revision_id ? await this.db.selectFrom('spec_revisions').where('tenant_id', '=', s.tenant_id).select(SPEC_COLUMNS_WITHOUT_CONTENT).where('id', '=', s.current_spec_revision_id).executeTakeFirst() : null;
     const ov = s.published_overlay_revision_id ? await this.db.selectFrom('overlay_revisions').where('tenant_id', '=', s.tenant_id).selectAll().where('id', '=', s.published_overlay_revision_id).executeTakeFirst() : null;
     const draft = await this.db.selectFrom('overlay_drafts').where('tenant_id', '=', s.tenant_id).select(['change_count', 'updated_at']).where('server_id', '=', s.id).executeTakeFirst();
@@ -223,7 +223,7 @@ export class Views {
       opsTools: parseOpsTools(s.ops_tools),
       publicReport: toBool(s.public_report),
       publicReportUrl: toBool(s.public_report) ? `${this.publicUrl}/public/servers/${s.slug}/report` : null,
-      specSource: { url: src.url ?? src.graphqlEndpoint ?? null, path: src.path ?? null, upload: !src.url && !src.path && !src.graphqlEndpoint },
+      specSource: { url: src.url ?? src.graphqlEndpoint ?? src.mcp?.url ?? null, path: src.path ?? null, upload: !src.url && !src.path && !src.graphqlEndpoint && !src.mcp },
       currentSpec: spec ? await this.specRow(spec) : null,
       publishedOverlay: ov ? await this.overlayRow(ov) : null,
       draft: draft ? { changeCount: draft.change_count, updatedAt: toIso(draft.updated_at) } : null,
@@ -233,10 +233,10 @@ export class Views {
     };
   }
 
-  async authOut(e: Env, anonymous: boolean, connected: boolean): Promise<UpstreamAuthOut> {
+  async authOut(e: Env, anonymous: boolean, connected: boolean, userId?: string): Promise<UpstreamAuthOut> {
     const parsed = parseJsonColumn<UpstreamAuthDescriptor>(e.auth);
     const a = (parsed && parsed.type ? parsed : { type: 'none' }) as UpstreamAuthDescriptor;
-    const ref = a.type === 'header' ? (a.header?.secret ?? a.secret) : a.type === 'query' ? (a.query?.secret ?? a.secret) : a.type === 'oauth_client_credentials' || a.type === 'oauth_passthrough' ? a.clientSecret : a.secret;
+    const ref = a.type === 'header' ? (a.header?.secret ?? a.secret) : a.type === 'query' ? (a.query?.secret ?? a.secret) : a.type === 'oauth_client_credentials' || a.type === 'oauth_passthrough' || a.type === 'mcp_oauth' ? a.clientSecret : a.secret;
     let state: { hasSecret: boolean; secretUpdatedAt: string | null } = { hasSecret: false, secretUpdatedAt: null };
     if (ref?.startsWith('secret:')) {
       const m = await this.secrets.meta(e.tenant_id, 'environment', e.id, ref.slice(7));
@@ -280,6 +280,8 @@ export class Views {
           connectUrl: a.access === 'customers' ? `${this.publicUrl}/oauth/customer/${e.id}/connect` : `${this.publicUrl}/oauth/upstream/${e.id}/connect`,
           ...state,
         };
+      case 'mcp_oauth':
+        return { ...(await this.mcpAuthOut(e, a, userId)), ...(a.clientSecret ? { clientSecretRef: r(a.clientSecret) } : {}), ...state };
     }
   }
 
@@ -289,6 +291,32 @@ export class Views {
     return auth.hasSecret ? 'ok' : 'missing';
   }
 
+  /** `mcp_oauth` (docs/mcp-upstreams.md): registration, the viewer's (or the shared) grant. */
+  private async mcpAuthOut(e: Env, a: UpstreamAuthDescriptor, userId: string | undefined): Promise<Omit<Extract<UpstreamAuthOut, { type: 'mcp_oauth' }>, 'hasSecret' | 'secretUpdatedAt'>> {
+    const mode = a.mode === 'shared' ? 'shared' : 'per_user';
+    const client = await this.db.selectFrom('upstream_oauth_clients').select(['registration', 'created_at', 'client_id']).where('tenant_id', '=', e.tenant_id).where('environment_id', '=', e.id).orderBy('updated_at', 'desc').executeTakeFirst();
+    const shared = await this.db.selectFrom('upstream_tokens').select(['user_id', 'updated_at', 'granted_scopes', 'status']).where('tenant_id', '=', e.tenant_id).where('environment_id', '=', e.id).where('owner_kind', '=', 'shared').executeTakeFirst();
+    const own = userId && mode === 'per_user' ? await this.db.selectFrom('upstream_tokens').select(['granted_scopes', 'status']).where('tenant_id', '=', e.tenant_id).where('environment_id', '=', e.id).where('user_id', '=', userId).where('owner_kind', '=', 'user').executeTakeFirst() : undefined;
+    const grant = mode === 'shared' ? shared : own;
+    const sharedBy = shared ? await this.userRef(shared.user_id) : null;
+    return {
+      type: 'mcp_oauth',
+      mode,
+      registration: a.registration ?? 'auto',
+      ...(a.clientId ? { clientId: a.clientId } : client?.registration === 'preregistered' ? {} : client ? { clientId: client.client_id } : {}),
+      scopes: a.scopes ?? [],
+      ...(a.issuer ? { issuer: a.issuer } : {}),
+      forwardInboundToken: Boolean(a.forwardInboundToken),
+      ...(a.upstreamAudience ? { upstreamAudience: a.upstreamAudience } : {}),
+      access: 'members',
+      connected: Boolean(grant && grant.status === 'active'),
+      connectUrl: mode === 'per_user' ? `${this.publicUrl}/oauth/upstream/${e.id}/connect` : null,
+      registered: client ? { method: client.registration, at: toIso(client.created_at)! } : null,
+      grantedScopes: (grant?.granted_scopes ?? '').split(' ').filter(Boolean),
+      shared: mode === 'shared' ? { connected: Boolean(shared && shared.status === 'active'), by: sharedBy?.name ?? null, at: shared ? toIso(shared.updated_at) : null } : null,
+    };
+  }
+
   async envDetail(e: Env, opts: { anonymous?: boolean; userId?: string; connected?: boolean } = {}): Promise<EnvironmentDetail> {
     const rt = environmentRuntime(e);
     const server = await this.db.selectFrom('servers').where('tenant_id', '=', e.tenant_id).select(['slug']).where('id', '=', e.server_id).executeTakeFirstOrThrow();
@@ -296,7 +324,7 @@ export class Views {
     const tools = b ? await this.db.selectFrom('tools').where('tenant_id', '=', e.tenant_id).select(['name']).where('build_id', '=', b.id).where('write', '=', 1).where('hidden', '=', 0).execute() : [];
     const writeNames = tools.map((t) => t.name);
     const enabledToolNames = rt.writes.enabled ? (rt.writes.tools === null ? writeNames : writeNames.filter((n) => rt.writes.tools!.includes(n))) : [];
-    const auth = await this.authOut(e, Boolean(opts.anonymous), Boolean(opts.connected));
+    const auth = await this.authOut(e, Boolean(opts.anonymous), Boolean(opts.connected), opts.userId);
     const limits = parseJsonColumn<Record<string, unknown>>(e.limits) ?? {};
     return {
       id: e.id,

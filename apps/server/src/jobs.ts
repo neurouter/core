@@ -109,6 +109,23 @@ export function registerJobs(scheduler: JobScheduler, s: Services, extra: Array<
       }
     },
   });
+  // MCP upstreams: scheduled syncs (each server's interval, default 6 hours) and expired legacy sessions
+  const mcpSync = s.mcpSync;
+  if (mcpSync) scheduler.register({ name: 'mcp.sync', schedule: '0 */10 * * * *', leaseMs: 30 * 60_000, run: async () => void (await mcpSync.syncDue()) });
+  const sessions = s.mcpSessions;
+  const invoker = s.mcpInvoker;
+  if (sessions)
+    scheduler.register({
+      name: 'mcp.sessions',
+      schedule: '30 */10 * * * *',
+      run: async () => {
+        // ended upstream too (best effort, without a credential: a server that wants one lets the session expire)
+        for (const x of await sessions.expired()) {
+          const e = await s.dbs.main.db.selectFrom('environments').select(['base_url', 'allow_http']).where('tenant_id', '=', x.tenantId).where('id', '=', x.environmentId).executeTakeFirst();
+          if (e && invoker && x.session.id) await invoker.end(e.base_url, e.allow_http === 1, {}, x.session).catch(() => undefined);
+        }
+      },
+    });
   // mock state GC (multi-tenancy spec §7.4): expired eval/gen namespaces, env namespaces idle > 30 days
   const mockStore = s.mockStore;
   if (mockStore instanceof DbMockStateStore)

@@ -106,7 +106,7 @@ export class ServersService {
         slug: input.slug,
         name: input.name,
         description: input.description ?? '',
-        kind: format.startsWith('graphql') ? 'graphql' : 'openapi',
+        kind: format === 'mcp-tools' ? 'mcp' : format.startsWith('graphql') ? 'graphql' : 'openapi',
         spec_source: toJsonColumn(input.specSource),
         exposure: toJsonColumn(exposure),
         ops_tools: toJsonColumn({ ...DEFAULT_OPS_TOGGLES, ...(input.opsTools ?? {}) }),

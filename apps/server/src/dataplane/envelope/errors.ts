@@ -33,6 +33,11 @@ const CODE_MAP: Record<ErrorCode, { code: EnvelopeErrorCode; retry: Retry }> = {
   upstream_validation: { code: 'upstream_rejected', retry: 'after_fix' },
   upstream_rate_limited: { code: 'rate_limited', retry: 'after_wait' },
   upstream_error: { code: 'upstream_error', retry: 'yes' },
+  // MCP upstreams: the tool ran and reported an error (often its arguments); a request for user input Neurouter does
+  // not relay; a tool blocked until an administrator accepts its upstream change
+  upstream_tool_error: { code: 'upstream_error', retry: 'after_fix' },
+  upstream_input_required: { code: 'unavailable', retry: 'no' },
+  upstream_changed: { code: 'unavailable', retry: 'no' },
   timeout: { code: 'timeout', retry: 'yes' },
   response_too_large: { code: 'too_large', retry: 'after_fix' },
   script_rejected: { code: 'script_error', retry: 'after_fix' },

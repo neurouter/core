@@ -72,7 +72,7 @@ export function authDescriptor(a: YamlUpstreamAuth): UpstreamAuthDescriptor {
     case 'basic':
       return { type: 'basic', username: a.username, secret: a.secret };
     case 'oauth_client_credentials':
-      return { type: 'oauth_client_credentials', tokenUrl: a.oauth_client_credentials.tokenUrl, clientId: a.oauth_client_credentials.clientId, clientSecret: a.oauth_client_credentials.clientSecret, scopes: a.oauth_client_credentials.scopes };
+      return { type: 'oauth_client_credentials', ...(a.oauth_client_credentials.tokenUrl ? { tokenUrl: a.oauth_client_credentials.tokenUrl } : {}), clientId: a.oauth_client_credentials.clientId, clientSecret: a.oauth_client_credentials.clientSecret, scopes: a.oauth_client_credentials.scopes };
     case 'oauth_passthrough':
       return {
         type: 'oauth_passthrough',
@@ -82,6 +82,20 @@ export function authDescriptor(a: YamlUpstreamAuth): UpstreamAuthDescriptor {
       };
     case 'login_exchange':
       return { type: 'login_exchange', login: a.login_exchange, ...(a.access ? { access: a.access } : {}) };
+    case 'mcp_oauth': {
+      const m = a.mcp_oauth;
+      return {
+        type: 'mcp_oauth',
+        mode: m.mode,
+        registration: m.registration,
+        ...(m.clientId ? { clientId: m.clientId } : {}),
+        ...(m.clientSecret ? { clientSecret: m.clientSecret } : {}),
+        scopes: m.scopes,
+        ...(m.issuer ? { issuer: m.issuer } : {}),
+        ...(a.forwardInboundToken ? { forwardInboundToken: true } : {}),
+        ...(a.upstreamAudience ? { upstreamAudience: a.upstreamAudience } : {}),
+      };
+    }
   }
 }
 
@@ -105,6 +119,8 @@ export interface ConfigSyncDeps {
   policies: PoliciesService;
   /** The tenant neurouter.yaml applies to (instance configuration: the deployment's default tenant). */
   tenant: () => Promise<string | null>;
+  /** MCP upstreams (NEUROUTER_MCP_UPSTREAMS=on): a tool snapshot of an MCP server, taken without a credential. */
+  mcpSnapshot?: (url: string, transport: 'auto' | 'streamable_http' | 'sse', allowHttp: boolean) => Promise<{ bytes: Uint8Array }>;
 }
 
 /**
@@ -172,9 +188,28 @@ export class ConfigSync {
     const cfg = parsed.config;
     const base = dirname(path);
     // resolve specs and overlays first (I/O), so a failure changes nothing
-    const resolved: Array<{ s: YamlServer; index: number; bytes: Uint8Array; sourceUrl: string | null; overlay: string | null }> = [];
+    const resolved: Array<{ s: YamlServer; index: number; bytes: Uint8Array | null; sourceUrl: string | null; overlay: string | null }> = [];
+    const tenantForMcp = cfg.servers.some((s) => s.mcp) && !opts.dryRun ? await this.d.tenant() : null;
     for (const [index, s] of cfg.servers.entries()) {
       const line = parsed.lines.get(`servers.${index}`) ?? 1;
+      if (s.mcp) {
+        // an MCP server: a new one needs its first tool snapshot now; an existing one keeps its revision (the sync job
+        // takes new snapshots, with the source environment's credential)
+        if (!this.d.mcpSnapshot) {
+          out.diagnostics.push({ severity: 'error', code: 'feature_disabled', message: `servers.${index} (${s.slug}): MCP upstreams are turned off on this deployment (set NEUROUTER_MCP_UPSTREAMS=on)`, line, col: 1, pointer: path });
+          continue;
+        }
+        try {
+          const overlay = s.overlay ? await readFile(isAbsolute(s.overlay) ? s.overlay : resolve(base, s.overlay), 'utf8') : null;
+          const exists = tenantForMcp ? await this.d.servers.bySlug(tenantForMcp, s.slug) : null;
+          const allowHttp = s.environments.some((e) => e.baseUrl === s.mcp!.url && e.allowHttp === true);
+          const bytes = exists && exists.kind === 'mcp' ? null : (await this.d.mcpSnapshot(s.mcp.url, s.mcp.transport, allowHttp)).bytes;
+          resolved.push({ s, index, bytes, sourceUrl: s.mcp.url, overlay });
+        } catch (err) {
+          out.diagnostics.push({ severity: 'error', code: 'spec_fetch_failed', message: `servers.${index} (${s.slug}): listing the MCP server's tools failed: ${(err as Error).message}`, line, col: 1, pointer: path });
+        }
+        continue;
+      }
       try {
         const src = s.spec as { url?: string; path?: string };
         const bytes = src.url ? (await this.d.fetchSpec(src.url)).bytes : await readFile(isAbsolute(src.path!) ? src.path! : resolve(base, src.path!));
@@ -223,7 +258,8 @@ export class ConfigSync {
     for (const r of resolved) {
       const { s, index } = r;
       const line = parsed.lines.get(`servers.${index}`) ?? 1;
-      const specSource = { ...(r.sourceUrl ? { url: r.sourceUrl } : { path: (s.spec as { path?: string }).path }), ...((s.spec as { format?: string }).format ? { format: (s.spec as { format?: string }).format } : {}), ...((s.spec as { graphql?: unknown }).graphql ? { graphql: (s.spec as { graphql?: unknown }).graphql } : {}), ...((s.spec as { refresh?: string }).refresh ? { refresh: (s.spec as { refresh?: string }).refresh } : {}) };
+      const mcpCfg = s.mcp ? { url: s.mcp.url, transport: s.mcp.transport, sync: s.mcp.sync, annotationTrust: s.mcp.annotationTrust, sourceEnvironmentId: null as string | null } : null;
+      const specSource = mcpCfg ? { mcp: mcpCfg } : { ...(r.sourceUrl ? { url: r.sourceUrl } : { path: (s.spec as { path?: string }).path }), ...((s.spec as { format?: string }).format ? { format: (s.spec as { format?: string }).format } : {}), ...((s.spec as { graphql?: unknown }).graphql ? { graphql: (s.spec as { graphql?: unknown }).graphql } : {}), ...((s.spec as { refresh?: string }).refresh ? { refresh: (s.spec as { refresh?: string }).refresh } : {}) };
       let server = await this.d.servers.bySlug(tenantId, s.slug);
       // contract / outputSchema: the file's value when set; otherwise the stored one (existing servers keep v1), new servers get the default
       const stored = server ? parseExposure(server.exposure) : null;
@@ -237,7 +273,7 @@ export class ConfigSync {
             slug: s.slug,
             name: s.name ?? s.slug,
             description: s.description ?? '',
-            spec: { bytes: r.bytes, sourceUrl: r.sourceUrl, ...((s.spec as { format?: string }).format ? { formatHint: (s.spec as { format?: string }).format as never } : {}) },
+            spec: { bytes: r.bytes!, sourceUrl: r.sourceUrl, ...(s.mcp ? { contentType: 'application/json', formatHint: 'mcp-tools' as never } : (s.spec as { format?: string }).format ? { formatHint: (s.spec as { format?: string }).format as never } : {}) },
             specSource,
             exposure,
             opsTools: s.opsTools ?? {},
@@ -258,7 +294,8 @@ export class ConfigSync {
             .set({ name: s.name ?? s.slug, description: s.description ?? '', spec_source: toJsonColumn(specSource), exposure: toJsonColumn(exposure), ops_tools: toJsonColumn({ ...this.d.servers.opsTools(server), ...(s.opsTools ?? {}) }), public_report: s.publicReport ? 1 : 0, overlay_path: s.overlay ?? null, status: 'active', managed_by: 'file', config_path: path, config_line: line, updated_at: this.d.clock.now() })
             .where('id', '=', server.id)
             .execute();
-          const re = await this.d.servers.reimport(tenantId, server.id, { bytes: r.bytes, sourceUrl: r.sourceUrl }, null);
+          // an MCP server's snapshot can be missing (the server was unreachable): the stored spec stays
+          const re = r.bytes ? await this.d.servers.reimport(tenantId, server.id, { bytes: r.bytes, sourceUrl: r.sourceUrl, ...(s.mcp ? { contentType: 'application/json', formatHint: 'mcp-tools' as never } : {}) }, null) : { unchanged: true };
           // an entry that no longer names an overlay file hands the overlay to the console: forget the file's hash, so
           // naming the file again later takes the overlay over (rule 4) instead of reporting drift
           if (r.overlay === null && server.overlay_file_hash !== null) await this.d.db.updateTable('servers').set({ overlay_file_hash: null }).where('tenant_id', '=', tenantId).where('id', '=', server.id).execute();

@@ -82,6 +82,11 @@ import { OAuthClientsService } from './controlplane/oauth/clients.service.js';
 import { DbSessionLookup, type ConsoleSessionLookup } from './controlplane/oauth/session.js';
 import { OAuthTokensService } from './controlplane/oauth/tokens.service.js';
 import { UpstreamOAuthService } from './controlplane/upstream-oauth/upstream-oauth.service.js';
+import { McpOAuthService } from './controlplane/upstream-oauth/mcp-oauth.service.js';
+import { McpSyncService } from './controlplane/servers/mcp-sync.service.js';
+import { McpInvoker } from './dataplane/mcp-upstream/invoker.js';
+import { McpSessionStore } from './kernel/mcp-upstream/sessions.js';
+import { UpstreamStateStore } from './kernel/mcp-upstream/state.js';
 import { CustomersService } from './controlplane/customers/customers.service.js';
 
 export interface ServiceInputs {
@@ -357,12 +362,23 @@ export function createServices(input: ServiceInputs) {
   // constructed early: the data plane's CredentialResolver reads delegated upstream tokens through it
   const isMember = async (tenantId: string, userId: string): Promise<boolean> => (await tenancy.roleOf(tenantId, userId)) !== null;
   const customers = new CustomersService(db, clock, audit);
-  const upstreamOAuth = new UpstreamOAuthService({ db, clock, envelope, coord, audit, secrets: namedSecrets.resolver(envRefs), fetch: (allowHttp) => upstreamFetchFor(allowHttp), publicUrl: config.publicUrl, pepper: config.hashPepper, isMember, customers, log: logger });
+  // MCP upstreams (NEUROUTER_MCP_UPSTREAMS, docs/mcp-upstreams.md): legacy sessions per credential owner and
+  // conversation, the era each environment speaks, OAuth against the server's own authorization server
+  const mcpOn = config.env.NEUROUTER_MCP_UPSTREAMS === 'on';
+  const mcpSessions = mcpOn ? new McpSessionStore(db, envelope, now) : null;
+  const upstreamState = new UpstreamStateStore(db);
+  const upstreamOAuth = new UpstreamOAuthService({ db, clock, envelope, coord, audit, secrets: namedSecrets.resolver(envRefs), fetch: (allowHttp) => upstreamFetchFor(allowHttp), publicUrl: config.publicUrl, pepper: config.hashPepper, isMember, customers, log: logger, ...(mcpSessions ? { sessionsGone: (t: string, e: string, o: string) => mcpSessions.deleteOwner(t, e, o) } : {}) });
+  const mcpOAuth = mcpOn ? new McpOAuthService({ db, clock, envelope, coord, audit, secrets: namedSecrets.resolver(envRefs), fetch: (allowHttp) => upstreamFetchFor(allowHttp), publicUrl: config.publicUrl, pepper: config.hashPepper, version: input.version, isMember, ...(mcpSessions ? { sessions: mcpSessions } : {}), log: logger }) : null;
+  if (mcpOAuth) upstreamOAuth.attachMcp(mcpOAuth);
   const credentials = new CredentialResolver(namedSecrets.resolver(envRefs), {
     clientCredentials: new ClientCredentialsCache(clientCredentialsFetcher(() => upstreamFetchFor(false))),
     upstreamTokens: (tenantId, environmentId, userId) => upstreamOAuth.token(tenantId, environmentId, userId),
+    ...(mcpOAuth ? { mcpTokens: mcpOAuth.token, tokenEndpoint: mcpOAuth.tokenEndpoint } : {}),
     now,
   });
+  const mcpInvoker = mcpSessions ? new McpInvoker({ fetchFor: upstreamFetchFor, sessions: mcpSessions, state: upstreamState, now, clientInfo: { name: 'neurouter', version: input.version } }) : null;
+  // the sync service is made with the control plane below; calls that find the tools changed reach it through this
+  let mcpSyncSoon: ((tenantId: string, environmentId: string, reason: string) => void) | null = null;
   const http = new HttpInvoker(upstreamFetchFor, now);
   const confirms = new ConfirmTokens(db, keyring, now);
   const cursors = CursorCodec.fromKeyring(keyring, now);
@@ -388,6 +404,9 @@ export function createServices(input: ServiceInputs) {
     credentials,
     upstreamStale: (tenantId, environmentId, userId) => upstreamOAuth.markStale(tenantId, environmentId, userId),
     http,
+    ...(mcpInvoker && mcpOAuth
+      ? { mcp: { invoker: mcpInvoker, hooks: { tokenRejected: mcpOAuth.tokenRejected, stepUp: mcpOAuth.stepUp, syncSoon: (t: string, e: string, r: string) => mcpSyncSoon?.(t, e, r) } } }
+      : {}),
     mock,
     pages,
     errors,
@@ -478,12 +497,34 @@ export function createServices(input: ServiceInputs) {
         return new Set<string>();
       }
     },
+    // MCP upstreams: a change that needs review is held on the environments it would reach without one
+    ...(mcpOn ? { upstreamGate: (serverId: string, buildId: string, environmentIds: string[]) => (mcpSync ? mcpSync.gate(serverId, buildId, environmentIds) : Promise.resolve(new Set<string>())) } : {}),
   });
   const servers = new ServersService(db, clock, coord, builds, audit, config.env.NEUROUTER_NEW_SERVER_CONTRACT);
+  let mcpSync: McpSyncService | null = null;
+  if (mcpOn) {
+    mcpSync = new McpSyncService({
+      db, clock, coord, audit, servers, builds, state: upstreamState, fetchFor: upstreamFetchFor, version: input.version, log: logger,
+      // listing uses the environment's credential as the acting user (or the shared account); without one, none
+      listHeaders: async (tenantId, environmentId, userId) => {
+        const e = (await runtime.getByEnvironmentId(tenantId, environmentId).catch(() => null))?.environment;
+        if (!e) return { ok: false, reason: 'environment not found' };
+        const { canonicalResource } = await import('./kernel/mcp-upstream/oauth-discovery.js');
+        const cred = await credentials.resolve(e.auth, { tenantId, environmentId, userId, inbound: null, publicUrl: config.publicUrl, resource: canonicalResource(e.baseUrl) }).catch(() => null);
+        const statics = await credentials.staticHeaders(e.headers, { tenantId, environmentId });
+        const base = statics.ok ? statics.headers : {};
+        if (!cred || !cred.ok) return { ok: true, headers: base, credential: 'none' };
+        return { ok: true, headers: { ...base, ...cred.headers }, query: cred.query, credential: cred.owner === 'shared' ? 'shared' : cred.required ? 'operator' : 'none' };
+      },
+    });
+    const sync = mcpSync;
+    mcpSyncSoon = (t, e, r) => sync.syncSoon(t, e, r);
+  }
   const compilerUpgrade = new CompilerUpgrade({ db, builds, audit, log: logger });
   const fetchSpec = createSpecFetcher(outboundFetch);
   const introspectGraphql = createGraphqlIntrospector(outboundFetch);
-  const configSync = new ConfigSync({ db, clock, coord, servers, settings, audit, fetchSpec, policies: policySets, tenant: async () => (await tenancy.defaultTenant())?.id ?? null });
+  const snapshotter = mcpSync;
+  const configSync = new ConfigSync({ db, clock, coord, servers, settings, audit, fetchSpec, policies: policySets, tenant: async () => (await tenancy.defaultTenant())?.id ?? null, ...(snapshotter ? { mcpSnapshot: (url: string, transport: 'auto' | 'streamable_http' | 'sse', allowHttp: boolean) => snapshotter.snapshotUrl(url, {}, transport, allowHttp) } : {}) });
   const apiKeys = new ApiKeysService(db, clock, config.hashPepper, audit, coord);
   const users = new UsersService(db, clock, audit, config, async () => (await tenancy.defaultTenant())?.id ?? null, !tenancy.multi);
   const invites = new InvitesService({ db, clock, audit, users, tenancy, pepper: config.hashPepper, publicUrl: config.publicUrl });
@@ -577,6 +618,7 @@ export function createServices(input: ServiceInputs) {
     executor: () => executor, executorHealth, startExecutor,
     builds, servers, policySets, compilerUpgrade, fetchSpec, introspectGraphql, configSync, apiKeys, users, invites,
     oauthClients, oauthTokens, authorization, consoleSessions, upstreamOAuth, customers,
+    mcpSync, mcpOAuth, mcpSessions, mcpInvoker, upstreamState,
     evals, localUrl,
     shutdown,
   };

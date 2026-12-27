@@ -9,8 +9,16 @@ export type SecretResolver = (ref: string, scope: { tenantId: string; environmen
 /** Returns the end user's delegated upstream token for an `oauth_passthrough` environment (broker mode). */
 export type UpstreamTokenSource = (tenantId: string, environmentId: string, userId: string) => Promise<string | null>;
 
+/** An `mcp_oauth` token owner: the calling user, or the environment's shared connection. */
+export type McpTokenOwner = { kind: 'user'; userId: string } | { kind: 'shared' };
+/** Returns the upstream token of an `mcp_oauth` environment for an owner (refreshed when about to expire). */
+export type McpTokenSource = (tenantId: string, environmentId: string, owner: McpTokenOwner) => Promise<string | null>;
+/** The token endpoint and resource of an MCP-upstream environment whose client-credentials token URL is discovered. */
+export type TokenEndpointDiscovery = (tenantId: string, environmentId: string) => Promise<{ tokenUrl: string; resource: string } | null>;
+
 export type CredentialOutcome =
-  | { ok: true; headers: Record<string, string>; query: Record<string, string>; required: boolean }
+  /** `owner`: whose credential this is (`user:<id>`, `shared` or `service`): upstream MCP sessions never cross owners */
+  | { ok: true; headers: Record<string, string>; query: Record<string, string>; required: boolean; owner?: string }
   | { ok: false; code: 'credential_missing'; ref: string }
   | { ok: false; code: 'upstream_auth_required'; connectUrl: string };
 
@@ -21,6 +29,8 @@ export interface CredentialContext {
   /** Inbound external-AS bearer and its audiences (forwardInboundToken, §13.4). */
   inbound?: { bearer: string; audiences: string[] } | null;
   publicUrl: string;
+  /** MCP upstreams: the canonical resource URI of the environment's endpoint (audience of a forwarded token). */
+  resource?: string;
 }
 
 /** The token endpoint answered an HTTP error (the network itself worked). */
@@ -38,9 +48,10 @@ export class TokenEndpointError extends Error {
  * Fetches a client-credentials token (RFC 6749 §4.4). An HTTP error is a TokenEndpointError; a network failure
  * rejects as the fetch does (`fetch failed` with its cause, AbortError, TimeoutError).
  */
-export function clientCredentialsFetcher(fetch: () => FetchLike): (d: UpstreamAuthDescriptor, clientSecret: string) => Promise<{ access_token: string; expires_in?: number }> {
-  return async (d, secret) => {
-    const body = new URLSearchParams({ grant_type: 'client_credentials', client_id: d.clientId ?? '', client_secret: secret, ...(d.scopes?.length ? { scope: d.scopes.join(' ') } : {}) });
+export function clientCredentialsFetcher(fetch: () => FetchLike): (d: UpstreamAuthDescriptor, clientSecret: string, resource?: string) => Promise<{ access_token: string; expires_in?: number }> {
+  return async (d, secret, resource) => {
+    // RFC 8707 `resource` (MCP upstreams): the token is for exactly that server
+    const body = new URLSearchParams({ grant_type: 'client_credentials', client_id: d.clientId ?? '', client_secret: secret, ...(d.scopes?.length ? { scope: d.scopes.join(' ') } : {}), ...(resource ? { resource } : {}) });
     const res = await fetch()(d.tokenUrl ?? '', { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json' }, body: body.toString() });
     if (!res.ok) {
       const json = (await res.json().catch(() => null)) as { error?: unknown } | null;
@@ -53,19 +64,21 @@ export function clientCredentialsFetcher(fetch: () => FetchLike): (d: UpstreamAu
 /** Client-credentials tokens cached per environment, in memory only, until expires_in − 60 s. */
 export class ClientCredentialsCache {
   private readonly cache = new Map<string, { token: string; exp: number }>();
-  constructor(private readonly fetchToken: (d: UpstreamAuthDescriptor, clientSecret: string) => Promise<{ access_token: string; expires_in?: number }>) {}
+  constructor(private readonly fetchToken: (d: UpstreamAuthDescriptor, clientSecret: string, resource?: string) => Promise<{ access_token: string; expires_in?: number }>) {}
 
-  async get(envId: string, d: UpstreamAuthDescriptor, clientSecret: string, now: number): Promise<string> {
-    const hit = this.cache.get(envId);
+  /** Keyed by environment, plus resource and scopes when a resource is given (MCP upstreams). */
+  async get(envId: string, d: UpstreamAuthDescriptor, clientSecret: string, now: number, resource?: string): Promise<string> {
+    const key = resource ? `${envId}|${resource}|${(d.scopes ?? []).join(' ')}` : envId;
+    const hit = this.cache.get(key);
     if (hit && hit.exp > now) return hit.token;
-    const t = await this.fetchToken(d, clientSecret);
-    this.cache.set(envId, { token: t.access_token, exp: now + Math.max(0, (t.expires_in ?? 3600) - 60) * 1000 });
+    const t = await this.fetchToken(d, clientSecret, resource);
+    this.cache.set(key, { token: t.access_token, exp: now + Math.max(0, (t.expires_in ?? 3600) - 60) * 1000 });
     return t.access_token;
   }
 
   clear(envId?: string): void {
-    if (envId) this.cache.delete(envId);
-    else this.cache.clear();
+    if (!envId) return this.cache.clear();
+    for (const k of [...this.cache.keys()]) if (k === envId || k.startsWith(`${envId}|`)) this.cache.delete(k);
   }
 }
 
@@ -76,7 +89,7 @@ export class ClientCredentialsCache {
 export class CredentialResolver {
   constructor(
     private readonly secrets: SecretResolver,
-    private readonly opts: { upstreamTokens?: UpstreamTokenSource; clientCredentials?: ClientCredentialsCache; now?: () => number } = {},
+    private readonly opts: { upstreamTokens?: UpstreamTokenSource; mcpTokens?: McpTokenSource; tokenEndpoint?: TokenEndpointDiscovery; clientCredentials?: ClientCredentialsCache; now?: () => number } = {},
   ) {}
 
   async resolve(auth: UpstreamAuthDescriptor, ctx: CredentialContext): Promise<CredentialOutcome> {
@@ -107,8 +120,34 @@ export class CredentialResolver {
       case 'oauth_client_credentials': {
         const cs = await sec(auth.clientSecret);
         if (!cs || !this.opts.clientCredentials) return missing(auth.clientSecret);
-        const token = await this.opts.clientCredentials.get(ctx.environmentId, auth, cs, (this.opts.now ?? Date.now)());
-        return { ok: true, headers: { authorization: `Bearer ${token}` }, query: {}, required: true };
+        // MCP upstreams: the token URL may be discovered (protected resource + authorization server metadata), and
+        // the token is asked for the server's resource
+        let d = auth;
+        let resource: string | undefined;
+        if (ctx.resource) {
+          const found = this.opts.tokenEndpoint ? await this.opts.tokenEndpoint(ctx.tenantId, ctx.environmentId) : null;
+          resource = found?.resource ?? ctx.resource;
+          if (!auth.tokenUrl) {
+            if (!found) return missing('tokenUrl (not discovered)');
+            d = { ...auth, tokenUrl: found.tokenUrl };
+          }
+        }
+        const token = await this.opts.clientCredentials.get(ctx.environmentId, d, cs, (this.opts.now ?? Date.now)(), resource);
+        return { ok: true, headers: { authorization: `Bearer ${token}` }, query: {}, required: true, owner: 'service' };
+      }
+      case 'mcp_oauth': {
+        // a token the client already holds for the upstream: only an external-issuer token whose audience names it
+        if (auth.forwardInboundToken && ctx.inbound) {
+          const audience = auth.upstreamAudience ?? ctx.resource;
+          if (audience && ctx.inbound.audiences.includes(audience)) return { ok: true, headers: { authorization: `Bearer ${ctx.inbound.bearer}` }, query: {}, required: true, owner: ctx.userId ? `user:${ctx.userId}` : 'inbound' };
+        }
+        if (auth.mode === 'shared') {
+          const token = this.opts.mcpTokens ? await this.opts.mcpTokens(ctx.tenantId, ctx.environmentId, { kind: 'shared' }) : null;
+          return token ? { ok: true, headers: { authorization: `Bearer ${token}` }, query: {}, required: true, owner: 'shared' } : missing('the shared upstream connection (an admin connects it on the environment page)');
+        }
+        const token = ctx.userId && this.opts.mcpTokens ? await this.opts.mcpTokens(ctx.tenantId, ctx.environmentId, { kind: 'user', userId: ctx.userId }) : null;
+        if (!token) return { ok: false, code: 'upstream_auth_required', connectUrl: upstreamConnectUrl(ctx.publicUrl, ctx.environmentId, auth) };
+        return { ok: true, headers: { authorization: `Bearer ${token}` }, query: {}, required: true, owner: `user:${ctx.userId}` };
       }
       case 'oauth_passthrough': {
         // external-AS mode: forward the inbound token only when its audience includes the upstream (§13.4)
@@ -150,7 +189,7 @@ export class CredentialResolver {
   /** Credential presence for environment health / console (`ok | missing | not_required`). */
   async presence(auth: UpstreamAuthDescriptor, environmentId: string, tenantId: string): Promise<'ok' | 'missing' | 'not_required'> {
     if (auth.type === 'none') return 'not_required';
-    if (auth.type === 'oauth_passthrough' || auth.type === 'login_exchange') return 'ok';
+    if (auth.type === 'oauth_passthrough' || auth.type === 'login_exchange' || auth.type === 'mcp_oauth') return 'ok';
     const ref = auth.type === 'header' ? (auth.header?.secret ?? auth.secret) : auth.type === 'query' ? (auth.query?.secret ?? auth.secret) : auth.type === 'oauth_client_credentials' ? auth.clientSecret : auth.secret;
     if (!ref) return 'missing';
     return (await this.secrets(ref, { tenantId, environmentId })) ? 'ok' : 'missing';
