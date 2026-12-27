@@ -94,6 +94,23 @@ servers:
     expect(ch.after).toMatchObject({ rev: 5, previousRev: 4, previousSource: 'console' });
   });
 
+  it('an overlay file dropped from neurouter.yaml and added back later takes the overlay over again', async () => {
+    const withOverlay = config();
+    // the entry stops naming the overlay: the console manages it and publishes its own revision
+    writeFileSync(file, withOverlay.replace(/^ {4}overlay: .*\n/m, ''));
+    expect((await t.s.services.configSync.loadFile(file)).ok).toBe(true);
+    const d = await t.json(t.admin, { url: `/api/servers/${serverId}/overlay/draft` }, 200);
+    expect(d.managedBy).toBeNull();
+    await t.s.services.servers.publishOverlay(await tenantOf(), serverId, 'overlay: 1\ntools:\n  "operationId:getPetById":\n    title: Console title\n', { message: 'console', source: 'console', createdBy: null, basedOnRev: 5 });
+    // the same overlay file is named again, unchanged since its last sync: the file wins again
+    writeFileSync(file, withOverlay);
+    const r = await t.s.services.configSync.loadFile(file);
+    expect(r.ok).toBe(true);
+    expect(r.diagnostics).not.toContainEqual(expect.objectContaining({ code: 'overlay_drift' }));
+    expect(await revisions()).toEqual(['1:file', '2:api', '3:file', '4:console', '5:file', '6:console', '7:file']);
+    expect(await audits('overlay.file_takeover')).toHaveLength(2);
+  });
+
   async function tenantOf(): Promise<string> {
     return (await t.s.services.dbs.main.db.selectFrom('servers').select('tenant_id').where('id', '=', serverId).executeTakeFirstOrThrow()).tenant_id;
   }

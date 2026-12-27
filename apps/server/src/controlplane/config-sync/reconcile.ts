@@ -259,6 +259,9 @@ export class ConfigSync {
             .where('id', '=', server.id)
             .execute();
           const re = await this.d.servers.reimport(tenantId, server.id, { bytes: r.bytes, sourceUrl: r.sourceUrl }, null);
+          // an entry that no longer names an overlay file hands the overlay to the console: forget the file's hash, so
+          // naming the file again later takes the overlay over (rule 4) instead of reporting drift
+          if (r.overlay === null && server.overlay_file_hash !== null) await this.d.db.updateTable('servers').set({ overlay_file_hash: null }).where('tenant_id', '=', tenantId).where('id', '=', server.id).execute();
           const overlayPublished = r.overlay !== null ? await this.syncOverlay(tenantId, server, r.overlay, s.overlay ?? 'overlay', out) : false;
           if (!re.unchanged || overlayPublished) out.servers.updated.push(s.slug);
           server = await this.d.servers.get(tenantId, server.id);
