@@ -8,6 +8,7 @@ export * from './overlays.js';
 export * from './environments.js';
 export * from './policies.js';
 export * from './servers.js';
+export * from './mcp-upstreams.js';
 export * from './tools.js';
 export * from './keys.js';
 export * from './tasks.js';

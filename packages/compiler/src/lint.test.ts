@@ -38,7 +38,9 @@ describe('lint', () => {
     const r = lint([tool()]);
     expect(r.score).toBe(100);
     expect(r.findings).toEqual([]);
-    expect(Object.values(LINT_WEIGHTS).reduce((a, b) => a + b, 0)).toBe(100);
+    // MCP rules are scored only on builds with MCP tools (the score is normalized over the rules present)
+    const { risk_disagrees: _r, description_suspicious: _d, ...base } = LINT_WEIGHTS;
+    expect(Object.values(base).reduce((a, b) => a + b, 0)).toBe(100);
   });
 
   it('description_present / description_actionable', () => {

@@ -344,6 +344,7 @@ export async function handleMockRequest(model: MockModel, store: MockStateStore 
   const [rawPath, qs] = req.path.split('?', 2) as [string, string | undefined];
   const query: Record<string, string | string[] | undefined> = { ...(req.query ?? {}) };
   if (qs) for (const [k, v] of new URLSearchParams(qs)) query[k] = query[k] === undefined ? v : ([] as string[]).concat(query[k] as string | string[], v);
+  if (model.kind === 'mcp') return problem(404, 'Not Found', 'An MCP upstream mock answers tool calls, not HTTP requests');
   if (model.kind === 'graphql') {
     if (rawPath.replace(/\/$/, '') !== model.endpointPath.replace(/\/$/, '')) return problem(404, 'Not Found', `No GraphQL endpoint at ${rawPath}`);
     const body = isObj(req.body) ? req.body : { query: firstQuery(query, 'query'), variables: undefined };

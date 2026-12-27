@@ -3,6 +3,7 @@ import { BuildStatus, ServerKind, SpecFormat } from '../domain/enums.js';
 import { Diagnostic, LintReport } from '../domain/tool-model.js';
 import { CursorQuery, Id, IdParams, IsoDateTime, JobAccepted, Page, Ref, Slug } from './common.js';
 import { endpoint } from './endpoint.js';
+import { McpPreviewInfo, McpPreviewSource } from './mcp-upstreams.js';
 import { OverlayPatchOp } from '../overlay/schema.js';
 
 /* ------------------------------------------------------------------ spec revisions (§14.5) */
@@ -105,6 +106,8 @@ export const SpecPreviewSource = z.union([
     /** Headers sent with the introspection request only (e.g. Authorization); never stored. */
     headers: z.array(z.object({ name: IntrospectionHeaderName, value: z.string().max(8192) })).max(10).optional(),
   }),
+  /** An existing MCP server: its tool list is the spec (docs/mcp-upstreams.md; needs NEUROUTER_MCP_UPSTREAMS). */
+  McpPreviewSource,
 ]);
 export type SpecPreviewSource = z.infer<typeof SpecPreviewSource>;
 
@@ -143,7 +146,7 @@ export type PreviewToolRow = z.infer<typeof PreviewToolRow>;
  * OpenAPI `servers[0].url` with the credential type its security schemes ask for. Null when the spec gives nothing usable.
  */
 export const PreviewEnvironmentHint = z.object({
-  source: z.enum(['graphql_endpoint', 'openapi_servers']),
+  source: z.enum(['graphql_endpoint', 'openapi_servers', 'mcp_server']),
   baseUrl: z.string(),
   /** GraphQL: the path tool calls POST to (appended to the environment's base URL). */
   endpointPath: z.string().nullable(),
@@ -176,6 +179,8 @@ export const SpecPreview = z.object({
   overlayDraftYaml: z.string(),
   diff: SpecChangeSummary.nullable(),
   environmentHint: PreviewEnvironmentHint.nullable(),
+  /** MCP upstream imports: what the probe and auth discovery found (absent for other kinds). */
+  mcp: McpPreviewInfo.optional(),
   expiresAt: IsoDateTime,
 });
 export type SpecPreview = z.infer<typeof SpecPreview>;

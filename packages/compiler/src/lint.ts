@@ -28,6 +28,9 @@ export const LINT_WEIGHTS: Record<LintRule, number> = {
   first_sentence: 4,
   description_length: 2,
   enum_in_schema: 2,
+  // MCP upstreams: scored only when the build has MCP tools
+  risk_disagrees: 2,
+  description_suspicious: 6,
 };
 
 /** The contract-2 description of a tool should stay within this many characters. */
@@ -102,6 +105,17 @@ export function lint(tools: ToolDef[], opts: LintOptions = {}): LintReport {
       else if (n++ < MAX_FINDINGS_PER_RULE) findings.push({ rule, severity: 'warning', tool: t.name, message: problem });
     }
     add(rule, ok / visible.length, `${ok}/${visible.length} ${label}`);
+  };
+
+  const perToolOf = (list: ToolDef[], rule: LintRule, pass: (t: ToolDef) => string | null, label: string, fix?: (t: ToolDef) => Array<Record<string, unknown>>) => {
+    let ok = 0;
+    let n = 0;
+    for (const t of list) {
+      const problem = pass(t);
+      if (problem === null) ok++;
+      else if (n++ < MAX_FINDINGS_PER_RULE) findings.push({ rule, severity: 'warning', tool: t.name, message: problem, ...(fix ? { fix: fix(t) } : {}) });
+    }
+    add(rule, ok / list.length, `${ok}/${list.length} ${label}`);
   };
 
   perTool(
@@ -279,6 +293,13 @@ export function lint(tools: ToolDef[], opts: LintOptions = {}): LintReport {
       }
     }
     add('enum_in_schema', visible.length ? ok / visible.length : 1, `${ok}/${visible.length} tools keep allowed values in the schema`);
+  }
+
+  // MCP upstreams (docs/mcp-upstreams.md): only builds with MCP tools are scored on these
+  const mcp = visible.filter((t) => t.binding.type === 'mcp');
+  if (mcp.length) {
+    perToolOf(mcp, 'risk_disagrees', (t) => (t.binding.type === 'mcp' && t.binding.upstream.riskNote && !t.overlayApplied.length ? t.binding.upstream.riskNote : null), 'MCP tools whose risk agrees with the server', (t) => [{ op: 'set', selector: t.key, field: 'risk', value: { readOnly: true, write: false, destructive: false } }]);
+    perToolOf(mcp, 'description_suspicious', (t) => (t.binding.type === 'mcp' && t.binding.upstream.suspicious?.length ? `the description has text that looks like instructions to the model: "${t.binding.upstream.suspicious[0]}"` : null), 'MCP tool descriptions read as plain descriptions');
   }
 
   const total = rules.reduce((s, r) => s + r.weight, 0);

@@ -111,7 +111,13 @@ export interface GraphqlMockModel {
   endpointPath: string;
 }
 
-export type MockModel = OpenApiMockModel | GraphqlMockModel;
+/** An MCP upstream's schema mock (`mcp/mock.ts`). */
+export interface McpMockModel {
+  kind: 'mcp';
+  tools: Record<string, { outputSchema?: JsonSchema }>;
+}
+
+export type MockModel = OpenApiMockModel | GraphqlMockModel | McpMockModel;
 
 const isParamSeg = (s: string) => /^\{[^{}]+\}$/.test(s);
 /**

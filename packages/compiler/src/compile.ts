@@ -8,6 +8,8 @@ import { parse as parseYaml } from 'yaml';
 import type { GraphQLSchema } from 'graphql';
 import type { CompileInput, Diagnostic, LintReport, SpecFormat, ToolDef } from '@neurouter/shared';
 import { compileGraphql, loadGraphqlSchema } from './graphql/compile-graphql.js';
+import { compileMcp } from './mcp/compile-mcp.js';
+import { isSnapshotDoc, readSnapshot } from './mcp/snapshot.js';
 import { checkExamples } from './describe.js';
 import { lint } from './lint.js';
 import { applyMockOrder, buildMockModel, type MockModel } from './mock/model.js';
@@ -83,6 +85,8 @@ export function detectSpec(bytes: Uint8Array, hint?: CompileInput['spec']['forma
   } catch {
     doc = undefined;
   }
+  if (isSnapshotDoc(doc)) return { format: 'mcp-tools', text, doc: doc as Obj };
+  if (hint === 'mcp-tools') return { format: null, text, error: `not an MCP tool snapshot (no "format": "mcp-tools/1")` };
   if (isObj(doc) && (isObj(doc.__schema) || (isObj(doc.data) && isObj(doc.data.__schema)))) return { format: 'graphql-introspection', text };
   if (hint === 'graphql-introspection') return { format: null, text, error: 'not a GraphQL introspection result (no __schema)' };
   if (doc === undefined && !/^\s*(openapi|swagger)\s*:/m.test(text) && /\b(type\s+\w+|schema)\s*(@\w+[^{]*)?\{/.test(text)) {
@@ -226,7 +230,18 @@ async function compileUnsafe(input: CompileInput, hooks: CompileHooks): Promise<
   let base: { tools: ToolDef[]; operationCount: number; title: string; apiVersion: string | null; serverUrl: string | null; authHint: AuthHint | null };
   let gqlSchema: GraphQLSchema | null = null;
   let mockModel: MockModel | null;
-  if (format === 'graphql-sdl' || format === 'graphql-introspection') {
+  if (format === 'mcp-tools') {
+    const read = readSnapshot(det.doc);
+    if ('error' in read) return fail(format, { severity: 'error', code: 'spec_invalid', message: read.error });
+    stage('parse', 'ok');
+    stage('validate', 'running');
+    stage('validate', 'ok');
+    stage('normalize', 'running');
+    const out = compileMcp(read.snapshot, { maxTools, ...(input.spec.mcp?.annotationTrust ? { annotationTrust: input.spec.mcp.annotationTrust } : {}) });
+    diagnostics.push(...out.diagnostics);
+    base = { tools: out.tools, operationCount: out.operationCount, title: out.title, apiVersion: out.apiVersion, serverUrl: out.serverUrl, authHint: null };
+    mockModel = out.mockModel;
+  } else if (format === 'graphql-sdl' || format === 'graphql-introspection') {
     try {
       gqlSchema = loadGraphqlSchema(det.text, format);
     } catch (e) {

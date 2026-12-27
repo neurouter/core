@@ -14,6 +14,30 @@ import { BuildRow } from './specs.js';
 const HttpUrl = z.url({ protocol: /^https?$/ });
 const HeaderName = z.string().regex(/^[A-Za-z0-9!#$%&'*+.^_`|~-]{1,128}$/, 'invalid header name');
 
+/**
+ * `mcp_oauth` (docs/mcp-upstreams.md): Neurouter registers at the MCP server's authorization server (pre-registered
+ * client, client ID metadata document or dynamic registration) and each user signs in once (`per_user`), or an
+ * admin connects one account everybody uses (`shared`).
+ */
+export const McpOAuthIn = z.object({
+  type: z.literal('mcp_oauth'),
+  mode: z.enum(['per_user', 'shared']).default('per_user'),
+  /** auto = pre-registered when `clientId` is set, else a client ID metadata document when supported, else dynamic registration */
+  registration: z.enum(['auto', 'preregistered', 'cimd', 'dcr']).default('auto'),
+  clientId: z.string().min(1).max(512).optional(),
+  clientSecretRef: SecretRefString.optional(),
+  /** Scopes asked for in addition to the ones the server names. */
+  scopes: z.array(z.string().min(1).max(200)).max(50).optional(),
+  /** The authorization server, pinned at first discovery (a later discovery naming another one is refused). */
+  issuer: HttpUrl.optional(),
+  /** Forward an inbound external-issuer token whose audience names the upstream instead (off by default). */
+  forwardInboundToken: z.boolean().optional(),
+  /** The audience a forwarded token must carry; default: the upstream's canonical resource URI. */
+  upstreamAudience: z.string().max(2048).optional(),
+  access: z.literal('members').default('members'),
+});
+export type McpOAuthIn = z.infer<typeof McpOAuthIn>;
+
 /** Upstream credential descriptor as sent by the console: secret **references** only, never values. */
 export const UpstreamAuthIn = z.discriminatedUnion('type', [
   z.object({ type: z.literal('none') }),
@@ -21,7 +45,8 @@ export const UpstreamAuthIn = z.discriminatedUnion('type', [
   z.object({ type: z.literal('header'), headerName: HeaderName, secretRef: SecretRefString }),
   z.object({ type: z.literal('query'), paramName: z.string().min(1).max(128), secretRef: SecretRefString }),
   z.object({ type: z.literal('basic'), username: z.string().min(1).max(256), secretRef: SecretRefString }),
-  z.object({ type: z.literal('oauth_client_credentials'), tokenUrl: HttpUrl, clientId: z.string().min(1), clientSecretRef: SecretRefString, scopes: z.array(z.string()).default([]), audience: z.string().optional() }),
+  /** `tokenUrl` may be left out on an MCP-upstream environment: it is discovered from the server (docs/mcp-upstreams.md). */
+  z.object({ type: z.literal('oauth_client_credentials'), tokenUrl: HttpUrl.optional(), clientId: z.string().min(1), clientSecretRef: SecretRefString, scopes: z.array(z.string()).default([]), audience: z.string().optional() }),
   z.object({
     type: z.literal('oauth_passthrough'),
     /** broker: users connect once via the API's AS; forward_inbound: forward the external-AS JWT (§13.4). */
@@ -35,6 +60,8 @@ export const UpstreamAuthIn = z.discriminatedUnion('type', [
   }),
   /** Per-user sign-in through the API's own login call (no OAuth server upstream); see LoginExchangeConfig. */
   z.object({ type: z.literal('login_exchange'), login: LoginExchangeConfig, access: EnvAccess.default('customers') }),
+  /** OAuth through the upstream MCP server's own authorization server, found by discovery (docs/mcp-upstreams.md). */
+  McpOAuthIn,
 ]);
 export type UpstreamAuthIn = z.infer<typeof UpstreamAuthIn>;
 
@@ -47,7 +74,7 @@ export const UpstreamAuthOut = z.discriminatedUnion('type', [
   z.object({ type: z.literal('header'), headerName: z.string(), secretRef: z.string() }).extend(SecretState.shape),
   z.object({ type: z.literal('query'), paramName: z.string(), secretRef: z.string() }).extend(SecretState.shape),
   z.object({ type: z.literal('basic'), username: z.string(), secretRef: z.string() }).extend(SecretState.shape),
-  z.object({ type: z.literal('oauth_client_credentials'), tokenUrl: z.string(), clientId: z.string(), clientSecretRef: z.string(), scopes: z.array(z.string()), audience: z.string().optional() }).extend(SecretState.shape),
+  z.object({ type: z.literal('oauth_client_credentials'), tokenUrl: z.string().optional(), clientId: z.string(), clientSecretRef: z.string(), scopes: z.array(z.string()), audience: z.string().optional() }).extend(SecretState.shape),
   z
     .object({
       type: z.literal('oauth_passthrough'),
@@ -72,6 +99,28 @@ export const UpstreamAuthOut = z.discriminatedUnion('type', [
       /** The current user's own upstream sign-in. */
       connected: z.boolean(),
       connectUrl: z.string(),
+    })
+    .extend(SecretState.shape),
+  z
+    .object({
+      type: z.literal('mcp_oauth'),
+      mode: z.enum(['per_user', 'shared']),
+      registration: z.enum(['auto', 'preregistered', 'cimd', 'dcr']),
+      clientId: z.string().optional(),
+      clientSecretRef: z.string().optional(),
+      scopes: z.array(z.string()),
+      issuer: z.string().optional(),
+      forwardInboundToken: z.boolean(),
+      upstreamAudience: z.string().optional(),
+      access: z.literal('members'),
+      /** per_user: the current user's own connection; shared: the shared connection */
+      connected: z.boolean(),
+      connectUrl: z.string().nullable(),
+      /** How Neurouter registered at the authorization server, and when (null before the first sign-in). */
+      registered: z.object({ method: z.enum(['preregistered', 'cimd', 'dcr']), at: IsoDateTime }).nullable(),
+      /** The scopes the viewer's (or the shared) grant holds. */
+      grantedScopes: z.array(z.string()),
+      shared: z.object({ connected: z.boolean(), by: z.string().nullable(), at: IsoDateTime.nullable() }).nullable(),
     })
     .extend(SecretState.shape),
 ]);
@@ -184,6 +233,8 @@ export const PinBuildBody = z.object({
   buildId: Id,
   /** Pin even though the environment's published policies do not validate against the build (audited). */
   acknowledgePolicyErrors: z.boolean().optional(),
+  /** MCP upstreams: pin a build whose upstream changes need review (audited as `upstream_mcp.change_accepted`). */
+  acknowledgeUpstreamChanges: z.boolean().optional(),
 });
 export const SetSecretBody = z.object({ value: z.string().min(1).max(8192) });
 export type SetSecretBody = z.infer<typeof SetSecretBody>;

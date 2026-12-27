@@ -4,6 +4,7 @@ import { OPS_TOOLS } from '../mcp/tool-names.js';
 import { ConfigLocation, CursorQuery, Id, IdParams, IsoDateTime, Items, JobAccepted, Page, Slug, queryArray, queryOptional } from './common.js';
 import { endpoint } from './endpoint.js';
 import { EnvironmentCreate } from './environments.js';
+import { McpAnnotationTrust, McpTransport } from './mcp-upstreams.js';
 import { OverlayRevisionRow } from './overlays.js';
 import { ReadinessSummary } from './readiness.js';
 import { BuildRow, SpecRevisionRow, SpecSourceIn } from './specs.js';
@@ -78,7 +79,8 @@ export const ServerCreateFromSource = z.object({
   slug: Slug,
   name: z.string().min(1).max(100),
   description: z.string().max(2000).optional(),
-  source: SpecSourceIn,
+  /** `mcp`: an existing MCP server by URL (docs/mcp-upstreams.md; needs NEUROUTER_MCP_UPSTREAMS). */
+  source: z.union([SpecSourceIn, z.object({ mcp: z.object({ url: z.url({ protocol: /^https?$/ }), transport: McpTransport.optional(), annotationTrust: McpAnnotationTrust.optional() }) })]),
   format: z.enum(['openapi', 'graphql-sdl', 'graphql-introspection']).optional(),
   graphql: GraphqlOptions.optional(),
   environments: z.array(EnvironmentCreate).max(10).optional(),

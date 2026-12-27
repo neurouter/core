@@ -148,6 +148,25 @@ describe('neurouter.yaml schema', () => {
     expect(ok({ type: 'oauth_passthrough' }).join('\n')).toMatch(/broker mode/);
   });
 
+  it('MCP servers: exactly one of spec and mcp; mcp_oauth only on MCP servers; tokenUrl discovered only for MCP', () => {
+    const server = (extra: Record<string, unknown>, auth: Record<string, unknown> = { type: 'none' }) => ({ version: 1, servers: [{ slug: 'tracker', name: 'Tracker', ...extra, environments: [{ slug: 'prod', kind: 'prod', baseUrl: 'https://mcp.example.test/mcp', auth }] }] });
+    const issues = (o: unknown) => {
+      const r = NeurouterYaml.safeParse(o);
+      return r.success ? [] : r.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`);
+    };
+    const mcp = { mcp: { url: 'https://mcp.example.test/mcp', sync: { interval: '1h', accept: 'none' }, annotationTrust: 'verify', sourceEnvironment: 'prod' } };
+    expect(issues(server(mcp))).toEqual([]);
+    expect(issues(server(mcp, { type: 'mcp_oauth', mcp_oauth: { mode: 'shared' } }))).toEqual([]);
+    expect(issues(server(mcp, { type: 'mcp_oauth', mcp_oauth: { mode: 'per_user', registration: 'preregistered', clientId: 'c', clientSecret: 'env:CS' } }))).toEqual([]);
+    expect(issues(server(mcp, { type: 'oauth_client_credentials', oauth_client_credentials: { clientId: 'c', clientSecret: 'env:CS' } }))).toEqual([]);
+    expect(issues(server({}))).not.toEqual([]);
+    expect(issues(server({ ...mcp, spec: { url: 'https://x.example.test/openapi.json' } }))).not.toEqual([]);
+    expect(issues(server({ spec: { url: 'https://x.example.test/openapi.json' } }, { type: 'mcp_oauth' }))).not.toEqual([]);
+    expect(issues(server({ spec: { url: 'https://x.example.test/openapi.json' } }, { type: 'oauth_client_credentials', oauth_client_credentials: { clientId: 'c', clientSecret: 'env:CS' } }))).not.toEqual([]);
+    expect(issues(server({ mcp: { ...mcp.mcp, sourceEnvironment: 'nope' } }))).not.toEqual([]);
+    expect(JSON.stringify(neurouterYamlJsonSchema())).toContain('mcp_oauth');
+  });
+
   it('exports a JSON Schema', () => {
     const s = neurouterYamlJsonSchema();
     expect(s.title).toBe('neurouter.yaml');

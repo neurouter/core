@@ -5,14 +5,16 @@ import * as z from 'zod';
  * Each enum is a zod schema plus its inferred type (`X.options` is the value list).
  */
 
-export const ServerKind = z.enum(['openapi', 'graphql']);
+/** `mcp`: an existing MCP server reached by URL (docs/mcp-upstreams.md). */
+export const ServerKind = z.enum(['openapi', 'graphql', 'mcp']);
 export type ServerKind = z.infer<typeof ServerKind>;
 
-export const SpecFormat = z.enum(['openapi-3.0', 'openapi-3.1', 'graphql-sdl', 'graphql-introspection']);
+/** `mcp-tools`: a canonical snapshot of an MCP server's tool list (docs/mcp-upstreams.md). */
+export const SpecFormat = z.enum(['openapi-3.0', 'openapi-3.1', 'graphql-sdl', 'graphql-introspection', 'mcp-tools']);
 export type SpecFormat = z.infer<typeof SpecFormat>;
 
 /** User-facing spec format hint (`spec.format` in neurouter.yaml). */
-export const SpecFormatHint = z.enum(['openapi', 'graphql-sdl', 'graphql-introspection']);
+export const SpecFormatHint = z.enum(['openapi', 'graphql-sdl', 'graphql-introspection', 'mcp-tools']);
 export type SpecFormatHint = z.infer<typeof SpecFormatHint>;
 
 export const ResourceStatus = z.enum(['active', 'disabled', 'removed_from_config']);
@@ -60,7 +62,7 @@ export type OutputSchemaMode = z.infer<typeof OutputSchemaMode>;
 export const ConfirmMode = z.enum(['none', 'elicit', 'deny_without_elicitation']);
 export type ConfirmMode = z.infer<typeof ConfirmMode>;
 
-export const UpstreamAuthType = z.enum(['none', 'bearer', 'header', 'query', 'basic', 'oauth_passthrough', 'oauth_client_credentials', 'login_exchange']);
+export const UpstreamAuthType = z.enum(['none', 'bearer', 'header', 'query', 'basic', 'oauth_passthrough', 'oauth_client_credentials', 'login_exchange', 'mcp_oauth']);
 /**
  * Who may connect to an environment with per-user sign-in: `members` of the organization (a Neurouter
  * account), or `customers`: anyone who can sign in to the API itself (no Neurouter account).
@@ -69,7 +71,7 @@ export const EnvAccess = z.enum(['members', 'customers']);
 export type EnvAccess = z.infer<typeof EnvAccess>;
 export type UpstreamAuthType = z.infer<typeof UpstreamAuthType>;
 
-export const ToolKind = z.enum(['http', 'graphql', 'composite']);
+export const ToolKind = z.enum(['http', 'graphql', 'composite', 'mcp']);
 export type ToolKind = z.infer<typeof ToolKind>;
 
 export const BuildStatus = z.enum(['ok', 'error']);

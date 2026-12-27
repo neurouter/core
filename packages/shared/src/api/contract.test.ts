@@ -67,6 +67,9 @@ const SPEC_KEYS = [
   'policies.simulate', 'policies.simulation', 'policies.analyze',
   // overlay editor (console overlay editing spec)
   'overlays.impact', 'overlays.searchPreview', 'overlays.selectors', 'tools.byKey',
+  // MCP upstreams (docs/mcp-upstreams.md)
+  'mcpUpstreams.sync', 'mcpUpstreams.get', 'mcpUpstreams.update', 'mcpUpstreams.accept', 'mcpUpstreams.authDiscovery', 'mcpUpstreams.authRefresh',
+  'mcpUpstreams.acceptIssuer', 'mcpUpstreams.sharedConnect', 'mcpUpstreams.sharedDisconnect', 'mcpUpstreams.connections', 'mcpUpstreams.revokeConnection',
 ] as const;
 
 /** Keys of §14 that are aliases of another key (registered once). */
