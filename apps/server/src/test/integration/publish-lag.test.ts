@@ -68,11 +68,19 @@ describe.each([['sqlite', ''], ...(PG ? [['postgres', PG]] : [])])('publish lag 
     for (const c of plain) expect(await names(c)).toContain('get_inventory');
     const heard = replicas.map(() => 0);
     const seen: string[] = [];
-    const t0 = Date.now();
+    let t0 = Date.now();
     const offs = replicas.map((r, i) => r.services.bus.subscribe((e) => {
       heard[i]!++;
-      seen.push(`${i} +${Date.now() - t0}ms ${JSON.stringify(e)} ${new Error().stack?.split('\n').slice(2, 12).join(' | ')}`);
+      seen.push(`replica ${i} +${Date.now() - t0}ms ${JSON.stringify(e)}`);
     }));
+    // earlier changes (the import, its key) may still be on their way: start from a quiet moment
+    for (let i = 0; i < 20; i++) {
+      heard.fill(0);
+      await new Promise((r) => setTimeout(r, 600));
+      if (heard.every((n) => n === 0)) break;
+    }
+    seen.length = 0;
+    t0 = Date.now();
     try {
       const d = await cons.json(cons.admin, { url: `/api/servers/${serverId}/overlay/draft` }, 200);
       await cons.json(cons.admin, { method: 'PATCH', url: `/api/servers/${serverId}/overlay/draft`, payload: { yaml: 'overlay: 1\ntools:\n  "operationId:getInventory":\n    name: stock_levels\n' }, headers: { 'if-match': d.etag } }, 200);
