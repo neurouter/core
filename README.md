@@ -263,4 +263,6 @@ Local dev uses SQLite (no Docker). Production uses Postgres with pgvector.
 
 Console sign-in (Google, GitHub, Microsoft, any OIDC provider, one-time links): [docs/sign-in.md](docs/sign-in.md). IdP groups and claims for policies: [docs/groups-and-claims.md](docs/groups-and-claims.md). Turning policies on or off (`NEUROUTER_POLICIES`), script-run policies and policy outcomes in dry runs: [docs/policy-engine.md](docs/policy-engine.md). Policies (shorthand and Cedar, org and environment layers, revisions, CLI): [docs/policies.md](docs/policies.md).
 
+Existing remote MCP servers as upstreams (`NEUROUTER_MCP_UPSTREAMS=on`, Helm `mcpUpstreams.enabled`; off by default): [docs/mcp-upstreams.md](docs/mcp-upstreams.md).
+
 See [SECURITY.md](SECURITY.md) for the code-mode threat model.

@@ -24,6 +24,9 @@ before it. The result lists what was `done`, what `failed`, and what was `not_ru
   with the embedded executor (the default) and with a remote executor of the same version. A remote executor that
   is too old is refused with "cannot suspend scripts", and nothing runs.
 - One-call approvals need no executor: they work in every exposure.
+- Tools of an [MCP upstream](mcp-upstreams.md) work like any other tool. Their writes can wait for approval, and the
+  approved call is sent to the upstream once. A write retried after the upstream ended its session (404) is the
+  same approved call, not a second one.
 
 ## Writing approval policies
 

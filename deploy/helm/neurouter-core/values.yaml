@@ -20,6 +20,9 @@ issueUrl: ""
 # read-only and argument validation still apply.
 policies:
   enabled: true
+# Existing remote MCP servers as upstreams (NEUROUTER_MCP_UPSTREAMS; docs/mcp-upstreams.md). Off by default.
+mcpUpstreams:
+  enabled: false
 
 database:
   # Postgres URL (pgvector extension required). Use existingSecret in production.

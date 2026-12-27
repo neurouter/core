@@ -13,6 +13,7 @@ data:
   NEUROUTER_ISSUE_URL: {{ . | quote }}
   {{- end }}
   NEUROUTER_POLICIES: {{ if eq (toString .Values.policies.enabled) "false" }}"off"{{ else }}"on"{{ end }}
+  NEUROUTER_MCP_UPSTREAMS: {{ if eq (toString (.Values.mcpUpstreams).enabled) "true" }}"on"{{ else }}"off"{{ end }}
   TRUST_PROXY: "true"
   SERVE_WEB: "true"
   DB_POOL_MAX: {{ .Values.database.poolMax | quote }}
