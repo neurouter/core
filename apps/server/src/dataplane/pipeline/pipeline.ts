@@ -727,7 +727,8 @@ export class Pipeline {
 
     // 7b quotas (extensions.quotas, spec §6.2): a denial fails like a rate limit (audit `denied_rate_limit`, the
     // decision's code as reason) with the tool error `quota_exceeded`; the trail step is `rate_limit` (`quota:<code>`)
-    if (this.d.quotas) {
+    // Admin MCP calls have their own limits (step 7) and are not tool calls of the plan
+    if (this.d.quotas && !system) {
       const tenant = ctx.tenant ?? (await this.d.tenantRef?.(ctx.tenantId)) ?? null;
       const q = tenant ? await this.d.quotas.check(tenant, { kind: 'tool_call', via: quotaVia(ctx) }) : null;
       if (q && !q.allowed) {

@@ -234,6 +234,8 @@ export function createServices(input: ServiceInputs) {
   };
   const archive = input.archive !== undefined ? input.archive : createArchiveStore(config.env.AUDIT_ARCHIVE_URL);
   const postCommit: Array<(rows: readonly CommittedAuditRow[]) => void> = [];
+  /** The Admin MCP's system server (set once it exists below): its calls are not metered as tool calls. */
+  const systemServer: { is: (tenantId: string, id: string) => Promise<boolean> } = { is: async () => false };
   const auditStoreRaw: AuditStore =
     input.auditStore ??
     new SqlAuditStore(dbs.audit.db, dbs.audit.dialect, {
@@ -249,7 +251,11 @@ export function createServices(input: ServiceInputs) {
         metrics.observeAudit(rows);
         void recordUsage(db, rows).catch((err: unknown) => logger.warn({ err }, 'usage_daily update failed'));
         void Promise.resolve()
-          .then(() => usage.record(rows.filter((r) => r.kind === 'tool_call').map((r) => ({ tenantId: r.tenant_id, meter: 'tool_calls' as const, value: 1, at: Number(r.ts), dedupKey: r.id }))))
+          .then(async () => {
+            const calls = [];
+            for (const r of rows) if (r.kind === 'tool_call' && !(r.server_id && (await systemServer.is(r.tenant_id, r.server_id)))) calls.push(r);
+            return usage.record(calls.map((r) => ({ tenantId: r.tenant_id, meter: 'tool_calls' as const, value: 1, at: Number(r.ts), dedupKey: r.id })));
+          })
           .catch((err: unknown) => logger.warn({ err }, 'usage sink failed'));
         for (const h of postCommit) {
           try {
@@ -561,6 +567,7 @@ export function createServices(input: ServiceInputs) {
   const apiKeys = new ApiKeysService(db, clock, config.hashPepper, audit, coord);
   const adminMcp = new AdminMcpService({ db, clock, coord, settings, builds, audit, apiKeys, tenancy, publicUrl: config.publicUrl, mode: config.env.NEUROUTER_ADMIN_MCP, version: input.version, host: ext.adminApi?.endpoints ?? [], logger });
   adminMcpRef = adminMcp;
+  systemServer.is = (tenantId, id) => adminMcp.isSystemId(tenantId, id);
   const users = new UsersService(db, clock, audit, config, async () => (await tenancy.defaultTenant())?.id ?? null, !tenancy.multi);
   const invites = new InvitesService({ db, clock, audit, users, tenancy, pepper: config.hashPepper, publicUrl: config.publicUrl });
 

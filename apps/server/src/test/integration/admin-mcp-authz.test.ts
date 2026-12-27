@@ -14,7 +14,7 @@ import { newId } from '../../kernel/lib/ids.js';
 import { consoleOn, PETSTORE, type TestContext, type TestUser } from '../fakes/app-context.js';
 import { bootServer } from '../fakes/server.js';
 import { adminClient, call } from '../fakes/admin-mcp.js';
-import { FakeMultiTenantResolver, seedMember, seedTenant } from '../fakes/extensions.js';
+import { FakeMultiTenantResolver, FakeQuotaEnforcer, RecordingUsageSink, seedMember, seedTenant } from '../fakes/extensions.js';
 
 const B = '00000000-0000-7000-8000-0000000000b7';
 
@@ -218,6 +218,31 @@ describe('Admin MCP deployment switches', () => {
       expect(w.r.isError).toBe(true);
       expect(w.text).toMatch(/policies are off/);
       await agent.close();
+    } finally {
+      await s.close();
+    }
+  }, 120_000);
+});
+
+describe('Admin MCP and plan quotas', () => {
+  it('admin calls are neither checked against tool-call quotas nor metered as tool calls, and the host sets the limits', async () => {
+    const quotas = new FakeQuotaEnforcer().deny('tool_call');
+    const usage = new RecordingUsageSink();
+    const s = await bootServer({ NEUROUTER_ADMIN_MCP: 'on', NEUROUTER_CONFIG: '' }, { quotas, usage, adminApi: { limits: async () => ({ readsPerMinute: 2, writesPerMinute: 1, orgPerMinute: 100 }) } });
+    try {
+      const t = await consoleOn(s);
+      await t.json(t.admin, { method: 'PATCH', url: '/api/admin-mcp', payload: { enabled: true } }, 200);
+      const { token } = await t.json(t.admin, { method: 'POST', url: '/api/admin-mcp/keys', payload: { name: 'q', scopes: ['admin:read'] } }, 200);
+      const agent = await adminClient(s, token);
+      const first = await call(agent, 'list_servers');
+      expect(first.r.isError, first.text).toBeFalsy();
+      expect((await call(agent, 'list_servers')).r.isError).toBeFalsy();
+      // the host's limit (2 reads per minute), not the default 120
+      expect((await call(agent, 'list_servers')).e.error?.code).toBe('rate_limited');
+      await agent.close();
+      await s.services.auditStore.flush();
+      expect(quotas.calls.filter((c) => c.op.kind === 'tool_call')).toEqual([]);
+      expect(usage.events.filter((e) => e.meter === 'tool_calls')).toEqual([]);
     } finally {
       await s.close();
     }
