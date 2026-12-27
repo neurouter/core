@@ -5,6 +5,7 @@ import { environmentEndpoints, writeSwitchEndpoints } from './environments.js';
 import { evalEndpoints, readinessEndpoints, suggestionEndpoints } from './evals.js';
 import { inboxEndpoints } from './inbox.js';
 import { approvalEndpoints } from './approvals.js';
+import { adminMcpEndpoints, keyRevealEndpoints, secretRequestEndpoints } from './admin-mcp.js';
 import { keyEndpoints, oauthClientEndpoints, oauthGrantEndpoints } from './keys.js';
 import { mcpUpstreamEndpoints } from './mcp-upstreams.js';
 import { metricsEndpoints } from './metrics.js';
@@ -63,6 +64,9 @@ export const api = {
   jobs: jobEndpoints,
   events: eventEndpoints,
   public: publicEndpoints,
+  adminMcp: adminMcpEndpoints,
+  secretRequests: secretRequestEndpoints,
+  keyReveals: keyRevealEndpoints,
 } as const;
 
 export type Api = typeof api;

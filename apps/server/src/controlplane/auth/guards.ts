@@ -8,6 +8,8 @@ import { AppError } from '../../kernel/lib/errors.js';
 import { loadConsoleUser, type ConsoleUser } from '../../kernel/principal.js';
 import type { SessionService, WebSession } from './sessions.js';
 import type { TenantContext, TenantResolver } from '../../kernel/tenancy/types.js';
+import { hasPath, hiddenPaths, internalAllowed, mentions, SESSION_SYSTEM_WRITE_KEYS, systemRefs, type AdminGuardDeps } from '../admin-mcp/guard.js';
+import { ADMIN_CALL_HEADER, INTERNAL_HEADER } from '../../kernel/admin-mcp/upstream.js';
 
 export interface WebAuth {
   user: ConsoleUser;
@@ -44,11 +46,30 @@ const NOT_AUDITED = new Set<string>(['overlays.validate', 'overlays.preview', 'o
  * `demo_read_only` for anonymous mutations outside DEMO_ANONYMOUS_ALLOW. Mutations by signed-in
  * users are audited as `admin_action` (after = redacted request body).
  */
-export function installWebAuth(app: FastifyInstance, deps: { db: Kysely<MainDB>; sessions: SessionService; audit: AuditRecorder; demoReadOnly: boolean; tenancy: TenantResolver; maintenance?: boolean }): void {
+export function installWebAuth(app: FastifyInstance, deps: { db: Kysely<MainDB>; sessions: SessionService; audit: AuditRecorder; demoReadOnly: boolean; tenancy: TenantResolver; maintenance?: boolean; admin?: AdminGuardDeps }): void {
   app.decorateRequest('webAuth', null);
   app.decorateRequest('tenantCtx', null);
+  app.decorateRequest('adminCall', null);
   app.addHook('onRequest', async (req) => {
     if (!req.url.startsWith('/api/') && !req.url.startsWith('/oauth/')) return;
+    // an in-process Admin MCP call (docs/admin-mcp.md): both headers must match this process's call registry; a
+    // request from the network carrying either header is refused. The user and the membership of the call's tenant
+    // only are loaded (tenant headers and ?org= are ignored); no CSRF: a bearer token is not an ambient credential
+    const ih = req.headers[INTERNAL_HEADER];
+    const ic = req.headers[ADMIN_CALL_HEADER];
+    if (ih !== undefined || ic !== undefined) {
+      const call = deps.admin?.calls.resolve(ih, ic) ?? null;
+      if (!call || !req.url.startsWith('/api/')) throw new AppError('bad_request', 'Internal headers are not accepted', { extensions: { reason: 'internal_header' } });
+      const user = await loadConsoleUser(deps.db, call.userId, false);
+      if (!user || user.status !== 'active') throw AppError.unauthenticated('The user this agent acts for is disabled');
+      const role = await deps.tenancy.roleOf(call.tenantId, call.userId);
+      const tenant = role ? await deps.tenancy.byId(call.tenantId) : null;
+      if (!role || !tenant || tenant.status === 'deleted' || tenant.status === 'pending_deletion') throw new AppError('forbidden', 'The user this agent acts for is no longer a member of the organization', { extensions: { reason: 'no_tenant' } });
+      req.webAuth = { user, session: { userId: user.id, csrfToken: '', expiresAt: 0, idTokenHint: null, idHash: Buffer.alloc(0), anonymous: false, activeTenantId: tenant.id } };
+      req.tenantCtx = { tenant, role };
+      req.adminCall = call;
+      return;
+    }
     const token = deps.sessions.readCookie(req);
     if (!token) return;
     const session = await deps.sessions.validate(token);
@@ -90,13 +111,36 @@ export function installWebAuth(app: FastifyInstance, deps: { db: Kysely<MainDB>;
     if (access.includes('user')) return;
     if (!access.some((a) => hasCapability(roleOf(ctx), a as Capability))) throw new AppError('forbidden', 'You do not have permission to perform this action', { extensions: { reason: 'capability' } });
   });
+  // Admin MCP limits (docs/admin-mcp.md), after validation: what an admin call may reach, and the system server's own
+  // configuration, which no agent and no generic console endpoint changes
+  if (deps.admin) {
+    const admin = deps.admin;
+    app.addHook('preHandler', async (req) => {
+      const key = (req.routeOptions.config as { key?: string } | undefined)?.key;
+      if (!key) return;
+      const call = req.adminCall;
+      if (call) {
+        if (!internalAllowed(key, admin.host)) throw new AppError('forbidden', 'This endpoint is not available to agents', { extensions: { reason: 'admin_mcp_forbidden' } });
+        for (const p of hiddenPaths(key, admin.host)) if (hasPath(req.body, p)) throw AppError.validation(`${p} takes a secret value, which agents never send; use request_secret and the console page`, [{ path: p.split('.'), message: 'Not accepted from agents', code: 'secret_not_accepted' }]);
+      }
+      const tenantId = req.tenantCtx?.tenant.id;
+      if (!tenantId) return;
+      const sys = await admin.systemOf(tenantId);
+      if (!sys || !mentions(systemRefs(sys), req.params, req.query, req.body)) return;
+      if (call) throw new AppError('forbidden', 'The Admin MCP cannot change or read its own configuration', { extensions: { reason: 'admin_mcp_self' } });
+      if (!SAFE_METHODS.has(req.method) && !SESSION_SYSTEM_WRITE_KEYS.has(key)) throw new AppError('forbidden', 'The Admin MCP is configured on Settings → Agents', { extensions: { reason: 'admin_mcp_self' } });
+    });
+  }
   app.addHook('onResponse', async (req, reply) => {
     const cfg = req.routeOptions.config as { key?: string } | undefined;
     if (SAFE_METHODS.has(req.method) || !cfg?.key || !req.webAuth || req.webAuth.user.anonymous) return;
     if (reply.statusCode >= 300 || cfg.key.startsWith('auth.') || NOT_AUDITED.has(cfg.key)) return;
     const params = (req.params ?? {}) as Record<string, string>;
     const targetId = params.id ?? params.groupId ?? params.reportId ?? params.auditId ?? null;
-    deps.audit.admin({ tenantId: req.tenantCtx?.tenant.id ?? null, actorUserId: req.webAuth.user.id, action: cfg.key, targetType: cfg.key.split('.')[0]!, targetId, after: sanitizeBody(req.body), ip: req.ip, userAgent: typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'].slice(0, 512) : null });
+    const call = req.adminCall;
+    // an Admin MCP call: the agent's identity on the row, linked to its tool_call row by request id
+    const via = call ? { via: 'admin_mcp', apiKeyId: call.apiKeyId, oauthClientId: call.oauthClientId, clientName: call.clientName, clientVersion: call.clientVersion, requestId: call.requestId, credentialKey: call.credentialKey, principalType: call.principalType, taskId: call.taskId } : {};
+    deps.audit.admin({ tenantId: req.tenantCtx?.tenant.id ?? null, actorUserId: req.webAuth.user.id, action: cfg.key, targetType: cfg.key.split('.')[0]!, targetId, after: sanitizeBody(req.body), ip: call ? call.ip : req.ip, userAgent: typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'].slice(0, 512) : null, ...via });
   });
 }
 
@@ -104,7 +148,7 @@ export function installWebAuth(app: FastifyInstance, deps: { db: Kysely<MainDB>;
 function sanitizeBody(body: unknown): unknown {
   if (!body || typeof body !== 'object') return body ?? null;
   const out: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(body as Record<string, unknown>)) out[k] = /^(value|apiKey|token|content|password|secret)$/i.test(k) ? '[omitted]' : v;
+  for (const [k, v] of Object.entries(body as Record<string, unknown>)) out[k] = /^(value|apiKey|token|content|password|secret|webhookSecret|headers)$/i.test(k) ? '[omitted]' : v && typeof v === 'object' && !Array.isArray(v) ? sanitizeBody(v) : v;
   return out;
 }
 

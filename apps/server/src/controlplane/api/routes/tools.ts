@@ -1,3 +1,4 @@
+import { ADMIN_SERVER_SLUG } from '@neurouter/shared';
 import { requireUser, tenantOf } from '../../auth/guards.js';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { generateStubs, parseOverlay } from '@neurouter/compiler';
@@ -186,7 +187,7 @@ export async function toolRoutes(app: FastifyInstance, c: ApiContext): Promise<v
 
   route(app, 'tools.searchAll', api.tools.searchAll, async (req) => {
     const limit = req.query.limit ?? 20;
-    const servers = await db.selectFrom('servers').select(['id', 'slug', 'name', 'latest_build_id']).where('tenant_id', '=', tenantOf(req)).where('status', '=', 'active').execute();
+    const servers = await db.selectFrom('servers').select(['id', 'slug', 'name', 'latest_build_id']).where('tenant_id', '=', tenantOf(req)).where('status', '=', 'active').where('slug', '!=', ADMIN_SERVER_SLUG).execute();
     const builds = servers.map((s) => s.latest_build_id).filter((x): x is string => Boolean(x));
     if (!builds.length) return { items: [] };
     const q = req.query.q;

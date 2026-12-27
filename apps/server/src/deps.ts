@@ -1,4 +1,12 @@
 import type { Logger } from 'pino';
+import { InternalCalls } from './controlplane/admin-mcp/internal-calls.js';
+import { adminScopesForRole, effectiveAdminScopes } from '@neurouter/shared';
+import { AgentHandoffs } from './controlplane/admin-mcp/handoff.js';
+import { ControlPlaneSystemUpstream } from './controlplane/admin-mcp/invoker.js';
+import { AdminMcpService } from './controlplane/admin-mcp/service.js';
+import { AdminTargetResolver } from './kernel/admin-mcp/target.js';
+import type { AdminLimits, AdminPipelineHooks } from './kernel/admin-mcp/hooks.js';
+import type { Classification } from './kernel/admin-mcp/classification.js';
 import { EvalArgsTap } from './kernel/audit/eval-args-tap.js';
 import { LocalExecutor, parseExecutorUrl, SocketExecutor, spawnEmbeddedExecutor, type EmbeddedExecutor, type Executor } from '@neurouter/executor';
 import { AuditRecorder } from './kernel/audit/recorder.js';
@@ -19,7 +27,7 @@ import { newId } from './kernel/lib/ids.js';
 import { createSafeFetch, type FetchLike } from './kernel/lib/net/safe-fetch.js';
 import { outboundPolicy, proxyOptions, upstreamPolicy } from './kernel/lib/net/policy.js';
 import { Metrics } from './kernel/observability/metrics.js';
-import { DbRuntimeConfigSource } from './kernel/runtime-config.js';
+import { CONFIG_CHANGED, DbRuntimeConfigSource } from './kernel/runtime-config.js';
 import { BuiltinSecretProvider } from './kernel/secrets/builtin.provider.js';
 import { EnvelopeService } from './kernel/secrets/envelope.service.js';
 import { EnvKeyring } from './kernel/secrets/keyring.js';
@@ -393,7 +401,29 @@ export function createServices(input: ServiceInputs) {
     ...(approvalsExt?.stepUp ? { stepUp: true } : {}),
     ...(approvalsExt?.deliver ? { deliver: (a: ApprovalView, link: string) => approvalsExt.deliver!({ id: a.id, tenantId: a.tenantId, environmentId: a.environmentId, writes: a.writeCount, requirements: a.requirements.map((r) => ({ policy: r.policy, approver: r.approver, quorum: r.quorum })), expiresAt: a.expiresAt }, link) } : {}),
   });
+  // the Admin MCP (docs/admin-mcp.md): the system environment's upstream is the console API, in-process
+  const adminCalls = new InternalCalls();
+  const handoffs = new AgentHandoffs({ db, clock, keyring, namedSecrets, audit, publicUrl: config.publicUrl });
+  const adminHost: Record<string, Classification> = Object.fromEntries((ext.adminApi?.endpoints ?? []).map((e) => [e.key, e.classification]));
+  let adminMcpRef: AdminMcpService | null = null;
+  const adminUpstream = new ControlPlaneSystemUpstream({ db, calls: adminCalls, handoffs, get admin() { return adminMcpRef!; }, now });
+  const adminTargets = new AdminTargetResolver(db, now);
+  coord.subscribe(CONFIG_CHANGED, () => adminTargets.invalidate());
+  const adminLimitsDefault: AdminLimits = { readsPerMinute: config.env.ADMIN_MCP_READS_PER_MINUTE, writesPerMinute: config.env.ADMIN_MCP_WRITES_PER_MINUTE, orgPerMinute: config.env.ADMIN_MCP_ORG_PER_MINUTE };
+  const adminHooks: AdminPipelineHooks = {
+    upstream: adminUpstream,
+    targets: adminTargets,
+    host: adminHost,
+    policiesOn: config.env.NEUROUTER_POLICIES === 'on',
+    limits: async (tenantId) => {
+      const hook = ext.adminApi?.limits;
+      if (!hook) return adminLimitsDefault;
+      const t = await tenancy.byId(tenantId);
+      return t ? { ...adminLimitsDefault, ...(await hook(t)) } : adminLimitsDefault;
+    },
+  };
   const pipeline = new Pipeline({
+    admin: adminHooks,
     policies,
     // one-call approvals (docs/approvals.md): a direct write an approval policy matches asks for an approval of that call
     callApprovals: new CallApprovals({ approvals, keyring, now }),
@@ -529,15 +559,23 @@ export function createServices(input: ServiceInputs) {
         return { bytes: snap.bytes, record: (t: string, serverId: string) => snapshotter.recordSnapshot(t, serverId, snap, url) };
       } } : {}) });
   const apiKeys = new ApiKeysService(db, clock, config.hashPepper, audit, coord);
+  const adminMcp = new AdminMcpService({ db, clock, coord, settings, builds, audit, apiKeys, tenancy, publicUrl: config.publicUrl, mode: config.env.NEUROUTER_ADMIN_MCP, version: input.version, host: ext.adminApi?.endpoints ?? [], logger });
+  adminMcpRef = adminMcp;
   const users = new UsersService(db, clock, audit, config, async () => (await tenancy.defaultTenant())?.id ?? null, !tenancy.multi);
   const invites = new InvitesService({ db, clock, audit, users, tenancy, pepper: config.hashPepper, publicUrl: config.publicUrl });
 
   /* ---------------------------------------------------------------- MCP OAuth 2.1 AS + upstream OAuth broker (§13.3, §13.5) */
   const oauthClients = new OAuthClientsService(db, clock, new CimdResolver(outboundFetch, now), settings, config.hashPepper, audit, coord);
   const resourceBase = { publicUrl: config.publicUrl, aliases: config.env.NEUROUTER_RESOURCE_ALIASES };
-  const oauthTokens = new OAuthTokensService(db, clock, coord, audit, { pepper: config.hashPepper, accessTtlSec: config.env.OAUTH_ACCESS_TOKEN_TTL_SEC, refreshTtlDays: config.env.OAUTH_REFRESH_TOKEN_TTL_DAYS, resourceBase });
+  const oauthTokens = new OAuthTokensService(db, clock, coord, audit, { pepper: config.hashPepper, accessTtlSec: config.env.OAUTH_ACCESS_TOKEN_TTL_SEC, refreshTtlDays: config.env.OAUTH_REFRESH_TOKEN_TTL_DAYS, resourceBase, adminAccessTtlSec: config.env.ADMIN_MCP_ACCESS_TOKEN_TTL_SEC });
   const consoleSessions: ConsoleSessionLookup = new DbSessionLookup(db, clock, { cookieName: config.cookieNames.session, idleMs: config.env.SESSION_IDLE_MINUTES * 60_000 });
-  const authorization = new AuthorizationService(db, clock, oauthClients, oauthTokens, audit, { issuer: config.publicUrl, publicUrl: config.publicUrl, pepper: config.hashPepper, codeModeEnabled: codeModeFor, isMember, tenancy, resourceAliases: config.env.NEUROUTER_RESOURCE_ALIASES, loginUrl: (r) => consoleSessions.loginUrl(r) });
+  const authorization = new AuthorizationService(db, clock, oauthClients, oauthTokens, audit, { issuer: config.publicUrl, publicUrl: config.publicUrl, pepper: config.hashPepper, codeModeEnabled: codeModeFor, isMember, tenancy, resourceAliases: config.env.NEUROUTER_RESOURCE_ALIASES, loginUrl: (r) => consoleSessions.loginUrl(r),
+    // the Admin MCP: grantable scopes = the user's role ∩ the organization ceiling ∩ the deployment mode
+    admin: {
+      enabled: async (tenantId) => (await adminMcp.enabled(tenantId)) && (await adminMcp.systemOf(tenantId)) !== null,
+      grantable: async (tenantId, userId) => effectiveAdminScopes(adminScopesForRole((await tenancy.roleOf(tenantId, userId)) ?? 'viewer'), (await adminMcp.settingsOf(tenantId)).maxScopes, adminMcp.mode),
+    },
+  });
 
   /* ---------------------------------------------------------------- evals (§15) */
   const localUrl = { value: config.publicUrl };
@@ -623,6 +661,7 @@ export function createServices(input: ServiceInputs) {
     oauthClients, oauthTokens, authorization, consoleSessions, upstreamOAuth, customers,
     mcpSync, mcpOAuth, mcpSessions, mcpInvoker, upstreamState,
     evals, localUrl,
+    adminMcp, adminCalls, handoffs, adminHost, adminUpstream,
     shutdown,
   };
 }
@@ -638,6 +677,8 @@ export async function initServices(s: Services): Promise<void> {
   await s.users.ensureBootstrapAdminOnBoot();
   logPolicyState(s);
   await s.startExecutor();
+  // the Admin MCP's generated tools follow the running version: rebuild each organization's system server when they changed
+  await s.adminMcp.rebuildAll().catch((err: unknown) => s.logger.warn({ err }, 'Admin MCP rebuild at boot failed'));
 }
 
 /** Boot log: whether policies are on, and one warning for removed policy settings that are still set (ignored). */

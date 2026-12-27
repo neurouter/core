@@ -1,6 +1,6 @@
 import { isClientBlocked } from '../../kernel/tenancy/client-blocks.js';
 import type { Kysely } from 'kysely';
-import { OAUTH_SCOPE_MAP, Scope, type OAuthScope } from '@neurouter/shared';
+import { AdminOAuthScope, OAUTH_SCOPE_MAP, Scope, type OAuthScope } from '@neurouter/shared';
 import type { CoordinationStore } from '../../kernel/coordination/types.js';
 import { RESYNC } from '../../kernel/runtime-config.js';
 import type { IdentityService } from '../../kernel/identity/service.js';
@@ -33,13 +33,20 @@ export interface AuthTarget {
   tenantId: string;
   serverId: string;
   environmentId: string;
-  /** The MCP resource URI of `/mcp/{server}/{env}`. */
+  /** The MCP resource URI of `/mcp/{server}/{env}` (or the Admin MCP's). */
   resourceUri: string;
+  /** `admin`: the Admin MCP of the organization (admin keys and admin tokens only, docs/admin-mcp.md). */
+  kind?: 'environment' | 'admin';
+}
+
+/** The `tools:*` scopes an admin credential maps to (the per-area checks are the built-in admin policies). */
+export function adminToolScopes(granted: readonly AdminOAuthScope[]): Scope[] {
+  return granted.some((s) => s !== 'admin:read') ? ['tools:read', 'tools:write'] : ['tools:read'];
 }
 
 export type AuthOutcome =
   /** `verifiedClaims`: an external token's payload, for the claims mapping only (dropped before the outcome is cached). */
-  | { ok: true; principal: Principal; credentialKey: string; verifiedClaims?: Record<string, unknown> }
+  | { ok: true; principal: Principal; credentialKey: string; verifiedClaims?: Record<string, unknown>; /** Admin MCP: the admin scopes granted to the credential (before the organization ceiling) */ adminScopes?: AdminOAuthScope[] }
   | { ok: false; error: 'missing_token' | 'invalid_token' | 'insufficient_scope'; reason: string };
 
 /**
@@ -81,6 +88,7 @@ export class McpAuthenticator {
     } else {
       if (token.startsWith(API_KEY_PREFIX)) outcome = await this.apiKey(token, target, now);
       else if (token.startsWith('nrk_at_')) outcome = await this.oauthToken(token, target, now);
+      else if (target.kind === 'admin') outcome = { ok: false, error: 'invalid_token', reason: 'the Admin MCP accepts admin keys and admin OAuth tokens only' };
       else if (this.opts.external && token.split('.').length === 3) outcome = await this.opts.external.verify(token, target.resourceUri);
       else outcome = { ok: false, error: 'invalid_token', reason: 'unknown token format' };
       if (outcome.ok) outcome = await this.withAccount(await this.withIdentity(outcome, target.tenantId), target.tenantId);
@@ -107,7 +115,18 @@ export class McpAuthenticator {
     if (k.ustatus !== 'active') return { ok: false, error: 'invalid_token', reason: 'owner disabled' };
     // keys are bound to one server + environment (§9.1): another endpoint → invalid_token
     if (k.tenant_id !== t.tenantId || k.server_id !== t.serverId || k.environment_id !== t.environmentId) return { ok: false, error: 'invalid_token', reason: 'api key bound to another environment' };
-    const scopes = (parseJsonColumn<string[]>(k.scopes) ?? []).filter((s): s is Scope => Scope.safeParse(s).success);
+    const stored = parseJsonColumn<string[]>(k.scopes) ?? [];
+    if (t.kind === 'admin') {
+      const admin = stored.filter((s): s is AdminOAuthScope => AdminOAuthScope.safeParse(s).success);
+      if (!admin.includes('admin:read')) return { ok: false, error: 'invalid_token', reason: 'not an admin key' };
+      return {
+        ok: true,
+        credentialKey: k.id,
+        adminScopes: admin,
+        principal: { type: 'api_key', userId: k.owner_user_id, apiKeyId: k.id, scopes: adminToolScopes(admin), profile: k.profile, purpose: k.purpose, name: k.name, rateLimit: null },
+      };
+    }
+    const scopes = stored.filter((s): s is Scope => Scope.safeParse(s).success);
     return {
       ok: true,
       credentialKey: k.id,
@@ -122,7 +141,7 @@ export class McpAuthenticator {
       .innerJoin('users as u', 'u.id', 't.user_id')
       // a customer of this environment (customer access): the MCP route refuses it once the environment is members-only
       .leftJoin('customer_identities as ci', (j) => j.onRef('ci.user_id', '=', 't.user_id').onRef('ci.environment_id', '=', 't.environment_id').onRef('ci.tenant_id', '=', 't.tenant_id'))
-      .select(['t.id', 't.tenant_id', 't.revoked_at', 't.expires_at', 't.resource', 't.environment_id', 't.scopes', 't.client_id', 't.user_id', 't.family_id', 'u.status as ustatus', 'u.email', 'u.name as uname', 'ci.id as customer_id'])
+      .select(['t.id', 't.tenant_id', 't.revoked_at', 't.expires_at', 't.resource', 't.resource_kind', 't.environment_id', 't.scopes', 't.client_id', 't.user_id', 't.family_id', 'u.status as ustatus', 'u.email', 'u.name as uname', 'ci.id as customer_id'])
       .where('t.token_hash', '=', hmacSha256(this.opts.pepper, token))
       .where('t.kind', '=', 'access')
       .executeTakeFirst();
@@ -131,6 +150,16 @@ export class McpAuthenticator {
     // the token's tenant must be the endpoint's tenant (spec §3.2), then environment + RFC 8707 resource
     if (row.tenant_id !== t.tenantId || row.environment_id !== t.environmentId || !sameResource(row.resource, t.resourceUri, this.opts.resourceBase)) return { ok: false, error: 'invalid_token', reason: 'token audience mismatch' };
     const raw = row.scopes.split(/\s+/).filter(Boolean);
+    // an admin token works on the Admin MCP only, a gateway token never there (docs/admin-mcp.md)
+    if ((t.kind === 'admin') !== (row.resource_kind === 'admin')) return { ok: false, error: 'invalid_token', reason: 'token audience mismatch' };
+    if (t.kind === 'admin') {
+      if (row.customer_id) return { ok: false, error: 'invalid_token', reason: 'customers have no Admin MCP access' };
+      const admin = [...new Set(raw.filter((s): s is AdminOAuthScope => AdminOAuthScope.safeParse(s).success))];
+      if (!admin.includes('admin:read')) return { ok: false, error: 'insufficient_scope', reason: 'missing scope admin:read' };
+      const client = await this.db.selectFrom('oauth_clients').select(['status']).where('id', '=', row.client_id).executeTakeFirst();
+      if (client?.status === 'blocked' || (await isClientBlocked(this.db, row.tenant_id, row.client_id))) return { ok: false, error: 'invalid_token', reason: 'client blocked' };
+      return { ok: true, credentialKey: row.family_id, adminScopes: admin, principal: { type: 'user', userId: row.user_id, oauthTokenId: row.id, oauthClientId: row.client_id, scopes: adminToolScopes(admin), familyId: row.family_id, name: row.email } };
+    }
     const scopes = [...new Set(raw.map((s) => OAUTH_SCOPE_MAP[s as OAuthScope]).filter(Boolean))];
     if (!scopes.includes('tools:read')) return { ok: false, error: 'insufficient_scope', reason: 'missing scope mcp:tools' };
     const client = await this.db.selectFrom('oauth_clients').select(['status', 'client_name']).where('id', '=', row.client_id).executeTakeFirst();

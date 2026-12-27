@@ -1,3 +1,4 @@
+import { ADMIN_SERVER_SLUG } from '@neurouter/shared';
 import { mcpUrl, resourceMetadataUrl } from '../../../kernel/lib/mcp-url.js';
 import { gunzipSync } from 'node:zlib';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
@@ -273,7 +274,8 @@ export async function serverRoutes(app: FastifyInstance, c: ApiContext): Promise
     const q = req.query;
     const limit = clampLimit(q.limit);
     const key = decodeCursor(q.cursor);
-    let qb = db.selectFrom('servers').selectAll().where('tenant_id', '=', tenantOf(req));
+    // the Admin MCP's system server is configured on Settings → Agents, never listed with the organization's servers
+    let qb = db.selectFrom('servers').selectAll().where('tenant_id', '=', tenantOf(req)).where('slug', '!=', ADMIN_SERVER_SLUG);
     if (q.q) qb = qb.where((eb) => eb.or([eb('slug', 'like', `%${q.q}%`), eb('name', 'like', `%${q.q}%`)]));
     if (q.status?.length) qb = qb.where('status', 'in', q.status);
     if (q.kind) qb = qb.where('kind', '=', q.kind);

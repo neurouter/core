@@ -47,6 +47,9 @@ export async function keyRoutes(app: FastifyInstance, c: ApiContext): Promise<vo
     const limit = clampLimit(q.limit);
     const key = decodeCursor(q.cursor);
     let qb = db.selectFrom('api_keys').selectAll().where('tenant_id', '=', tenantOf(req)).where('purpose', '=', 'user');
+    // admin keys are listed on Settings → Agents only
+    const sys = await c.adminMcp?.systemOf(tenantOf(req));
+    if (sys) qb = qb.where('environment_id', '!=', sys.environmentId);
     if (q.serverId) qb = qb.where('server_id', '=', q.serverId);
     if (q.environmentId) qb = qb.where('environment_id', '=', q.environmentId);
     if (q.status === 'revoked') qb = qb.where('revoked_at', 'is not', null);
@@ -72,14 +75,14 @@ export async function keyRoutes(app: FastifyInstance, c: ApiContext): Promise<vo
 
   route(app, 'keys.update', api.keys.update, async (req) => {
     const k = await c.apiKeys.get(tenantOf(req), req.params.id);
-    if (k.purpose !== 'user') throw AppError.notFound('API key');
+    if (k.purpose !== 'user' || (await c.adminMcp?.isSystemId(tenantOf(req), k.environment_id))) throw AppError.notFound('API key');
     return row(req.body.name ? await c.apiKeys.rename(tenantOf(req), k.id, req.body.name) : k, false);
   });
 
   route(app, 'keys.revoke', api.keys.revoke, async (req) => {
     const u = requireUser(req);
     const k = await c.apiKeys.get(tenantOf(req), req.params.id);
-    if (k.purpose !== 'user') throw AppError.notFound('API key');
+    if (k.purpose !== 'user' || (await c.adminMcp?.isSystemId(tenantOf(req), k.environment_id))) throw AppError.notFound('API key');
     // one audit row (B13, 0.5.1): the console's admin_action for this request; the service does not add api_key.revoke
     return row(await c.apiKeys.revoke(tenantOf(req), k.id, u.id, { audited: true }), false);
   });
@@ -171,7 +174,9 @@ export async function keyRoutes(app: FastifyInstance, c: ApiContext): Promise<vo
       .innerJoin('servers as s', 's.id', 'e.server_id')
       .select(['g.id', 'g.scopes', 'g.created_at', 'g.user_id', 'g.client_id', 'g.environment_id', 'u.name as uname', 'u.email', 'cl.client_name', 'e.slug', 'e.name as ename', 'e.kind', 's.slug as sslug'])
       .where('g.tenant_id', '=', tenantOf(req))
-      .where('g.revoked_at', 'is', null);
+      .where('g.revoked_at', 'is', null)
+      // Admin MCP grants are listed on Settings → Agents only
+      .where('g.resource_kind', '=', 'environment');
     if (req.query.environmentId) qb = qb.where('g.environment_id', '=', req.query.environmentId);
     const rows = await qb.orderBy('g.created_at', 'desc').limit(500).execute();
     const items = [];
@@ -192,7 +197,7 @@ export async function keyRoutes(app: FastifyInstance, c: ApiContext): Promise<vo
 
   route(app, 'oauthGrants.revoke', api.oauthGrants.revoke, async (req) => {
     const g = await db.selectFrom('oauth_consents').selectAll().where('id', '=', req.params.id).where('tenant_id', '=', tenantOf(req)).executeTakeFirst();
-    if (!g) throw AppError.notFound('Grant');
+    if (!g || g.resource_kind !== 'environment') throw AppError.notFound('Grant');
     const now = c.clock.now();
     await db.updateTable('oauth_consents').set({ revoked_at: now }).where('id', '=', g.id).where('tenant_id', '=', g.tenant_id).execute();
     await db.updateTable('oauth_tokens').set({ revoked_at: now }).where('tenant_id', '=', g.tenant_id).where('user_id', '=', g.user_id).where('client_id', '=', g.client_id).where('environment_id', '=', g.environment_id).where('revoked_at', 'is', null).execute();

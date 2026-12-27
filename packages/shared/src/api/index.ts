@@ -20,3 +20,5 @@ export * from './settings.js';
 export * from './members.js';
 export * from './public.js';
 export * from './routes.js';
+export * from './openapi.js';
+export * from './admin-mcp.js';

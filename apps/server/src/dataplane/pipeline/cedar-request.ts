@@ -47,7 +47,7 @@ export interface PriorCall {
 }
 
 /** The parts of the run context the request reads. */
-export type PolicyCallContext = Pick<RunContext, 'principal' | 'environment' | 'server' | 'mode' | 'via' | 'dryRun' | 'origin' | 'client' | 'ip' | 'taskId'>;
+export type PolicyCallContext = Pick<RunContext, 'principal' | 'environment' | 'server' | 'mode' | 'via' | 'dryRun' | 'origin' | 'client' | 'ip' | 'taskId' | 'admin'>;
 
 export interface PolicyInput {
   ctx: PolicyCallContext;
@@ -380,6 +380,12 @@ function sharedContext(set: CompiledPolicySet, ctx: PolicyCallContext, history: 
     client: ctx.client.name ? { name: wellFormed(ctx.client.name) } : {},
   };
   if (ctx.ip && isIP(ctx.ip) && !ctx.ip.includes('%')) out.ip = { __extn: { fn: 'ip', arg: ctx.ip } };
+  // Admin MCP (docs/admin-mcp.md): the scopes in effect and what the call changes; only on the system server
+  if (ctx.admin) {
+    out.scopes = [...ctx.admin.scopes];
+    const t = ctx.admin.target ?? { scope: 'none', prod: true, gated: true, security: false };
+    out.target = { scope: t.scope, prod: t.prod, gated: t.gated, security: t.security, ...(t.envKind ? { env_kind: t.envKind } : {}) };
+  }
   return out;
 }
 

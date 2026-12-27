@@ -1,3 +1,4 @@
+import { ADMIN_SERVER_SLUG } from '@neurouter/shared';
 import { readFileSync } from 'node:fs';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { stringify } from 'yaml';
@@ -369,7 +370,7 @@ export async function settingsRoutes(app: FastifyInstance, c: ApiContext): Promi
     return { ok: p.ok, diagnostics: p.diagnostics };
   });
   route(app, 'config.export', api.config.export, async (req, reply) => {
-    const servers = await db.selectFrom('servers').selectAll().where('tenant_id', '=', tenantOf(req)).where('status', '!=', 'removed_from_config').orderBy('slug').execute();
+    const servers = await db.selectFrom('servers').selectAll().where('tenant_id', '=', tenantOf(req)).where('status', '!=', 'removed_from_config').where('slug', '!=', ADMIN_SERVER_SLUG).orderBy('slug').execute();
     const out: Record<string, unknown> = { version: 1, instance: { name: (await c.settings.get('orgName', tenantOf(req))) ?? c.config.env.ORG_NAME }, settings: { codeMode: { enabled: await c.settings.get('codeModeEnabled', tenantOf(req)) } }, servers: [] as unknown[] };
     const identity = await c.identity.mapping(tenantOf(req));
     if (identity) out.identity = identity;

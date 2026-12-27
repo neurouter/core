@@ -246,6 +246,18 @@ export const EnvFields = z
       const s = typeof v === 'string' ? v.trim().toLowerCase() : v;
       return s === 'true' || s === '1' || s === 'yes' ? 'on' : s === 'false' || s === '0' || s === 'no' ? 'off' : s;
     }, z.enum(['on', 'off']).default('off')),
+    /**
+     * The Admin MCP (docs/admin-mcp.md): `off` (default; no admin endpoint), `read` (organizations can turn on
+     * read-only admin tools), `on` (organizations can also allow changes, within their ceiling). Setting it to `read`
+     * is also the deployment-wide way to stop every admin change at once.
+     */
+    NEUROUTER_ADMIN_MCP: z.preprocess((v) => (v === '' || v === undefined ? undefined : typeof v === 'string' ? v.trim().toLowerCase() : v), z.enum(['off', 'read', 'on']).default('off')),
+    /** Admin MCP OAuth access tokens: lifetime in seconds (default 15 minutes; refresh tokens follow OAUTH_REFRESH_TOKEN_TTL_DAYS). */
+    ADMIN_MCP_ACCESS_TOKEN_TTL_SEC: z.coerce.number().int().positive().max(3600).default(900),
+    /** Admin MCP rate limits: calls per minute per credential (reads, writes) and per organization; 0 turns one off. */
+    ADMIN_MCP_READS_PER_MINUTE: z.coerce.number().int().min(0).default(120),
+    ADMIN_MCP_WRITES_PER_MINUTE: z.coerce.number().int().min(0).default(30),
+    ADMIN_MCP_ORG_PER_MINUTE: z.coerce.number().int().min(0).default(600),
     /** Removed: read only to warn at boot that they are set and ignored (`REMOVED_POLICY_ENV`). */
     NEUROUTER_POLICY_ENGINE: opt(z.string()),
     NEUROUTER_POLICY_COMPOSITES: opt(z.string()),

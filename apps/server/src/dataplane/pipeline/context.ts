@@ -1,6 +1,8 @@
 import type { ContractVersion, OutputSchemaMode, Scope, TaskFraming, Via } from '@neurouter/shared';
 import type { IdpAttributes } from '../../kernel/identity/claims.js';
 import type { CallTrace } from '../../kernel/observability/tracing.js';
+import type { AdminOAuthScope } from '@neurouter/shared';
+import type { AdminTarget } from '../../kernel/admin-mcp/policies.js';
 import type { RuntimeBundle } from '../../kernel/runtime-config.js';
 import type { TenantRef } from '../../kernel/tenancy/types.js';
 import type { PriorCall } from './cedar-request.js';
@@ -111,7 +113,12 @@ export interface RunContext {
    * Set by run_script when it asks for a new batch approval: the MCP route then asks a client that supports URL
    * elicitation to open the approval page (`-32042`); every client also gets the link in the tool result.
    */
-  approvalLink?: { url: string | null; message?: string };
+  approvalLink?: { url: string | null; message?: string; /** the error message of the -32042 (default: a batch approval) */ title?: string };
+  /**
+   * Admin MCP calls (docs/admin-mcp.md): the scopes in effect (granted ∩ the organization ceiling ∩ the deployment
+   * mode) and, once resolved, what the call changes. Cedar reads both (`context.scopes`, `context.target`).
+   */
+  admin?: { scopes: AdminOAuthScope[]; target?: AdminTarget };
   /**
    * A batch-approval dry run (docs/approvals.md): writes an approval policy matches are planned (with the approval they need)
    * instead of refused, and each planned write returns a placeholder marked `nr:pending:<tool>`.

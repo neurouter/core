@@ -1,3 +1,4 @@
+import { ADMIN_SERVER_SLUG } from '@neurouter/shared';
 import { tenantOf } from '../../auth/guards.js';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { api, type OverviewKpis } from '@neurouter/shared';
@@ -78,7 +79,7 @@ export async function metricsRoutes(app: FastifyInstance, c: ApiContext): Promis
       byTool.set(k, t);
       if (r.error_code) errs.set(r.error_code, (errs.get(r.error_code) ?? 0) + 1);
     }
-    let sq = db.selectFrom('servers').selectAll().where('tenant_id', '=', tenantOf(req)).where('status', '=', 'active');
+    let sq = db.selectFrom('servers').selectAll().where('tenant_id', '=', tenantOf(req)).where('status', '=', 'active').where('slug', '!=', ADMIN_SERVER_SLUG);
     if (q.serverId) sq = sq.where('id', '=', q.serverId);
     const servers = await sq.execute();
     const readiness = [];

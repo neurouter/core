@@ -1,3 +1,4 @@
+import { ADMIN_SERVER_SLUG } from '@neurouter/shared';
 import { tenantOf } from '../../auth/guards.js';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { api, readinessBand, type ReadinessBand } from '@neurouter/shared';
@@ -23,7 +24,7 @@ export async function publicRoutes(app: FastifyInstance, c: ApiContext): Promise
   const db = c.dbs.main.db;
   const measured = async (req: FastifyRequest, slug: string) => {
     if (!c.config.env.NEUROUTER_PUBLIC_REPORTS) throw AppError.notFound('Report');
-    const s = await db.selectFrom('servers').selectAll().where('tenant_id', '=', tenantOf(req)).where('slug', '=', slug).executeTakeFirst();
+    const s = slug === ADMIN_SERVER_SLUG ? undefined : await db.selectFrom('servers').selectAll().where('tenant_id', '=', tenantOf(req)).where('slug', '=', slug).executeTakeFirst();
     if (!s || s.public_report !== 1 || s.status !== 'active') throw AppError.notFound('Report');
     const run = await db.selectFrom('eval_runs').where('tenant_id', '=', tenantOf(req)).selectAll().where('server_id', '=', s.id).where('status', '=', 'succeeded').where('trigger', '!=', 'suggestion_verify').where('headline', 'is not', null).orderBy('created_at', 'desc').limit(1).executeTakeFirst();
     if (!run) throw AppError.notFound('Report');

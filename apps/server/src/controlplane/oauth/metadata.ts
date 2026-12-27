@@ -1,3 +1,4 @@
+import { ADMIN_OAUTH_SCOPES } from '@neurouter/shared';
 /** OAuth scopes of Neurouter MCP endpoints (§13.3). Internal mapping: mcp:tools→tools:read, mcp:write→tools:write, mcp:code→code:run. */
 export const SUPPORTED_SCOPES = ['mcp:tools', 'mcp:write', 'mcp:code'] as const;
 export type McpOAuthScope = (typeof SUPPORTED_SCOPES)[number];
@@ -22,7 +23,8 @@ export function authorizationServerMetadata(publicUrl: string, opts: { dcrEnable
     code_challenge_methods_supported: ['S256'],
     token_endpoint_auth_methods_supported: ['none', 'client_secret_basic', 'client_secret_post'],
     revocation_endpoint_auth_methods_supported: ['none', 'client_secret_basic', 'client_secret_post'],
-    scopes_supported: [...SUPPORTED_SCOPES],
+    // admin scopes are for the Admin MCP resource only (docs/admin-mcp.md)
+    scopes_supported: [...SUPPORTED_SCOPES, ...ADMIN_OAUTH_SCOPES],
     client_id_metadata_document_supported: true,
     authorization_response_iss_parameter_supported: true,
     service_documentation: `${publicUrl}/connect`,

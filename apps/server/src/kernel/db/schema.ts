@@ -250,7 +250,6 @@ export interface BuildsTable {
   python_stubs: Buffer | null;
   mock_model: Buffer | null;
   created_at: number;
-  /** The published policy sets re-validated against this build (0022; promotion gate). */
   policy_check: string | null;
 }
 
@@ -316,18 +315,6 @@ export interface EnvironmentsTable {
   updated_at: number;
   /** MCP upstreams (0027): era probe, sync and drift state (JSON). */
   upstream_state: string | null;
-}
-
-/** A customer of an environment open to `customers` (0017): a membership-less user, keyed by the API's subject. */
-export interface CustomerIdentitiesTable {
-  id: string;
-  tenant_id: string;
-  environment_id: string;
-  user_id: string;
-  subject: string;
-  label: string;
-  created_at: number;
-  last_sign_in_at: number;
 }
 
 export interface UpstreamTokensTable {
@@ -508,6 +495,7 @@ export interface OauthConsentsTable {
   redirect_uri: string;
   created_at: number;
   revoked_at: number | null;
+  resource_kind: Generated<'environment' | 'admin'>;
 }
 
 export interface OauthCodesTable {
@@ -523,6 +511,7 @@ export interface OauthCodesTable {
   resource: string;
   expires_at: number;
   consumed_at: number | null;
+  resource_kind: Generated<'environment' | 'admin'>;
 }
 
 export interface OauthTokensTable {
@@ -542,6 +531,7 @@ export interface OauthTokensTable {
   revoked_at: number | null;
   last_used_at: number | null;
   created_at: number;
+  resource_kind: Generated<'environment' | 'admin'>;
 }
 
 export interface TasksTable {
@@ -764,7 +754,6 @@ export interface EvalTasksTable {
   tags: Generated<string>;
   enabled: Generated<BoolColumn>;
   source: Generated<'generated' | 'manual'>;
-  /** Per-task attempt limit overrides (JSON; 0013). */
   limits: string | null;
 }
 
@@ -938,6 +927,17 @@ export interface InvitesTable {
   revoked_at: number | null;
 }
 
+export interface CustomerIdentitiesTable {
+  id: string;
+  tenant_id: string;
+  environment_id: string;
+  user_id: string;
+  subject: string;
+  label: string;
+  created_at: number;
+  last_sign_in_at: number;
+}
+
 export interface UserClaimsTable {
   user_id: string;
   provider: string;
@@ -954,7 +954,6 @@ export interface TaskPolicyHistoryTable {
   created_at: number;
 }
 
-/** Policy sets, revisions and drafts (0023; Cedar design §12.3). */
 export interface PolicySetsTable {
   id: string;
   tenant_id: string;
@@ -998,7 +997,6 @@ export interface PolicyDraftsTable {
   updated_at: number;
 }
 
-/** Suspended scripts and their batch approvals (0024; docs/approvals.md). */
 export interface ScriptSuspensionsTable {
   id: string;
   tenant_id: string;
@@ -1035,7 +1033,7 @@ export interface ApprovalsTable {
   status: 'pending' | 'approved' | 'declined' | 'expired' | 'cancelled';
   assurance: 'client' | 'human' | 'step_up';
   quorum: number;
-  self_approve: number;
+  self_approve: BoolColumn;
   requirements: string;
   policy_ids: string;
   plan: string;
@@ -1047,6 +1045,34 @@ export interface ApprovalsTable {
   created_at: number;
   expires_at: number;
   decided_at: number | null;
+}
+
+export interface SecretRequestsTable {
+  id: string;
+  tenant_id: string;
+  user_id: string;
+  server_id: string;
+  environment_id: string;
+  name: string;
+  credential_key: string | null;
+  client_name: string | null;
+  status: Generated<'pending' | 'set' | 'expired'>;
+  created_at: number;
+  expires_at: number;
+  fulfilled_at: number | null;
+}
+
+export interface KeyRevealsTable {
+  id: string;
+  tenant_id: string;
+  user_id: string;
+  api_key_id: string;
+  kek_id: string;
+  sealed: Buffer | null;
+  client_name: string | null;
+  created_at: number;
+  expires_at: number;
+  revealed_at: number | null;
 }
 
 export interface AuditLogTable {
@@ -1104,7 +1130,6 @@ export interface AuditLogTable {
   user_agent: string | null;
   prev_hash: string;
   hash: string;
-  /** Opt-in snapshot of the caller's mapped IdP groups and chosen claims (0025), redacted; chained only when set. */
   principal_attrs: string | null;
 }
 
@@ -1226,7 +1251,6 @@ export interface MainDB {
   tool_embeddings: ToolEmbeddingsTable;
   environments: EnvironmentsTable;
   upstream_tokens: UpstreamTokensTable;
-  customer_identities: CustomerIdentitiesTable;
   upstream_oauth_states: UpstreamOauthStatesTable;
   spec_previews: SpecPreviewsTable;
   upstream_auth_servers: UpstreamAuthServersTable;
@@ -1265,6 +1289,7 @@ export interface MainDB {
   user_identities: UserIdentitiesTable;
   memberships: MembershipsTable;
   invites: InvitesTable;
+  customer_identities: CustomerIdentitiesTable;
   user_claims: UserClaimsTable;
   task_policy_history: TaskPolicyHistoryTable;
   policy_sets: PolicySetsTable;
@@ -1272,6 +1297,8 @@ export interface MainDB {
   policy_drafts: PolicyDraftsTable;
   script_suspensions: ScriptSuspensionsTable;
   approvals: ApprovalsTable;
+  secret_requests: SecretRequestsTable;
+  key_reveals: KeyRevealsTable;
 }
 
 export interface AuditDB {
@@ -1319,9 +1346,9 @@ export const MAIN_TABLE_COLUMNS = {
   api_keys: ['id', 'tenant_id', 'key_id', 'secret_hash', 'display_prefix', 'name', 'purpose', 'owner_user_id', 'server_id', 'environment_id', 'scopes', 'profile', 'rate_limit', 'expires_at', 'revoked_at', 'last_used_at', 'last_used_ip', 'created_at'],
   oauth_clients: ['id', 'tenant_id', 'client_id', 'registration_type', 'client_name', 'client_uri', 'logo_uri', 'redirect_uris', 'grant_types', 'response_types', 'token_endpoint_auth_method', 'client_secret_hash', 'application_type', 'metadata', 'metadata_fetched_at', 'metadata_expires_at', 'status', 'created_at', 'updated_at'],
   oauth_authz_requests: ['id', 'tenant_id', 'client_id', 'params', 'user_id', 'csrf_token', 'expires_at'],
-  oauth_consents: ['id', 'tenant_id', 'user_id', 'client_id', 'environment_id', 'scopes', 'redirect_uri', 'created_at', 'revoked_at'],
-  oauth_codes: ['code_hash', 'tenant_id', 'client_id', 'user_id', 'server_id', 'environment_id', 'redirect_uri', 'code_challenge', 'scopes', 'resource', 'expires_at', 'consumed_at'],
-  oauth_tokens: ['id', 'tenant_id', 'token_hash', 'kind', 'client_id', 'user_id', 'server_id', 'environment_id', 'scopes', 'resource', 'family_id', 'parent_id', 'expires_at', 'revoked_at', 'last_used_at', 'created_at'],
+  oauth_consents: ['id', 'tenant_id', 'user_id', 'client_id', 'environment_id', 'scopes', 'redirect_uri', 'created_at', 'revoked_at', 'resource_kind'],
+  oauth_codes: ['code_hash', 'tenant_id', 'client_id', 'user_id', 'server_id', 'environment_id', 'redirect_uri', 'code_challenge', 'scopes', 'resource', 'expires_at', 'consumed_at', 'resource_kind'],
+  oauth_tokens: ['id', 'tenant_id', 'token_hash', 'kind', 'client_id', 'user_id', 'server_id', 'environment_id', 'scopes', 'resource', 'family_id', 'parent_id', 'expires_at', 'revoked_at', 'last_used_at', 'created_at', 'resource_kind'],
   tasks: ['tenant_id', 'id', 'server_id', 'environment_id', 'user_id', 'api_key_id', 'oauth_client_id', 'principal_type', 'credential_key', 'client_name', 'client_version', 'goal', 'outcome', 'notes', 'framing', 'inferred_label', 'status', 'started_at', 'last_activity_at', 'ended_at', 'call_count', 'error_count', 'write_count', 'blocked_count', 'script_count', 'decision_count', 'ops_count', 'hinted', 'trace_id', 'origin', 'session_key', 'state_calls', 'state_streak', 'state_call_key', 'state_result_key', 'state_env', 'state_writes', 'exit_kind'],
   script_runs: ['tenant_id', 'id', 'task_id', 'server_id', 'environment_id', 'user_id', 'credential_key', 'code', 'code_hash', 'mode', 'status', 'error', 'result_preview', 'result_bytes', 'result_handle', 'planned_changes', 'stats', 'phases', 'stdout', 'audit_id', 'trace_id', 'started_at', 'ended_at'],
   decisions: ['tenant_id', 'id', 'task_id', 'ts', 'choice', 'reason', 'alternatives', 'audit_id'],
@@ -1355,6 +1382,8 @@ export const MAIN_TABLE_COLUMNS = {
   policy_drafts: ['set_id', 'tenant_id', 'default_effect', 'shorthand', 'cedar_text', 'based_on_rev', 'updated_by', 'updated_at'],
   script_suspensions: ['id', 'tenant_id', 'approval_id', 'server_id', 'environment_id', 'credential_key', 'principal_type', 'principal_id', 'task_id', 'dry_run_id', 'resumed_run_id', 'code_hash', 'inputs_hash', 'plan_hash', 'binding', 'kek_id', 'sealed', 'sealed_bytes', 'snapshot_bytes', 'status', 'reason', 'created_at', 'expires_at', 'updated_at'],
   approvals: ['id', 'tenant_id', 'suspension_id', 'server_id', 'environment_id', 'status', 'assurance', 'quorum', 'self_approve', 'requirements', 'policy_ids', 'plan', 'plan_hash', 'write_count', 'requested_by', 'decisions', 'record_hash', 'created_at', 'expires_at', 'decided_at'],
+  secret_requests: ['id', 'tenant_id', 'user_id', 'server_id', 'environment_id', 'name', 'credential_key', 'client_name', 'status', 'created_at', 'expires_at', 'fulfilled_at'],
+  key_reveals: ['id', 'tenant_id', 'user_id', 'api_key_id', 'kek_id', 'sealed', 'client_name', 'created_at', 'expires_at', 'revealed_at'],
 } as const satisfies { [T in keyof MainDB]: readonly (keyof MainDB[T])[] };
 
 export const AUDIT_TABLE_COLUMNS = {

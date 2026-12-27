@@ -89,6 +89,8 @@ export const Features = z.object({
    * wait for approval (`publishGate`). Absent from older servers: none.
    */
   policyTools: z.object({ editorUrl: z.string().nullable(), simulate: z.boolean(), analyze: z.boolean(), publishGate: z.boolean() }).optional(),
+  /** The Admin MCP (docs/admin-mcp.md): the deployment mode (`NEUROUTER_ADMIN_MCP`) and whether the organization turned it on. Absent from older servers: off. */
+  adminMcp: z.object({ mode: z.enum(['off', 'read', 'on']), enabled: z.boolean() }).optional(),
 });
 export type Features = z.infer<typeof Features>;
 

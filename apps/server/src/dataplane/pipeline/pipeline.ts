@@ -55,6 +55,7 @@ import { nounOf, pathId } from '../envelope/relations.js';
 import { NO_RESULT, v1Result, withStructured } from '../envelope/v1.js';
 import { TASK_HISTORY_CALLS, type TaskTracker } from '../tasks/tracker.js';
 import { rawUrlArg, type PriorCall } from './cedar-request.js';
+import { adminTargetOf, isSystemEnvironment, mentionsSystem, type AdminPipelineHooks } from '../../kernel/admin-mcp/hooks.js';
 import { upstreamConnectUrl } from '../../kernel/connect-url.js';
 import type { UpstreamAuthDescriptor } from '../../kernel/runtime-config.js';
 import type { ArgValidator } from './arg-validate.js';
@@ -188,6 +189,8 @@ export interface PipelineDeps {
   policies?: PolicyEvaluator;
   /** One-call approvals (docs/approvals.md): absent, a direct write an approval policy matches is refused. */
   callApprovals?: CallApprovalGate;
+  /** The Admin MCP (docs/admin-mcp.md): calls on a system environment. Absent, they are refused. */
+  admin?: AdminPipelineHooks;
 }
 
 /** What a one-call approval says about a direct write that needs one (docs/approvals.md). */
@@ -562,6 +565,27 @@ export class Pipeline {
     if (check.value) args = check.value;
     step('arguments', 'pass', check.coerced?.length ? `coerced ${check.coerced.join(', ')}` : undefined);
 
+    // the Admin MCP (docs/admin-mcp.md): only through its own route (scopes in effect on the context), never without
+    // policies for a write, and with what the call changes (`context.target`) for the built-in admin policies
+    const system = isSystemEnvironment(ctx.bundle.environment);
+    if (system) {
+      if (!this.d.admin || !ctx.admin) {
+        step('acl', 'fail', 'admin_mcp');
+        return fail('denied_acl', 'blocked', 'not_permitted', `${tool.name} is an Admin MCP tool; it runs only through the Admin MCP endpoint.`, { scope: 'admin:read' });
+      }
+      if (tool.risk.write && (!this.d.admin.policiesOn || !this.policies.enabled)) {
+        step('policy', 'fail', 'admin_mcp_policies_off');
+        const message = 'Admin MCP changes are off while policies are off on this deployment (NEUROUTER_POLICIES=off).';
+        return fail('denied_policy', 'blocked', 'policy_denied', message, { policy: 'nr:admin-policies-off', message }, { denial: { policy: 'nr:admin-policies-off', message } });
+      }
+      // its own server and environment (their policies, keys, switches): never through the Admin MCP, before any approval is asked
+      if (mentionsSystem(new Set([ctx.server.id, ctx.environment.id, ctx.server.slug]), args)) {
+        step('acl', 'fail', 'admin_mcp_self');
+        return fail('denied_acl', 'blocked', 'not_permitted', 'The Admin MCP cannot read or change its own configuration; a person changes it on Settings → Agents.', { scope: 'admin_mcp_self' });
+      }
+      ctx.admin = { ...ctx.admin, target: await adminTargetOf(this.d.admin, ctx.tenantId, tool.key, toSpecArgs(tool, args)) };
+    }
+
     // 6 policies (incl. the built-in no-raw-urls and data-flow rules over the task's stored history, read only when a
     // policy may need it). Policies off (`NEUROUTER_POLICIES=off`): the step is skipped, approvals included; the
     // built-in no-raw-urls guard on path arguments still applies.
@@ -676,9 +700,19 @@ export class Pipeline {
     const keyLimit = ctx.principal.type === 'api_key' && ctx.principal.rateLimit ? ctx.principal.rateLimit : null;
     const principalLimit = keyLimit ?? lim.rateLimit;
     const unlimitedMock = ctx.bundle.environment.isMock && !keyLimit && !lim.rateLimit && !lim.toolRateLimit;
+    // the Admin MCP: reads and writes per credential, and the organization's total (docs/admin-mcp.md)
+    const adminLimits = system && this.d.admin ? await this.d.admin.limits(ctx.tenantId) : null;
+    const checks = adminLimits
+      ? [
+          tool.risk.write
+            ? { scope: 'principal' as const, key: `adm:w:${ctx.tenantId}:${ctx.credentialKey}`, perMinute: adminLimits.writesPerMinute, burst: adminLimits.writesPerMinute }
+            : { scope: 'principal' as const, key: `adm:r:${ctx.tenantId}:${ctx.credentialKey}`, perMinute: adminLimits.readsPerMinute, burst: adminLimits.readsPerMinute },
+          { scope: 'principal' as const, key: `adm:org:${ctx.tenantId}`, perMinute: adminLimits.orgPerMinute, burst: adminLimits.orgPerMinute },
+        ].filter((c) => c.perMinute > 0 && Number.isFinite(c.perMinute))
+      : this.d.limiter.checksFor({ environmentId: ctx.environment.id, credentialKey: ctx.credentialKey, tool: tool.name, principalLimit, toolLimit: lim.toolRateLimit });
     const rl = ctx.fullObjects || unlimitedMock
       ? { allowed: true as const, waitedMs: 0 }
-      : await takePaced(this.d.limiter, this.d.limiter.checksFor({ environmentId: ctx.environment.id, credentialKey: ctx.credentialKey, tool: tool.name, principalLimit, toolLimit: lim.toolRateLimit }), { budget: opts.pace, now: this.d.now, sleep: this.d.sleep ?? sleepFor, ...(opts.signal ? { signal: opts.signal } : {}) });
+      : await takePaced(this.d.limiter, checks, { budget: opts.pace, now: this.d.now, sleep: this.d.sleep ?? sleepFor, ...(opts.signal ? { signal: opts.signal } : {}) });
     if (!rl.allowed) {
       step('rate_limit', 'fail', rl.scope);
       const secs = Math.max(1, Math.ceil(rl.retryAfterMs / 1000));
@@ -860,7 +894,10 @@ export class Pipeline {
     // GraphQL: contract 2 `fields` narrows the selection set the API computes and sends
     const gqlDocument = tool.binding.type === 'graphql' ? graphqlDocument(tool, own?.fields ?? opts.selection, () => ctx.bundle.build.mockModel()) : '';
     try {
-      if (toMock) {
+      if (system) {
+        step('routing', 'pass', 'system');
+        upstream = await this.callSystem(ctx, tool, specArgs, opts.signal);
+      } else if (toMock) {
         step('routing', 'pass', 'mock');
         upstream = await this.callMock(ctx, tool, specArgs, extraQuery, gqlDocument);
       } else if (tool.binding.type === 'mcp') {
@@ -1066,7 +1103,7 @@ export class Pipeline {
     let listFit: ListFitNotes | null = null;
     let fieldsNote: (FieldsCheck & { fellBack: boolean }) | null = null;
     // contract 2: where the upstream's next page starts (read from the raw body, before shaping drops keys)
-    const signals = plan?.list ? nextSignals(plan, specArgs, body, upstream.headers, toMock ? MOCK_BASE : env.baseUrl, sizeDefault(tool, plan), position?.k === 'p' ? position.b : undefined, position?.k === 'l') : null;
+    const signals = plan?.list ? nextSignals(plan, specArgs, body, upstream.headers, system ? SYSTEM_BASE : toMock ? MOCK_BASE : env.baseUrl, sizeDefault(tool, plan), position?.k === 'p' ? position.b : undefined, position?.k === 'l') : null;
     try {
       // scripts get whole (shaped) values: no maxItems/maxBytes on inner calls; the script reduces the data
       // and run_script's result-size limit bounds what it returns. Tool-mode results keep both limits.
@@ -1353,6 +1390,54 @@ export class Pipeline {
     return `Allow ${ctx.client.name ?? 'this agent'} to ${tool.title || tool.name} in ${envLabel(ctx)}?\n${p.method} ${p.path}\n${summary}`;
   }
 
+  /** The Admin MCP: the console API in-process, as the user the agent acts for (docs/admin-mcp.md). */
+  private async callSystem(ctx: RunContext, tool: ToolDef, specArgs: Record<string, unknown>, signal?: AbortSignal): Promise<UpstreamResponse> {
+    const started = this.d.now();
+    const req = buildHttpRequest(tool, specArgs, { baseUrl: SYSTEM_BASE, headers: {}, allowedHosts: ['system.invalid'], credentials: { headers: {}, query: {} } }, this.d.version);
+    const query: Record<string, string | string[]> = {};
+    for (const [k, v] of req.url.searchParams) {
+      const prev = query[k];
+      query[k] = prev === undefined ? v : Array.isArray(prev) ? [...prev, v] : [prev, v];
+    }
+    const p = ctx.principal;
+    const res = await this.d.admin!.upstream.handle(
+      {
+        identity: {
+          tenantId: ctx.tenantId,
+          userId: principalUserId(p) ?? '',
+          principalType: p.type === 'api_key' ? 'api_key' : 'user',
+          apiKeyId: p.type === 'api_key' ? p.apiKeyId : null,
+          oauthClientId: p.type === 'user' ? p.oauthClientId : null,
+          credentialKey: ctx.credentialKey,
+          clientName: ctx.client.name,
+          clientVersion: ctx.client.version,
+          requestId: ctx.requestId,
+          toolName: tool.name,
+          scopes: ctx.admin?.scopes ?? ['admin:read'],
+          ip: ctx.ip ?? null,
+          userAgent: ctx.userAgent ?? null,
+          serverId: ctx.server.id,
+          environmentId: ctx.environment.id,
+          taskId: ctx.taskId,
+        },
+        method: req.method,
+        path: req.url.pathname,
+        query,
+        headers: Object.fromEntries(Object.entries(req.headers).filter(([k]) => /^if-match$/i.test(k))),
+        body: req.body === undefined ? undefined : JSON.parse(req.body),
+      },
+      signal,
+    );
+    // a page the user must open (a secret to enter): URL elicitation where the client supports it, else the link in the result
+    if (res.elicit && ctx.approvalLink) {
+      ctx.approvalLink.url = res.elicit.url;
+      ctx.approvalLink.message = res.elicit.message;
+      ctx.approvalLink.title = 'The user must enter a value in Neurouter';
+    }
+    const json = res.body === undefined ? '' : JSON.stringify(res.body);
+    return { status: res.status, body: res.body ?? null, bytes: Buffer.byteLength(json ?? ''), headers: Object.fromEntries(Object.entries(res.headers ?? {}).filter(([k]) => /^(retry-after|etag)$/i.test(k)).map(([k, v]) => [k.toLowerCase(), v])), latencyMs: this.d.now() - started };
+  }
+
   private async callMock(ctx: RunContext, tool: ToolDef, specArgs: Record<string, unknown>, extraQuery: Record<string, string | string[]> = {}, gqlDocument = ''): Promise<UpstreamResponse> {
     // bound to the authenticated request: its tenant, its environment, `env` unless an eval namespace was accepted (G13)
     const ns = { tenantId: ctx.tenantId, environmentId: ctx.environment.id, name: ctx.mockNamespace ?? 'env' };
@@ -1398,6 +1483,8 @@ export class Pipeline {
 
 /** The base URL the in-process mock is addressed with (Link URLs from the mock resolve against it). */
 const MOCK_BASE = 'http://mock.invalid';
+/** The base URL Admin MCP requests are built against (only the path and query are used). */
+const SYSTEM_BASE = 'http://system.invalid';
 
 /** The default page size of a tool's upstream page-size argument (page/offset arithmetic). */
 /** What the success draft needs to mark a fitted list (contract 2, tool mode). */
