@@ -26,12 +26,15 @@ import { Route as AppServersIndexRouteImport } from './routes/_app/servers/index
 import { Route as AppServersServerIdRouteRouteImport } from './routes/_app/servers/$serverId/route'
 import { Route as AppServersNewRouteImport } from './routes/_app/servers/new'
 import { Route as AppSettingsIndexRouteImport } from './routes/_app/settings/index'
+import { Route as AppSettingsAgentsRouteImport } from './routes/_app/settings/agents'
 import { Route as AppSettingsAppearanceRouteImport } from './routes/_app/settings/appearance'
 import { Route as AppSettingsMembersRouteImport } from './routes/_app/settings/members'
 import { Route as AppTasksIndexRouteImport } from './routes/_app/tasks/index'
 import { Route as AppTasksTaskIdRouteImport } from './routes/_app/tasks/$taskId'
 import { Route as AppTracesIndexRouteImport } from './routes/_app/traces/index'
 import { Route as AppTracesTraceIdRouteImport } from './routes/_app/traces/$traceId'
+import { Route as AppAgentRevealRevealIdRouteImport } from './routes/_app/agent/reveal.$revealId'
+import { Route as AppAgentSecretRequestIdRouteImport } from './routes/_app/agent/secret.$requestId'
 import { Route as AppEvalsRunsRunIdRouteImport } from './routes/_app/evals/runs/$runId'
 import { Route as AppInboxIssuesIssueIdRouteImport } from './routes/_app/inbox/issues/$issueId'
 import { Route as AppInboxNeedsGroupIdRouteImport } from './routes/_app/inbox/needs/$groupId'
@@ -129,6 +132,11 @@ const AppSettingsIndexRoute = AppSettingsIndexRouteImport.update({
   path: '/settings/',
   getParentRoute: () => AppRoute,
 } as any)
+const AppSettingsAgentsRoute = AppSettingsAgentsRouteImport.update({
+  id: '/settings/agents',
+  path: '/settings/agents',
+  getParentRoute: () => AppRoute,
+} as any)
 const AppSettingsAppearanceRoute = AppSettingsAppearanceRouteImport.update({
   id: '/settings/appearance',
   path: '/settings/appearance',
@@ -157,6 +165,16 @@ const AppTracesIndexRoute = AppTracesIndexRouteImport.update({
 const AppTracesTraceIdRoute = AppTracesTraceIdRouteImport.update({
   id: '/traces/$traceId',
   path: '/traces/$traceId',
+  getParentRoute: () => AppRoute,
+} as any)
+const AppAgentRevealRevealIdRoute = AppAgentRevealRevealIdRouteImport.update({
+  id: '/agent/reveal/$revealId',
+  path: '/agent/reveal/$revealId',
+  getParentRoute: () => AppRoute,
+} as any)
+const AppAgentSecretRequestIdRoute = AppAgentSecretRequestIdRouteImport.update({
+  id: '/agent/secret/$requestId',
+  path: '/agent/secret/$requestId',
   getParentRoute: () => AppRoute,
 } as any)
 const AppEvalsRunsRunIdRoute = AppEvalsRunsRunIdRouteImport.update({
@@ -240,6 +258,7 @@ export interface FileRoutesByFullPath {
   '/approvals/$approvalId': typeof AppApprovalsApprovalIdRoute
   '/evals/compare': typeof AppEvalsCompareRoute
   '/servers/new': typeof AppServersNewRoute
+  '/settings/agents': typeof AppSettingsAgentsRoute
   '/settings/appearance': typeof AppSettingsAppearanceRoute
   '/settings/members': typeof AppSettingsMembersRoute
   '/tasks/$taskId': typeof AppTasksTaskIdRoute
@@ -250,6 +269,8 @@ export interface FileRoutesByFullPath {
   '/settings/': typeof AppSettingsIndexRoute
   '/tasks/': typeof AppTasksIndexRoute
   '/traces/': typeof AppTracesIndexRoute
+  '/agent/reveal/$revealId': typeof AppAgentRevealRevealIdRoute
+  '/agent/secret/$requestId': typeof AppAgentSecretRequestIdRoute
   '/evals/runs/$runId': typeof AppEvalsRunsRunIdRoute
   '/inbox/issues/$issueId': typeof AppInboxIssuesIssueIdRoute
   '/inbox/needs/$groupId': typeof AppInboxNeedsGroupIdRoute
@@ -275,6 +296,7 @@ export interface FileRoutesByTo {
   '/approvals/$approvalId': typeof AppApprovalsApprovalIdRoute
   '/evals/compare': typeof AppEvalsCompareRoute
   '/servers/new': typeof AppServersNewRoute
+  '/settings/agents': typeof AppSettingsAgentsRoute
   '/settings/appearance': typeof AppSettingsAppearanceRoute
   '/settings/members': typeof AppSettingsMembersRoute
   '/tasks/$taskId': typeof AppTasksTaskIdRoute
@@ -285,6 +307,8 @@ export interface FileRoutesByTo {
   '/settings': typeof AppSettingsIndexRoute
   '/tasks': typeof AppTasksIndexRoute
   '/traces': typeof AppTracesIndexRoute
+  '/agent/reveal/$revealId': typeof AppAgentRevealRevealIdRoute
+  '/agent/secret/$requestId': typeof AppAgentSecretRequestIdRoute
   '/evals/runs/$runId': typeof AppEvalsRunsRunIdRoute
   '/inbox/issues/$issueId': typeof AppInboxIssuesIssueIdRoute
   '/inbox/needs/$groupId': typeof AppInboxNeedsGroupIdRoute
@@ -313,6 +337,7 @@ export interface FileRoutesById {
   '/_app/approvals/$approvalId': typeof AppApprovalsApprovalIdRoute
   '/_app/evals/compare': typeof AppEvalsCompareRoute
   '/_app/servers/new': typeof AppServersNewRoute
+  '/_app/settings/agents': typeof AppSettingsAgentsRoute
   '/_app/settings/appearance': typeof AppSettingsAppearanceRoute
   '/_app/settings/members': typeof AppSettingsMembersRoute
   '/_app/tasks/$taskId': typeof AppTasksTaskIdRoute
@@ -323,6 +348,8 @@ export interface FileRoutesById {
   '/_app/settings/': typeof AppSettingsIndexRoute
   '/_app/tasks/': typeof AppTasksIndexRoute
   '/_app/traces/': typeof AppTracesIndexRoute
+  '/_app/agent/reveal/$revealId': typeof AppAgentRevealRevealIdRoute
+  '/_app/agent/secret/$requestId': typeof AppAgentSecretRequestIdRoute
   '/_app/evals/runs/$runId': typeof AppEvalsRunsRunIdRoute
   '/_app/inbox/issues/$issueId': typeof AppInboxIssuesIssueIdRoute
   '/_app/inbox/needs/$groupId': typeof AppInboxNeedsGroupIdRoute
@@ -351,6 +378,7 @@ export interface FileRouteTypes {
     | '/approvals/$approvalId'
     | '/evals/compare'
     | '/servers/new'
+    | '/settings/agents'
     | '/settings/appearance'
     | '/settings/members'
     | '/tasks/$taskId'
@@ -361,6 +389,8 @@ export interface FileRouteTypes {
     | '/settings/'
     | '/tasks/'
     | '/traces/'
+    | '/agent/reveal/$revealId'
+    | '/agent/secret/$requestId'
     | '/evals/runs/$runId'
     | '/inbox/issues/$issueId'
     | '/inbox/needs/$groupId'
@@ -386,6 +416,7 @@ export interface FileRouteTypes {
     | '/approvals/$approvalId'
     | '/evals/compare'
     | '/servers/new'
+    | '/settings/agents'
     | '/settings/appearance'
     | '/settings/members'
     | '/tasks/$taskId'
@@ -396,6 +427,8 @@ export interface FileRouteTypes {
     | '/settings'
     | '/tasks'
     | '/traces'
+    | '/agent/reveal/$revealId'
+    | '/agent/secret/$requestId'
     | '/evals/runs/$runId'
     | '/inbox/issues/$issueId'
     | '/inbox/needs/$groupId'
@@ -423,6 +456,7 @@ export interface FileRouteTypes {
     | '/_app/approvals/$approvalId'
     | '/_app/evals/compare'
     | '/_app/servers/new'
+    | '/_app/settings/agents'
     | '/_app/settings/appearance'
     | '/_app/settings/members'
     | '/_app/tasks/$taskId'
@@ -433,6 +467,8 @@ export interface FileRouteTypes {
     | '/_app/settings/'
     | '/_app/tasks/'
     | '/_app/traces/'
+    | '/_app/agent/reveal/$revealId'
+    | '/_app/agent/secret/$requestId'
     | '/_app/evals/runs/$runId'
     | '/_app/inbox/issues/$issueId'
     | '/_app/inbox/needs/$groupId'
@@ -576,6 +612,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AppSettingsIndexRouteImport
       parentRoute: typeof AppRoute
     }
+    '/_app/settings/agents': {
+      id: '/_app/settings/agents'
+      path: '/settings/agents'
+      fullPath: '/settings/agents'
+      preLoaderRoute: typeof AppSettingsAgentsRouteImport
+      parentRoute: typeof AppRoute
+    }
     '/_app/settings/appearance': {
       id: '/_app/settings/appearance'
       path: '/settings/appearance'
@@ -616,6 +659,20 @@ declare module '@tanstack/react-router' {
       path: '/traces/$traceId'
       fullPath: '/traces/$traceId'
       preLoaderRoute: typeof AppTracesTraceIdRouteImport
+      parentRoute: typeof AppRoute
+    }
+    '/_app/agent/reveal/$revealId': {
+      id: '/_app/agent/reveal/$revealId'
+      path: '/agent/reveal/$revealId'
+      fullPath: '/agent/reveal/$revealId'
+      preLoaderRoute: typeof AppAgentRevealRevealIdRouteImport
+      parentRoute: typeof AppRoute
+    }
+    '/_app/agent/secret/$requestId': {
+      id: '/_app/agent/secret/$requestId'
+      path: '/agent/secret/$requestId'
+      fullPath: '/agent/secret/$requestId'
+      preLoaderRoute: typeof AppAgentSecretRequestIdRouteImport
       parentRoute: typeof AppRoute
     }
     '/_app/evals/runs/$runId': {
@@ -744,6 +801,7 @@ interface AppRouteChildren {
   AppApprovalsApprovalIdRoute: typeof AppApprovalsApprovalIdRoute
   AppEvalsCompareRoute: typeof AppEvalsCompareRoute
   AppServersNewRoute: typeof AppServersNewRoute
+  AppSettingsAgentsRoute: typeof AppSettingsAgentsRoute
   AppSettingsAppearanceRoute: typeof AppSettingsAppearanceRoute
   AppSettingsMembersRoute: typeof AppSettingsMembersRoute
   AppTasksTaskIdRoute: typeof AppTasksTaskIdRoute
@@ -754,6 +812,8 @@ interface AppRouteChildren {
   AppSettingsIndexRoute: typeof AppSettingsIndexRoute
   AppTasksIndexRoute: typeof AppTasksIndexRoute
   AppTracesIndexRoute: typeof AppTracesIndexRoute
+  AppAgentRevealRevealIdRoute: typeof AppAgentRevealRevealIdRoute
+  AppAgentSecretRequestIdRoute: typeof AppAgentSecretRequestIdRoute
   AppEvalsRunsRunIdRoute: typeof AppEvalsRunsRunIdRoute
   AppInboxIssuesIssueIdRoute: typeof AppInboxIssuesIssueIdRoute
   AppInboxNeedsGroupIdRoute: typeof AppInboxNeedsGroupIdRoute
@@ -768,6 +828,7 @@ const AppRouteChildren: AppRouteChildren = {
   AppApprovalsApprovalIdRoute: AppApprovalsApprovalIdRoute,
   AppEvalsCompareRoute: AppEvalsCompareRoute,
   AppServersNewRoute: AppServersNewRoute,
+  AppSettingsAgentsRoute: AppSettingsAgentsRoute,
   AppSettingsAppearanceRoute: AppSettingsAppearanceRoute,
   AppSettingsMembersRoute: AppSettingsMembersRoute,
   AppTasksTaskIdRoute: AppTasksTaskIdRoute,
@@ -778,6 +839,8 @@ const AppRouteChildren: AppRouteChildren = {
   AppSettingsIndexRoute: AppSettingsIndexRoute,
   AppTasksIndexRoute: AppTasksIndexRoute,
   AppTracesIndexRoute: AppTracesIndexRoute,
+  AppAgentRevealRevealIdRoute: AppAgentRevealRevealIdRoute,
+  AppAgentSecretRequestIdRoute: AppAgentSecretRequestIdRoute,
   AppEvalsRunsRunIdRoute: AppEvalsRunsRunIdRoute,
   AppInboxIssuesIssueIdRoute: AppInboxIssuesIssueIdRoute,
   AppInboxNeedsGroupIdRoute: AppInboxNeedsGroupIdRoute,

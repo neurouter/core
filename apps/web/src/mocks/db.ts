@@ -4,7 +4,7 @@
  * mutations in memory (a reload starts over).
  */
 import {
-  DEFAULT_LIMITS, readinessBand, type ApiKeyRow, type AuditRow, type BuildRow, type CallDetail, type EnvironmentDetail, type EvalRunRow, type IssueRow, type MatrixCell,
+  DEFAULT_LIMITS, readinessBand, type AdminMcpView, type ApiKeyRow, type KeyRevealView, type SecretRequestView, type AuditRow, type BuildRow, type CallDetail, type EnvironmentDetail, type EvalRunRow, type IssueRow, type MatrixCell,
   type NeedGroupRow, type NeedRow, type OverlayChange, type OverlayRevisionRow, type OverlayToolEntry, type PolicyStep, type ReadinessComponent, type ReadinessSummary, type ScriptRunDetail,
   type ServerDetail, type ServerRow, type SpecPreview, type SpecRevisionRow, type SuggestionRow, type TaskDetail, type TaskResultRow, type TaskRow, type TimelineItem, type ToolDetail, type ToolRow,
 } from '@neurouter/shared';
@@ -110,6 +110,10 @@ export interface MockDb {
   tenancy: TenancyState;
   /** Called after tenancy writes (the browser mock bundle saves to localStorage). */
   persistTenancy?: () => void;
+  /** The Admin MCP of the organization (Settings → Agents) and the hand-off pages an agent links to. */
+  adminMcp: AdminMcpView;
+  secretRequests: SecretRequestView[];
+  keyReveals: (KeyRevealView & { token: string })[];
   killSwitches: { scope: 'global' | 'server' | 'environment' | 'tool'; target: string; kind: 'all' | 'writes' | 'code_mode'; reason: string; createdBy: { id: string; name: string } | null; createdAt: string }[];
   settings: {
     keys: Record<'openai' | 'anthropic' | 'gemini', { configured: boolean; source: 'env' | 'stored' | null; last4: string | null }>;
@@ -884,6 +888,24 @@ export function createDb(opts: { speed?: number } = {}): MockDb {
   const db: MockDb = {
     servers, tasks: [], taskDetails: new Map(), calls: new Map(), scripts: new Map(), needGroups: [], issues: [], keys: [], runs: [], suggestions: [], adminAudit: [], previews: new Map(),
     tenancy: createTenancy(),
+    adminMcp: {
+      mode: 'on',
+      enabled: true,
+      maxScopes: ['read', 'write'],
+      configManaged: false,
+      url: 'https://neurouter.acme.test/mcp/_admin',
+      build: { id: 'bld_admin_1', toolCount: 142, lintScore: 96, createdAt: ago(3 * HOUR) },
+      emergencyStop: false,
+      builtinPolicies: '@id("admin-prod")\n@approval("any-admin")\nforbid (principal, action, resource)\nwhen { resource.env.kind == "prod" && action.write };',
+      keys: [{ id: 'akey_ci', name: 'ci-setup-agent', displayPrefix: 'nrk_live_k9Qe', scopes: ['admin:read', 'admin:write'], profile: null, owner: { id: PEOPLE.jon.id, name: PEOPLE.jon.name }, expiresAt: ago(-20 * 24 * HOUR), revokedAt: null, lastUsedAt: ago(2 * HOUR), createdAt: ago(10 * 24 * HOUR) }],
+      grants: [{ id: 'agr_claude', user: { id: PEOPLE.maya.id, name: PEOPLE.maya.name, email: PEOPLE.maya.email }, client: { id: 'cli_desktop', name: 'Desktop agent' }, scopes: ['admin:read'], lastUsedAt: ago(HOUR), createdAt: ago(3 * 24 * HOUR) }],
+    },
+    secretRequests: [
+      { id: 'sreq_billing', status: 'pending', name: 'BILLING_API_TOKEN', ref: 'secret:BILLING_API_TOKEN', organization: { id: 'ten_acme', name: INSTANCE.name }, server: { id: 'srv_acme_orders', slug: 'acme-orders', name: 'Acme Orders' }, environment: { id: 'env_acme-orders_qa', slug: 'qa', name: 'QA', kind: 'qa' }, client: 'Desktop agent', expiresAt: ago(-0.2 * HOUR), createdAt: ago(0.05 * HOUR) },
+    ],
+    keyReveals: [
+      { id: 'krev_new', status: 'available', key: { id: 'key_agent_new', name: 'support-bot', displayPrefix: 'nrk_live_Ab12', server: 'Acme Orders', environment: 'qa', scopes: ['tools:read'] }, client: 'Desktop agent', expiresAt: ago(-0.2 * HOUR), token: 'nrk_live_Ab12mockmockmockmockmockmockmockmock' },
+    ],
     killSwitches: [{ scope: 'tool', target: 'acme-orders/prod/cancel_order', kind: 'writes', reason: 'Investigating double cancellations (INC-2231)', createdBy: ref(PEOPLE.jon), createdAt: ago(26 * HOUR) }],
     settings: { keys: { openai: { configured: true, source: 'env', last4: 'Lu6a' }, anthropic: { configured: true, source: 'stored', last4: '9fQa' }, gemini: { configured: false, source: null, last4: null } }, evalModel: 'gpt-6-luna', judgeModel: 'gpt-6-luna', generatorModel: 'gpt-6-luna', effort: 'medium', fallbacks: 'default', codeModeEnabled: true, storeOutputs: false, auditDays: 90, taskDays: 30, orgName: INSTANCE.name },
     speed: opts.speed ?? 1, nextRunNumber: 19, seq: 0, auditCache: null,

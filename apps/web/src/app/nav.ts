@@ -1,5 +1,5 @@
 import type { LucideIcon } from 'lucide-react';
-import { FileTextIcon, FileUpIcon, GaugeIcon, InboxIcon, KeyRoundIcon, LayoutDashboardIcon, ListTreeIcon, PlugIcon, ServerIcon, SlidersHorizontalIcon, UsersIcon } from 'lucide-react';
+import { BotIcon, FileTextIcon, FileUpIcon, GaugeIcon, InboxIcon, KeyRoundIcon, LayoutDashboardIcon, ListTreeIcon, PlugIcon, ServerIcon, SlidersHorizontalIcon, UsersIcon } from 'lucide-react';
 import type { Capability } from '@neurouter/shared';
 import type { Badges, Me } from '@/contract';
 import { can, isViewer } from '@/lib/permissions';
@@ -17,6 +17,8 @@ export interface NavItemDef {
   badgeTone?: BadgeTone;
   /** Badge label for screen readers, e.g. "6 open". */
   badgeLabel?: string;
+  /** Shown only when this holds (a feature the deployment may not offer). */
+  visible?: (me: Me) => boolean;
 }
 
 export interface NavGroupDef {
@@ -69,6 +71,8 @@ export const NAV: readonly NavGroupDef[] = [
     items: [
       { id: 'settings', title: 'Settings', to: '/settings', icon: SlidersHorizontalIcon, capability: 'settings:read' },
       { id: 'members', title: 'Members', to: '/settings/members', icon: UsersIcon, capability: 'members:read' },
+      // the Admin MCP (docs/admin-mcp.md): only where the deployment offers it (NEUROUTER_ADMIN_MCP)
+      { id: 'agents', title: 'Agents', to: '/settings/agents', icon: BotIcon, capability: 'settings:read', visible: (me) => !!me.features.adminMcp && me.features.adminMcp.mode !== 'off' },
     ],
   },
 ];
@@ -96,7 +100,7 @@ export function buildNav(me: Me, badges?: Partial<Badges> | null, nav: readonly 
   for (const g of nav) {
     const items: NavItemView[] = [];
     for (const item of g.items) {
-      if (!can(me, item.capability)) continue;
+      if (!can(me, item.capability) || (item.visible && !item.visible(me))) continue;
       const count = item.badgeKey && badges ? (badges[item.badgeKey] ?? 0) : 0;
       items.push({
         id: item.id,
