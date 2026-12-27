@@ -119,6 +119,38 @@ describe('Admin MCP authorization (single organization)', () => {
     }
   });
 
+  it('deleting a server with a prod environment needs an owner: an admin can\'t approve it, the owner can', async () => {
+    const out = await t.json(t.admin, { method: 'POST', url: '/api/servers', payload: { slug: 'doomed', name: 'Doomed', source: { content: await readFile(PETSTORE, 'utf8') } } }, 202);
+    await s.services.jobs.idle();
+    const doomed = out.server.id as string;
+    await t.json(t.admin, { method: 'POST', url: `/api/servers/${doomed}/environments`, payload: { slug: 'prod', name: 'Prod', kind: 'prod', baseUrl: 'https://api.example.test' } }, 201);
+    const token = (await t.json(admin2, { method: 'POST', url: '/api/admin-mcp/keys', payload: { name: 'deleter', scopes: ['admin:read', 'admin:write'] } }, 200)).token;
+    const agent = await adminClient(s, token);
+    try {
+      const args = { id: doomed, confirm: 'doomed' };
+      const pending = await call(agent, 'delete_server', args);
+      expect(pending.e.error?.code, pending.text).toBe('approval_pending');
+      expect(pending.b.approval.policies.map((p: { policy: string }) => p.policy)).toEqual(expect.arrayContaining(['org:admin-owner', 'org:admin-destructive']));
+      const id = pending.b.approval.approval_id as string;
+      const view = await t.json(admin2, { url: `/api/approvals/${id}` }, 200);
+      const byAdmin = await t.as(admin2, { method: 'POST', url: `/api/approvals/${id}/decision`, payload: { decision: 'approve', planHash: view.planHash } });
+      // the admin's decision counts for the destructive rule only; the owner rule stays open
+      if (byAdmin.statusCode === 200) expect(JSON.parse(byAdmin.body).status).toBe('pending');
+      else expect(byAdmin.statusCode).toBeGreaterThanOrEqual(400);
+      const after = await t.json(t.admin, { url: `/api/approvals/${id}` }, 200);
+      expect(after.status).toBe('pending');
+      expect(after.requirements.find((r: { policy: string }) => r.policy === 'org:admin-owner')).toMatchObject({ approvals: 0 });
+      expect((await call(agent, 'delete_server', args)).e.error?.code).toBe('approval_pending');
+      expect(await s.services.servers.bySlug(DEFAULT_TENANT_ID, 'doomed')).toBeTruthy();
+      const ownerView = await t.json(t.admin, { url: `/api/approvals/${id}` }, 200);
+      await t.json(t.admin, { method: 'POST', url: `/api/approvals/${id}/decision`, payload: { decision: 'approve', planHash: ownerView.planHash } }, 200);
+      const done = await call(agent, 'delete_server', args);
+      expect(done.r.isError, done.text).toBeFalsy();
+    } finally {
+      await agent.close();
+    }
+  });
+
   it('internal dispatch headers from the network are refused', async () => {
     for (const h of [{ 'x-neurouter-internal': 'guess' }, { 'x-neurouter-admin-call': 'guess' }, { 'x-neurouter-internal': 'a', 'x-neurouter-admin-call': 'b' }]) {
       const r = await s.app.inject({ method: 'GET', url: '/api/servers', headers: h });
