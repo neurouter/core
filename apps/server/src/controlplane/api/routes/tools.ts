@@ -94,8 +94,15 @@ export async function toolRoutes(app: FastifyInstance, c: ApiContext): Promise<v
     return { ...r, t: parseJsonColumn<ToolDef>(r.def)! };
   };
 
-  route(app, 'tools.get', api.tools.get, async (req) => {
-    const r = await toolOr404(req, req.params.id);
+  /** Earlier names of a tool (same stable key) in the server's builds, newest first (the console's "formerly …"). */
+  const formerNames = async (tenantId: string, serverId: string, key: string, current: string): Promise<string[]> => {
+    const rows = await db.selectFrom('tools as t').innerJoin('builds as b', 'b.id', 't.build_id').select(['t.name', 'b.created_at']).where('t.tenant_id', '=', tenantId).where('t.server_id', '=', serverId).where('t.key', '=', key).where('b.temporary', '=', 0).orderBy('b.created_at', 'desc').limit(200).execute();
+    const out: string[] = [];
+    for (const r of rows) if (r.name !== current && !out.includes(r.name)) out.push(r.name);
+    return out.slice(0, 10);
+  };
+
+  const toolDetail = async (req: FastifyRequest, r: { id: string; build_id: string; server_id: string; t: ToolDef }) => {
     const s = await serverOr404(c, req, r.server_id);
     const t = r.t;
     const envs = await c.servers.environments(s.id);
@@ -126,7 +133,25 @@ export async function toolRoutes(app: FastifyInstance, c: ApiContext): Promise<v
       overlayEntry: await overlayEntryFor(c, tenantOf(req), s.id, t.key),
       agentView: await agentView(c, tenantOf(req), s.slug, s.id, r.build_id, t, requireUser(req).id),
       defHash: t.defHash,
+      formerNames: await formerNames(tenantOf(req), s.id, t.key, t.name),
     };
+  };
+
+  route(app, 'tools.get', api.tools.get, async (req) => toolDetail(req, await toolOr404(req, req.params.id)));
+
+  route(app, 'tools.byKey', api.tools.byKey, async (req) => {
+    const s = await serverOr404(c, req, req.params.id);
+    let buildId = req.query.buildId ?? null;
+    if (!buildId && req.query.environmentId) {
+      const e = await db.selectFrom('environments').select(['build_id']).where('tenant_id', '=', tenantOf(req)).where('server_id', '=', s.id).where('id', '=', req.query.environmentId).executeTakeFirst();
+      if (!e) throw AppError.notFound('Environment');
+      buildId = e.build_id;
+    }
+    buildId ??= s.latest_build_id;
+    if (!buildId) throw AppError.notFound('Tool');
+    const r = await db.selectFrom('tools').select(['id', 'build_id', 'server_id', 'def']).where('tenant_id', '=', tenantOf(req)).where('server_id', '=', s.id).where('build_id', '=', buildId).where('key', '=', req.query.key).executeTakeFirst();
+    if (!r) throw AppError.notFound('Tool');
+    return toolDetail(req, { ...r, t: parseJsonColumn<ToolDef>(r.def)! });
   });
 
   route(app, 'tools.search', api.tools.search, async (req) => {

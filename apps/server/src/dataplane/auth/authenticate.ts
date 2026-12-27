@@ -2,6 +2,7 @@ import { isClientBlocked } from '../../kernel/tenancy/client-blocks.js';
 import type { Kysely } from 'kysely';
 import { OAUTH_SCOPE_MAP, Scope, type OAuthScope } from '@neurouter/shared';
 import type { CoordinationStore } from '../../kernel/coordination/types.js';
+import { RESYNC } from '../../kernel/runtime-config.js';
 import type { IdentityService } from '../../kernel/identity/service.js';
 import { accountOf } from '../../kernel/identity/account.js';
 import type { MainDB } from '../../kernel/db/schema.js';
@@ -58,6 +59,8 @@ export class McpAuthenticator {
     coord?: CoordinationStore,
   ) {
     coord?.subscribe(AUTH_REVOKED_CHANNEL, () => this.cache.clear());
+    // a revocation may have been missed while the LISTEN connection was down
+    coord?.subscribe(RESYNC, () => this.cache.clear());
   }
 
   clearCache(): void {

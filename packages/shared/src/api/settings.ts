@@ -308,12 +308,14 @@ export const Job = z.object({
 export type Job = z.infer<typeof Job>;
 
 /** SSE event names on `/api/events/stream` (§12.3). */
-export const EventTopic = z.enum(['tasks', 'calls', 'evals', 'inbox']);
+export const EventTopic = z.enum(['tasks', 'calls', 'evals', 'inbox', 'overlays']);
 export const SseEvent = z.discriminatedUnion('event', [
   z.object({ event: z.literal('task.updated'), data: z.object({ taskId: Id }) }),
   z.object({ event: z.literal('call.recorded'), data: z.object({ auditId: Id, taskId: Id.nullable() }) }),
   z.object({ event: z.literal('eval.progress'), data: z.object({ runId: Id, done: z.number().int(), total: z.number().int(), status: z.string().optional() }) }),
   z.object({ event: z.literal('inbox.changed'), data: z.object({}) }),
+  z.object({ event: z.literal('overlay.draft_changed'), data: z.object({ serverId: Id }) }),
+  z.object({ event: z.literal('overlay.published'), data: z.object({ serverId: Id, rev: z.number().int() }) }),
 ]);
 export type SseEvent = z.infer<typeof SseEvent>;
 
@@ -328,6 +330,6 @@ export const jobEndpoints = {
 export const eventEndpoints = {
   stream: endpoint({
     method: 'GET', path: '/api/events/stream', kind: 'sse', access: ['tasks:read'],
-    summary: 'Live updates (SSE): task.updated, call.recorded, eval.progress, inbox.changed', query: z.object({ topics: queryOptional(z.string().max(100)) }),
+    summary: 'Live updates (SSE): task.updated, call.recorded, eval.progress, inbox.changed, overlay.draft_changed, overlay.published', query: z.object({ topics: queryOptional(z.string().max(100)) }),
   }),
 } as const;

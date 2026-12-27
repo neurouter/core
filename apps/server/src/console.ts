@@ -201,6 +201,12 @@ export function buildApiContext(s: Services, opts: { oidcProvider?: OidcProvider
       const res = await s.dispatcher.search(ctx, q, limit, format, true);
       return { tools: res.tools as unknown as Array<Record<string, unknown>>, totalVisible: res.totalVisible, mode: res.mode, ...(res.tools.length ? {} : { hint: 'No tool matches. If the user needs something this API cannot do, call neurouter_report_unmet_need.' }) };
     },
+    async searchBuild(tenantId, environmentId, buildId, q, limit, userId) {
+      const bundle = await s.runtime.withBuild(await bundleOf(tenantId, environmentId), buildId);
+      if (!bundle) return null;
+      const res = await s.dispatcher.search(await adminCtx(bundle, userId), q, limit, 'json', false);
+      return { tools: res.tools.map((t) => ({ name: t.name, title: t.title, score: t.score })), mode: res.mode };
+    },
     async agentEntry(tenantId, tool: ToolDef, environmentId, userId) {
       if (!environmentId) return { name: tool.name, title: tool.title, description: tool.description, inputSchema: tool.inputSchema };
       const ctx = await adminCtx(await bundleOf(tenantId, environmentId), userId);

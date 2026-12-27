@@ -305,15 +305,36 @@ export function decodeGzipJson<T>(blob: Buffer | null | undefined): T | null {
 
 /* ------------------------------------------------------------------ DB implementation */
 
+/** Emitted by the coordination store after its LISTEN connection came back: signals may have been missed. */
+export const RESYNC = 'resync';
+
 interface CacheEntry {
   at: number;
+  /** last time the entry's version was checked against the database */
+  checkedAt: number;
   bundle: RuntimeBundle | null;
+  /** `versionOf` when the bundle was loaded (null: no environment, re-read on every check) */
+  version: string | null;
+  environmentId: string | null;
+  serverId: string | null;
+  tenantId: string;
+}
+
+/** What a `config.changed` / `kill.changed` signal names (any field may be absent: wider invalidation). */
+interface Invalidation {
+  tenantId?: string;
+  serverId?: string;
+  environmentId?: string;
 }
 
 /**
- * MVP RuntimeConfigSource (§2): reads the DB, caches per (server, env) for 30 s and drops the cache
- * on the coordination channels `config.changed` / `kill.changed`. A later RemoteRuntimeConfigSource
- * pulls signed bundles from a control plane over HTTPS.
+ * MVP RuntimeConfigSource (§2): reads the DB and caches per (server, env). The cache is dropped on the coordination
+ * channels `config.changed` / `kill.changed` (per environment, server or tenant when the signal names one) and on
+ * `resync` (the LISTEN connection came back). Correctness does not depend on the signals: an entry older than
+ * `versionCheckMs` (2 s) is checked against one indexed read of what the bundle is made of (environment and server
+ * rows, kill switches, policy sets) and reloaded when it moved; `ttlMs` (30 s) bounds what the check does not see.
+ * A load that an invalidation overtook is never cached (generation counter). A later RemoteRuntimeConfigSource pulls
+ * signed bundles from a control plane over HTTPS.
  */
 export class DbRuntimeConfigSource implements RuntimeConfigSource {
   private readonly cache = new Map<string, CacheEntry>();
@@ -321,26 +342,51 @@ export class DbRuntimeConfigSource implements RuntimeConfigSource {
   /** Policy layers per environment id, replaced by each bundle load (bundles load before any call is evaluated). */
   private readonly layers = new Map<string, PolicyLayersRuntime>();
   private readonly listeners = new Set<(e: { tenantId: string; serverId: string; environmentId: string }) => void>();
+  /** Bumped by every invalidation: a load that started before one is not cached (L2: it may predate the change). */
+  private generation = 0;
 
   constructor(
     private readonly db: Kysely<MainDB>,
     private readonly clock: Clock,
     private readonly coord: CoordinationStore,
-    private readonly opts: { ttlMs?: number; codeModeEnabled: (tenantId: string) => Promise<boolean>; codeLimitsCap?: () => Promise<CodeLimits> },
+    private readonly opts: { ttlMs?: number; versionCheckMs?: number; codeModeEnabled: (tenantId: string) => Promise<boolean>; codeLimitsCap?: () => Promise<CodeLimits> },
   ) {
     coord.subscribe(CONFIG_CHANGED, (payload) => {
-      this.cache.clear();
-      const p = (payload ?? {}) as { tenantId?: string; serverId?: string; environmentId?: string };
-      for (const l of this.listeners) l({ tenantId: p.tenantId ?? '', serverId: p.serverId ?? '', environmentId: p.environmentId ?? '' });
+      const p = (payload ?? {}) as Invalidation;
+      this.drop(p);
+      this.notify({ tenantId: p.tenantId ?? '', serverId: p.serverId ?? '', environmentId: p.environmentId ?? '' });
     });
     coord.subscribe(KILL_CHANGED, () => {
-      this.cache.clear();
-      for (const l of this.listeners) l({ tenantId: '', serverId: '', environmentId: '' });
+      this.drop({});
+      this.notify({ tenantId: '', serverId: '', environmentId: '' });
+    });
+    // signals may have been missed while the LISTEN connection was down (L3)
+    coord.subscribe(RESYNC, () => {
+      this.drop({});
+      this.notify({ tenantId: '', serverId: '', environmentId: '' });
     });
   }
 
+  private notify(e: { tenantId: string; serverId: string; environmentId: string }): void {
+    for (const l of this.listeners) l(e);
+  }
+
+  /** Drops the entries an invalidation names (all of them when it names nothing) and bumps the generation. */
+  private drop(p: Invalidation): void {
+    this.generation++;
+    if (!p.environmentId && !p.serverId && !p.tenantId) {
+      this.cache.clear();
+      return;
+    }
+    for (const [k, e] of this.cache) {
+      // an entry without a bundle (not found yet) may be what the change creates
+      const hit = !e.bundle || (p.environmentId ? e.environmentId === p.environmentId : p.serverId ? e.serverId === p.serverId : e.tenantId === p.tenantId);
+      if (hit) this.cache.delete(k);
+    }
+  }
+
   invalidate(): void {
-    this.cache.clear();
+    this.drop({});
   }
 
   subscribe(fn: (e: { tenantId: string; serverId: string; environmentId: string }) => void): () => void {
@@ -348,10 +394,63 @@ export class DbRuntimeConfigSource implements RuntimeConfigSource {
     return () => this.listeners.delete(fn);
   }
 
+  /**
+   * One read of what a bundle is made of: the environment's and server's rows (`updated_at`, build pointers), the
+   * tenant's kill switches and the environment's and org's policy sets. Every write that changes an agent-visible
+   * bundle moves one of them.
+   */
+  private async versionOf(tenantId: string, environmentId: string): Promise<string | null> {
+    const r = await this.db
+      .selectFrom('environments as e')
+      .innerJoin('servers as s', 's.id', 'e.server_id')
+      .select((eb) => [
+        'e.updated_at as eu',
+        'e.build_id as eb',
+        'e.status as es',
+        's.updated_at as su',
+        's.latest_build_id as sb',
+        eb.selectFrom('kill_switches as k').select((k) => k.fn.countAll<number>().as('n')).where('k.tenant_id', '=', tenantId).as('kn'),
+        eb.selectFrom('kill_switches as k').select((k) => k.fn.max('k.created_at').as('m')).where('k.tenant_id', '=', tenantId).as('km'),
+        eb.selectFrom('policy_sets as p').select((p) => p.fn.max('p.updated_at').as('m')).where('p.tenant_id', '=', tenantId).where((w) => w.or([w('p.environment_id', '=', environmentId), w('p.scope', '=', 'org')])).as('pm'),
+      ])
+      .where('e.id', '=', environmentId)
+      .where('e.tenant_id', '=', tenantId)
+      .executeTakeFirst();
+    return r ? JSON.stringify([r.eu, r.eb, r.es, r.su, r.sb, r.kn, r.km, r.pm].map((v) => (v === null || v === undefined ? null : String(v)))) : null;
+  }
+
+  /** A fresh cache entry, or null when it must be (re)loaded. */
+  private async fresh(key: string): Promise<CacheEntry | null> {
+    const hit = this.cache.get(key);
+    if (!hit) return null;
+    const now = this.clock.now();
+    if (now - hit.at >= (this.opts.ttlMs ?? 30_000)) return null;
+    if (now - hit.checkedAt < (this.opts.versionCheckMs ?? 2_000)) return hit;
+    // not found (unknown slug): kept for the TTL like before; any invalidation drops it
+    if (!hit.environmentId) return hit;
+    const gen = this.generation;
+    const v = await this.versionOf(hit.tenantId, hit.environmentId);
+    if (v === null || v !== hit.version) return null;
+    if (gen === this.generation && this.cache.get(key) === hit) hit.checkedAt = this.clock.now();
+    return hit;
+  }
+
+  private async loadInto(key: string, tenantId: string, environmentId: string | null): Promise<RuntimeBundle | null> {
+    const gen = this.generation;
+    const version = environmentId ? await this.versionOf(tenantId, environmentId) : null;
+    const bundle = environmentId ? await this.load(tenantId, environmentId) : null;
+    // an invalidation arrived while loading: the bundle may predate the change, so it is served once but not kept (L2)
+    if (gen === this.generation) {
+      const now = this.clock.now();
+      this.cache.set(key, { at: now, checkedAt: now, bundle, version, environmentId: bundle?.environment.id ?? environmentId, serverId: bundle?.server.id ?? null, tenantId });
+    }
+    return bundle;
+  }
+
   async get(tenantId: string, serverSlug: string, envSlug: string): Promise<RuntimeBundle | null> {
     const key = `${tenantId}|${serverSlug}|${envSlug}`;
-    const hit = this.cache.get(key);
-    if (hit && this.clock.now() - hit.at < (this.opts.ttlMs ?? 30_000)) return hit.bundle;
+    const hit = await this.fresh(key);
+    if (hit) return hit.bundle;
     const row = await this.db
       .selectFrom('environments as e')
       .innerJoin('servers as s', 's.id', 'e.server_id')
@@ -360,18 +459,14 @@ export class DbRuntimeConfigSource implements RuntimeConfigSource {
       .where('s.slug', '=', serverSlug)
       .where('e.slug', '=', envSlug)
       .executeTakeFirst();
-    const bundle = row ? await this.load(tenantId, row.id) : null;
-    this.cache.set(key, { at: this.clock.now(), bundle });
-    return bundle;
+    return this.loadInto(key, tenantId, row?.id ?? null);
   }
 
   async getByEnvironmentId(tenantId: string, environmentId: string): Promise<RuntimeBundle | null> {
     const key = `${tenantId}|#${environmentId}`;
-    const hit = this.cache.get(key);
-    if (hit && this.clock.now() - hit.at < (this.opts.ttlMs ?? 30_000)) return hit.bundle;
-    const bundle = await this.load(tenantId, environmentId);
-    this.cache.set(key, { at: this.clock.now(), bundle });
-    return bundle;
+    const hit = await this.fresh(key);
+    if (hit) return hit.bundle;
+    return this.loadInto(key, tenantId, environmentId);
   }
 
   private async load(tenantId: string, environmentId: string): Promise<RuntimeBundle | null> {

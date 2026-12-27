@@ -179,6 +179,7 @@ export interface ServersTable {
   created_by: string | null;
   created_at: number;
   updated_at: number;
+  overlay_file_hash: string | null;
 }
 
 export interface SpecRevisionsTable {
@@ -208,10 +209,12 @@ export interface OverlayRevisionsTable {
   yaml: string;
   hash: string;
   message: Generated<string>;
-  source: 'console' | 'file' | 'suggestion' | 'revert';
+  source: 'console' | 'file' | 'suggestion' | 'revert' | 'api' | 'mcp';
   based_on_rev: number | null;
   created_by: string | null;
   created_at: number;
+  approval_id: string | null;
+  approved_by: string | null;
 }
 
 export interface OverlayDraftsTable {
@@ -1216,9 +1219,9 @@ export const MAIN_TABLE_COLUMNS = {
   coord_signals: ['channel', 'payload', 'created_at'],
   jobs: ['id', 'tenant_id', 'kind', 'status', 'params', 'progress', 'result', 'error', 'created_by', 'created_at', 'finished_at'],
   rate_limit_buckets: ['key', 'tokens', 'capacity', 'refill_per_ms', 'updated_at'],
-  servers: ['id', 'tenant_id', 'slug', 'name', 'description', 'kind', 'spec_source', 'exposure', 'ops_tools', 'public_report', 'overlay_path', 'current_spec_revision_id', 'published_overlay_revision_id', 'latest_build_id', 'status', 'managed_by', 'config_path', 'config_line', 'created_by', 'created_at', 'updated_at'],
+  servers: ['id', 'tenant_id', 'slug', 'name', 'description', 'kind', 'spec_source', 'exposure', 'ops_tools', 'public_report', 'overlay_path', 'current_spec_revision_id', 'published_overlay_revision_id', 'latest_build_id', 'status', 'managed_by', 'config_path', 'config_line', 'created_by', 'created_at', 'updated_at', 'overlay_file_hash'],
   spec_revisions: ['id', 'tenant_id', 'server_id', 'rev', 'format', 'source_url', 'content_type', 'content_hash', 'content', 'content_bytes', 'title', 'api_version', 'operation_count', 'summary', 'created_by', 'created_at'],
-  overlay_revisions: ['id', 'tenant_id', 'server_id', 'rev', 'yaml', 'hash', 'message', 'source', 'based_on_rev', 'created_by', 'created_at'],
+  overlay_revisions: ['id', 'tenant_id', 'server_id', 'rev', 'yaml', 'hash', 'message', 'source', 'based_on_rev', 'created_by', 'created_at', 'approval_id', 'approved_by'],
   overlay_drafts: ['server_id', 'tenant_id', 'yaml', 'based_on_rev', 'change_count', 'changes', 'updated_by', 'updated_at'],
   builds: ['id', 'tenant_id', 'server_id', 'spec_revision_id', 'overlay_revision_id', 'temporary', 'compiler_version', 'hash', 'status', 'diagnostics', 'tool_count', 'visible_count', 'write_tool_count', 'hidden_count', 'lint', 'lint_score', 'orphaned_overlay_keys', 'profiles', 'python_stubs', 'mock_model', 'created_at', 'policy_check'],
   tools: ['seq', 'id', 'tenant_id', 'build_id', 'server_id', 'key', 'name', 'py_name', 'title', 'description', 'kind', 'write', 'hidden', 'pinned', 'deprecated', 'tags', 'def', 'def_hash', 'search_text'],

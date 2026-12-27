@@ -1,7 +1,7 @@
 import { mcpUrl } from '../../kernel/lib/mcp-url.js';
 import { gunzipSync, gzipSync } from 'node:zlib';
 import type { Kysely, Selectable } from 'kysely';
-import { applyOverlayPatch, mockScaleSegment, sha256Hex, withMockDataVersion, withMockScale, type MockDataVersion, type MockNs, type MockScale } from '@neurouter/compiler';
+import { applyOverlayPatch, diffOverlays, mockScaleSegment, sha256Hex, withMockDataVersion, withMockScale, type MockDataVersion, type MockNs, type MockScale } from '@neurouter/compiler';
 import {
   calibrateOnReference,
   computeGroundTruth,
@@ -1018,23 +1018,24 @@ export class EvalsService {
   }
 
   /** Apply (§14.11): write the patch into the overlay draft, or publish it as a new revision. */
-  async apply(tenantId: string, id: string, mode: 'draft' | 'publish', message: string | null, by: string | null): Promise<{ suggestion: SuggestionRowDb; draftYaml?: string; revisionId?: string; buildId?: string }> {
+  /**
+   * Writes a suggestion's patch into the server's overlay draft (shared draft; its change list is recomputed against
+   * the published overlay). Publishing a suggestion goes through the overlay publisher (the API route), which applies
+   * only the suggestion's ops onto the published overlay and keeps the draft.
+   */
+  async apply(tenantId: string, id: string, by: string | null): Promise<{ suggestion: SuggestionRowDb; draftYaml: string }> {
     const sg = await this.suggestion(tenantId, id);
     const ops = EvalsService.patchOf(sg).ops;
     const draft = await this.d.db.selectFrom('overlay_drafts').where('tenant_id', '=', tenantId).selectAll().where('server_id', '=', sg.server_id).executeTakeFirst();
-    const baseYaml = draft?.yaml ?? (await this.publishedYaml(tenantId, sg.server_id));
-    const yaml = applyOverlayPatch(baseYaml, ops as never).yaml;
+    const published = await this.publishedYaml(tenantId, sg.server_id);
+    const yaml = applyOverlayPatch(draft?.yaml ?? published, ops as never).yaml;
+    const changes = diffOverlays(published, yaml);
     const now = this.d.clock.now();
-    if (mode === 'publish') {
-      const r = await this.d.servers.publishOverlay(tenantId, sg.server_id, yaml, { message: message ?? `Apply suggestion ${sg.kind} (${JSON.parse(sg.tools).join(', ')})`, source: 'suggestion', createdBy: by, basedOnRev: null });
-      if (draft) await this.d.db.deleteFrom('overlay_drafts').where('tenant_id', '=', tenantId).where('server_id', '=', sg.server_id).execute();
-      await this.d.db.updateTable('suggestions').where('tenant_id', '=', tenantId).set({ status: 'applied', updated_at: now }).where('id', '=', id).execute();
-      return { suggestion: await this.suggestion(tenantId, id), revisionId: r.revisionId, buildId: r.build.build.id };
-    }
     const cur = await this.d.db.selectFrom('servers').where('tenant_id', '=', tenantId).select('published_overlay_revision_id').where('id', '=', sg.server_id).executeTakeFirst();
     const basedOn = cur?.published_overlay_revision_id ? ((await this.d.db.selectFrom('overlay_revisions').where('tenant_id', '=', tenantId).select('rev').where('id', '=', cur.published_overlay_revision_id).executeTakeFirst())?.rev ?? null) : null;
-    if (draft) await this.d.db.updateTable('overlay_drafts').where('tenant_id', '=', tenantId).set({ yaml, change_count: draft.change_count + ops.length, updated_by: by, updated_at: now }).where('server_id', '=', sg.server_id).execute();
-    else await this.d.db.insertInto('overlay_drafts').values({ server_id: sg.server_id, tenant_id: tenantId, yaml, based_on_rev: basedOn, change_count: ops.length, changes: toJsonColumn([]), updated_by: by, updated_at: now }).execute();
+    const row = { yaml, change_count: changes.length, changes: toJsonColumn(changes), updated_by: by, updated_at: now };
+    if (draft) await this.d.db.updateTable('overlay_drafts').where('tenant_id', '=', tenantId).set(row).where('server_id', '=', sg.server_id).execute();
+    else await this.d.db.insertInto('overlay_drafts').values({ server_id: sg.server_id, tenant_id: tenantId, based_on_rev: basedOn, ...row }).execute();
     await this.d.db.updateTable('suggestions').where('tenant_id', '=', tenantId).set({ status: 'applied', updated_at: now }).where('id', '=', id).execute();
     return { suggestion: await this.suggestion(tenantId, id), draftYaml: yaml };
   }

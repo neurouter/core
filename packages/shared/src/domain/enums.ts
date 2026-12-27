@@ -75,7 +75,8 @@ export type ToolKind = z.infer<typeof ToolKind>;
 export const BuildStatus = z.enum(['ok', 'error']);
 export type BuildStatus = z.infer<typeof BuildStatus>;
 
-export const OverlaySource = z.enum(['console', 'file', 'suggestion', 'revert']);
+/** Who published an overlay revision: the console, neurouter.yaml, an eval suggestion, a revert, the REST API (CLI) or the Admin MCP. */
+export const OverlaySource = z.enum(['console', 'file', 'suggestion', 'revert', 'api', 'mcp']);
 export type OverlaySource = z.infer<typeof OverlaySource>;
 
 export const DiagnosticSeverity = z.enum(['error', 'warning', 'info']);

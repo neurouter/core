@@ -60,8 +60,14 @@ export const ToolDetail = ToolRow.extend({
   overlayEntry: OverlayToolEntry.nullable(),
   agentView: AgentView,
   defHash: z.string(),
+  /** Names this tool (same stable key) had in earlier builds, newest first ("formerly …"). */
+  formerNames: z.array(z.string()).default([]),
 });
 export type ToolDetail = z.infer<typeof ToolDetail>;
+
+/** A tool by its stable key in an environment's build (default: the server's latest build). */
+export const ToolByKeyQuery = z.object({ key: z.string().min(1).max(500), buildId: queryOptional(Id), environmentId: queryOptional(Id) });
+export type ToolByKeyQuery = z.infer<typeof ToolByKeyQuery>;
 
 export const ToolListQuery = CursorQuery.extend({
   buildId: queryOptional(Id),
@@ -111,6 +117,10 @@ export const toolEndpoints = {
   get: endpoint({
     method: 'GET', path: '/api/tools/:id', kind: 'json', access: ['tools:read'],
     summary: 'Tool detail incl. "as the agent sees it"', params: IdParams, response: ToolDetail,
+  }),
+  byKey: endpoint({
+    method: 'GET', path: '/api/servers/:id/tools/by-key', kind: 'json', access: ['tools:read'],
+    summary: 'Tool detail by stable key in an environment\'s build (default: latest), so a page outlives publishes', params: IdParams, query: ToolByKeyQuery, response: ToolDetail,
   }),
   search: endpoint({
     method: 'GET', path: '/api/servers/:id/tools/search', kind: 'json', access: ['tools:read'],

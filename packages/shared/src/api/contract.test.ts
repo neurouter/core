@@ -65,6 +65,8 @@ const SPEC_KEYS = [
   'policies.getOrg', 'policies.putOrg', 'policies.orgRevisions', 'policies.orgRevision', 'policies.revertOrg', 'policies.validate', 'policies.cedarSchema',
   'policies.envDraft', 'policies.putEnvDraft', 'policies.deleteEnvDraft', 'policies.orgDraft', 'policies.putOrgDraft', 'policies.deleteOrgDraft',
   'policies.simulate', 'policies.simulation', 'policies.analyze',
+  // overlay editor (console overlay editing spec)
+  'overlays.impact', 'overlays.searchPreview', 'overlays.selectors', 'tools.byKey',
 ] as const;
 
 /** Keys of §14 that are aliases of another key (registered once). */
@@ -125,7 +127,7 @@ describe('endpoint registry', () => {
       for (const a of def.access) expect(allowed.has(a), `${key}: ${a}`).toBe(true);
     }
     // documented exceptions: read-only computations behind POST
-    const readPosts = new Set(['environments.test', 'overlays.validate', 'overlays.preview', 'config.validate', 'audit.verify', 'policies.validate', 'policies.analyze']);
+    const readPosts = new Set(['environments.test', 'overlays.validate', 'overlays.preview', 'overlays.impact', 'overlays.searchPreview', 'config.validate', 'audit.verify', 'policies.validate', 'policies.analyze']);
     for (const { key, def } of ALL_ENDPOINTS) {
       if (def.method === 'GET' || readPosts.has(key) || def.access.includes('public') || def.access.includes('user')) continue;
       expect(def.access.some((a) => a.endsWith(':read')), key).toBe(false);

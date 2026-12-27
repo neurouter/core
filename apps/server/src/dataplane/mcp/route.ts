@@ -228,6 +228,12 @@ export function supportsUrlElicitation(caps: Record<string, unknown> | null | un
   return !!e && typeof e === 'object' && !!(e as Record<string, unknown>).url;
 }
 
+/**
+ * How long a 2026-07-28 client may cache `tools/list` (L4). Short, so a publish reaches clients without a listen
+ * stream within seconds; clients with one are told at once (`notifications/tools/list_changed`).
+ */
+export const TOOLS_LIST_CACHE_TTL_MS = 10_000;
+
 export function buildServerFactory(d: McpRouteDeps) {
   return (mctx: McpRequestContext): Server => {
     const rc = (mctx.authInfo?.extra as Record<string, unknown> | undefined)?.[RC_KEY] as RequestCtx | undefined;
@@ -259,7 +265,7 @@ export function buildServerFactory(d: McpRouteDeps) {
     // contract 2 reports the active version in serverInfo._meta (contract-v2 §1); contract 1 keeps the 0.2.x serverInfo
     const server = new Server(
       { name: `neurouter-${b.server.slug}`, title: `${b.server.name} via Neurouter`, version: d.version, ...(provisional.contract === 2 ? { _meta: { [META_CONTRACT]: 2 } } : {}) } as never,
-      { capabilities: { tools: { listChanged: true } }, instructions: instructions(provisional, provisionalSurface), cacheHints: { 'tools/list': { ttlMs: 60_000, cacheScope: 'private' } } } as never,
+      { capabilities: { tools: { listChanged: true } }, instructions: instructions(provisional, provisionalSurface), cacheHints: { 'tools/list': { ttlMs: TOOLS_LIST_CACHE_TTL_MS, cacheScope: 'private' } } } as never,
     );
     server.setRequestHandler('tools/list', async (_req, c) => {
       const ctx = await runContext(d, rc, c as ServerContext, server, mctx.era, false);

@@ -53,7 +53,7 @@ import { TaskTracker } from './dataplane/tasks/tracker.js';
 import { OpsTools } from './dataplane/ops/ops.js';
 import { ScriptRunner } from './dataplane/code/run-script.js';
 import { Dispatcher } from './dataplane/mcp/dispatch.js';
-import { CoordinationEventBus } from './dataplane/mcp/event-bus.js';
+import { CoordinationEventBus, LIST_CHANGED_COALESCE_MS } from './dataplane/mcp/event-bus.js';
 import { disabledEmbedder, WorkerEmbedder, type Embedder } from './dataplane/search/embedder.js';
 import { weakSimilarityFloor } from './dataplane/search/model-profiles.js';
 import { SearchIndexer } from './dataplane/search/indexer.js';
@@ -331,7 +331,18 @@ export function createServices(input: ServiceInputs) {
   /* ---------------------------------------------------------------- data plane */
   const runtime = new DbRuntimeConfigSource(db, clock, coord, { codeModeEnabled: codeModeFor, codeLimitsCap: () => settings.get('codeLimitsCap') });
   const bus = new CoordinationEventBus(coord);
-  runtime.subscribe(() => bus.publish({ kind: 'tools_list_changed' } as never));
+  // every replica receives config.changed itself: each tells its own listen streams once (L4: re-publishing it from
+  // each replica sent every client one copy per replica). The signals of one change (build promoted, revision
+  // published, pins) arrive within milliseconds: they are coalesced into one notification.
+  let listChangedTimer: NodeJS.Timeout | null = null;
+  runtime.subscribe(() => {
+    if (listChangedTimer) return;
+    listChangedTimer = setTimeout(() => {
+      listChangedTimer = null;
+      bus.deliverLocal({ kind: 'tools_list_changed' });
+    }, LIST_CHANGED_COALESCE_MS);
+    listChangedTimer.unref();
+  });
   const rateLimitStore = coord.backend === 'postgres' && dbs.main.dialect === 'postgres' ? new LeaseRateLimitStore(new PgBucketExecutor(db), clock) : (coord.rateLimit ?? new MemoryRateLimitStore(clock));
   const limiter = new RateLimiter(rateLimitStore);
   const external = config.externalAs ? new ExternalJwtVerifier(config.externalAs) : null;
@@ -449,6 +460,8 @@ export function createServices(input: ServiceInputs) {
   const policySets = new PoliciesService({ db, clock, coord, audit, config, ...(ext.policies?.publishGate ? { publishGate: ext.policies.publishGate.bind(ext.policies) } : {}) });
   const builds = new BuildsService(db, dbs.main.dialect, clock, coord, {
     onBuild: () => void compileRunner.idle().then(() => indexer?.kick()),
+    // L5: a publish re-embeds only the tools it changed (vectors of unchanged ones are copied), before agents see it
+    indexBuild: (buildId) => indexer!.indexBuild(buildId, { inlineMax: 20 }),
     policyGate: async (serverId, buildId, environmentIds) => {
       try {
         // tenant-scope: child-of-scoped (the server of a build just made for a tenant-scoped server)
@@ -541,6 +554,7 @@ export function createServices(input: ServiceInputs) {
   };
 
   const shutdown = async (): Promise<void> => {
+    if (listChangedTimer) clearTimeout(listChangedTimer);
     bus.close();
     executorHealth.stop();
     indexer?.close();

@@ -116,6 +116,8 @@ export const DEMO_ANONYMOUS_ALLOW: readonly EndpointKey[] = [
   'specs.cancelPreview',
   'overlays.preview',
   'overlays.validate',
+  // read-only (a compile); not overlays.searchPreview, which writes a temporary build
+  'overlays.impact',
   'environments.test',
   'environments.testDraft',
   'telemetry.test',

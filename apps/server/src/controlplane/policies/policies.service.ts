@@ -45,6 +45,11 @@ export interface PublishOptions {
    * asked again. `approvedBy` must differ from the author (`actorUserId`); both are recorded in the admin audit event.
    */
   approval?: { id: string; approvedBy: string };
+  /**
+   * Validate against this build for the server's environments instead of the build each runs now: an overlay publish
+   * that renames a tool updates the policies that name it, validated against the build it is about to publish.
+   */
+  buildFor?: { serverId: string; buildId: string };
 }
 
 export interface PublishOutcome {
@@ -139,7 +144,7 @@ export class PoliciesService {
    * The builds a layer applies to: an environment's pinned build (else its server's latest); for the org layer every
    * build pinned by an active environment of an active server (§12.2).
    */
-  async targets(tenantId: string, l: LayerRef, override?: { environmentId: string; buildId: string }): Promise<BuildTarget[]> {
+  async targets(tenantId: string, l: LayerRef, override?: { environmentId: string; buildId: string }, buildFor?: { serverId: string; buildId: string }): Promise<BuildTarget[]> {
     let q = this.d.db
       .selectFrom('environments as e')
       .innerJoin('servers as s', 's.id', 'e.server_id')
@@ -150,7 +155,7 @@ export class PoliciesService {
     const envs = await q.execute();
     const byBuild = new Map<string, { serverId: string; serverSlug: string; envs: string[] }>();
     for (const e of envs) {
-      const buildId = override && override.environmentId === e.id ? override.buildId : (e.build_id ?? e.latest_build_id);
+      const buildId = override && override.environmentId === e.id ? override.buildId : buildFor && buildFor.serverId === e.server_id ? buildFor.buildId : (e.build_id ?? e.latest_build_id);
       if (!buildId) continue;
       const cur = byBuild.get(buildId) ?? { serverId: e.server_id, serverSlug: e.server_slug, envs: [] };
       cur.envs.push(e.slug);
@@ -221,7 +226,7 @@ export class PoliciesService {
       shorthand: input.shorthand ?? cur.content.shorthand,
       cedar: input.cedar === undefined ? cur.content.cedar : input.cedar?.trim() ? input.cedar : null,
     };
-    const validation = await this.validate(tenantId, l, next);
+    const validation = await this.validate(tenantId, l, next, o.buildFor ? { targets: await this.targets(tenantId, l, undefined, o.buildFor) } : {});
     if (!validation.ok) {
       throw new AppError('policy_invalid', `The policies have ${errorCount(validation)} error(s)`, {
         extensions: { validation: { ...validation, checkedAt: new Date(validation.checkedAt).toISOString() } },

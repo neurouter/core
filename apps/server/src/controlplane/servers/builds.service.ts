@@ -5,7 +5,7 @@ import { buildHash, COMPILER_VERSION, diffSpecs, stubsInNamespace, toolInNamespa
 import type { Diagnostic, SpecFormat, ToolDef } from '@neurouter/shared';
 import type { CoordinationStore } from '../../kernel/coordination/types.js';
 import type { BuildsTable, MainDB } from '../../kernel/db/schema.js';
-import { indexBuildTools } from '../../kernel/db/tools-fts.js';
+import { indexBuildTools, unindexBuildTools } from '../../kernel/db/tools-fts.js';
 import type { Dialect } from '../../kernel/db/url.js';
 import type { Clock } from '../../kernel/lib/clock.js';
 import { sha256Hex } from '../../kernel/lib/crypto.js';
@@ -25,6 +25,8 @@ export interface BuildOutcome {
   /** what the build records of its compile (title, counts, diagnostics, …) */
   info: BuildInfo;
   created: boolean;
+  /** The build was promoted (latest build, environments moved; `config.changed` sent). */
+  promoted?: boolean;
 }
 
 /** A compile kept as a `BuildPack` (N-8), and the namespace its build is for (the server's slug). */
@@ -104,6 +106,11 @@ export class BuildsService {
     private readonly coord: CoordinationStore,
     private readonly opts: {
       onBuild?: (buildId: string) => void;
+      /**
+       * Search vectors for a new build's tools (L5), awaited before environments move to it: unchanged tools take
+       * their previous vector, the few changed ones are embedded. Never fails the build.
+       */
+      indexBuild?: (buildId: string) => Promise<unknown>;
       /**
        * Promotion gate (Cedar design §6): the environments (of those about to follow the new build) whose published
        * policies fail validation against it. They keep their current build; the check is recorded on the build.
@@ -201,8 +208,15 @@ export class BuildsService {
     const s = await this.db.selectFrom('servers').select(['tenant_id']).where('id', '=', serverId).executeTakeFirstOrThrow();
     const existing = await this.db.selectFrom('builds').selectAll().where('tenant_id', '=', s.tenant_id).where('server_id', '=', serverId).where('hash', '=', info.hash).executeTakeFirst();
     if (existing) {
-      if (!opts.temporary && existing.status === 'ok' && opts.pin !== false) await this.afterBuild(serverId, existing.id, existing.temporary === 1 ? 'promote' : 'pin');
-      return { build: existing, ...(result ? { result } : {}), info, created: false };
+      // a temporary build (preview, or a publish's pre-check) published now: it belongs to the revision it publishes
+      if (!opts.temporary && existing.temporary === 1 && overlayRevisionId && !existing.overlay_revision_id) {
+        // tenant-scope: child-of-scoped (build of a tenant-scoped server)
+        await this.db.updateTable('builds').set({ overlay_revision_id: overlayRevisionId }).where('id', '=', existing.id).execute();
+        existing.overlay_revision_id = overlayRevisionId;
+      }
+      const promoted = !opts.temporary && existing.status === 'ok' && opts.pin !== false;
+      if (promoted) await this.afterBuild(serverId, existing.id, existing.temporary === 1 ? 'promote' : 'pin');
+      return { build: existing, ...(result ? { result } : {}), info, created: false, promoted };
     }
     const id = newId();
     const status = info.ok ? 'ok' : 'error';
@@ -266,9 +280,11 @@ export class BuildsService {
     // tenant-scope: child-of-scoped (build just written for a tenant-scoped server); its large columns are the ones just written
     const stored = await this.db.selectFrom('builds').select(BUILD_COLUMNS_WITHOUT_BLOBS).where('id', '=', id).executeTakeFirstOrThrow();
     const build: BuildRow = { ...stored, python_stubs: row.python_stubs, mock_model: row.mock_model };
-    if (status === 'ok' && !opts.temporary && opts.pin !== false) await this.afterBuild(serverId, id, 'pin');
+    if (status === 'ok' && this.opts.indexBuild) await this.opts.indexBuild(id).catch(() => undefined);
+    const promoted = status === 'ok' && !opts.temporary && opts.pin !== false;
+    if (promoted) await this.afterBuild(serverId, id, 'pin');
     if (status === 'ok') this.opts.onBuild?.(id);
-    return { build, ...(result ? { result } : {}), info, created: true };
+    return { build, ...(result ? { result } : {}), info, created: true, promoted };
   }
 
   /**
@@ -305,6 +321,36 @@ export class BuildsService {
       await this.db.updateTable('environments').set({ build_id: buildId, updated_at: this.clock.now() }).where('id', '=', e.id).execute();
     }
     await this.coord.publish(CONFIG_CHANGED, { serverId });
+  }
+
+  /**
+   * Deletes temporary builds (search previews, publish pre-checks, suggestion verifies) older than `olderThanMs` that
+   * nothing uses: no environment, server or eval run points at them. Their tools go with them (cascade), their
+   * vectors and keyword-index rows explicitly. Returns how many were deleted.
+   */
+  async sweepTemporary(olderThanMs: number): Promise<number> {
+    const cutoff = this.clock.now() - olderThanMs;
+    // tenant-scope: system-job (every tenant's unused temporary builds)
+    const rows = await this.db
+      .selectFrom('builds as b')
+      .select('b.id')
+      .where('b.temporary', '=', 1)
+      .where('b.created_at', '<', cutoff)
+      .where((eb) => eb.not(eb.exists(eb.selectFrom('environments as e').select('e.id').whereRef('e.build_id', '=', 'b.id')))) // tenant-scope: system-job
+      .where((eb) => eb.not(eb.exists(eb.selectFrom('servers as s').select('s.id').whereRef('s.latest_build_id', '=', 'b.id')))) // tenant-scope: system-job
+      .where((eb) => eb.not(eb.exists(eb.selectFrom('eval_runs as r').select('r.id').whereRef('r.build_id', '=', 'b.id')))) // tenant-scope: system-job
+      .limit(500)
+      .execute();
+    for (const r of rows) {
+      await this.db.transaction().execute(async (trx) => {
+        // tenant-scope: system-job (rows of one unused temporary build)
+        await trx.deleteFrom('tool_embeddings').where('tool_id', 'in', (eb) => eb.selectFrom('tools').select('id').where('build_id', '=', r.id)).execute();
+        await unindexBuildTools(trx, this.dialect, r.id);
+        // tenant-scope: system-job (one unused temporary build)
+        await trx.deleteFrom('builds').where('id', '=', r.id).where('temporary', '=', 1).execute();
+      });
+    }
+    return rows.length;
   }
 
   async pin(environmentId: string, buildId: string): Promise<void> {

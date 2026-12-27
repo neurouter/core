@@ -85,7 +85,28 @@ export class Views {
       if (before) toolChanges = cur.filter((t) => before.get(t.key) !== t.def_hash).length;
       else toolChanges = cur.length;
     }
-    return { id: r.id, rev: r.rev, hash: r.hash, message: r.message, source: r.source, basedOnRev: r.based_on_rev, createdBy: await this.userRef(r.created_by), createdAt: toIso(r.created_at), toolChanges };
+    return { id: r.id, rev: r.rev, hash: r.hash, message: r.message, source: r.source, basedOnRev: r.based_on_rev, createdBy: await this.userRef(r.created_by), createdAt: toIso(r.created_at), toolChanges, environments: await this.revisionEnvironments(r) };
+  }
+
+  /**
+   * Environments that run this revision's overlay now. A build reused for a later revision with the same content keeps
+   * the revision it was first made for, so environments are matched by overlay content (hash) and shown on the newest
+   * revision that has it.
+   */
+  async revisionEnvironments(r: Pick<OverlayRev, 'tenant_id' | 'server_id' | 'rev' | 'hash'>): Promise<string[]> {
+    const newest = await this.db.selectFrom('overlay_revisions').where('tenant_id', '=', r.tenant_id).where('server_id', '=', r.server_id).where('hash', '=', r.hash).select((eb) => eb.fn.max('rev').as('m')).executeTakeFirst();
+    if (Number(newest?.m ?? 0) !== r.rev) return [];
+    const rows = await this.db
+      .selectFrom('environments as e')
+      .innerJoin('builds as b', 'b.id', 'e.build_id')
+      .innerJoin('overlay_revisions as o', 'o.id', 'b.overlay_revision_id')
+      .where('e.tenant_id', '=', r.tenant_id)
+      .where('e.server_id', '=', r.server_id)
+      .where('o.hash', '=', r.hash)
+      .select('e.slug')
+      .orderBy('e.slug')
+      .execute();
+    return rows.map((x) => x.slug);
   }
 
   async buildRow(b: BuildMeta): Promise<BuildRowApi> {

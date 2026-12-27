@@ -18,6 +18,11 @@ export interface ConnectionProbe {
 export interface ConsolePorts {
   /** `search_tools` as the signed-in user (`userId`, a users.id) on one environment (default: the server's mock/dev env). */
   searchTools(tenantId: string, environmentId: string, q: string, format: 'json' | 'python', limit: number, userId: string): Promise<{ tools: Array<Record<string, unknown>>; totalVisible: number; hint?: string; mode?: string }>;
+  /**
+   * `search_tools` as the signed-in user on one environment, against another build of its server (the overlay editor's
+   * search preview runs the published build and a temporary build of the draft). Null when the build is not the server's.
+   */
+  searchBuild(tenantId: string, environmentId: string, buildId: string, q: string, limit: number, userId: string): Promise<{ tools: Array<{ name: string; title: string; score: number }>; mode: string } | null>;
   /** The exact `tools/list` entry for a tool in an environment (null env = a neutral dev context). */
   agentEntry(tenantId: string, tool: ToolDef, environmentId: string | null, userId: string): Promise<Record<string, unknown>>;
   /** Health probe (no tool) or one read-tool call through the full pipeline (`via: console`). */

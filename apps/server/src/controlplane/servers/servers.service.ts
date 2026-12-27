@@ -215,7 +215,8 @@ export class ServersService {
     const build = await this.builds.build(serverId, s.current_spec_revision_id, revisionId, { overlayYaml: yaml, packed });
     await this.db.updateTable('servers').where('tenant_id', '=', tenantId).set({ published_overlay_revision_id: revisionId, updated_at: this.clock.now() }).where('id', '=', serverId).execute();
     if (opts.pinTo?.length) for (const envId of opts.pinTo) await this.builds.pin(envId, build.build.id);
-    await this.coord.publish(CONFIG_CHANGED, { serverId });
+    // the build's promotion (and each pin) signalled config.changed already: replicas reload once, clients hear once
+    if (!build.promoted) await this.coord.publish(CONFIG_CHANGED, { serverId });
     return { revisionId, build, result };
   }
 
