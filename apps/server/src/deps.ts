@@ -572,6 +572,7 @@ export function createServices(input: ServiceInputs) {
   const authorization = new AuthorizationService(db, clock, oauthClients, oauthTokens, audit, { issuer: config.publicUrl, publicUrl: config.publicUrl, pepper: config.hashPepper, codeModeEnabled: codeModeFor, isMember, tenancy, resourceAliases: config.env.NEUROUTER_RESOURCE_ALIASES, loginUrl: (r) => consoleSessions.loginUrl(r),
     // the Admin MCP: grantable scopes = the user's role ∩ the organization ceiling ∩ the deployment mode
     admin: {
+      mode: config.env.NEUROUTER_ADMIN_MCP,
       enabled: async (tenantId) => (await adminMcp.enabled(tenantId)) && (await adminMcp.systemOf(tenantId)) !== null,
       grantable: async (tenantId, userId) => effectiveAdminScopes(adminScopesForRole((await tenancy.roleOf(tenantId, userId)) ?? 'viewer'), (await adminMcp.settingsOf(tenantId)).maxScopes, adminMcp.mode),
     },

@@ -1,6 +1,6 @@
 import { gzipSync } from 'node:zlib';
 import type { Kysely } from 'kysely';
-import { ADMIN_BASE_URL, ADMIN_ENV_SLUG, ADMIN_SERVER_SLUG, AdminOAuthScope, adminScopesForRole, DEFAULT_ADMIN_MCP_SETTINGS, DEFAULT_OPS_TOGGLES, type AdminMcpMode, type AdminMcpSettings, type AdminScopeName } from '@neurouter/shared';
+import { ADMIN_BASE_URL, ADMIN_ENV_SLUG, ADMIN_SERVER_SLUG, type AdminOAuthScope, adminScopesForRole, DEFAULT_ADMIN_MCP_SETTINGS, DEFAULT_OPS_TOGGLES, type AdminMcpMode, type AdminMcpSettings, type AdminScopeName } from '@neurouter/shared';
 import type { Logger } from 'pino';
 import { ADMIN_BUILTIN_CEDAR } from '../../kernel/admin-mcp/policies.js';
 import { adminBuildInput, type HostAdminEndpoint } from '../../kernel/admin-mcp/spec.js';

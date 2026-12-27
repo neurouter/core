@@ -183,7 +183,7 @@ export async function oauthRoutes(app: FastifyInstance, d: OAuthRouteDeps): Prom
   const secure = d.publicUrl.startsWith('https://');
   // Path=/ is required: on https the cookie is `__Host-neurouter_consent`, and browsers drop a `__Host-` cookie with any other path
   const consentCookieOpts = (sameSite: 'strict' | 'lax') => ({ path: '/', httpOnly: true, secure, sameSite, maxAge: 600 });
-  const asMetadata = async (_req: FastifyRequest, reply: FastifyReply) => reply.header('cache-control', 'public, max-age=3600').header('access-control-allow-origin', '*').send(authorizationServerMetadata(issuer, { dcrEnabled: await d.dcrEnabled() }));
+  const asMetadata = async (_req: FastifyRequest, reply: FastifyReply) => reply.header('cache-control', 'public, max-age=3600').header('access-control-allow-origin', '*').send(authorizationServerMetadata(issuer, { dcrEnabled: await d.dcrEnabled(), adminScopes: d.authorization.adminScopesAdvertised }));
   app.get('/.well-known/oauth-authorization-server', asMetadata);
   if (d.mcpClientMetadata) {
     const doc = d.mcpClientMetadata;

@@ -10,7 +10,7 @@ export const SCOPE_DESCRIPTIONS: Readonly<Record<McpOAuthScope, string>> = {
 };
 
 /** RFC 8414 authorization server metadata (§13.3; ADAPT Hub oauth/metadata.ts). */
-export function authorizationServerMetadata(publicUrl: string, opts: { dcrEnabled: boolean }) {
+export function authorizationServerMetadata(publicUrl: string, opts: { dcrEnabled: boolean; adminScopes?: boolean }) {
   return {
     issuer: publicUrl,
     authorization_endpoint: `${publicUrl}/oauth/authorize`,
@@ -24,7 +24,7 @@ export function authorizationServerMetadata(publicUrl: string, opts: { dcrEnable
     token_endpoint_auth_methods_supported: ['none', 'client_secret_basic', 'client_secret_post'],
     revocation_endpoint_auth_methods_supported: ['none', 'client_secret_basic', 'client_secret_post'],
     // admin scopes are for the Admin MCP resource only (docs/admin-mcp.md)
-    scopes_supported: [...SUPPORTED_SCOPES, ...ADMIN_OAUTH_SCOPES],
+    scopes_supported: opts.adminScopes ? [...SUPPORTED_SCOPES, ...ADMIN_OAUTH_SCOPES] : [...SUPPORTED_SCOPES],
     client_id_metadata_document_supported: true,
     authorization_response_iss_parameter_supported: true,
     service_documentation: `${publicUrl}/connect`,

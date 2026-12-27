@@ -107,10 +107,15 @@ export class AuthorizationService {
       resourceAliases?: readonly string[];
       loginUrl: (returnTo: string) => string;
       /** The Admin MCP (docs/admin-mcp.md): on in the organization, and what this user may grant (role ∩ ceiling ∩ deployment mode). */
-      admin?: { enabled: (tenantId: string) => Promise<boolean>; grantable: (tenantId: string, userId: string) => Promise<AdminOAuthScope[]> };
+      admin?: { mode?: 'off' | 'read' | 'on'; enabled: (tenantId: string) => Promise<boolean>; grantable: (tenantId: string, userId: string) => Promise<AdminOAuthScope[]> };
     },
   ) {
     this.cookieKey = hmacSha256(o.pepper, 'neurouter-core:oauth-consent-cookie');
+  }
+
+  /** AS metadata lists the admin scopes only where the Admin MCP can be turned on. */
+  get adminScopesAdvertised(): boolean {
+    return !!this.o.admin && this.o.admin.mode !== 'off';
   }
 
   private base() {

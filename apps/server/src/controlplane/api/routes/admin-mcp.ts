@@ -50,7 +50,7 @@ export async function adminMcpRoutes(app: FastifyInstance, c: ApiContext): Promi
     const sys = await a.systemOf(t.id);
     let build: AdminMcpView['build'] = null;
     let keys: AdminKeyRow[] = [];
-    let grants: AdminMcpView['grants'] = [];
+    const grants: AdminMcpView['grants'] = [];
     if (sys) {
       const s = await db.selectFrom('servers').select('latest_build_id').where('tenant_id', '=', t.id).where('id', '=', sys.serverId).executeTakeFirst();
       const b = s?.latest_build_id ? await db.selectFrom('builds').select(['id', 'tool_count', 'lint_score', 'created_at']).where('tenant_id', '=', t.id).where('id', '=', s.latest_build_id).executeTakeFirst() : undefined;

@@ -19,7 +19,7 @@ export const DOWNLOAD_CAP_BYTES = 256 * 1024;
 export const SECRET_FIELD = /^(token|secret|value|apiKey|api_key|password|webhookSecret|clientSecret|client_secret)$/i;
 
 /** Response fields with a secret-like name that are not secrets (paths as `parent.field`; `*` any parent). */
-export const SECRET_FIELD_ALLOW = new Set<string>(['*.secretRef', 'auth.secret', 'header.secret', 'query.secret', '*.clientSecret']);
+export const SECRET_FIELD_ALLOW = new Set<string>(['*.secretRef', 'auth.secret', 'header.secret', 'query.secret']);
 
 /** Drops secret-named fields whose value is a string (numbers, booleans and references stay). */
 export function scrubSecrets(v: unknown, parent = ''): unknown {
