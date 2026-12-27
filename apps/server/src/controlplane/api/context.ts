@@ -4,7 +4,7 @@ import type { Logger } from 'pino';
 import type { AuditRecorder } from '../../kernel/audit/recorder.js';
 import type { AuditStore } from '../../kernel/audit/store.js';
 import type { Config } from '../../kernel/config/load.js';
-import type { CoordinationStore } from '../../kernel/coordination/types.js';
+import type { CoordinationStore, RateLimitStore } from '../../kernel/coordination/types.js';
 import type { Databases } from '../../kernel/db/index.js';
 import type { JobsService } from '../../kernel/jobs/jobs.service.js';
 import type { Clock } from '../../kernel/lib/clock.js';
@@ -90,6 +90,8 @@ export interface ApiContext {
   embedderStatus: () => 'ready' | 'loading' | 'disabled' | 'error';
   embedderModel: string | null;
   coordinationBackend: 'memory' | 'postgres';
+  /** Token buckets shared by the replicas (the data plane's store); optional so route tests can omit it (= no limit). */
+  rateLimit?: RateLimitStore;
   instanceId: string;
   /** Eval service (§15); optional so route tests can build a context without it. */
   evals?: EvalsService;

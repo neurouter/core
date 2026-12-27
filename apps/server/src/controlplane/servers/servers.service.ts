@@ -153,6 +153,30 @@ export class ServersService {
     return { id, rev };
   }
 
+  /**
+   * A new revision that is the published one at once, if the published revision is still `expected`: the server row is
+   * updated first (Postgres holds its row lock until commit, so a concurrent claim waits and then finds it changed),
+   * then the revision is numbered and inserted in the same transaction.
+   */
+  private async claimOverlayRevision(tenantId: string, serverId: string, yaml: string, source: OverlaySource, message: string, createdBy: string | null, basedOnRev: number | null, expected: string | null): Promise<string> {
+    const id = newId();
+    const now = this.clock.now();
+    return this.db.transaction().execute(async (trx) => {
+      const claim = await trx
+        .updateTable('servers')
+        .set({ published_overlay_revision_id: id, updated_at: now })
+        .where('tenant_id', '=', tenantId)
+        .where('id', '=', serverId)
+        .where((eb) => (expected === null ? eb('published_overlay_revision_id', 'is', null) : eb('published_overlay_revision_id', '=', expected)))
+        .executeTakeFirst();
+      if (Number(claim.numUpdatedRows) !== 1) throw new AppError('overlay_conflict', 'The overlay was published by someone else while this publish ran; review the published change and publish again');
+      const last = await trx.selectFrom('overlay_revisions').where('tenant_id', '=', tenantId).select((eb) => eb.fn.max('rev').as('m')).where('server_id', '=', serverId).executeTakeFirst();
+      const rev = Number(last?.m ?? 0) + 1;
+      await trx.insertInto('overlay_revisions').values({ id, tenant_id: tenantId, server_id: serverId, rev, yaml, hash: sha256Hex(yaml), message: message.slice(0, 500), source, based_on_rev: basedOnRev, created_by: createdBy, created_at: now }).execute();
+      return id;
+    });
+  }
+
   async insertOverlayRevision(tenantId: string, serverId: string, yaml: string, source: OverlaySource, message: string, createdBy: string | null, basedOnRev: number | null): Promise<string> {
     const last = await this.db.selectFrom('overlay_revisions').where('tenant_id', '=', tenantId).select((eb) => eb.fn.max('rev').as('m')).where('server_id', '=', serverId).executeTakeFirst();
     const rev = Number(last?.m ?? 0) + 1;
@@ -203,7 +227,12 @@ export class ServersService {
   }
 
   /** Publishes overlay YAML as a new revision and builds it (§14.6 publish / revert / file). */
-  async publishOverlay(tenantId: string, serverId: string, yaml: string, opts: { message: string; source: OverlaySource; createdBy: string | null; basedOnRev: number | null; pinTo?: string[] }): Promise<{ revisionId: string; build: BuildOutcome; result: BuildInfo }> {
+  /**
+   * `expectedPublished`: the published revision id the change is based on (null: none yet). When given, the revision is
+   * claimed atomically: it becomes the published one only if that is still `expectedPublished` (409 `overlay_conflict`
+   * otherwise), so two publishes based on the same revision, on any replicas, never both go live.
+   */
+  async publishOverlay(tenantId: string, serverId: string, yaml: string, opts: { message: string; source: OverlaySource; createdBy: string | null; basedOnRev: number | null; pinTo?: string[]; expectedPublished?: string | null }): Promise<{ revisionId: string; build: BuildOutcome; result: BuildInfo }> {
     const s = await this.get(tenantId, serverId);
     if (!s.current_spec_revision_id) throw AppError.conflict('Server has no spec');
     // compile first: a failing overlay never becomes a revision
@@ -211,8 +240,16 @@ export class ServersService {
     const packed = await this.builds.compilePack(serverId, yaml);
     const result = packed.pack;
     if (!result.ok) throw new AppError('build_failed', 'The overlay does not compile', { extensions: { diagnostics: result.diagnostics.filter((d) => d.severity === 'error') } });
-    const revisionId = await this.insertOverlayRevision(tenantId, serverId, yaml, opts.source, opts.message, opts.createdBy, opts.basedOnRev);
-    const build = await this.builds.build(serverId, s.current_spec_revision_id, revisionId, { overlayYaml: yaml, packed });
+    const claimed = opts.expectedPublished !== undefined;
+    const revisionId = claimed ? await this.claimOverlayRevision(tenantId, serverId, yaml, opts.source, opts.message, opts.createdBy, opts.basedOnRev, opts.expectedPublished ?? null) : await this.insertOverlayRevision(tenantId, serverId, yaml, opts.source, opts.message, opts.createdBy, opts.basedOnRev);
+    let build: BuildOutcome;
+    try {
+      build = await this.builds.build(serverId, s.current_spec_revision_id, revisionId, { overlayYaml: yaml, packed });
+    } catch (err) {
+      // the claimed revision never got a build: the previous one is the published one again
+      if (claimed) await this.db.updateTable('servers').where('tenant_id', '=', tenantId).set({ published_overlay_revision_id: opts.expectedPublished ?? null }).where('id', '=', serverId).where('published_overlay_revision_id', '=', revisionId).execute();
+      throw err;
+    }
     await this.db.updateTable('servers').where('tenant_id', '=', tenantId).set({ published_overlay_revision_id: revisionId, updated_at: this.clock.now() }).where('id', '=', serverId).execute();
     if (opts.pinTo?.length) for (const envId of opts.pinTo) await this.builds.pin(envId, build.build.id);
     // the build's promotion (and each pin) signalled config.changed already: replicas reload once, clients hear once

@@ -26,6 +26,8 @@ export interface ImpactInput {
   environments: ImpactEnvironment[];
   org: { policies: PolicyLayerContent; editable: boolean };
   killSwitches: ReadonlyArray<{ scope: string; target: string; kind: string }>;
+  /** Tool names of the tenant's other servers that a rename here gives too (name → server slugs): org rules match them. */
+  otherServerTools?: Record<string, string[]>;
   /** Overlay profiles of the new overlay (name → tool names). */
   profiles: Record<string, string[]>;
   /** `pinTo` of the publish: prod environments that move although they do not auto-promote. */
@@ -60,11 +62,18 @@ export function killSwitchTool(target: string, serverSlug: string): { env: strin
   return { env: parts[1]!, tool: parts[2]! };
 }
 
-function referencesOf(from: string, i: ImpactInput, moving: Set<string>): RenameReference[] {
+function referencesOf(from: string, to: string, i: ImpactInput, moving: Set<string>): RenameReference[] {
   const out: RenameReference[] = [];
   const envRef = (e: ImpactEnvironment) => ({ id: e.row.id, slug: e.row.slug });
-  // shorthand rules: a deny that names the old name silently stops applying (fail-open), so it blocks
-  for (const p of i.org.policies.shorthand) if (shorthandNames(p).includes(from)) out.push({ kind: 'policy_shorthand', blocking: true, detail: `org policies · rule ${p.name}`, environment: null, fixable: i.org.editable });
+  // shorthand rules: a deny that names the old name silently stops applying (fail-open), so it blocks. An org rule
+  // applies to every server: adding the new name would also deny another server's tool of that name, so that one is
+  // left to a person
+  const owners = i.otherServerTools?.[to] ?? [];
+  for (const p of i.org.policies.shorthand) {
+    if (!shorthandNames(p).includes(from)) continue;
+    if (owners.length) out.push({ kind: 'policy_shorthand', blocking: true, detail: `org policies · rule ${p.name} (not updated: ${owners.join(', ')} also has a tool named ${to}, which the rule would deny too; change the rule or pick another name)`, environment: null, fixable: false });
+    else out.push({ kind: 'policy_shorthand', blocking: true, detail: `org policies · rule ${p.name}`, environment: null, fixable: i.org.editable });
+  }
   for (const e of i.environments) {
     for (const p of e.policies.shorthand) if (shorthandNames(p).includes(from)) out.push({ kind: 'policy_shorthand', blocking: true, detail: `env ${e.row.slug} · rule ${p.name}`, environment: envRef(e), fixable: e.policiesEditable });
     const cedar = e.policies.cedar ?? '';
@@ -114,7 +123,7 @@ export function computeImpact(i: ImpactInput, lint: { before: number; after: num
   for (const t of i.after) {
     const p = before.get(t.key);
     if (!p) continue;
-    if (p.name !== t.name) renames.push({ key: t.key, from: p.name, to: t.name, references: referencesOf(p.name, i, moving) });
+    if (p.name !== t.name) renames.push({ key: t.key, from: p.name, to: t.name, references: referencesOf(p.name, t.name, i, moving) });
     for (const f of RISK_FIELDS) {
       if (p.risk[f] === t.risk[f]) continue;
       // turning a write tool into a read tool on a prod environment drops its confirmations: consent required

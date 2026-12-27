@@ -6,7 +6,8 @@ import { CONFIG_CHANGED, KILL_CHANGED } from '../../kernel/runtime-config.js';
 import type { LayerRef } from '../policies/policies.service.js';
 import { computeImpact, environmentOutcome, fixCedarActions, fixShorthand, type ImpactEnvironment, type ImpactInput } from '../servers/overlay-impact.js';
 import { emitOverlayEvent, rebaseDraft, type OverlayEvent } from '../servers/overlay-drafts.js';
-import type { ServerRowDb } from '../servers/servers.service.js';
+import type { ServerRowDb, ServersService } from '../servers/servers.service.js';
+import type { PolicyLayerContent } from '../../kernel/policy/content.js';
 import type { ApiContext } from './context.js';
 
 const EMPTY = 'overlay: 1\n';
@@ -79,9 +80,29 @@ export class OverlayPublisher {
     }
     const org = await this.c.policies.published(tenantId, { scope: 'org' });
     const killSwitches = await this.c.dbs.main.db.selectFrom('kill_switches').select(['scope', 'target', 'kind']).where('tenant_id', '=', tenantId).where('scope', '=', 'tool').execute();
+    // org-wide shorthand rules match tool names on every server: names a rename gives that another server already uses
+    const prior = new Map(before.map((t) => [t.key, t.name]));
+    const targets = [...new Set(after.tools.filter((t) => prior.has(t.key) && prior.get(t.key) !== t.name).map((t) => t.name))];
+    const otherServerTools: Record<string, string[]> = {};
+    if (targets.length) {
+      const others = await this.c.dbs.main.db.selectFrom('servers').select(['id', 'slug', 'latest_build_id']).where('tenant_id', '=', tenantId).where('id', '!=', s.id).execute();
+      const envBuilds = others.length ? await this.c.dbs.main.db.selectFrom('environments').select(['server_id', 'build_id']).where('tenant_id', '=', tenantId).where('server_id', 'in', others.map((o) => o.id)).execute() : [];
+      const buildServer = new Map<string, string>();
+      for (const o of others) if (o.latest_build_id) buildServer.set(o.latest_build_id, o.slug);
+      for (const e of envBuilds) if (e.build_id) buildServer.set(e.build_id, others.find((o) => o.id === e.server_id)!.slug);
+      if (buildServer.size) {
+        const rows = await this.c.dbs.main.db.selectFrom('tools').select(['name', 'build_id']).where('tenant_id', '=', tenantId).where('build_id', 'in', [...buildServer.keys()]).where('name', 'in', targets).execute();
+        for (const r of rows) {
+          const slug = buildServer.get(r.build_id)!;
+          const list = (otherServerTools[r.name] ??= []);
+          if (!list.includes(slug)) list.push(slug);
+        }
+      }
+    }
     return {
       server: s,
       serverEditable: editable(s),
+      otherServerTools,
       before,
       after: after.tools,
       environments,
@@ -141,22 +162,42 @@ export class OverlayPublisher {
     const renames = impact.renames.map((r) => ({ from: r.from, to: r.to }));
     const s0 = await this.c.servers.get(tenantId, s.id);
     if (!s0.current_spec_revision_id) throw AppError.conflict('Server has no spec');
-    if (i.fixReferences && impact.renames.length) {
-      // overlay profiles that still list the old name (in the overlay itself)
-      const profileOps: OverlayPatchOp[] = [];
-      for (const [name, tools] of Object.entries(impact.input.profiles)) {
-        if (!tools.some((t) => renames.some((r) => r.from === t))) continue;
-        profileOps.push({ op: 'set_profile', name, tools: tools.map((t) => renames.find((r) => r.from === t)?.to ?? t) });
-        fixed.push(`overlay profile ${name}`);
+    // the reference fix-up and the publish go live together or not at all: what the fix-up changed is undone when a
+    // later step fails (a policy layer that does not validate, a gate that holds it, a publish that came first)
+    const undo: Array<{ label: string; run: () => Promise<void> }> = [];
+    let out: Awaited<ReturnType<ServersService['publishOverlay']>>;
+    try {
+      if (i.fixReferences && impact.renames.length) {
+        // overlay profiles that still list the old name (in the overlay itself)
+        const profileOps: OverlayPatchOp[] = [];
+        for (const [name, tools] of Object.entries(impact.input.profiles)) {
+          if (!tools.some((t) => renames.some((r) => r.from === t))) continue;
+          profileOps.push({ op: 'set_profile', name, tools: tools.map((t) => renames.find((r) => r.from === t)?.to ?? t) });
+          fixed.push(`overlay profile ${name}`);
+        }
+        if (profileOps.length) yaml = applyOverlayPatch(yaml, profileOps).yaml;
+        // the build first, unpinned: the policy fixes are validated against it before anything is published
+        const temp = await this.c.builds.build(s.id, s0.current_spec_revision_id, null, { temporary: true, overlayYaml: yaml });
+        if (temp.build.status !== 'ok') throw new AppError('build_failed', 'The overlay does not compile', { extensions: { diagnostics: temp.info.diagnostics.filter((d) => d.severity === 'error') } });
+        fixed.push(...(await this.fixReferences(s, impact.input, renames, temp.build.id, i.actorUserId, undo)));
       }
-      if (profileOps.length) yaml = applyOverlayPatch(yaml, profileOps).yaml;
-      // the build first, unpinned: the policy fixes are validated against it before anything is published
-      const temp = await this.c.builds.build(s.id, s0.current_spec_revision_id, null, { temporary: true, overlayYaml: yaml });
-      if (temp.build.status !== 'ok') throw new AppError('build_failed', 'The overlay does not compile', { extensions: { diagnostics: temp.info.diagnostics.filter((d) => d.severity === 'error') } });
-      fixed.push(...(await this.fixReferences(s, impact.input, renames, temp.build.id, i.actorUserId)));
+      // claimed against the revision everything above was checked on: a publish that came first in between is a 409
+      out = await this.c.servers.publishOverlay(tenantId, s.id, yaml, { message: i.message, source: i.source, createdBy: i.actorUserId, basedOnRev: pub.rev, expectedPublished: s.published_overlay_revision_id, ...(i.pinTo?.length ? { pinTo: i.pinTo } : {}) });
+    } catch (err) {
+      const notUndone: string[] = [];
+      for (const u of undo.reverse()) {
+        try {
+          await u.run();
+        } catch (e) {
+          notUndone.push(u.label);
+          this.c.logger.error({ err: e, server: s.id, step: u.label }, 'overlay publish failed and a reference fix could not be undone');
+        }
+      }
+      if (!notUndone.length) throw err;
+      const detail = `${err instanceof Error ? err.message : 'The publish failed'}; these reference fixes could not be undone, check them by hand: ${notUndone.join(', ')}`;
+      if (err instanceof AppError) throw new AppError(err.code, detail, { ...(err.fieldErrors ? { fieldErrors: err.fieldErrors } : {}), extensions: { ...(err.extensions ?? {}), referencesNotRestored: notUndone }, cause: err });
+      throw new AppError('internal', detail, { extensions: { referencesNotRestored: notUndone }, cause: err });
     }
-
-    const out = await this.c.servers.publishOverlay(tenantId, s.id, yaml, { message: i.message, source: i.source, createdBy: i.actorUserId, basedOnRev: pub.rev, ...(i.pinTo?.length ? { pinTo: i.pinTo } : {}) });
     const rev = await db.selectFrom('overlay_revisions').selectAll().where('tenant_id', '=', tenantId).where('id', '=', out.revisionId).executeTakeFirstOrThrow();
 
     // the draft: gone when it is what was published; kept and rebased otherwise (revert, suggestion, config sync)
@@ -220,19 +261,27 @@ export class OverlayPublisher {
    * to the old one (no moment where neither matches; the old name is flagged later as unknown); native Cedar
    * `Action::"old"` ids are replaced, validated against the build about to be published.
    */
-  private async fixReferences(s: ServerRowDb, input: ImpactInput, renames: Array<{ from: string; to: string }>, buildId: string, actor: string | null): Promise<string[]> {
+  private async fixReferences(s: ServerRowDb, input: ImpactInput, renames: Array<{ from: string; to: string }>, buildId: string, actor: string | null, undo: Array<{ label: string; run: () => Promise<void> }>): Promise<string[]> {
     const tenantId = s.tenant_id;
     const db = this.c.dbs.main.db;
     const fixed: string[] = [];
     const moving = new Set(input.environments.filter((e) => environmentOutcome(e.row, input.pinTo).moved).map((e) => e.row.id));
-    const publishLayer = async (l: LayerRef, label: string, next: { shorthand?: ReturnType<typeof fixShorthand>['rules']; cedar?: string }, buildFor: boolean) => {
+    const publishLayer = async (l: LayerRef, label: string, prev: PolicyLayerContent, next: { shorthand?: ReturnType<typeof fixShorthand>['rules']; cedar?: string }, buildFor: boolean) => {
       const res = await this.c.policies.publish(tenantId, l, { ...next, message: 'Follow tool renames of an overlay publish' }, { source: 'console', actorUserId: actor, ...(buildFor ? { buildFor: { serverId: s.id, buildId } } : {}) });
       if ('pending' in res) throw new AppError('overlay_rename_referenced', `The policy change for ${label} needs approval first (${res.pending.message}); update the policies, then publish the overlay`, { extensions: { pending: res.pending } });
+      // undone with the layer's previous content, which validates against the builds the environments still run
+      undo.push({
+        label: `${label} policies`,
+        run: async () => {
+          const back = await this.c.policies.publish(tenantId, l, { shorthand: prev.shorthand, cedar: prev.cedar, message: 'Undo: the overlay publish that renamed tools failed' }, { source: 'console', actorUserId: actor });
+          if ('pending' in back) throw new Error(`restoring ${label} needs approval (${back.pending.message})`);
+        },
+      });
     };
     // org layer: shorthand only (per-tool Cedar actions are not allowed there)
     const org = fixShorthand(input.org.policies.shorthand, renames);
     if (org.changed.length) {
-      await publishLayer({ scope: 'org' }, 'org policies', { shorthand: org.rules }, true);
+      await publishLayer({ scope: 'org' }, 'org', input.org.policies, { shorthand: org.rules }, true);
       fixed.push(...org.changed.map((x) => `org policies · ${x}`));
     }
     for (const e of input.environments) {
@@ -240,7 +289,7 @@ export class OverlayPublisher {
       const moves = moving.has(e.row.id);
       const ce = moves && e.policies.cedar ? fixCedarActions(e.policies.cedar, renames) : { text: e.policies.cedar ?? '', changed: [] };
       if (sh.changed.length || ce.changed.length) {
-        await publishLayer({ scope: 'environment', environmentId: e.row.id }, `env ${e.row.slug}`, { ...(sh.changed.length ? { shorthand: sh.rules } : {}), ...(ce.changed.length ? { cedar: ce.text } : {}) }, moves);
+        await publishLayer({ scope: 'environment', environmentId: e.row.id }, `env ${e.row.slug}`, e.policies, { ...(sh.changed.length ? { shorthand: sh.rules } : {}), ...(ce.changed.length ? { cedar: ce.text } : {}) }, moves);
         fixed.push(...[...sh.changed, ...ce.changed].map((x) => `env ${e.row.slug} · ${x}`));
       }
       const w = parseJsonColumn<{ enabled?: boolean; tools?: string[] | null; confirm?: string }>(e.row.writes) ?? {};
@@ -250,6 +299,14 @@ export class OverlayPublisher {
         if (tools.length !== w.tools.length) {
           await db.updateTable('environments').set({ writes: toJsonColumn({ ...w, tools }), updated_at: this.c.clock.now() }).where('tenant_id', '=', tenantId).where('id', '=', e.row.id).execute();
           await this.c.coord.publish(CONFIG_CHANGED, { environmentId: e.row.id });
+          const previous = e.row.writes;
+          undo.push({
+            label: `env ${e.row.slug} write allow-list`,
+            run: async () => {
+              await db.updateTable('environments').set({ writes: previous, updated_at: this.c.clock.now() }).where('tenant_id', '=', tenantId).where('id', '=', e.row.id).execute();
+              await this.c.coord.publish(CONFIG_CHANGED, { environmentId: e.row.id });
+            },
+          });
           fixed.push(`env ${e.row.slug} · write allow-list: added ${tools.slice(w.tools.length).join(', ')}`);
         }
       }
@@ -263,9 +320,19 @@ export class OverlayPublisher {
       const target = `${parts[0]}/${parts[1]}/${r.to}`;
       const row = await db.selectFrom('kill_switches').selectAll().where('tenant_id', '=', tenantId).where('scope', '=', 'tool').where('target', '=', k.target).where('kind', '=', k.kind as 'all').executeTakeFirst();
       if (!row) continue;
+      const exists = await db.selectFrom('kill_switches').select('target').where('tenant_id', '=', tenantId).where('scope', '=', 'tool').where('target', '=', target).where('kind', '=', k.kind as 'all').executeTakeFirst();
+      if (exists) continue;
       await db.insertInto('kill_switches').values({ ...row, target, created_at: this.c.clock.now() }).onConflict((oc) => oc.columns(['tenant_id', 'scope', 'target', 'kind']).doNothing()).execute();
       fixed.push(`kill switch ${k.target} → also ${target}`);
       killed = true;
+      undo.push({
+        label: `kill switch ${target}`,
+        run: async () => {
+          await db.deleteFrom('kill_switches').where('tenant_id', '=', tenantId).where('scope', '=', 'tool').where('target', '=', target).where('kind', '=', k.kind as 'all').execute();
+          this.c.runtime.invalidate();
+          await this.c.coord.publish(KILL_CHANGED, { tenantId });
+        },
+      });
     }
     if (killed) {
       this.c.runtime.invalidate();

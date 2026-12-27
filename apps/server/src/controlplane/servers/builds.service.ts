@@ -206,16 +206,23 @@ export class BuildsService {
     const info = src.info;
     // tenant-scope: tenant-from-row (the server id comes from a tenant-scoped caller; its tenant scopes the build rows)
     const s = await this.db.selectFrom('servers').select(['tenant_id']).where('id', '=', serverId).executeTakeFirstOrThrow();
-    const existing = await this.db.selectFrom('builds').selectAll().where('tenant_id', '=', s.tenant_id).where('server_id', '=', serverId).where('hash', '=', info.hash).executeTakeFirst();
+    let fromTemporary = false;
+    let existing = await this.db.selectFrom('builds').selectAll().where('tenant_id', '=', s.tenant_id).where('server_id', '=', serverId).where('hash', '=', info.hash).executeTakeFirst();
+    if (existing && !opts.temporary && existing.temporary === 1) {
+      // a temporary build (preview, or a publish's pre-check) kept now: claimed before anything points at it, so the
+      // temporary-build sweep cannot delete it under this build (a build the sweep deleted first is made again below).
+      // It belongs to the revision it publishes.
+      const ownRev = overlayRevisionId && !existing.overlay_revision_id ? overlayRevisionId : existing.overlay_revision_id;
+      // tenant-scope: child-of-scoped (build of a tenant-scoped server)
+      const claim = await this.db.updateTable('builds').set({ temporary: 0, overlay_revision_id: ownRev }).where('id', '=', existing.id).where('temporary', '=', 1).executeTakeFirst();
+      if (Number(claim.numUpdatedRows) === 1) {
+        existing = { ...existing, temporary: 0, overlay_revision_id: ownRev };
+        fromTemporary = true;
+      } else existing = await this.db.selectFrom('builds').selectAll().where('tenant_id', '=', s.tenant_id).where('id', '=', existing.id).executeTakeFirst();
+    }
     if (existing) {
-      // a temporary build (preview, or a publish's pre-check) published now: it belongs to the revision it publishes
-      if (!opts.temporary && existing.temporary === 1 && overlayRevisionId && !existing.overlay_revision_id) {
-        // tenant-scope: child-of-scoped (build of a tenant-scoped server)
-        await this.db.updateTable('builds').set({ overlay_revision_id: overlayRevisionId }).where('id', '=', existing.id).execute();
-        existing.overlay_revision_id = overlayRevisionId;
-      }
       const promoted = !opts.temporary && existing.status === 'ok' && opts.pin !== false;
-      if (promoted) await this.afterBuild(serverId, existing.id, existing.temporary === 1 ? 'promote' : 'pin');
+      if (promoted) await this.afterBuild(serverId, existing.id, fromTemporary ? 'promote' : 'pin');
       return { build: existing, ...(result ? { result } : {}), info, created: false, promoted };
     }
     const id = newId();
@@ -341,16 +348,32 @@ export class BuildsService {
       .where((eb) => eb.not(eb.exists(eb.selectFrom('eval_runs as r').select('r.id').whereRef('r.build_id', '=', 'b.id')))) // tenant-scope: system-job
       .limit(500)
       .execute();
+    let deleted = 0;
+    const kept = new Error('kept');
     for (const r of rows) {
-      await this.db.transaction().execute(async (trx) => {
-        // tenant-scope: system-job (rows of one unused temporary build)
-        await trx.deleteFrom('tool_embeddings').where('tool_id', 'in', (eb) => eb.selectFrom('tools').select('id').where('build_id', '=', r.id)).execute();
-        await unindexBuildTools(trx, this.dialect, r.id);
-        // tenant-scope: system-job (one unused temporary build)
-        await trx.deleteFrom('builds').where('id', '=', r.id).where('temporary', '=', 1).execute();
-      });
+      try {
+        await this.db.transaction().execute(async (trx) => {
+          // tenant-scope: system-job (rows of one unused temporary build)
+          await trx.deleteFrom('tool_embeddings').where('tool_id', 'in', (eb) => eb.selectFrom('tools').select('id').where('build_id', '=', r.id)).execute();
+          await unindexBuildTools(trx, this.dialect, r.id);
+          // still temporary and unused now (a publish may have claimed it since the list was read): else all of it stays
+          // tenant-scope: system-job (one unused temporary build)
+          const del = await trx
+            .deleteFrom('builds')
+            .where('id', '=', r.id)
+            .where('temporary', '=', 1)
+            .where((eb) => eb.not(eb.exists(eb.selectFrom('environments as e').select('e.id').where('e.build_id', '=', r.id)))) // tenant-scope: system-job
+            .where((eb) => eb.not(eb.exists(eb.selectFrom('servers as s').select('s.id').where('s.latest_build_id', '=', r.id)))) // tenant-scope: system-job
+            .where((eb) => eb.not(eb.exists(eb.selectFrom('eval_runs as er').select('er.id').where('er.build_id', '=', r.id)))) // tenant-scope: system-job
+            .executeTakeFirst();
+          if (Number(del.numDeletedRows) !== 1) throw kept;
+        });
+        deleted++;
+      } catch (err) {
+        if (err !== kept) throw err;
+      }
     }
-    return rows.length;
+    return deleted;
   }
 
   async pin(environmentId: string, buildId: string): Promise<void> {

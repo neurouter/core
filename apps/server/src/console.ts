@@ -295,6 +295,7 @@ export function buildApiContext(s: Services, opts: { oidcProvider?: OidcProvider
     embedderStatus: () => embedderView(s.embedder.status()),
     embedderModel: config.env.EMBEDDINGS_ENABLED ? config.env.EMBEDDINGS_MODEL : null,
     coordinationBackend: s.coord.backend,
+    rateLimit: s.rateLimitStore,
     instanceId: config.instanceId,
     postCommit: s.postCommit,
     evals: s.evals,

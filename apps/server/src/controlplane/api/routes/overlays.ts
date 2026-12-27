@@ -15,6 +15,8 @@ import { serverOr404 } from './servers.js';
 import { agentView, viewEnvironment } from './tools.js';
 
 const EMPTY = 'overlay: 1\n';
+/** Search previews per tenant and minute (each may write a temporary build). */
+export const SEARCH_PREVIEW_PER_MINUTE = 30;
 const tokens = (v: unknown) => Math.ceil(Buffer.byteLength(JSON.stringify(v ?? null) ?? '', 'utf8') / 4);
 
 /** Overlay drafts → publish (§14.6): YAML on the server, structured patch ops (comment-preserving), ETag/If-Match. */
@@ -191,6 +193,11 @@ export async function overlayRoutes(app: FastifyInstance, c: ApiContext): Promis
     const u = requireUser(req);
     const s = await serverOr404(c, req, req.params.id);
     if (!s.current_spec_revision_id || !s.latest_build_id) throw AppError.conflict('The server has no build yet');
+    // each preview may compile the whole spec into a temporary build (and embed its changed tools): bounded per tenant
+    if (c.rateLimit) {
+      const r = await c.rateLimit.take(`overlay-search-preview:${tenantOf(req)}`, { capacity: SEARCH_PREVIEW_PER_MINUTE, refillPerMs: SEARCH_PREVIEW_PER_MINUTE / 60_000 });
+      if (!r.allowed) throw AppError.rateLimited(Math.max(1, Math.ceil(r.retryAfterMs / 1000)));
+    }
     const yaml = await draftWith(s, req.body.ops);
     const diagnostics: Diagnostic[] = parseOverlay(yaml).diagnostics.filter((d) => d.severity === 'error');
     // the environment whose build is "before" (default: the console's view environment of the latest build)
