@@ -18,8 +18,9 @@ import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover
 import { Switch } from '@/components/ui/switch';
 import { environmentsQuery } from '@/features/environments/queries';
 import { OverlayDraftBar } from '@/features/overlays/draft-bar';
+import { draftBadges } from '@/features/overlays/form-model';
 import { serverQuery } from '@/features/servers/queries';
-import { toolSearchQuery, toolsQuery, usePatchDraft } from '@/features/tools/queries';
+import { draftQuery, toolSearchQuery, toolsQuery, usePatchDraft } from '@/features/tools/queries';
 import { useDebouncedValue } from '@/hooks/use-debounced-value';
 import { formatNumber, formatPercent } from '@/lib/format';
 import { notifyError } from '@/lib/notify';
@@ -30,6 +31,8 @@ const search = z.object({
   kind: z.enum(['read', 'write']).optional().catch(undefined),
   pinned: z.boolean().optional().catch(undefined),
   modified: z.boolean().optional().catch(undefined),
+  /** Only tools the unpublished draft changes. */
+  draft: z.boolean().optional().catch(undefined),
 });
 
 export const Route = createFileRoute('/_app/servers/$serverId/tools/')({
@@ -44,6 +47,8 @@ function ToolsPage() {
   const tools = useQuery(toolsQuery(serverId, { visibility: f.visibility ?? 'all', ...(f.q ? { q: f.q } : {}), ...(f.kind ? { kind: f.kind } : {}), ...(f.pinned ? { pinned: true } : {}), ...(f.modified ? { modified: true } : {}) }));
   const server = useQuery(serverQuery(serverId));
   const envs = useQuery(environmentsQuery(serverId));
+  const draft = useQuery(draftQuery(serverId));
+  const changes = draft.data?.changes ?? [];
   const patch = usePatchDraft(serverId);
   const gate = useGate('overlays:write', 'overlays.updateDraft');
   const set = (p: Partial<z.infer<typeof search>>) => void navigate({ search: (prev) => ({ ...prev, ...p }) });
@@ -60,6 +65,7 @@ function ToolsPage() {
             {t.name}
           </Link>
           {keyName(t.key) !== t.name ? <span className="font-mono text-xs text-muted-foreground">{keyName(t.key)}</span> : null}
+          <DraftBadges badges={draftBadges(changes, t.key)} />
         </div>
       ),
     },
@@ -118,6 +124,9 @@ function ToolsPage() {
         <label className="inline-flex items-center gap-1.5 text-[13px]">
           <Switch size="sm" checked={!!f.modified} onCheckedChange={(v) => set({ modified: v || undefined })} /> Modified by overlay
         </label>
+        <label className="inline-flex items-center gap-1.5 text-[13px]">
+          <Switch size="sm" checked={!!f.draft} onCheckedChange={(v) => set({ draft: v || undefined })} /> Changed in draft
+        </label>
         <span className="flex-1" />
         <SearchPreview serverId={serverId} />
       </Toolbar>
@@ -127,7 +136,7 @@ function ToolsPage() {
       <DataTable
         label="Tools"
         columns={columns}
-        rows={tools.data?.items}
+        rows={f.draft ? tools.data?.items.filter((t) => draftBadges(changes, t.key)) : tools.data?.items}
         loading={tools.isPending}
         error={tools.error}
         onRetry={() => void tools.refetch()}
@@ -137,6 +146,20 @@ function ToolsPage() {
       />
       <OverlayDraftBar serverId={serverId} />
     </div>
+  );
+}
+
+/** What the unpublished draft does to a tool: renamed, hidden or shown, risk changed (or just "draft"). */
+function DraftBadges({ badges }: { badges: ReturnType<typeof draftBadges> }) {
+  if (!badges) return null;
+  const any = badges.renamed || badges.hidden !== null || badges.risk;
+  return (
+    <span className="mt-0.5 flex flex-wrap gap-1" aria-label="Draft changes">
+      {badges.renamed ? <Pill tone="info">renamed</Pill> : null}
+      {badges.hidden === true ? <Pill tone="muted">hidden in draft</Pill> : badges.hidden === false ? <Pill tone="ok">shown in draft</Pill> : null}
+      {badges.risk ? <Pill tone="warn">risk</Pill> : null}
+      {!any ? <Pill tone="outline">draft</Pill> : null}
+    </span>
   );
 }
 

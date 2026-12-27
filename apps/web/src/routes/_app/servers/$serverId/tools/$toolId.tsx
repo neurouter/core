@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import { Link, createFileRoute, useNavigate } from '@tanstack/react-router';
-import { useQuery } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import * as z from 'zod';
-import { PlusIcon, Trash2Icon } from 'lucide-react';
+import { InfoIcon, PlusIcon, Trash2Icon, XIcon } from 'lucide-react';
 import type { OverlayPatchOp, OverlayToolEntry, ToolDetail } from '@/contract';
 import { GatedButton, useGate } from '@/components/app/gated';
 import { ButtonTabs } from '@/components/app/link-tabs';
@@ -14,6 +14,7 @@ import { ErrorState, PageSkeleton } from '@/components/feedback/states';
 import { Segmented } from '@/components/filters/segmented';
 import { PageHeader } from '@/components/layout/page-header';
 import { OutcomeBadge, Pill, WriteBadge } from '@/components/status/status';
+import { Button } from '@/components/ui/button';
 import { Checkbox } from '@/components/ui/checkbox';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
@@ -23,15 +24,21 @@ import { Textarea } from '@/components/ui/textarea';
 import { suggestionSearchQuery } from '@/features/evals/queries';
 import { inboxByToolQuery } from '@/features/inbox/queries';
 import { OverlayDraftBar } from '@/features/overlays/draft-bar';
+import { EditedElsewhereBanner, ManagedByBanner, useDraftWatch } from '@/features/overlays/draft-status';
+import { firstSentence, inheritedRules, nameProblem, yamlBlock } from '@/features/overlays/form-model';
+import { AdvancedEditor, ArgsEditor, DeprecatedField, OverrideMark, RiskEditor, TagsEditor, TitleField } from '@/features/overlays/tool-form';
 import { tasksQuery } from '@/features/tasks/queries';
-import { draftQuery, overlayDiffQuery, overlayPreviewQuery, toolQuery, toolUsageQuery, toolsQuery, usePatchDraft } from '@/features/tools/queries';
+import { draftQuery, overlayDiffQuery, overlayImpactQuery, overlayPreviewQuery, searchPreviewQuery, toolByKeyQuery, toolQuery, toolUsageQuery, toolsQuery, usePatchDraft } from '@/features/tools/queries';
+import { useDebouncedSave, useServerState } from '@/hooks/use-debounced-save';
 import { ApiError } from '@/lib/api-client';
 import { formatDuration, formatNumber, formatPercent, formatRelative } from '@/lib/format';
 import { notifyError } from '@/lib/notify';
 import { cn } from '@/lib/utils';
 
-const TABS = ['definition', 'overlay', 'diff', 'usage'] as const;
-const search = z.object({ tab: z.enum(TABS).optional().catch(undefined), issue: z.string().optional().catch(undefined) });
+const TABS = ['definition', 'overlay', 'preview', 'usage'] as const;
+type Tab = (typeof TABS)[number];
+// `?tab=diff`: the Preview tab's old name (links in older notifications and docs)
+const search = z.object({ tab: z.enum([...TABS, 'diff']).optional().catch(undefined), issue: z.string().optional().catch(undefined) });
 
 export const Route = createFileRoute('/_app/servers/$serverId/tools/$toolId')({
   validateSearch: search,
@@ -64,20 +71,59 @@ export function responseFields(t: Pick<ToolDetail, 'outputSchema'>): { path: str
   return Object.entries(props ?? {}).map(([path, v]) => ({ path, type: v.type ?? 'object' }));
 }
 
+/**
+ * Follows the tool to the newest build: a publish, revert or undo creates a new build and new tool ids, so the page
+ * resolves the same stable key again and replaces the URL (L1: the page shows the published values without a
+ * reload). Runs when this tab publishes and when the draft's base revision moves (someone else published).
+ */
+function useFollowTool(serverId: string, toolId: string, key: string | undefined, basedOnRev: number | null | undefined) {
+  const qc = useQueryClient();
+  const navigate = useNavigate();
+  const follow = async () => {
+    if (!key) return;
+    try {
+      const next = await qc.fetchQuery({ ...toolByKeyQuery(serverId, key), staleTime: 0 });
+      if (next.id !== toolId) {
+        qc.setQueryData(toolQuery(next.id).queryKey, next);
+        void navigate({ to: '/servers/$serverId/tools/$toolId', params: { serverId, toolId: next.id }, search: (p: Record<string, unknown>) => p, replace: true });
+      } else void qc.invalidateQueries({ queryKey: toolQuery(toolId).queryKey });
+    } catch (e) {
+      if (!(e instanceof ApiError && e.status === 404)) notifyError(e, 'Could not load the published tool');
+    }
+  };
+  const followRef = useRef(follow);
+  useEffect(() => {
+    followRef.current = follow;
+  });
+  const lastRev = useRef(basedOnRev);
+  useEffect(() => {
+    if (basedOnRev === undefined) return;
+    if (lastRev.current !== undefined && lastRev.current !== basedOnRev) void followRef.current();
+    lastRev.current = basedOnRev;
+  }, [basedOnRev]);
+  return follow;
+}
+
 function ToolPage() {
   const { serverId, toolId } = Route.useParams();
-  const { tab = 'overlay', issue } = Route.useSearch();
+  const { tab: rawTab = 'overlay', issue } = Route.useSearch();
+  const tab: Tab = rawTab === 'diff' ? 'preview' : rawTab;
   const navigate = useNavigate({ from: Route.fullPath });
   const tool = useQuery(toolQuery(toolId));
   const patch = usePatchDraft(serverId);
   const gate = useGate('overlays:write', 'overlays.updateDraft');
+  const watch = useDraftWatch(serverId);
+  const follow = useFollowTool(serverId, toolId, tool.data?.key, watch.draft.data?.basedOnRev);
   if (tool.isPending) return <PageSkeleton />;
   if (tool.isError) return <ErrorState error={tool.error} onRetry={() => void tool.refetch()} />;
   const t = tool.data;
   const entry = t.overlayEntry ?? {};
   const hidden = entry.hidden ?? t.hidden;
   const pinned = entry.pinned ?? t.pinned;
-  const send = (ops: OverlayPatchOp[]) => patch.mutate(ops, { onError: (e) => notifyError(e, 'Could not save the change') });
+  const send = (ops: OverlayPatchOp[]) => {
+    if (ops.length) patch.mutate(ops, { onError: (e) => notifyError(e, 'Could not save the change') });
+  };
+  const inherited = inheritedRules(t, watch.draft.data?.yaml);
   return (
     <div className="flex flex-1 flex-col gap-4">
       <PageHeader
@@ -87,7 +133,8 @@ function ToolPage() {
           <span className="flex flex-wrap items-center gap-2.5">
             <WriteBadge write={t.write} />
             <span className="font-mono text-[12.5px]">{toolSource(t)}</span>
-            {t.deprecated ? <Pill tone="warn">deprecated</Pill> : null}
+            {(entry.deprecated ?? t.deprecated) ? <Pill tone="warn">deprecated</Pill> : null}
+            {t.formerNames.length ? <span className="text-[12.5px] text-muted-foreground">formerly {t.formerNames.slice(0, 3).join(', ')}</span> : null}
           </span>
         }
         actions={
@@ -101,6 +148,8 @@ function ToolPage() {
           </div>
         }
       />
+      <ManagedByBanner draft={watch.draft.data} />
+      <EditedElsewhereBanner elsewhere={watch.elsewhere} onDismiss={watch.dismiss} />
       {issue ? (
         <div className="rounded-lg border border-warning/40 bg-warning-muted px-3 py-2 text-[13.5px]">
           Fixing an agent-reported issue.{' '}
@@ -109,14 +158,26 @@ function ToolPage() {
           </Link>
         </div>
       ) : null}
+      {inherited.length ? (
+        <div role="note" className="flex items-start gap-2 text-[13px] text-muted-foreground">
+          <InfoIcon aria-hidden="true" className="mt-0.5 size-3.5 shrink-0" />
+          <span>
+            Also shaped by overlay rules that are not specific to this tool: {inherited.map((r) => <code key={r} className="mr-1 font-mono">{r}</code>)}.{' '}
+            <Link to="/servers/$serverId/overlay" params={{ serverId }} search={{ tab: 'yaml' }} className="font-medium text-primary underline">
+              Edit them in YAML
+            </Link>
+          </span>
+        </div>
+      ) : null}
       <ButtonTabs label="Tool sections" value={tab} onChange={(v) => void navigate({ search: (p) => ({ ...p, tab: v }), replace: true })} tabs={TABS.map((v) => ({ value: v, label: v[0]!.toUpperCase() + v.slice(1) }))} />
       <div role="tabpanel" id={`panel-${tab}`} aria-labelledby={`tab-${tab}`} className="flex flex-col gap-4">
         {tab === 'definition' ? <DefinitionTab tool={t} /> : null}
-        {tab === 'overlay' ? <OverlayTab serverId={serverId} tool={t} entry={entry} send={send} disabled={gate.disabled} saving={patch.isPending} saveError={patch.error} /> : null}
-        {tab === 'diff' ? <DiffTab serverId={serverId} tool={t} /> : null}
+        {/* keyed by build row and definition: a publish or a revert remounts the form from the server's values */}
+        {tab === 'overlay' ? <OverlayTab key={`${t.id}:${t.defHash}`} serverId={serverId} tool={t} entry={entry} send={send} disabled={gate.disabled} saving={patch.isPending} saveError={patch.error} /> : null}
+        {tab === 'preview' ? <PreviewTab serverId={serverId} tool={t} /> : null}
         {tab === 'usage' ? <UsageTab serverId={serverId} tool={t} /> : null}
       </div>
-      <OverlayDraftBar serverId={serverId} />
+      <OverlayDraftBar serverId={serverId} onPublished={() => void follow()} />
     </div>
   );
 }
@@ -149,80 +210,70 @@ function DefinitionTab({ tool }: { tool: ToolDetail }) {
 
 /* ================================================================== overlay editor */
 
-/**
- * Autosave a field 600 ms after the last keystroke (A-OVERLAY-LIFECYCLE). A pending edit is flushed
- * when the editor unmounts (tab switch, "Review & publish"), so typing is never lost.
- */
-function useDebouncedSave(value: string, original: string, delay: number, save: (v: string) => void) {
-  const pending = useRef<string | null>(null);
-  const saveRef = useRef(save);
-  useEffect(() => {
-    saveRef.current = save;
-  });
-  useEffect(() => {
-    if (value === original) {
-      pending.current = null;
-      return;
-    }
-    pending.current = value;
-    const t = setTimeout(() => {
-      pending.current = null;
-      saveRef.current(value);
-    }, delay);
-    return () => clearTimeout(t);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [value]);
-  useEffect(
-    () => () => {
-      if (pending.current !== null) saveRef.current(pending.current);
-    },
-    [],
-  );
-}
-
 function OverlayTab({ serverId, tool, entry, send, disabled, saving, saveError }: { serverId: string; tool: ToolDetail; entry: OverlayToolEntry; send: (ops: OverlayPatchOp[]) => void; disabled: boolean; saving: boolean; saveError: unknown }) {
   const siblings = useQuery(toolsQuery(serverId, {}));
   const names = siblings.data?.items.map((x) => x.name) ?? [];
-  const [name, setName] = useState(entry.name ?? tool.name);
-  const [description, setDescription] = useState(entry.description ?? tool.description);
+  const others = names.filter((n) => n !== tool.name && n !== entry.name);
+  const serverName = entry.name ?? tool.name;
+  const serverDescription = entry.description ?? tool.description;
+  const [name, setName] = useServerState(serverName);
+  const [description, setDescription] = useServerState(serverDescription);
   const [nameError, setNameError] = useState<string | null>(null);
-  const nameOk = (v: string) => {
-    if (!/^[a-z][a-z0-9_]{0,63}$/.test(v)) return 'Use snake_case: lowercase letters, digits and underscores';
-    if (names.some((n) => n === v && n !== tool.name)) return `${v} is already used by another tool`;
-    return null;
-  };
-  useDebouncedSave(name, entry.name ?? tool.name, 600, (v) => {
-    const err = nameOk(v);
+  useDebouncedSave(name, serverName, 600, (v) => {
+    const err = nameProblem(v, others);
     setNameError(err);
     if (!err) send([{ op: 'set', selector: tool.key, field: 'name', value: v }]);
   });
-  useDebouncedSave(description, entry.description ?? tool.description, 600, (v) => send([{ op: 'set', selector: tool.key, field: 'description', value: v }]));
-  const serverNameError = saveError instanceof ApiError ? (saveError.fieldErrors.find((f) => f.path[0] === 'name')?.message ?? null) : null;
+  useDebouncedSave(description, serverDescription, 600, (v) => send([{ op: 'set', selector: tool.key, field: 'description', value: v }]));
+  const impact = useQuery(overlayImpactQuery(serverId));
+  const rename = impact.data?.renames.find((r) => r.key === tool.key);
+  const serverNameError = saveError instanceof ApiError ? (saveError.fieldErrors.find((f) => f.path[0] === 'name' || f.path.includes('name'))?.message ?? null) : null;
   const shownNameError = nameError ?? serverNameError;
-  const hints = descriptionHints(description, entry.name ?? tool.name, names);
+  const hints = descriptionHints(description, name, names);
   const fix = useQuery(suggestionSearchQuery({ serverId, toolName: tool.name }));
   const describeFix = fix.data?.items.find((s) => s.kind === 'describe' && s.status !== 'dismissed' && s.status !== 'applied');
   const suggested = describeFix?.overlayPatch.match(/description:\s*(.+)/)?.[1]?.trim();
+  const props = { tool, entry, send, disabled };
   return (
     <div className="grid gap-5 lg:grid-cols-2">
       <div className="flex min-w-0 flex-col gap-4">
         <div className="flex flex-col gap-1.5">
-          <Label htmlFor="ov-name">Name</Label>
+          <div className="flex items-center gap-2">
+            <Label htmlFor="ov-name" className="flex-1">
+              Name
+            </Label>
+            <OverrideMark changed={entry.name !== undefined} label="name" disabled={disabled} onReset={() => send([{ op: 'unset', selector: tool.key, field: 'name' }])} />
+          </div>
           <Input id="ov-name" value={name} disabled={disabled} onChange={(e) => setName(e.target.value)} aria-invalid={shownNameError ? true : undefined} aria-describedby="ov-name-help" className="font-mono" />
           <span id="ov-name-help" role={shownNameError ? 'alert' : undefined} className={cn('text-[12.5px]', shownNameError ? 'text-destructive' : 'text-muted-foreground')}>
-            {shownNameError ?? `Original operation id: ${keyName(tool.key)}`}
+            {shownNameError ?? `Original operation id: ${keyName(tool.key)}${tool.formerNames.length ? ` · formerly ${tool.formerNames.join(', ')}` : ''}`}
           </span>
+          {rename?.references.length ? (
+            <div role="status" className="rounded-lg border border-warning/40 bg-warning-muted px-2.5 py-1.5 text-[12.5px]">
+              <span className="font-medium">
+                {rename.from} is still named in {rename.references.length} {rename.references.length === 1 ? 'place' : 'places'}
+                {rename.references.some((r) => r.blocking) ? ' (publishing needs them updated)' : ''}:
+              </span>
+              <ul className="mt-0.5 list-disc pl-4">
+                {rename.references.map((r, i) => (
+                  <li key={i}>{r.detail}</li>
+                ))}
+              </ul>
+            </div>
+          ) : null}
         </div>
+        <TitleField {...props} />
         <div className="flex flex-col gap-1.5">
-          <div className="flex items-baseline">
+          <div className="flex items-center gap-2">
             <Label htmlFor="ov-desc" className="flex-1">
               Description
             </Label>
+            <OverrideMark changed={entry.description !== undefined} label="description" disabled={disabled} onReset={() => send([{ op: 'unset', selector: tool.key, field: 'description' }])} />
             <span className="text-[12.5px] text-muted-foreground" aria-live="polite">
               ~{estimateTokens(description)} tokens{saving ? ' · saving…' : ''}
             </span>
           </div>
-          <Textarea id="ov-desc" rows={3} value={description} disabled={disabled} onChange={(e) => setDescription(e.target.value)} aria-describedby="ov-desc-hints" />
+          <Textarea id="ov-desc" rows={3} value={description} disabled={disabled} placeholder={tool.description || 'No description in the spec'} onChange={(e) => setDescription(e.target.value)} aria-describedby="ov-desc-hints" />
           <div id="ov-desc-hints" className="flex flex-wrap gap-1.5" aria-label="Description hints">
             {hints.map((h) => (
               <Pill key={h} tone="warn">
@@ -246,9 +297,14 @@ function OverlayTab({ serverId, tool, entry, send, disabled, saving, saveError }
             </div>
           </div>
         ) : null}
+        <DeprecatedField {...props} />
+        <TagsEditor {...props} />
         <ExamplesEditor tool={tool} entry={entry} send={send} disabled={disabled} />
+        <AdvancedEditor {...props} />
       </div>
       <div className="flex min-w-0 flex-col gap-4">
+        <RiskEditor {...props} />
+        <ArgsEditor {...props} />
         <ResponseShapingEditor serverId={serverId} tool={tool} entry={entry} send={send} disabled={disabled} />
       </div>
     </div>
@@ -319,7 +375,7 @@ function ResponseShapingEditor({ serverId, tool, entry, send, disabled }: { serv
   const include = r.include ?? fields.map((f) => f.path);
   const redact = new Set(r.redact ?? []);
   const isList = (tool.outputSchema as { type?: string } | null)?.type === 'array';
-  const [maxItems, setMaxItems] = useState(r.maxItems ? String(r.maxItems) : '');
+  const [maxItems, setMaxItems] = useServerState(r.maxItems ? String(r.maxItems) : '');
   useDebouncedSave(maxItems, r.maxItems ? String(r.maxItems) : '', 600, (v) => {
     const n = Number(v);
     send(v && Number.isInteger(n) && n >= 1 ? [{ op: 'set', selector: tool.key, field: 'response', value: { ...r, maxItems: n } }] : []);
@@ -398,22 +454,9 @@ function ResponseShapingEditor({ serverId, tool, entry, send, disabled }: { serv
   );
 }
 
-/* ================================================================== diff */
+/* ================================================================== preview */
 
-/** The YAML block of one selector (`  "operationId:x":` and its indented lines). */
-export function yamlBlock(yaml: string, key: string): string {
-  const lines = yaml.split('\n');
-  const start = lines.findIndex((l) => l.trim() === `${JSON.stringify(key)}:` || l.trim() === `${key}:`);
-  if (start < 0) return '';
-  const out = [lines[start]!];
-  for (const l of lines.slice(start + 1)) {
-    if (/^ {4}/.test(l)) out.push(l);
-    else break;
-  }
-  return out.join('\n');
-}
-
-function DiffTab({ serverId, tool }: { serverId: string; tool: ToolDetail }) {
+function PreviewTab({ serverId, tool }: { serverId: string; tool: ToolDetail }) {
   const draft = useQuery(draftQuery(serverId));
   const from = String(draft.data?.basedOnRev ?? 0);
   const diff = useQuery({ ...overlayDiffQuery(serverId, from, 'draft'), enabled: !!draft.data });
@@ -422,12 +465,43 @@ function DiffTab({ serverId, tool }: { serverId: string; tool: ToolDetail }) {
   const changes = draft.data?.changes.filter((c) => c.target === tool.key) ?? [];
   const before = JSON.stringify(tool.agentView.mcp, null, 2);
   const after = preview.data ? JSON.stringify(preview.data.agentView.mcp, null, 2) : before;
+  const tk = preview.data?.tokens;
   return (
     <div className="flex flex-col gap-4">
       <div className="flex flex-wrap items-center gap-3">
         <span className="flex-1 text-[13.5px]">{changes.length ? changes.map(describeChange).join(' · ') : 'No draft changes for this tool.'}</span>
         <Segmented label="Diff layout" size="sm" value={layout} onChange={setLayout} options={[{ value: 'split', label: 'Split' }, { value: 'unified', label: 'Unified' }]} />
       </div>
+      <section aria-label="Agent-visible definition diff" className="flex flex-col gap-2">
+        <div className="flex flex-wrap items-baseline gap-2">
+          <h2 className="flex-1 text-base font-semibold">As the agent sees it</h2>
+          <span className="text-[13px] text-muted-foreground tabular-nums" aria-live="polite">
+            Definition ~{formatNumber(estimateTokens(before))} → ~{formatNumber(tk?.definition ?? estimateTokens(after))} tokens
+          </span>
+        </div>
+        <DiffView layout={layout} oldText={before} newText={after} labels={['Published', 'Draft']} />
+      </section>
+      <SearchEffect serverId={serverId} tool={tool} />
+      <section aria-label="Shaped sample" className="flex flex-col gap-2">
+        <div className="flex flex-wrap items-baseline gap-2">
+          <h2 className="flex-1 text-base font-semibold">Response sample</h2>
+          {tk ? (
+            <span className="text-[13px] text-muted-foreground tabular-nums">
+              {formatNumber(tk.sampleBefore)} → {formatNumber(tk.sampleAfter)} tokens
+            </span>
+          ) : null}
+        </div>
+        {preview.data ? (
+          <div className="grid gap-2.5 sm:grid-cols-2">
+            <JsonViewer value={preview.data.sample.before} label="Response before shaping" className="max-h-60 overflow-auto" />
+            <JsonViewer value={preview.data.sample.after} label="Response after shaping" className="max-h-60 overflow-auto border-success/40 bg-success-muted" />
+          </div>
+        ) : preview.isError ? (
+          <ErrorState error={preview.error} onRetry={() => void preview.refetch()} />
+        ) : (
+          <Skeleton className="h-32" />
+        )}
+      </section>
       <section aria-label="Overlay diff" className="flex flex-col gap-2">
         <h2 className="text-base font-semibold">Overlay YAML</h2>
         {diff.data ? (
@@ -436,11 +510,80 @@ function DiffTab({ serverId, tool }: { serverId: string; tool: ToolDetail }) {
           <Skeleton className="h-32" />
         )}
       </section>
-      <section aria-label="Agent-visible definition diff" className="flex flex-col gap-2">
-        <h2 className="text-base font-semibold">As the agent sees it</h2>
-        <DiffView layout={layout} oldText={before} newText={after} labels={['Published', 'Draft']} />
-      </section>
     </div>
+  );
+}
+
+/**
+ * Search effect: where search_tools ranks this tool before and after the draft, for the description's first sentence
+ * and up to four queries the user adds (spec §9: a temporary build, nothing published).
+ */
+function SearchEffect({ serverId, tool }: { serverId: string; tool: ToolDetail }) {
+  const auto = firstSentence(tool.description);
+  const [extra, setExtra] = useState<string[]>([]);
+  const [text, setText] = useState('');
+  const queries = [...(auto ? [auto] : []), ...extra].slice(0, 5);
+  const res = useQuery(searchPreviewQuery(serverId, queries, tool.key));
+  const rank = (n: number | null) => (n === null ? 'not in top 25' : `#${n}`);
+  return (
+    <section aria-label="Search effect" className="flex flex-col gap-2 rounded-xl border bg-card p-4">
+      <div className="flex flex-wrap items-baseline gap-2">
+        <h2 className="flex-1 text-base font-semibold">Search effect</h2>
+        {res.data ? <span className="text-[12.5px] text-muted-foreground">{res.data.mode === 'hybrid' ? 'Hybrid search (keywords + embeddings)' : 'Keyword search (embeddings off)'}</span> : null}
+      </div>
+      <form
+        className="flex gap-2"
+        onSubmit={(e) => {
+          e.preventDefault();
+          const q = text.trim();
+          if (!q || queries.length >= 5 || queries.includes(q)) return;
+          setExtra([...extra, q]);
+          setText('');
+        }}
+      >
+        <Input aria-label="Add a query an agent might ask" placeholder="Add a query an agent might ask" value={text} maxLength={500} disabled={queries.length >= 5} onChange={(e) => setText(e.target.value)} />
+        <Button type="submit" variant="outline" size="sm" disabled={!text.trim() || queries.length >= 5}>
+          <PlusIcon /> Add
+        </Button>
+      </form>
+      {!queries.length ? <span className="text-[13px] text-muted-foreground">Add a query to see where this tool ranks.</span> : null}
+      {res.isError ? <ErrorState error={res.error} onRetry={() => void res.refetch()} /> : null}
+      <ul className="flex flex-col divide-y text-[13.5px]" aria-label="Search ranks">
+        {queries.map((q) => {
+          const r = res.data?.results.find((x) => x.query === q);
+          const better = r && r.after !== null && (r.before === null || r.after < r.before);
+          const worse = r && r.before !== null && (r.after === null || r.after > r.before);
+          return (
+            <li key={q} className="flex flex-col gap-1 py-2">
+              <div className="flex items-center gap-2">
+                <span className="min-w-0 flex-1 truncate">“{q}”</span>
+                {r ? (
+                  <span className={cn('tabular-nums', better ? 'text-success' : worse ? 'text-destructive' : 'text-muted-foreground')}>
+                    {rank(r.before)} → {rank(r.after)}
+                  </span>
+                ) : (
+                  <Skeleton className="h-4 w-20" />
+                )}
+                {extra.includes(q) ? (
+                  <button type="button" aria-label={`Remove query ${q}`} onClick={() => setExtra(extra.filter((x) => x !== q))} className="text-muted-foreground hover:text-foreground">
+                    <XIcon aria-hidden="true" className="size-3.5" />
+                  </button>
+                ) : null}
+              </div>
+              {r ? (
+                <ol className="flex flex-wrap gap-1.5 text-[12px] text-muted-foreground" aria-label={`Top results after for ${q}`}>
+                  {r.top.slice(0, 5).map((h, i) => (
+                    <li key={h.key} className={cn('font-mono', h.key === tool.key && 'font-semibold text-foreground')}>
+                      {i + 1}. {h.name}
+                    </li>
+                  ))}
+                </ol>
+              ) : null}
+            </li>
+          );
+        })}
+      </ul>
+    </section>
   );
 }
 

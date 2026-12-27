@@ -68,6 +68,8 @@ export interface ServerState {
   draft: Record<string, Entry>;
   draftUpdatedAt: number;
   draftRev: number;
+  /** Whole-YAML draft saved from the Edit YAML tab (the mock does not parse it back into entries). */
+  draftYaml?: string | null;
   versions: (OverlayRevisionRow & { yaml: string })[];
   specs: SpecRevisionRow[];
   envs: EnvironmentDetail[];
@@ -150,6 +152,7 @@ function initialPublished(serverId: string, tools: ToolSeed[]): Record<string, E
 function mergeEntry(a: Entry | undefined, b: Entry | undefined): Entry {
   const out: Entry = { ...(a ?? {}), ...(b ?? {}) };
   if (a?.response || b?.response) out.response = { ...(a?.response ?? {}), ...(b?.response ?? {}) };
+  if (a?.risk || b?.risk) out.risk = { ...(a?.risk ?? {}), ...(b?.risk ?? {}) };
   return out;
 }
 
@@ -178,9 +181,15 @@ function yamlScalar(v: unknown): string {
 export function entryYaml(key: string, e: Entry): string[] {
   const body: string[] = [];
   if (e.name) body.push(`    name: ${e.name}`);
+  if (e.title !== undefined) body.push(`    title: ${yamlScalar(e.title)}`);
   if (e.description !== undefined) body.push(`    description: ${yamlScalar(e.description)}`);
   if (e.hidden !== undefined) body.push(`    hidden: ${e.hidden}`);
   if (e.pinned !== undefined) body.push(`    pinned: ${e.pinned}`);
+  if (e.deprecated !== undefined) body.push(`    deprecated: ${e.deprecated}`);
+  if (e.tags?.length) body.push(`    tags: ${yamlScalar(e.tags)}`);
+  if (e.risk && Object.keys(e.risk).length) body.push('    risk:', ...Object.entries(e.risk).map(([k, v]) => `      ${k}: ${v}`));
+  if (e.args && Object.keys(e.args).length) body.push('    args:', ...Object.entries(e.args).map(([k, v]) => `      ${k}: ${yamlScalar(v)}`));
+  if (e.readBack !== undefined) body.push(`    readBack: ${yamlScalar(e.readBack)}`);
   if (e.response && Object.keys(e.response).length) {
     body.push('    response:');
     if (e.response.include) body.push(`      include: ${yamlScalar(e.response.include)}`);
@@ -216,7 +225,7 @@ export function draftChanges(s: ServerState): OverlayChange[] {
         continue;
       }
       const seed = s.tools.find((t) => keyOf(t) === key);
-      const base = pub[field] ?? (field === 'description' ? seed?.description : field === 'name' ? seed?.name : field === 'hidden' ? !!seed?.hidden : field === 'pinned' ? !!seed?.pinned : undefined);
+      const base = pub[field] ?? (field === 'description' ? seed?.description : field === 'name' ? seed?.name : field === 'hidden' ? !!seed?.hidden : field === 'pinned' ? !!seed?.pinned : field === 'deprecated' ? !!seed?.deprecated : undefined);
       if (JSON.stringify(d[field]) === JSON.stringify(base)) continue;
       out.push({ kind: 'tool', target: key, field, change: base === undefined ? 'added' : 'changed', before: base, after: d[field] });
     }
@@ -333,7 +342,7 @@ export function toolRow(s: ServerState, t: ToolSeed, withDraft = false): ToolRow
     buildId: `bld_${s.seed.slug}_${s.versions[0]?.rev ?? 1}`,
     name,
     pyName: name,
-    title: name.replaceAll('_', ' ').replace(/^./, (c) => c.toUpperCase()),
+    title: e.title ?? name.replaceAll('_', ' ').replace(/^./, (c) => c.toUpperCase()),
     summary: description.split(/(?<=\.)\s/)[0] ?? '',
     kind: t.field ? 'graphql' : 'http',
     // like the server: a GraphQL tool is a POST to the endpoint, with no path of its own
@@ -344,9 +353,9 @@ export function toolRow(s: ServerState, t: ToolSeed, withDraft = false): ToolRow
     destructive: !!t.destructive,
     hidden: !toolVisible(s, t, withDraft),
     pinned: e.pinned ?? !!t.pinned,
-    deprecated: !!t.deprecated,
+    deprecated: e.deprecated ?? !!t.deprecated,
     overlayModified: !!(s.published[key] && Object.keys(s.published[key]!).length) || !!s.draft[key],
-    tags: t.deprecated ? ['deprecated'] : [],
+    tags: [...new Set([...(t.deprecated ? ['deprecated'] : []), ...(t.path ? [t.path.split('/')[1] ?? ''] : []).filter(Boolean), ...(e.tags ?? [])])],
     writeEnabledIn: t.write ? s.envs.filter((env) => env.writes.enabled && env.writes.enabledToolNames.includes(name)).map((env) => env.slug) : s.envs.map((env) => env.slug),
     calls7d: t.calls7d,
     errorRate7d: t.err,
@@ -385,7 +394,7 @@ export function toolDetail(s: ServerState, t: ToolSeed, withDraft = false): Tool
     inputSchema,
     outputSchema,
     annotations,
-    risk: { readOnly: !t.write, destructive: !!t.destructive, idempotent: !t.write, openWorld: true, write: !!t.write },
+    risk: riskOf(t, e),
     binding: t.field
       ? { type: 'graphql', operationType: t.field.startsWith('Mutation') ? 'mutation' : 'query', document: `${t.field.startsWith('Mutation') ? 'mutation' : 'query'} { ${t.field.split('.')[1]} { id } }` }
       : { type: 'http', method: t.method ?? 'GET', pathTemplate: t.path ?? '/', params: Object.keys(params).map((k) => ({ arg: k, in: k === 'id' ? 'path' : 'query', name: k, required: k === 'id' })), bodyContentType: t.write ? 'application/json' : null, successStatuses: [200] },
@@ -398,8 +407,18 @@ export function toolDetail(s: ServerState, t: ToolSeed, withDraft = false): Tool
       mcp: { name: `${ns}__${row.name}`, description, inputSchema, annotations },
       python: `# ${ns}.pyi (generated)\n${sig}\n    """${description || 'No description.'}${t.write ? '\n\n    WRITE: in dry_run mode returns a planned change instead of calling the API.' : '\n\n    Read-only.'}"""`,
     },
-    defHash: hash(`${row.name}:${description}`),
+    defHash: hash(`${row.name}:${description}:${JSON.stringify(e)}`),
+    formerNames: e.name && e.name !== t.name ? [t.name] : [],
   };
+}
+
+/** The spec's risk flags of a seed tool with the overlay's `risk` applied (read-only and write are coupled). */
+export function riskOf(t: ToolSeed, e: Entry): ToolDetail['risk'] {
+  const r = e.risk ?? {};
+  const out = { readOnly: !t.write, destructive: !!t.destructive, idempotent: !t.write, openWorld: true, write: !!t.write, ...r };
+  if (r.readOnly !== undefined && r.write === undefined) out.write = !r.readOnly;
+  if (r.write !== undefined && r.readOnly === undefined) out.readOnly = !r.write;
+  return out;
 }
 
 /** Before/after of response shaping for the overlay editor (`overlays.preview`). */
@@ -841,7 +860,7 @@ function newServerState(seed: ServerSeed, tools: ToolSeed[]): ServerState {
     s.versions.push({
       id: `ovl_${seed.slug}_${rev}`, rev, hash: hash(`${seed.id}:ov:${rev}`), message: seed.id === 'srv_acme_orders' ? notes[rev - 1]! : rev === 1 ? 'Initial import' : 'Curate tool names',
       source: rev === 4 ? 'suggestion' : 'console', basedOnRev: rev > 1 ? rev - 1 : null, createdBy: ref(authors[rev - 1]!), createdAt: ago((seed.overlayRev - rev) * 0.5 * DAY + 4 * HOUR),
-      toolChanges: rev === 1 ? tools.filter((t) => t.hidden).length : 4, yaml: '',
+      toolChanges: rev === 1 ? tools.filter((t) => t.hidden).length : 4, environments: [], yaml: '',
     });
   }
   for (let rev = seed.specRev; rev >= 1; rev--) {
