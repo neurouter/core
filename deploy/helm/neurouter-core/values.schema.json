@@ -8,6 +8,7 @@
     "issueUrl": { "type": "string", "pattern": "^(|off|https?://.+)$" },
     "policies": { "type": "object", "properties": { "enabled": { "type": "boolean" } } },
     "mcpUpstreams": { "type": "object", "properties": { "enabled": { "type": "boolean" } } },
+    "adminMcp": { "type": "object", "properties": { "mode": { "enum": ["off", "read", "on"] } } },
     "migrations": { "type": "object", "properties": { "mode": { "enum": ["onStart", "job"] } } },
     "database": {
       "type": "object",
