@@ -67,7 +67,12 @@ describe.each([['sqlite', ''], ...(PG ? [['postgres', PG]] : [])])('publish lag 
     // every replica has the bundle cached
     for (const c of plain) expect(await names(c)).toContain('get_inventory');
     const heard = replicas.map(() => 0);
-    const offs = replicas.map((r, i) => r.services.bus.subscribe(() => void heard[i]!++));
+    const seen: string[] = [];
+    const t0 = Date.now();
+    const offs = replicas.map((r, i) => r.services.bus.subscribe((e) => {
+      heard[i]!++;
+      seen.push(`${i} +${Date.now() - t0}ms ${JSON.stringify(e)} ${new Error().stack?.split('\n').slice(2, 12).join(' | ')}`);
+    }));
     try {
       const d = await cons.json(cons.admin, { url: `/api/servers/${serverId}/overlay/draft` }, 200);
       await cons.json(cons.admin, { method: 'PATCH', url: `/api/servers/${serverId}/overlay/draft`, payload: { yaml: 'overlay: 1\ntools:\n  "operationId:getInventory":\n    name: stock_levels\n' }, headers: { 'if-match': d.etag } }, 200);
@@ -78,8 +83,8 @@ describe.each([['sqlite', ''], ...(PG ? [['postgres', PG]] : [])])('publish lag 
       if (dialect === 'postgres') {
         // every replica got the change signal: one tools_list_changed each for its own listeners (was one per replica)
         await new Promise((r) => setTimeout(r, 500));
-        expect(heard).toEqual([1, 1, 1]);
-      } else expect(heard[0]).toBe(1);
+        expect(heard, seen.join('\n')).toEqual([1, 1, 1]);
+      } else expect(heard[0], seen.join('\n')).toBe(1);
     } finally {
       for (const off of offs) off();
     }
