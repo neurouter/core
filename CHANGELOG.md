@@ -100,7 +100,7 @@
     `resource.upstream_destructive_hint`.
   - CLI: `neurouter mcp inspect <url>`, `neurouter mcp snapshot <url>`, `neurouter compile --mcp-url <url>`.
   - Database migration `0027_mcp_upstreams`, which adds tables for authorization servers, OAuth clients, sign-in
-    states and sessions, and widens the server, spec-format and auth-type enums.
+    states and sessions, and widens the server-kind, spec-format and tool-kind enums.
 - `oauth_client_credentials.tokenUrl` is optional for MCP servers (discovered); it is still required otherwise.
 
 - Batch approvals for code mode ([docs/approvals.md](docs/approvals.md)). A native Cedar `forbid` with `@approval`
