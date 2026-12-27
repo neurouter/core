@@ -175,6 +175,14 @@ attention" with the errors, the check is stored on the build, and an audit event
 written. Pinning that build by hand (`PUT /api/environments/:id/build`) is refused with 422 unless the request says
 `acknowledgePolicyErrors: true`, which is audited as `policy.pin_acknowledged`.
 
+### When an overlay renames a tool
+
+Shorthand rules, native Cedar `Action::"<name>"` ids, write allow-lists and kill switches name tools by name. An
+overlay publish that renames a tool one of them still names is refused (`422 overlay_rename_referenced`) unless it
+also updates them: shorthand rules get the new name next to the old one, and Cedar action ids are replaced, validated
+against the new build first. File-managed policy sets must be changed in `neurouter.yaml`. See
+[Renames](overlays.md#renames).
+
 ## Revisions and audit
 
 Each set (the organization's, and one per environment) is a chain of immutable revisions. A revert publishes a copy

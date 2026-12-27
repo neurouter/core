@@ -30,6 +30,40 @@
 
 ### Added
 
+- **Overlay editor in the console** ([docs/overlays.md](docs/overlays.md)):
+  - the tool page's **Overlay** tab edits every overlay field of the tool (name, description, hidden, risk, arguments,
+    examples, response shaping), with "changed" marks and reset to the spec value; the tool list filters tools the
+    draft changes;
+  - a YAML editor (CodeMirror, loaded on demand) with completion for the overlay format and the server's selectors,
+    validation as you type and a three-way view when someone else saved first;
+  - the **Preview** tab adds the search effect: where the tool ranks for up to five queries before and after the
+    draft, on a temporary build, with embeddings when the model is ready;
+  - the publish dialog shows renamed tools and what still names them, risk changes and their effects, and which
+    environments move to the new build and why the others don't; Undo after publishing;
+  - the tool page follows the tool after a publish, also across renames (`/servers/<server>/tools/by-key/<key>`), and
+    shows its former names; the versions table shows where each revision runs;
+  - servers whose overlay is managed by `neurouter.yaml` show "Managed by code" and offer **Export draft** instead of
+    Publish.
+- **A rename that policies, write allow-lists or kill switches still name is refused**
+  (`422 overlay_rename_referenced`), or fixed together with the publish (`fixReferences: true`): shorthand rules,
+  allow-lists and kill switches get the new name next to the old one; native Cedar `Action::"…"` ids are replaced,
+  validated against the new build.
+- **Turning a write tool into a read tool on a prod environment that moves needs an acknowledgement**
+  (`422 overlay_ack_required`, `acknowledge: ["risk_write_off:<key>"]`).
+- **Concurrent publishes are refused:** publish and revert take `expectedRev`; a publish based on an older revision
+  answers `409 overlay_conflict`. A publish without `expectedRev` from a saved draft checks the draft's base revision.
+- API: `POST /api/servers/:id/overlay/impact`, `POST /api/servers/:id/overlay/search-preview`,
+  `GET /api/servers/:id/overlay/selectors`, `GET /api/servers/:id/tools/by-key`; `ToolDetail.formerNames`;
+  `OverlayRevisionRow.environments`; `OverlayDraft.managedBy` and `fileDrift`; publish results list every
+  environment (`moved`, `reason`), warnings, fixed references and the draft's state.
+- Overlay audit events: `overlay.publish`, `overlay.revert`, `overlay.suggestion_apply`, `overlay.file_sync`,
+  `overlay.file_takeover`, `overlay.draft_discard`, with the changes, renames, risk changes and environments.
+- Console live updates: SSE topic `overlays` with `overlay.published` and `overlay.draft_changed`.
+- Overlay field `deprecated` in patch operations; overlay revision sources `api` and `mcp`.
+- Compiler: an overlay name that collides with another tool's is an error (`overlay_name_collision`, with the
+  selector's line; names the spec itself repeats are still suffixed with a `name_collision` warning), and so is a
+  reserved name (`overlay_name_reserved`: `search_tools`, `call_tool`, `run_script`, `neurouter_*`).
+
 - Batch approvals for code mode ([docs/approvals.md](docs/approvals.md)). A native Cedar `forbid` with `@approval`
   (`@quorum`, `@ttl`, `@assurance`, `@self_approve`) asks for an approval instead of refusing:
   - the script is dry-run, then paused at its first write;
@@ -45,6 +79,25 @@
 
 ### Changed
 
+- **A published overlay change reaches every replica within about two seconds** (was up to 30 s, or until restart):
+  - a configuration load that a change signal overtook is no longer cached;
+  - a replica whose `LISTEN` connection came back drops its configuration and credential caches (signals may have
+    been missed);
+  - cached configuration is checked against the database every 2 s, so a missed signal costs at most that;
+  - change signals drop only the environment or server they name.
+- **Each MCP client gets one `notifications/tools/list_changed` per change** (it got one per replica), and clients of
+  the 2026-07-28 protocol may cache `tools/list` for 10 s (was 60 s).
+- **Search covers a new build at once:** vectors of unchanged tools are reused by content hash, and up to 20 changed
+  tools are embedded before the build goes live (keyword search stayed in use until the next background pass, up to
+  two minutes).
+- **Revert keeps the draft**, rebased onto the new revision (`keepDraft: false` drops it), and so does publishing an
+  eval suggestion, which now applies only the suggestion's change on top of the published overlay (it published the
+  whole draft).
+- **Config sync publishes an overlay file only when the file changed** since the last sync, not whenever the
+  published overlay differs. A revision published another way is reported as `overlay_drift`; the first sync of a
+  server with a console overlay takes it over (`overlay.file_takeover`).
+- Publishing a suggestion on a file-managed server is refused (`409 config_managed`), like publish and revert.
+- Temporary builds (search previews, publish checks) older than an hour are deleted by a background job.
 - Contract 2: the error codes include `approval_pending`.
 - **A direct write that an approval policy matches asks for a one-call approval** instead of being refused
   ([docs/approvals.md](docs/approvals.md#one-call-approvals-direct-tool-calls)). In tool mode (no `run_script`), with
@@ -68,6 +121,8 @@
 
 ### Fixed
 
+- Applying a suggestion to the draft counted the suggestion's operations as the draft's changes and recorded no
+  change list; the draft's changes are now computed against the published overlay.
 - Per-user sign-in (`oauth_passthrough`) with Slack: a user-scope install answers the user token under
   `authed_user`, with no top-level `access_token`, and the connection was refused ("token endpoint answered 200").
   The user token is now read from `authed_user` when the top level has none, and stored and refreshed like any other.
@@ -87,4 +142,7 @@
 
 ### Database
 
+- Migration `0026_overlay_editing`: `overlay_revisions.source` accepts `api` and `mcp` (SQLite rebuilds the table);
+  `overlay_revisions.approval_id`, `approved_by`; `servers.overlay_file_hash`; indexes on `tools (server_id, key,
+  build_id)` and `tool_embeddings (tenant_id, model_id, text_hash)`.
 - Migration `0024_batch_approvals`: `script_suspensions` and `approvals`.
