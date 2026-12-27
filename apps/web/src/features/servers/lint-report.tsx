@@ -20,6 +20,8 @@ export const LINT_RULE_LABELS: Record<LintRule, string> = {
   first_sentence: 'First sentence states the effect',
   description_length: 'Agent descriptions short enough',
   enum_in_schema: 'Allowed values in the schema',
+  risk_disagrees: 'Server annotations match the tool',
+  description_suspicious: 'No instruction-like text in descriptions',
 };
 
 export interface LintRow {

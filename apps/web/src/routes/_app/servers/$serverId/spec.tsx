@@ -17,6 +17,7 @@ import { Skeleton } from '@/components/ui/skeleton';
 import { environmentsQuery, usePinBuild } from '@/features/environments/queries';
 import { buildQuery, buildsQuery, serverQuery, specQuery, specsQuery, useRebuildServer } from '@/features/servers/queries';
 import { LintReportPanel } from '@/features/servers/lint-report';
+import { McpUpstreamCard } from '@/features/servers/mcp-upstream-card';
 import { apiFetch } from '@/lib/api-client';
 import { specDownloadUrl } from '@/lib/download';
 import { formatBytes, formatRelative } from '@/lib/format';
@@ -86,6 +87,7 @@ function SpecPage() {
   if (specs.isError) return <ErrorState error={specs.error} onRetry={() => void specs.refetch()} />;
   return (
     <div className="flex flex-col gap-5">
+      {server.data?.kind === 'mcp' ? <McpUpstreamCard serverId={serverId} /> : null}
       <div className="flex flex-wrap items-center gap-2">
         <p className="flex-1 text-[13.5px] text-muted-foreground">
           {server.data?.specSource.url ? <>Source <span className="font-mono">{server.data.specSource.url}</span></> : server.data?.specSource.path ? <>Source file <span className="font-mono">{server.data.specSource.path}</span> (neurouter.yaml)</> : 'Uploaded spec'}

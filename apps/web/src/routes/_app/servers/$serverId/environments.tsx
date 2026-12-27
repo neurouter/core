@@ -1,9 +1,9 @@
 import { useState } from 'react';
 import { createFileRoute, useNavigate } from '@tanstack/react-router';
-import { useQuery } from '@tanstack/react-query';
+import { useMutation, useQuery } from '@tanstack/react-query';
 import * as z from 'zod';
 import { LoaderCircleIcon, PlusIcon } from 'lucide-react';
-import { LoginExchangeConfig, type EnvironmentDetail, type LoginExchangeConfigInput, type UpstreamAuthIn, type UpstreamAuthOut, type WriteSwitchMatrix } from '@/contract';
+import { api, LoginExchangeConfig, type EnvironmentDetail, type LoginExchangeConfigInput, type UpstreamAuthIn, type UpstreamAuthOut, type WriteSwitchMatrix } from '@/contract';
 import { GatedButton, WithReason, useGate } from '@/components/app/gated';
 import { ConfirmDialog } from '@/components/feedback/confirm-dialog';
 import { ErrorState } from '@/components/feedback/states';
@@ -20,7 +20,7 @@ import { StaticHeadersEditor, headerRowsFrom, planHeaders, type HeaderRow } from
 import { TestResultStatus } from '@/features/environments/test-result';
 import { envBadgeKind } from '@/features/servers/env-summary';
 import { serverQuery } from '@/features/servers/queries';
-import { ApiError } from '@/lib/api-client';
+import { ApiError, apiFetch } from '@/lib/api-client';
 import { formatRelative } from '@/lib/format';
 import { notifyError, notifySuccess } from '@/lib/notify';
 import { SetupPageLink } from '@/features/connect/setup-page-link';
@@ -53,6 +53,8 @@ export function credentialLabel(e: Pick<EnvironmentDetail, 'auth' | 'isMock'>): 
       return 'OAuth passthrough (user token)';
     case 'login_exchange':
       return 'User sign-in (API login)';
+    case 'mcp_oauth':
+      return a.mode === 'shared' ? 'MCP OAuth (one shared account)' : 'MCP OAuth (each user signs in)';
   }
 }
 
@@ -265,7 +267,42 @@ const AUTH_LABEL: Record<AuthKind, string> = {
   oauth_client_credentials: 'Service account (OAuth client credentials)',
   oauth_passthrough: "OAuth passthrough (the user's own token)",
   login_exchange: "User sign-in (each user signs in with the API's own login)",
+  mcp_oauth: "MCP OAuth (the MCP server's own sign-in)",
 };
+
+/** `mcp_oauth`: who signs in, the registration Neurouter made, and the shared account (admins connect it). */
+function McpOAuthFields({ env, mode, onMode, locked }: { env: EnvironmentDetail; mode: 'per_user' | 'shared'; onMode: (m: 'per_user' | 'shared') => void; locked: boolean }) {
+  const a = env.auth.type === 'mcp_oauth' ? env.auth : null;
+  const connect = useMutation({ mutationFn: () => apiFetch(api.mcpUpstreams.sharedConnect, { params: { id: env.id } }), onSuccess: (r) => window.location.assign(r.authorizeUrl), onError: (e) => notifyError(e, 'Could not start the sign-in') });
+  return (
+    <fieldset className="flex flex-col gap-2 rounded-lg border p-3" disabled={locked}>
+      <legend className="px-1 text-sm font-medium">Who signs in</legend>
+      {(['per_user', 'shared'] as const).map((m) => (
+        <label key={m} className="inline-flex items-center gap-2 text-[13.5px]">
+          <input type="radio" name="mcp-mode" checked={mode === m} onChange={() => onMode(m)} className="accent-[var(--primary)]" />
+          {m === 'per_user' ? 'Each user signs in with their own account' : 'One shared account an administrator connects'}
+        </label>
+      ))}
+      {a?.registered ? <p className="text-[12.5px] text-muted-foreground">Registered with the authorization server by {a.registered.method === 'cimd' ? 'client ID metadata document' : a.registered.method === 'dcr' ? 'dynamic registration' : 'a pre-registered client'}.</p> : null}
+      {a && a.mode === 'per_user' && mode === 'per_user' && a.connectUrl ? (
+        <p className="text-[13px]">
+          {a.connected ? 'You are signed in to this MCP server.' : 'You are not signed in to this MCP server yet.'}{' '}
+          <a className="underline" href={`${a.connectUrl}?returnTo=${encodeURIComponent(window.location.pathname + window.location.search)}`}>
+            {a.connected ? 'Sign in again' : 'Sign in now'}
+          </a>
+        </p>
+      ) : null}
+      {a && a.mode === 'shared' && mode === 'shared' ? (
+        <div className="flex flex-wrap items-center gap-2 text-[13px]">
+          <span>{a.shared?.connected ? `Connected${a.shared.by ? ` by ${a.shared.by}` : ''}.` : 'Not connected yet.'}</span>
+          <GatedButton cap="settings:write" variant="outline" size="sm" disabled={connect.isPending} onClick={() => connect.mutate()}>
+            {a.shared?.connected ? 'Connect again' : 'Connect the shared account'}
+          </GatedButton>
+        </div>
+      ) : null}
+    </fieldset>
+  );
+}
 
 /** `login_exchange`: the detected sign-in call (one click), the stored config, and an advanced JSON editor. */
 function LoginExchangeFields({ envId, value, onChange, locked }: { envId: string; value: LoginExchangeConfigInput | null; onChange: (v: LoginExchangeConfigInput | null) => void; locked: boolean }) {
@@ -417,6 +454,7 @@ function EnvironmentForm({ serverId, env, onClose }: { serverId: string; env: En
   const [login, setLogin] = useState<LoginExchangeConfigInput | null>(a.type === 'login_exchange' ? a.login : null);
   // new User sign-in environments default to customers (the product's main use: one MCP interface for a SaaS's customers)
   const [access, setAccess] = useState<'members' | 'customers'>(a.type === 'login_exchange' ? a.access : 'customers');
+  const [mcpMode, setMcpMode] = useState<'per_user' | 'shared'>(a.type === 'mcp_oauth' ? a.mode : 'per_user');
   const serverName = useQuery(serverQuery(serverId)).data?.name ?? 'the API';
   const [headerName, setHeaderName] = useState(a.type === 'header' ? a.headerName : 'X-Api-Key');
   const [paramName, setParamName] = useState(a.type === 'query' ? a.paramName : 'api_key');
@@ -425,7 +463,7 @@ function EnvironmentForm({ serverId, env, onClose }: { serverId: string; env: En
   const [headerRows, setHeaderRows] = useState<HeaderRow[]>(() => headerRowsFrom(env.headers ?? {}));
   const [headerProblems, setHeaderProblems] = useState<Map<string, string>>(new Map());
   // what the auth fields were when the sheet opened: Save sends `auth` only when they changed (P1b-04)
-  const authFields = JSON.stringify([authType, headerName, paramName, username, ref, login, access]);
+  const authFields = JSON.stringify([authType, headerName, paramName, username, ref, login, access, mcpMode]);
   const [initialAuthFields] = useState(authFields);
   const authEdited = authFields !== initialAuthFields;
   const headersKey = (rows: HeaderRow[]) => JSON.stringify(rows.map((r) => [r.name, r.value, r.secret, r.storedRef ?? '']));
@@ -452,6 +490,11 @@ function EnvironmentForm({ serverId, env, onClose }: { serverId: string; env: En
         return login ? { type: 'login_exchange', login: LoginExchangeConfig.parse(login), access } : null;
       case 'oauth_passthrough':
         return { type: 'oauth_passthrough', mode: 'broker', scopes: [] };
+      case 'mcp_oauth':
+        // the registration, client and scopes are kept as stored (API / neurouter.yaml); the console switches the mode
+        return a.type === 'mcp_oauth'
+          ? { type: 'mcp_oauth', mode: mcpMode, registration: a.registration, ...(a.clientId ? { clientId: a.clientId } : {}), ...(a.clientSecretRef ? { clientSecretRef: a.clientSecretRef } : {}), scopes: a.scopes, ...(a.issuer ? { issuer: a.issuer } : {}), forwardInboundToken: a.forwardInboundToken, ...(a.upstreamAudience ? { upstreamAudience: a.upstreamAudience } : {}), access: 'members' }
+          : { type: 'mcp_oauth', mode: mcpMode, registration: 'auto', access: 'members' };
       default:
         // a service account or an unknown type cannot be edited here: it is kept as stored
         return null;
@@ -520,6 +563,7 @@ function EnvironmentForm({ serverId, env, onClose }: { serverId: string; env: En
             {!(a.type in AUTH_LABEL) && authType === a.type ? <p className="text-[12.5px] text-muted-foreground">This console does not edit the {a.type} type yet. Saving keeps it as stored.</p> : null}
           </fieldset>
         ) : null}
+        {authType === 'mcp_oauth' && !env.isMock ? <McpOAuthFields env={env} mode={mcpMode} onMode={setMcpMode} locked={locked} /> : null}
         {authType === 'login_exchange' && !env.isMock ? <LoginExchangeFields envId={env.id} value={login} onChange={setLogin} locked={locked} /> : null}
         {authType === 'login_exchange' && !env.isMock ? <AccessFields value={access} onChange={setAccess} locked={locked} serverName={serverName} /> : null}
         {a.type === 'login_exchange' && a.access === 'customers' && authType === 'login_exchange' && !env.isMock ? <CustomersList envId={env.id} /> : null}
