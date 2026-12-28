@@ -269,6 +269,17 @@ describe('mcp_oauth: Neurouter as an OAuth client of an MCP server', () => {
     await expect(svc.discovered(T, 'e1', { force: true })).rejects.toThrow(/PKCE cannot be confirmed/);
   });
 
+  it('allowHttp: a plain-http authorization server is refused for a prod environment, allowed for dev', async () => {
+    await setup({ issuer: 'http://auth.example.test' });
+    await dbs.main.db.updateTable('environments').set({ allow_http: 1 }).where('id', '=', 'e1').execute();
+    await expect(svc.discovered(T, 'e1', { force: true })).rejects.toThrow(/not https; refused \(plain http is allowed only for non-production environments/);
+    await dbs.main.db.updateTable('environments').set({ kind: 'dev' }).where('id', '=', 'e1').execute();
+    expect((await svc.discovered(T, 'e1', { force: true })).issuer).toBe('http://auth.example.test');
+    // the discovery cached for dev is not used once the environment is prod again
+    await dbs.main.db.updateTable('environments').set({ kind: 'prod' }).where('id', '=', 'e1').execute();
+    await expect(svc.discovered(T, 'e1')).rejects.toThrow(/non-production/);
+  });
+
   it('a token for another resource is not accepted by the MCP server (audience binding)', async () => {
     await setup();
     as.tokens.set('foreign', { user: 'u1', scope: 'read', resource: 'https://other.example.test/mcp' });

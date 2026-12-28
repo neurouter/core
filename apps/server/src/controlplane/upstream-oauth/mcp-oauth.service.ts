@@ -23,7 +23,7 @@ import type { UpstreamAuthDescriptor } from '../../kernel/runtime-config.js';
 import { pack, unpack } from '../../kernel/secrets/envelope.js';
 import type { EnvelopeService } from '../../kernel/secrets/envelope.service.js';
 import { McpWireError, probe } from '../../kernel/mcp-upstream/client.js';
-import { canonicalResource, checkAuthorizationResponseIssuer, discover, OAUTH_TIMEOUT_MS, OAuthDiscoveryError, readJsonLimited, resourceCovers, scopeUnion, type AuthorizationServerMetadata, type DiscoveryResult } from '../../kernel/mcp-upstream/oauth-discovery.js';
+import { canonicalResource, checkAsEndpoints, checkAuthorizationResponseIssuer, discover, PROD_HTTP_REFUSAL, OAUTH_TIMEOUT_MS, OAuthDiscoveryError, readJsonLimited, resourceCovers, scopeUnion, type AuthorizationServerMetadata, type DiscoveryResult } from '../../kernel/mcp-upstream/oauth-discovery.js';
 import type { McpSessionStore } from '../../kernel/mcp-upstream/sessions.js';
 import { s256 } from '../oauth/pkce.js';
 
@@ -81,6 +81,7 @@ interface EnvRow {
   slug: string;
   base_url: string;
   allow_http: number;
+  kind: string;
   status: string;
   auth: UpstreamAuthDescriptor;
 }
@@ -128,7 +129,7 @@ export class McpOAuthService {
   }
 
   private async env(tenantId: string, environmentId: string): Promise<EnvRow> {
-    const e = await this.d.db.selectFrom('environments').select(['id', 'tenant_id', 'slug', 'base_url', 'allow_http', 'status', 'auth']).where('tenant_id', '=', tenantId).where('id', '=', environmentId).executeTakeFirst();
+    const e = await this.d.db.selectFrom('environments').select(['id', 'tenant_id', 'slug', 'base_url', 'allow_http', 'kind', 'status', 'auth']).where('tenant_id', '=', tenantId).where('id', '=', environmentId).executeTakeFirst();
     if (!e) throw AppError.notFound('Environment');
     return { ...e, auth: (parseJsonColumn<UpstreamAuthDescriptor>(e.auth) ?? { type: 'none' }) as UpstreamAuthDescriptor };
   }
@@ -171,7 +172,14 @@ export class McpOAuthService {
     const row = await this.d.db.selectFrom('upstream_auth_servers').selectAll().where('tenant_id', '=', tenantId).where('environment_id', '=', environmentId).executeTakeFirst();
     // a cached discovery is for the endpoint it was made for: a changed environment URL discovers again
     if (!opts.force && row && row.status === 'ok' && Number(row.expires_at) > now && row.issuer && row.as_metadata && resourceCovers(row.resource, e.base_url)) {
-      return { resource: row.resource, issuer: row.issuer, as: parseJsonColumn<AuthorizationServerMetadata>(row.as_metadata)!, scopes: (row.challenge_scopes ?? '').split(' ').filter(Boolean) };
+      const as = parseJsonColumn<AuthorizationServerMetadata>(row.as_metadata)!;
+      // an environment that became prod no longer uses plain-http endpoints discovered before
+      try {
+        checkAsEndpoints(as, e.allow_http === 1 && e.kind !== 'prod', e.allow_http === 1 && e.kind === 'prod' ? PROD_HTTP_REFUSAL : undefined);
+      } catch (err) {
+        throw AppError.conflict(`OAuth discovery of the MCP server failed: ${(err as Error).message}`);
+      }
+      return { resource: row.resource, issuer: row.issuer, as, scopes: (row.challenge_scopes ?? '').split(' ').filter(Boolean) };
     }
     const pinned = row?.pinned ? (row.issuer ?? undefined) : e.auth.type === 'mcp_oauth' ? e.auth.issuer : undefined;
     const write = async (v: Partial<{ resource: string; prm: string | null; issuer: string | null; as_metadata: string | null; proposed_issuer: string | null; challenge_scopes: string | null; pinned: 0 | 1; status: 'ok' | 'issuer_changed' | 'failed' | 'not_needed'; error: string | null }>) => {
@@ -185,7 +193,7 @@ export class McpOAuthService {
     try {
       const ch = opts.challenge !== undefined ? { challenge: opts.challenge } : await this.challenge(e.base_url, e.allow_http === 1);
       // a server that needs no credential: client credentials and mcp_oauth still discover from its metadata
-      const r = await discover(this.d.fetch(e.allow_http === 1), e.base_url, { challenge: ch?.challenge ?? null, ...(pinned ? { pinnedIssuer: pinned } : {}), ...(e.auth.scopes?.length ? { extraScopes: e.auth.scopes } : {}), allowHttp: e.allow_http === 1 });
+      const r = await discover(this.d.fetch(e.allow_http === 1), e.base_url, { challenge: ch?.challenge ?? null, ...(pinned ? { pinnedIssuer: pinned } : {}), ...(e.auth.scopes?.length ? { extraScopes: e.auth.scopes } : {}), allowHttp: e.allow_http === 1, production: e.kind === 'prod' });
       if ('issuerChanged' in r) {
         await write({ status: 'issuer_changed', proposed_issuer: r.issuerChanged, error: `The server now names ${r.listed.join(', ')} as its authorization server, not ${pinned}.` });
         this.d.audit.admin({ tenantId, actorUserId: null, action: 'upstream_auth.issuer_changed', targetType: 'environment', targetId: environmentId, after: { pinned, proposed: r.issuerChanged } });

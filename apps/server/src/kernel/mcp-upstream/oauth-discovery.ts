@@ -219,7 +219,10 @@ function strings(v: unknown): string[] | undefined {
   return Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : undefined;
 }
 
-function checkHttps(url: string | undefined, what: string, allowHttp: boolean): void {
+/** Why plain http is refused for an authorization server even with allowHttp set. */
+export const PROD_HTTP_REFUSAL = 'plain http is allowed only for non-production environments, even with allowHttp';
+
+function checkHttps(url: string | undefined, what: string, allowHttp: boolean, why?: string): void {
   if (url === undefined) return;
   let u: URL;
   try {
@@ -227,21 +230,27 @@ function checkHttps(url: string | undefined, what: string, allowHttp: boolean): 
   } catch {
     throw new OAuthDiscoveryError(`${what} is not a URL`, 'invalid');
   }
-  if (u.protocol !== 'https:' && !(allowHttp && u.protocol === 'http:')) throw new OAuthDiscoveryError(`${what} (${url}) is not https; refused`, 'insecure');
+  if (u.protocol !== 'https:' && !(allowHttp && u.protocol === 'http:')) throw new OAuthDiscoveryError(`${what} (${url}) is not https; refused${why ? ` (${why})` : ''}`, 'insecure');
 }
 
 /** Fetches an issuer's metadata and applies the mix-up and PKCE checks. */
-export async function fetchAuthorizationServerMetadata(fetch: FetchLike, issuer: string, opts: { allowHttp?: boolean } = {}): Promise<AuthorizationServerMetadata> {
-  checkHttps(issuer, 'the authorization server', !!opts.allowHttp);
+export async function fetchAuthorizationServerMetadata(fetch: FetchLike, issuer: string, opts: { allowHttp?: boolean; httpRefusal?: string } = {}): Promise<AuthorizationServerMetadata> {
+  checkHttps(issuer, 'the authorization server', !!opts.allowHttp, opts.httpRefusal);
   for (const url of asMetadataCandidates(issuer)) {
     const { json } = await getJson(fetch, url);
     if (!json) continue;
-    return validateAsMetadata(json, issuer, !!opts.allowHttp);
+    return validateAsMetadata(json, issuer, !!opts.allowHttp, opts.httpRefusal);
   }
   throw new OAuthDiscoveryError(`no authorization server metadata for ${issuer}`, 'no_metadata');
 }
 
-export function validateAsMetadata(json: Json, issuer: string, allowHttp: boolean): AuthorizationServerMetadata {
+/** The authorization server's endpoints are https (plain http only when allowed); throws otherwise. */
+export function checkAsEndpoints(as: AuthorizationServerMetadata, allowHttp: boolean, httpRefusal?: string): void {
+  checkHttps(as.issuer, 'the authorization server', allowHttp, httpRefusal);
+  for (const k of ['authorization_endpoint', 'token_endpoint', 'registration_endpoint'] as const) checkHttps(as[k], `${as.issuer} ${k}`, allowHttp, httpRefusal);
+}
+
+export function validateAsMetadata(json: Json, issuer: string, allowHttp: boolean, httpRefusal?: string): AuthorizationServerMetadata {
   // identical, no normalization (mix-up protection)
   if (json.issuer !== issuer) throw new OAuthDiscoveryError(`the authorization server metadata names issuer ${JSON.stringify(json.issuer)}, not ${issuer}; refused`, 'issuer_mismatch');
   const methods = strings(json.code_challenge_methods_supported);
@@ -249,20 +258,20 @@ export function validateAsMetadata(json: Json, issuer: string, allowHttp: boolea
   if (!methods.includes('S256')) throw new OAuthDiscoveryError(`${issuer} does not support PKCE S256`, 'pkce_unsupported');
   const token = typeof json.token_endpoint === 'string' ? json.token_endpoint : '';
   if (!token) throw new OAuthDiscoveryError(`${issuer} has no token_endpoint`, 'invalid');
-  for (const k of ['authorization_endpoint', 'token_endpoint', 'registration_endpoint'] as const) checkHttps(typeof json[k] === 'string' ? (json[k] as string) : undefined, `${issuer} ${k}`, allowHttp);
+  for (const k of ['authorization_endpoint', 'token_endpoint', 'registration_endpoint'] as const) checkHttps(typeof json[k] === 'string' ? (json[k] as string) : undefined, `${issuer} ${k}`, allowHttp, httpRefusal);
   return { ...(json as AuthorizationServerMetadata), issuer, token_endpoint: token, code_challenge_methods_supported: methods };
 }
 
 /** 2025-03-26 servers: metadata at the MCP URL's origin, else the default endpoints (PKCE assumed, S256). */
-export async function legacyAuthorizationServer(fetch: FetchLike, endpoint: string, protocolVersion: string, opts: { allowHttp?: boolean } = {}): Promise<AuthorizationServerMetadata> {
+export async function legacyAuthorizationServer(fetch: FetchLike, endpoint: string, protocolVersion: string, opts: { allowHttp?: boolean; httpRefusal?: string } = {}): Promise<AuthorizationServerMetadata> {
   const base = new URL(endpoint).origin;
   const { json } = await getJson(fetch, `${base}/.well-known/oauth-authorization-server`, { 'mcp-protocol-version': protocolVersion });
   if (json) {
     const issuer = typeof json.issuer === 'string' ? json.issuer : base;
     // 2025-03-26 requires PKCE of every client; metadata without the field still gets S256
-    return validateAsMetadata({ code_challenge_methods_supported: ['S256'], ...json, issuer }, issuer, !!opts.allowHttp);
+    return validateAsMetadata({ code_challenge_methods_supported: ['S256'], ...json, issuer }, issuer, !!opts.allowHttp, opts.httpRefusal);
   }
-  checkHttps(base, 'the authorization server', !!opts.allowHttp);
+  checkHttps(base, 'the authorization server', !!opts.allowHttp, opts.httpRefusal);
   return { issuer: base, authorization_endpoint: `${base}/authorize`, token_endpoint: `${base}/token`, registration_endpoint: `${base}/register`, code_challenge_methods_supported: ['S256'] };
 }
 
@@ -306,12 +315,14 @@ export interface DiscoveryResult {
  * metadata, the issuer (the pinned one when listed; else the first), its metadata and the scopes to ask for.
  * `issuer_changed` when a pinned issuer is no longer listed.
  */
-export async function discover(fetch: FetchLike, endpoint: string, opts: { challenge?: string | null; pinnedIssuer?: string; protocolVersion?: string; extraScopes?: string[]; allowHttp?: boolean }): Promise<DiscoveryResult | { issuerChanged: string; listed: string[] }> {
+export async function discover(fetch: FetchLike, endpoint: string, opts: { challenge?: string | null; pinnedIssuer?: string; protocolVersion?: string; extraScopes?: string[]; allowHttp?: boolean; production?: boolean }): Promise<DiscoveryResult | { issuerChanged: string; listed: string[] }> {
   const ch = bearerChallenge(opts.challenge);
+  // authorization, token and registration endpoints: plain http (allowHttp) only outside production
+  const asOpts = { allowHttp: !!opts.allowHttp && !opts.production, ...(opts.allowHttp && opts.production ? { httpRefusal: PROD_HTTP_REFUSAL } : {}) };
   const prm = await fetchProtectedResourceMetadata(fetch, endpoint, { ...(ch?.resourceMetadata ? { resourceMetadata: ch.resourceMetadata } : {}), ...(opts.protocolVersion ? { protocolVersion: opts.protocolVersion } : {}), ...(opts.allowHttp ? { allowHttp: true } : {}) });
   if (!prm) {
     if (opts.protocolVersion === '2025-03-26') {
-      const as = await legacyAuthorizationServer(fetch, endpoint, opts.protocolVersion, opts);
+      const as = await legacyAuthorizationServer(fetch, endpoint, opts.protocolVersion, asOpts);
       return { resource: canonicalResource(endpoint), prm: null, issuer: as.issuer, as, scopes: selectScopes(ch?.scope, null, as, opts.extraScopes) };
     }
     throw new OAuthDiscoveryError(`${endpoint} publishes no protected resource metadata`, 'no_metadata');
@@ -321,6 +332,6 @@ export async function discover(fetch: FetchLike, endpoint: string, opts: { chall
     if (!prm.authorization_servers.includes(opts.pinnedIssuer)) return { issuerChanged: issuer, listed: prm.authorization_servers };
     issuer = opts.pinnedIssuer;
   }
-  const as = await fetchAuthorizationServerMetadata(fetch, issuer, opts);
+  const as = await fetchAuthorizationServerMetadata(fetch, issuer, asOpts);
   return { resource: prm.resource, prm, issuer, as, scopes: selectScopes(ch?.scope, prm, as, opts.extraScopes) };
 }
