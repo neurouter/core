@@ -9,11 +9,11 @@ const serveCmd = () => import('./commands/serve.js');
 const policyCmd = () => import('./commands/policy.js');
 
 /**
- * `npx neurouter serve|validate|eval|mock|compile|policy|keys|console-link` (§15.8). Exit codes: 0 ok,
+ * `npx neurouter serve|validate|eval|mock|compile|mcp|policy|keys|console-link` (§15.8). Exit codes: 0 ok,
  * 1 failed check (validation errors, score below --min-score), 2 error.
  */
 export function buildProgram(): Command {
-  const program = new Command('neurouter').description('Turn an OpenAPI or GraphQL API into a governed MCP server').version(CLI_VERSION);
+  const program = new Command('neurouter').description('Turn an OpenAPI or GraphQL API, or an existing MCP server, into a governed MCP server').version(CLI_VERSION);
   const defaultConfig = existsSync('neurouter.yaml') ? 'neurouter.yaml' : undefined;
 
   program
@@ -52,7 +52,20 @@ export function buildProgram(): Command {
     .option('--stubs <dir>', 'write <namespace>.pyi files')
     .option('--namespace <ns>', 'Python namespace (default from the spec title)')
     .option('--graphql-endpoint <url>', 'introspect a live GraphQL endpoint instead of --spec')
+    .option('--mcp-url <url>', 'list the tools of a remote MCP server instead of --spec (streamable HTTP or HTTP+SSE; stdio is not supported)')
+    .option('--header <name: value>', 'with --mcp-url: a request header (repeatable; the value may be env:NAME)', (v: string, acc: string[] = []) => [...acc, v])
+    .option('--annotation-trust <mode>', 'with --mcp-url: verify (default), trust or ignore the server\'s tool annotations')
     .action(async (o) => (await compileCmd()).cmdCompile(o));
+
+  const mcp = program.command('mcp').description('Inspect a remote MCP server that Neurouter can put a gateway in front of');
+  const mcpOptions = (c: Command) =>
+    c
+      .option('--header <name: value>', 'a request header (repeatable; the value may be env:NAME)', (v: string, acc: string[] = []) => [...acc, v])
+      .option('--transport <t>', 'auto, streamable_http or sse (the deprecated HTTP+SSE transport)', 'auto');
+  mcpOptions(mcp.command('inspect').description('Probe the protocol version, transport and server info').argument('<url>', 'the MCP endpoint (https)')).action(async (url: string, o) => (await import('./commands/mcp.js')).cmdMcpInspect(url, o));
+  mcpOptions(mcp.command('snapshot').description('List every tool and print (or --out) the mcp-tools/1 snapshot the compiler reads').argument('<url>', 'the MCP endpoint (https)'))
+    .option('--out <file>', 'write the snapshot to a file')
+    .action(async (url: string, o) => (await import('./commands/mcp.js')).cmdMcpSnapshot(url, o));
 
   program
     .command('mock')

@@ -10,6 +10,8 @@ import type { MigrationContext } from '../types.js';
 
 /** 0026 on a database at 0024: overlay revisions keep their rows and accept `api`/`mcp`; the new columns; down/up. */
 const BEFORE = MAIN_MIGRATIONS.filter((m) => m.name <= '0024_batch_approvals');
+/** up to and including 0026, so later migrations do not change what this test sees */
+const UPTO = MAIN_MIGRATIONS.filter((m) => m.name <= '0026_overlay_editing');
 
 type AnyDb = Kysely<any>;
 const migrator = (db: AnyDb, ctx: MigrationContext, set = MAIN_MIGRATIONS) =>
@@ -30,7 +32,7 @@ async function runScenario(db: AnyDb, ctx: MigrationContext) {
   // before: the CLI's and the Admin MCP's sources are refused
   await expect(db.insertInto('overlay_revisions').values(rev(2, 'api')).execute()).rejects.toThrow();
 
-  const r1 = await migrator(db, ctx).migrateToLatest();
+  const r1 = await migrator(db, ctx, UPTO).migrateToLatest();
   if (r1.error) throw r1.error;
   expect((r1.results ?? []).map((r) => r.migrationName)).toEqual(['0026_overlay_editing']);
   expect(await db.selectFrom('overlay_revisions').select(['id', 'rev', 'source', 'approval_id', 'approved_by']).execute()).toEqual([{ id: kept.id, rev: 1, source: 'console', approval_id: null, approved_by: null }]);
@@ -42,10 +44,10 @@ async function runScenario(db: AnyDb, ctx: MigrationContext) {
   await db.updateTable('servers').set({ overlay_file_hash: 'abc' }).where('id', '=', srv).execute();
   expect((await db.selectFrom('servers').select('overlay_file_hash').where('id', '=', srv).executeTakeFirstOrThrow()).overlay_file_hash).toBe('abc');
 
-  const down = await migrator(db, ctx).migrateDown();
+  const down = await migrator(db, ctx, UPTO).migrateDown();
   if (down.error) throw down.error;
   await expect(db.selectFrom('servers').select('overlay_file_hash').execute()).rejects.toThrow();
-  const again = await migrator(db, ctx).migrateToLatest();
+  const again = await migrator(db, ctx, UPTO).migrateToLatest();
   if (again.error) throw again.error;
   expect(await db.selectFrom('overlay_revisions').select('rev').orderBy('rev').execute()).toEqual([{ rev: 1 }, { rev: 2 }, { rev: 3 }]);
 }

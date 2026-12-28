@@ -39,6 +39,19 @@ export function authFromApi(a: UpstreamAuthIn): UpstreamAuthDescriptor {
       };
     case 'login_exchange':
       return { type: 'login_exchange', login: a.login, access: a.access };
+    case 'mcp_oauth':
+      return {
+        type: 'mcp_oauth',
+        mode: a.mode,
+        registration: a.registration,
+        ...(a.clientId ? { clientId: a.clientId } : {}),
+        ...(a.clientSecretRef ? { clientSecret: a.clientSecretRef } : {}),
+        ...(a.scopes?.length ? { scopes: a.scopes } : {}),
+        ...(a.issuer ? { issuer: a.issuer } : {}),
+        ...(a.forwardInboundToken ? { forwardInboundToken: true } : {}),
+        ...(a.upstreamAudience ? { upstreamAudience: a.upstreamAudience } : {}),
+        access: 'members',
+      };
   }
 }
 

@@ -298,6 +298,7 @@ export function buildApiContext(s: Services, opts: { oidcProvider?: OidcProvider
     rateLimit: s.rateLimitStore,
     instanceId: config.instanceId,
     postCommit: s.postCommit,
+    ...(s.mcpSync && s.mcpOAuth ? { mcpUpstreams: { sync: s.mcpSync, oauth: s.mcpOAuth } } : {}),
     evals: s.evals,
     approvals: s.approvals,
     ...(s.extensions.approvals ? { approvalsExt: s.extensions.approvals } : {}),

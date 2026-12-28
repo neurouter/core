@@ -2,6 +2,8 @@ export { startServer, ConfigError, type RunningServer, type StartOptions } from 
 export { createServices, initServices, type Services } from './deps.js';
 export { SERVER_VERSION } from './version.js';
 export { parseConfigYaml } from './controlplane/config-sync/reconcile.js';
+export { takeSnapshot, type TakenSnapshot } from './kernel/mcp-upstream/take-snapshot.js';
+export { probe as mcpProbe, McpWireError, SUPPORTED_VERSIONS as MCP_SUPPORTED_VERSIONS } from './kernel/mcp-upstream/client.js';
 export { generateKeyEnv } from './scripts/keys.js';
 export { taskFromRow, EvalsService } from './controlplane/evals/evals.service.js';
 export { mintConsoleLink } from './console.js';

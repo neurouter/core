@@ -236,6 +236,16 @@ export const EnvFields = z
       const s = typeof v === 'string' ? v.trim().toLowerCase() : v;
       return s === 'true' || s === '1' || s === 'yes' ? 'on' : s === 'false' || s === '0' || s === 'no' ? 'off' : s;
     }, z.enum(['on', 'off']).default('on')),
+    /**
+     * MCP upstreams (docs/mcp-upstreams.md): Neurouter in front of an existing MCP server. `off` (default) or `on`.
+     * Off: importing an MCP server answers 422 `feature_disabled`, and the tools of MCP servers already imported answer
+     * `executor_unavailable`.
+     */
+    NEUROUTER_MCP_UPSTREAMS: z.preprocess((v) => {
+      if (v === '' || v === undefined) return undefined;
+      const s = typeof v === 'string' ? v.trim().toLowerCase() : v;
+      return s === 'true' || s === '1' || s === 'yes' ? 'on' : s === 'false' || s === '0' || s === 'no' ? 'off' : s;
+    }, z.enum(['on', 'off']).default('off')),
     /** Removed: read only to warn at boot that they are set and ignored (`REMOVED_POLICY_ENV`). */
     NEUROUTER_POLICY_ENGINE: opt(z.string()),
     NEUROUTER_POLICY_COMPOSITES: opt(z.string()),

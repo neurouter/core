@@ -106,6 +106,8 @@ const BODIES: Record<string, (f: Fixture) => unknown> = {
   'members.update': () => ({ role: 'viewer' }),
   'policies.putEnv': () => ({ shorthand: [] }),
   'policies.revertEnv': () => ({ rev: 1 }),
+  'mcpUpstreams.accept': (f) => ({ buildId: f.build, environments: [f.environment] }),
+  'mcpUpstreams.update': () => ({ sync: { interval: '1h' } }),
 };
 
 /** Required query params (valid in both tenants; ids are B's, so they can't widen access either). */

@@ -72,6 +72,36 @@
 - Compiler: an overlay name that collides with another tool's is an error (`overlay_name_collision`, with the
   selector's line; names the spec itself repeats are still suffixed with a `name_collision` warning), and so is a
   reserved name (`overlay_name_reserved`: `search_tools`, `call_tool`, `run_script`, `neurouter_*`).
+- **MCP servers as upstreams** ([docs/mcp-upstreams.md](docs/mcp-upstreams.md)), off by default:
+  `NEUROUTER_MCP_UPSTREAMS=on` (Helm `mcpUpstreams.enabled: true`). Neurouter can now sit in front of an existing
+  remote MCP server. Its tools get the same scopes, policies, write switches, approvals, search, code mode, audit and
+  traces as OpenAPI and GraphQL tools.
+  - Every current protocol version: 2026-07-28 (stateless), 2025-11-25, 2025-06-18 and 2025-03-26 over streamable
+    HTTP (sessions kept per user and conversation in the database), and the deprecated HTTP+SSE transport
+    (2024-11-05). stdio servers are not supported.
+  - Upstream auth: none, bearer, header, basic, query, `oauth_client_credentials` with the token URL discovered from
+    the server, and the new `mcp_oauth`. It works per user or with one shared admin account, with RFC 9728 and
+    RFC 8414/OIDC discovery, client ID metadata documents (`/oauth/client-metadata.json`), dynamic or pre-registered
+    clients, PKCE, `resource`, the `iss` check, refresh and step-up. Forwarding the caller's own token is opt-in, and
+    only when its audience names the upstream.
+  - Import by URL in the console (**New → MCP server**), the API (`source: { mcp: { url } }`) or `neurouter.yaml`
+    (`mcp:` instead of `spec:`). Tool sync every 6 hours, with changes classified. dev and qa follow additive
+    changes; production waits for review. A tool whose risk rose since an environment's build is blocked on that
+    environment until someone accepts it. Annotation trust is `verify` by default, and a tool without annotations
+    is a write.
+  - Tool metadata is cleaned of hidden characters. Text that reads like instructions to the model is flagged for
+    review (lint `description_suspicious`) and left out of the search index. Server instructions are never passed
+    to agents.
+  - API: `/api/servers/:id/sync`, `/api/servers/:id/upstream` (+ `/accept`),
+    `/api/environments/:id/upstream-auth` (+ `/refresh`, `/accept-issuer`), `/shared-connection`,
+    `/upstream-connections`.
+  - New problem code `feature_disabled` (422); error codes `upstream_tool_error`, `upstream_input_required` and
+    `upstream_changed`. New Cedar attributes `resource.upstream_tool`, `resource.upstream_read_only_hint` and
+    `resource.upstream_destructive_hint`.
+  - CLI: `neurouter mcp inspect <url>`, `neurouter mcp snapshot <url>`, `neurouter compile --mcp-url <url>`.
+  - Database migration `0027_mcp_upstreams`, which adds tables for authorization servers, OAuth clients, sign-in
+    states and sessions, and widens the server-kind, spec-format and tool-kind enums.
+- `oauth_client_credentials.tokenUrl` is optional for MCP servers (discovered); it is still required otherwise.
 
 - Batch approvals for code mode ([docs/approvals.md](docs/approvals.md)). A native Cedar `forbid` with `@approval`
   (`@quorum`, `@ttl`, `@assurance`, `@self_approve`) asks for an approval instead of refusing:

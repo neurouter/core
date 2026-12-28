@@ -1,5 +1,9 @@
 import type { ApprovalRequirement } from '@neurouter/shared/policy';
-import { GRAPHQL_ACCEPT, MOCK_PAGING_HEADER, matchErrorBody, shapeResponse, wrapStructured } from '@neurouter/compiler';
+import { GRAPHQL_ACCEPT, MOCK_PAGING_HEADER, matchErrorBody, mcpMockCall, shapeResponse, wrapStructured, type McpMockModel } from '@neurouter/compiler';
+import { runMcpCall, type McpUpstreamHooks } from '../mcp-upstream/call.js';
+import type { McpInvoker } from '../mcp-upstream/invoker.js';
+import type { McpMappedResult } from '../mcp-upstream/result.js';
+import { conversationKeyOf } from '../../kernel/mcp-upstream/sessions.js';
 import { classifyCallFailure } from './call-failure.js';
 import { graphqlCallUrl, graphqlDocument, graphqlVariables } from './graphql-url.js';
 import {
@@ -158,6 +162,8 @@ export interface PipelineDeps {
   /** The API rejected a user's own upstream token: expire it so the next call refreshes or asks to reconnect. */
   upstreamStale?: (tenantId: string, environmentId: string, userId: string) => Promise<void>;
   http: HttpInvoker;
+  /** MCP upstreams (`NEUROUTER_MCP_UPSTREAMS`): absent, MCP-upstream tools answer `executor_unavailable`. */
+  mcp?: { invoker: McpInvoker; hooks?: McpUpstreamHooks };
   mock: MockUpstream;
   pages: ResultPages;
   errors: ErrorEvents;
@@ -333,7 +339,7 @@ export class Pipeline {
    * API just rejected that user's token; the token is expired so the next call refreshes or asks again.
    */
   private async reconnectHint(ctx: RunContext, env: { id: string; auth: UpstreamAuthDescriptor }): Promise<string | null> {
-    const perUser = env.auth.type === 'login_exchange' || (env.auth.type === 'oauth_passthrough' && !env.auth.forwardInboundToken);
+    const perUser = env.auth.type === 'login_exchange' || (env.auth.type === 'oauth_passthrough' && !env.auth.forwardInboundToken) || (env.auth.type === 'mcp_oauth' && env.auth.mode !== 'shared');
     const userId = principalUserId(ctx.principal);
     if (!perUser || !userId) return null;
     await this.d.upstreamStale?.(ctx.tenantId, env.id, userId).catch(() => undefined);
@@ -458,6 +464,11 @@ export class Pipeline {
     if (ks) {
       step('kill_switch', 'fail', `${ks.kind}:${ks.target}`);
       return fail('denied_disabled', 'blocked', 'kill_switch', `${tool.name} is disabled by the operator (${ks.kind}).`, { target: ks.target, kind: ks.kind, reason: ks.reason ? `: ${ks.reason}` : '' });
+    }
+    // MCP upstreams: a tool whose risk the upstream raised is blocked until a build with the change is accepted
+    if (tool.binding.type === 'mcp' && ctx.bundle.environment.upstreamBlocked?.includes(tool.binding.toolName)) {
+      step('kill_switch', 'fail', 'upstream_changed');
+      return fail('denied_disabled', 'blocked', 'upstream_changed', `${tool.name} changed on the MCP server: it now declares more risk (a write or a delete) than the version that was reviewed. An administrator must accept the change before it can be called again.`, { tool: tool.binding.toolName });
     }
     step('kill_switch', 'pass');
 
@@ -833,6 +844,8 @@ export class Pipeline {
       return fail(decision, 'tool_error', 'executor_unavailable', `${tool.name} is a composite tool; it runs through code mode.`, {});
     }
     let upstream: UpstreamResponse;
+    /** MCP upstreams: image, audio and resource blocks passed through after the text block */
+    let mcpExtra: McpMappedResult | null = null;
     const env = ctx.bundle.environment;
     // P3-03: eval reference and namespaced eval sessions use the environment's mock whatever its upstream
     const toMock = env.isMock || ctx.mockUpstream === true;
@@ -850,6 +863,62 @@ export class Pipeline {
       if (toMock) {
         step('routing', 'pass', 'mock');
         upstream = await this.callMock(ctx, tool, specArgs, extraQuery, gqlDocument);
+      } else if (tool.binding.type === 'mcp') {
+        const mcp = this.d.mcp;
+        if (!mcp) {
+          step('routing', 'fail', 'mcp_disabled');
+          return fail(decision, 'tool_error', 'executor_unavailable', `${tool.name} calls an MCP server, and MCP upstreams are turned off on this deployment (NEUROUTER_MCP_UPSTREAMS).`, {});
+        }
+        const statics = await this.d.credentials.staticHeaders(env.headers, { tenantId: ctx.tenantId, environmentId: env.id });
+        if (!statics.ok) {
+          step('routing', 'fail', 'credential_missing');
+          return fail(decision, 'tool_error', 'credential_missing', `The ${env.slug} environment has no value for the header secret ${statics.ref}.`, { ref: statics.ref });
+        }
+        let url: URL;
+        try {
+          url = new URL(env.baseUrl);
+        } catch {
+          throw new RequestBuildError('the environment has no valid MCP endpoint URL', 'host_not_allowed');
+        }
+        if (!hostAllowed(url, env.allowedHosts)) throw new RequestBuildError(`host ${url.host} is not in allowedHosts`, 'host_not_allowed');
+        step('routing', 'pass', env.baseUrl);
+        const binding = tool.binding;
+        const r = await this.traced(ctx, tool.name, (trace) =>
+          runMcpCall(
+            { invoker: mcp.invoker, credentials: this.d.credentials, publicUrl: this.d.publicUrl, version: this.d.version, now: this.d.now, ...(mcp.hooks ? { hooks: mcp.hooks } : {}) },
+            {
+              tenantId: ctx.tenantId,
+              environmentId: env.id,
+              environmentSlug: env.slug,
+              url: env.baseUrl,
+              allowHttp: env.allowHttp,
+              auth: env.auth,
+              staticHeaders: statics.headers,
+              tool: { ...tool, binding },
+              args: specArgs,
+              userId: principalUserId(ctx.principal),
+              inbound: ctx.principal.type === 'external' ? { bearer: ctx.principal.bearer, audiences: (ctx.principal as unknown as { audiences?: string[] }).audiences ?? [] } : null,
+              conversation: conversationKeyOf(ctx.taskId ? `task:${ctx.taskId}` : ctx.sessionKey ? `session:${ctx.sessionKey}` : `client:${ctx.credentialKey}`),
+              timeoutMs: lim.timeoutMs,
+              maxBytes: lim.maxResponseBytes,
+              maxConcurrent: lim.upstreamConcurrency ?? null,
+              ...(opts.signal ? { signal: opts.signal } : {}),
+              trace,
+            },
+          ),
+        );
+        if (r.kind === 'fail') {
+          step('upstream', 'fail', r.step);
+          const audit = { upstreamStatus: r.upstreamStatus ?? null, upstreamLatencyMs: r.latencyMs ?? null };
+          if (r.cancelled) {
+            record(decision, 'cancelled', { errorCode: 'cancelled', ...audit });
+            return { ok: false, unknown: false, decision, status: 'cancelled', result: errorResult('Cancelled', null, 'upstream_error'), auditId, tool, draft: errorDraft({ code: 'unavailable', message: 'The call was cancelled.', retry: 'yes', tool, name, args: rawArgs }) };
+          }
+          return fail(r.decision ?? decision, r.status, r.code, r.message, r.detail, { audit, ...(r.retryAfterMs !== undefined ? { retryAfterMs: r.retryAfterMs } : {}) });
+        }
+        upstream = r.upstream;
+        mcpExtra = r.mapped;
+        step('upstream', 'pass', r.note);
       } else {
         const cred = await this.d.credentials.resolve(env.auth, {
           tenantId: ctx.tenantId,
@@ -1064,7 +1133,14 @@ export class Pipeline {
     const handle = (meta[META_RESULT_HANDLE] as string | undefined) ?? null;
     const draft = this.successDraft(ctx, tool, rawArgs, value, shaped?.truncated, { signals, handle, plan, listFit, fieldsNote }, upstream.headers, decision, metaBase(), wroteLabel);
     if (left) draft.left = left;
-    return { ok: true, unknown: false, decision, status: 'ok', value, result: v1Result(text, wrapStructured(value), meta), auditId, tool, draft, ...(signals ? { paging: { more: signals.more, next: signals.next } } : {}) };
+    const result = v1Result(text, wrapStructured(value), meta);
+    if (mcpExtra?.blocks.length) {
+      // MCP upstreams: non-text blocks after Neurouter's text block; contract 2 lists them as attachments
+      result.content.push(...(mcpExtra.blocks as unknown as McpToolResult['content']));
+      if (draft.ok && draft.data && typeof draft.data === 'object' && !Array.isArray(draft.data)) draft.data = { ...(draft.data as Record<string, unknown>), attachments: mcpExtra.attachments };
+      else if (draft.ok) draft.data = { value: draft.data ?? null, attachments: mcpExtra.attachments };
+    }
+    return { ok: true, unknown: false, decision, status: 'ok', value, result, auditId, tool, draft, ...(signals ? { paging: { more: signals.more, next: signals.next } } : {}) };
   }
 
   /** What a contract-2 cursor of this call is bound to: the agent's query arguments (`boundArgs`: no cursor, no `fields`). */
@@ -1232,8 +1308,8 @@ export class Pipeline {
   }
 
   plannedChange(tool: ToolDef, args: Record<string, unknown>, wouldConfirm: boolean, argsHash: string): PlannedChange {
-    const method = tool.binding.type === 'http' ? tool.binding.method : tool.binding.type === 'graphql' ? 'POST' : 'SCRIPT';
-    const path = tool.binding.type === 'http' ? tool.binding.pathTemplate : tool.binding.type === 'graphql' ? `graphql:${tool.binding.operationType}` : tool.name;
+    const method = tool.binding.type === 'http' ? tool.binding.method : tool.binding.type === 'graphql' ? 'POST' : tool.binding.type === 'mcp' ? 'MCP' : 'SCRIPT';
+    const path = tool.binding.type === 'http' ? tool.binding.pathTemplate : tool.binding.type === 'graphql' ? `graphql:${tool.binding.operationType}` : tool.binding.type === 'mcp' ? `tools/call:${tool.binding.toolName}` : tool.name;
     return { tool: tool.name, method, path, arguments: args, wouldConfirm, argsHash };
   }
 
@@ -1281,6 +1357,13 @@ export class Pipeline {
     // bound to the authenticated request: its tenant, its environment, `env` unless an eval namespace was accepted (G13)
     const ns = { tenantId: ctx.tenantId, environmentId: ctx.environment.id, name: ctx.mockNamespace ?? 'env' };
     const started = this.d.now();
+    if (tool.binding.type === 'mcp') {
+      // the schema mock of an MCP upstream: generated from the tool's output schema (labeled; not the server's answer)
+      const model = ctx.bundle.build.mockModel() as McpMockModel | null;
+      const r = mcpMockCall(model && model.kind === 'mcp' ? model : { kind: 'mcp', tools: { [tool.binding.toolName]: {} } }, tool.binding.toolName, specArgs);
+      const value = r.structuredContent ?? { text: r.content.map((c) => c.text).join('\n') };
+      return { status: r.isError ? 400 : 200, body: value, bytes: Buffer.byteLength(JSON.stringify(value)), headers: {}, latencyMs: this.d.now() - started };
+    }
     let method = 'POST';
     let path = '/graphql';
     let query: Record<string, string | string[]> = {};

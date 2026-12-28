@@ -374,13 +374,15 @@ export async function settingsRoutes(app: FastifyInstance, c: ApiContext): Promi
     const identity = await c.identity.mapping(tenantOf(req));
     if (identity) out.identity = identity;
     for (const s of servers) {
-      const src = parseJsonColumn<{ url?: string; path?: string }>(s.spec_source) ?? {};
+      const src = parseJsonColumn<{ url?: string; path?: string; mcp?: { url: string; transport?: string; sync?: unknown; annotationTrust?: string; sourceEnvironmentId?: string | null } }>(s.spec_source) ?? {};
       const envs = await db.selectFrom('environments').selectAll().where('server_id', '=', s.id).where('tenant_id', '=', tenantOf(req)).where('status', '!=', 'removed_from_config').orderBy('created_at').execute();
       (out.servers as unknown[]).push({
         slug: s.slug,
         name: s.name,
         ...(s.description ? { description: s.description } : {}),
-        spec: src.url ? { url: src.url } : src.path ? { path: src.path } : { path: `./specs/${s.slug}.yaml` },
+        ...(src.mcp
+          ? { mcp: { url: src.mcp.url, ...(src.mcp.transport ? { transport: src.mcp.transport } : {}), ...(src.mcp.sync ? { sync: src.mcp.sync } : {}), ...(src.mcp.annotationTrust ? { annotationTrust: src.mcp.annotationTrust } : {}), ...(src.mcp.sourceEnvironmentId ? { sourceEnvironment: envs.find((e) => e.id === src.mcp!.sourceEnvironmentId)?.slug } : {}) } }
+          : { spec: src.url ? { url: src.url } : src.path ? { path: src.path } : { path: `./specs/${s.slug}.yaml` } }),
         ...(s.overlay_path ? { overlay: s.overlay_path } : {}),
         exposure: parseJsonColumn(s.exposure),
         opsTools: parseJsonColumn(s.ops_tools),
@@ -389,12 +391,12 @@ export async function settingsRoutes(app: FastifyInstance, c: ApiContext): Promi
           .filter((e) => e.builtin !== 1)
           .map((e) => {
             const a = parseJsonColumn<UpstreamAuthDescriptor>(e.auth) ?? { type: 'none' };
-            const auth = a.type === 'header' ? { type: 'header', header: a.header } : a.type === 'query' ? { type: 'query', query: a.query } : a.type === 'oauth_client_credentials' ? { type: a.type, oauth_client_credentials: { tokenUrl: a.tokenUrl, clientId: a.clientId, clientSecret: a.clientSecret, scopes: a.scopes ?? [] } } : a.type === 'oauth_passthrough' ? { type: a.type, ...(a.forwardInboundToken ? { forwardInboundToken: true, upstreamAudience: a.upstreamAudience } : { oauth_passthrough: { authorizationUrl: a.authorizationUrl, tokenUrl: a.tokenUrl, clientId: a.clientId, ...(a.clientSecret ? { clientSecret: a.clientSecret } : {}), scopes: a.scopes ?? [] } }) } : a.type === 'login_exchange' ? { type: a.type, login_exchange: a.login, ...(a.access === 'customers' ? { access: 'customers' } : {}) } : a;
+            const auth = a.type === 'mcp_oauth' ? { type: a.type, mcp_oauth: { mode: a.mode ?? 'per_user', registration: a.registration ?? 'auto', ...(a.clientId ? { clientId: a.clientId } : {}), ...(a.clientSecret ? { clientSecret: a.clientSecret } : {}), scopes: a.scopes ?? [], ...(a.issuer ? { issuer: a.issuer } : {}) }, ...(a.forwardInboundToken ? { forwardInboundToken: true } : {}), ...(a.upstreamAudience ? { upstreamAudience: a.upstreamAudience } : {}) } : a.type === 'header' ? { type: 'header', header: a.header } : a.type === 'query' ? { type: 'query', query: a.query } : a.type === 'oauth_client_credentials' ? { type: a.type, oauth_client_credentials: { ...(a.tokenUrl ? { tokenUrl: a.tokenUrl } : {}), clientId: a.clientId, clientSecret: a.clientSecret, scopes: a.scopes ?? [] } } : a.type === 'oauth_passthrough' ? { type: a.type, ...(a.forwardInboundToken ? { forwardInboundToken: true, upstreamAudience: a.upstreamAudience } : { oauth_passthrough: { authorizationUrl: a.authorizationUrl, tokenUrl: a.tokenUrl, clientId: a.clientId, ...(a.clientSecret ? { clientSecret: a.clientSecret } : {}), scopes: a.scopes ?? [] } }) } : a.type === 'login_exchange' ? { type: a.type, login_exchange: a.login, ...(a.access === 'customers' ? { access: 'customers' } : {}) } : a;
             const limits = parseJsonColumn<Record<string, unknown>>(e.limits) ?? {};
             const hosts = parseJsonColumn<string[]>(e.allowed_hosts) ?? [];
             const pol = parseJsonColumn<unknown[]>(e.policies) ?? [];
             const headers = parseJsonColumn<Record<string, string>>(e.headers) ?? {};
-            return { slug: e.slug, name: e.name, kind: e.kind, baseUrl: e.base_url, auth, ...(Object.keys(headers).length ? { headers } : {}), writes: parseJsonColumn(e.writes), codeMode: e.code_mode === 1, ...(Object.keys(limits).length ? { limits } : {}), ...(pol.length ? { policies: pol } : {}), ...(hosts.length ? { allowedHosts: hosts } : {}) };
+            return { slug: e.slug, name: e.name, kind: e.kind, baseUrl: e.base_url, auth, ...(Object.keys(headers).length ? { headers } : {}), writes: writesForYaml(parseJsonColumn<Record<string, unknown>>(e.writes)), codeMode: e.code_mode === 1, ...(Object.keys(limits).length ? { limits } : {}), ...(pol.length ? { policies: pol } : {}), ...(hosts.length ? { allowedHosts: hosts } : {}) };
           }),
       });
     }
@@ -464,4 +466,11 @@ export async function settingsRoutes(app: FastifyInstance, c: ApiContext): Promi
       listeners.delete(l);
     });
   });
+}
+
+/** `writes` as neurouter.yaml takes it: a stored `tools: null` (all write tools) is left out, not exported as null. */
+function writesForYaml(w: Record<string, unknown> | null): Record<string, unknown> {
+  if (!w) return { enabled: false };
+  const { tools, ...rest } = w;
+  return Array.isArray(tools) ? { ...rest, tools } : rest;
 }

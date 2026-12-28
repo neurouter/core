@@ -1,3 +1,4 @@
+import { clientMetadataDocument } from './controlplane/upstream-oauth/mcp-oauth.service.js';
 import { SETTINGS_CHANNEL } from './kernel/settings/settings.service.js';
 import type { FastifyInstance } from 'fastify';
 import type { Services } from './deps.js';
@@ -59,6 +60,7 @@ export function routePlugins(s: Services, extra: Array<(app: FastifyInstance) =>
         sessions: s.consoleSessions,
         rateLimit: s.coord.rateLimit,
         upstream: s.upstreamOAuth,
+        ...(s.mcpOAuth ? { mcpClientMetadata: () => clientMetadataDocument(s.config.publicUrl, s.version) } : {}),
       });
     },
     consolePlugin(s),

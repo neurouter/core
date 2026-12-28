@@ -24,6 +24,9 @@ import { wizardCompiles, type CompileKeyInput } from '../../servers/compile-cach
 import { compileRunner, OFF_THREAD_MIN_BYTES, unpackBuild } from '../../servers/compile-runner.js';
 import { assertCompiles } from '../../servers/builds.service.js';
 import { previewTitle, slugify } from '../../servers/preview-naming.js';
+import { McpSourceConfig, type McpPreviewInfo, type McpPreviewSource } from '@neurouter/shared';
+import { McpWireError } from '../../../kernel/mcp-upstream/client.js';
+import { mcpOr422 } from './mcp-upstreams.js';
 
 const PREVIEW_TTL_MS = 24 * 3_600_000;
 /** A preview POST answers once the compile is done or after this long; the console polls the rest (P1-22). */
@@ -172,6 +175,8 @@ interface PreviewState {
   environmentHint?: PreviewEnvironmentHint | null;
   /** The tools the wizard's Test connection probes (0.5.2): kept so a test does not compile the spec again. */
   probeTools?: ToolDef[];
+  /** MCP upstreams: the server's source settings (stored with the server on Finish) and what the import found. */
+  mcp?: { config: McpSourceConfig; info: McpPreviewInfo };
   result: Omit<SpecPreview, 'id' | 'expiresAt' | 'name' | 'slug' | 'overlayDraftYaml' | 'environmentHint'>;
 }
 
@@ -247,6 +252,17 @@ function previewFrom(r: CompileResult, slug: string | null, ms: number, diff: Sp
   };
 }
 
+/** An MCP server that could not be listed at import: what the wizard shows. */
+function mcpImportError(err: unknown): AppError {
+  if (err instanceof AppError) return err;
+  if (err instanceof McpWireError) {
+    if (err.kind === 'blocked') return AppError.validation('The MCP server address is not allowed by the outbound network policy', [{ path: ['source'], message: 'blocked address', code: 'blocked_address' }]);
+    if (err.kind === 'http' && (err.detail.status === 401 || err.detail.status === 403)) return new AppError('validation_failed', 'The MCP server needs a credential to list its tools: import it through the wizard (spec preview) to sign in, or give a token header.', { extensions: { reason: 'mcp_auth_required' } });
+    return new AppError('upstream_unavailable', `The MCP server could not be listed: ${err.message.slice(0, 300)}`);
+  }
+  return new AppError('upstream_unavailable', `The MCP server could not be listed: ${(err as Error).message.slice(0, 300)}`);
+}
+
 /** servers, opsTools, specs, builds, spec previews, readiness (§14.4, §14.5, §14.15). */
 export async function serverRoutes(app: FastifyInstance, c: ApiContext): Promise<void> {
   const db = c.dbs.main.db;
@@ -300,7 +316,7 @@ export async function serverRoutes(app: FastifyInstance, c: ApiContext): Promise
         name: body.name,
         ...(body.description !== undefined ? { description: body.description } : {}),
         spec: { bytes: p.content, sourceUrl: p.source_url, ...(st.format ? { formatHint: st.format as never } : {}) },
-        specSource: st.graphqlEndpoint ? endpointSpecSource(st.graphqlEndpoint, st.graphql) : { ...(p.source_url ? { url: p.source_url } : { upload: true }), ...(st.format ? { format: st.format } : {}), ...(st.graphql ? { graphql: st.graphql } : {}) },
+        specSource: st.mcp ? { mcp: st.mcp.config } : st.graphqlEndpoint ? endpointSpecSource(st.graphqlEndpoint, st.graphql) : { ...(p.source_url ? { url: p.source_url } : { upload: true }), ...(st.format ? { format: st.format } : {}), ...(st.graphql ? { graphql: st.graphql } : {}) },
         overlay: st.overlayYaml.trim() ? { yaml: st.overlayYaml, source: 'console', message: 'Initial overlay from the import wizard' } : null,
         createdBy: u.id,
         packed: { pack, namespace: input.namespace },
@@ -311,6 +327,29 @@ export async function serverRoutes(app: FastifyInstance, c: ApiContext): Promise
       return v.serverDetail(await c.servers.get(tenantOf(req), server.id));
     }
     if (await c.servers.bySlug(tenantOf(req), body.slug)) throw AppError.conflict(`A server named "${body.slug}" already exists`);
+    if ('mcp' in body.source) {
+      // an MCP server by URL: a snapshot of its tools is the spec (docs/mcp-upstreams.md)
+      const m = mcpOr422(c);
+      const cfg = McpSourceConfig.parse({ url: body.source.mcp.url, ...(body.source.mcp.transport ? { transport: body.source.mcp.transport } : {}), ...(body.source.mcp.annotationTrust ? { annotationTrust: body.source.mcp.annotationTrust } : {}) });
+      const snap = await m.sync.snapshotUrl(cfg.url, {}, cfg.transport, false).catch((err: unknown) => {
+        throw mcpImportError(err);
+      });
+      const { server, build } = await c.servers.create({
+        tenantId: tenantOf(req),
+        slug: body.slug,
+        name: body.name,
+        ...(body.description !== undefined ? { description: body.description } : {}),
+        spec: { bytes: snap.bytes, sourceUrl: cfg.url, contentType: 'application/json', formatHint: 'mcp-tools' },
+        specSource: { mcp: cfg },
+        createdBy: u.id,
+        check: (r) => assertCompiles(r),
+      });
+      const envs = body.environments?.some((e) => e.slug !== 'mock') ? body.environments : [{ slug: 'dev', name: 'Dev', kind: 'dev' as const, baseUrl: cfg.url, auth: { type: 'none' as const } }];
+      await createEnvironments(req, server.id, envs);
+      await m.sync.recordSnapshot(tenantOf(req), server.id, snap, cfg.url);
+      const jobId = await c.jobs.start(tenantOf(req), 'server_import', { serverId: server.id }, u.id, async () => ({ serverId: server.id, buildId: build.build.id, status: build.build.status }));
+      return { server: await v.serverDetail(await c.servers.get(tenantOf(req), server.id)), jobId };
+    }
     const src = await specBytes(c, body.source);
     const { server, build } = await c.servers.create({
       tenantId: tenantOf(req),
@@ -428,6 +467,14 @@ export async function serverRoutes(app: FastifyInstance, c: ApiContext): Promise
     const s = await serverOr404(c, req, req.params.id);
     const src = parseJsonColumn<{ url?: string; path?: string; graphqlEndpoint?: string; headerRef?: GraphqlEndpointSource['headerRef'] }>(s.spec_source) ?? {};
     if (s.managed_by === 'file' && c.config.configMode !== 'console') assertConsoleManaged(c.config, s, 'This server\'s spec');
+    if (s.kind === 'mcp' && !('previewId' in req.body) && !req.body.source) {
+      // an MCP upstream re-imports by taking a new snapshot (a sync)
+      const m = mcpOr422(c);
+      m.sync.takeManualSlot(s.id);
+      const jobId = await c.jobs.start(tenantOf(req), 'spec_reimport', { serverId: s.id, mcp: true }, u.id, () => m.sync.sync(tenantOf(req), s.id, u.id, { reason: 'manual' }));
+      reply.status(202);
+      return { jobId, status: 'running' as const };
+    }
     let input: { bytes: Uint8Array; sourceUrl: string | null; contentType: string | null };
     if ('previewId' in req.body) {
       const p = await db.selectFrom('spec_previews').where('tenant_id', '=', tenantOf(req)).selectAll().where('id', '=', req.body.previewId).executeTakeFirst();
@@ -532,7 +579,7 @@ export async function serverRoutes(app: FastifyInstance, c: ApiContext): Promise
         const title = previewTitle(r.title, endpointHost);
         const slug = slugify(title || '');
         const diff: SpecPreview['diff'] = prevTools ? (diffSpecs(prevTools, r.tools, []) as never) : null;
-        st = { ...base, name: title || null, slug, environmentHint: environmentHintOf(endpoint, headers, graphql?.endpointPath, r.serverUrl, r.authHint ?? null), probeTools: c.ports.probeTools(r.tools), result: previewFrom(r, slug, c.clock.now() - t0, diff, stages) };
+        st = { ...base, name: title || null, slug, environmentHint: base.mcp ? { source: 'mcp_server', baseUrl: base.mcp.config.url, endpointPath: null, auth: null } : environmentHintOf(endpoint, headers, graphql?.endpointPath, r.serverUrl, r.authHint ?? null), probeTools: c.ports.probeTools(r.tools), result: { ...previewFrom(r, slug, c.clock.now() - t0, diff, stages), ...(base.mcp ? { mcp: base.mcp.info } : {}) } };
         // Finish (servers.create from this preview) reuses this compile when the slug and the overlay stay the same
         await wizardCompiles.put(wizardKey(bytes, slug ?? 'preview', format, graphql, undefined), compiled);
       } catch (err) {
@@ -574,12 +621,82 @@ export async function serverRoutes(app: FastifyInstance, c: ApiContext): Promise
     return { done: startPreviewCompile({ id: p.id, tenantId: p.tenant_id, expires: p.expires_at, bytes: p.content, base, stages, endpoint: st.graphqlEndpoint ?? null, headers: [], prevTools }) };
   };
 
+  /**
+   * A preview of an MCP server's tools (`source.mcpUrl`): a snapshot, compiled like a spec. A server that needs
+   * OAuth answers a failed preview whose `mcp.auth.authorizeUrl` signs in; posting again with `signedInPreviewId`
+   * lists with that sign-in's token (kept sealed on the preview, never stored with the server).
+   */
+  const mcpPreview = async (req: FastifyRequest, reply: { status: (n: number) => unknown }, source: McpPreviewSource, serverId: string | null, started: number) => {
+    const m = mcpOr422(c);
+    const u = requireUser(req);
+    const tenantId = tenantOf(req);
+    const headers: Record<string, string> = {};
+    for (const x of source.headers ?? []) headers[x.name.toLowerCase()] = x.value;
+    if (source.headerRef) {
+      const ref = parseSecretRef(source.headerRef.secretRef);
+      if (!ref || ref.kind !== 'env') throw AppError.validation('The header reference must be env:NAME', [{ path: ['source', 'headerRef', 'secretRef'], message: 'use env:NAME', code: 'unsupported_ref' }]);
+      const tenant = requireTenant(req).tenant;
+      const denied = await c.envRefs.denial(tenant, ref.name);
+      if (denied) throw AppError.validation(envRefDenialMessage(ref.name, denied), [{ path: ['source', 'headerRef', 'secretRef'], message: envRefDenialMessage(ref.name, denied), code: 'unsupported_ref' }]);
+      const val = await c.envRefs.read(tenant, ref.name);
+      if (!val) throw AppError.validation(`The server has no ${ref.name} environment variable`, [{ path: ['source', 'headerRef', 'secretRef'], message: `${ref.name} is not set`, code: 'ref_unresolved' }]);
+      headers[source.headerRef.name.toLowerCase()] = val;
+    }
+    let connected = false;
+    if (source.signedInPreviewId) {
+      const token = await m.oauth.previewToken(tenantId, source.signedInPreviewId, u.id);
+      if (token) {
+        headers.authorization = `Bearer ${token}`;
+        connected = true;
+      }
+    }
+    const cfg = McpSourceConfig.parse({ url: source.mcpUrl, ...(source.transport ? { transport: source.transport } : {}), ...(source.annotationTrust ? { annotationTrust: source.annotationTrust } : {}) });
+    const id = newId();
+    const expires = c.clock.now() + PREVIEW_TTL_MS;
+    const auth: McpPreviewInfo['auth'] = { kind: Object.keys(headers).length ? 'token' : 'none', issuer: null, registrationMethods: [], scopes: [], authorizeUrl: null, connected };
+    const stages: SpecPreview['stages'] = STAGES.map((name) => (name === 'fetch' ? { name, status: 'ok', durationMs: c.clock.now() - started } : { name, status: 'pending', durationMs: null }));
+    let snap: Awaited<ReturnType<typeof m.sync.snapshotUrl>>;
+    try {
+      snap = await m.sync.snapshotUrl(cfg.url, headers, cfg.transport, false, connected || Object.keys(headers).length ? 'operator' : 'none');
+    } catch (err) {
+      const needsAuth = err instanceof McpWireError && err.kind === 'http' && (err.detail.status === 401 || err.detail.status === 403);
+      if (!needsAuth) throw mcpImportError(err);
+      // the server needs a credential: offer OAuth when it publishes it, else ask for a token header
+      let info: McpPreviewInfo = { url: cfg.url, probe: null, auth: { ...auth, kind: 'token' }, instructions: null, error: 'The MCP server needs a credential to list its tools.' };
+      await db.insertInto('spec_previews').values({ id, tenant_id: tenantId, server_id: serverId, status: 'failed', content: null, source_url: cfg.url, source_kind: 'mcp', state: toJsonColumn({}), created_by: u.id, created_at: c.clock.now(), expires_at: expires }).execute();
+      try {
+        const oauth = await m.oauth.importAuthorizeUrl(tenantId, id, u, cfg.url, false, `/servers/new`);
+        if (oauth) info = { ...info, auth: { kind: 'oauth', issuer: oauth.issuer, registrationMethods: oauth.methods, scopes: oauth.scopes, authorizeUrl: oauth.authorizeUrl || null, connected: false }, error: oauth.authorizeUrl ? 'Sign in to the MCP server to list its tools.' : 'The authorization server allows neither a client ID metadata document nor dynamic registration: create the server with a token header, or register a client and configure it on the environment.' };
+      } catch (e) {
+        c.logger.info({ err: e }, 'MCP import: no OAuth discovery');
+      }
+      const st: PreviewState = { name: null, slug: null, format: 'mcp-tools', overlayYaml: '', environmentHint: { source: 'mcp_server', baseUrl: cfg.url, endpointPath: null, auth: null }, mcp: { config: cfg, info }, result: { ...compilingResult(finishedStages(stages, false), null), status: 'failed', diagnostics: [{ severity: 'error', code: 'mcp_auth_required', message: info.error ?? 'The MCP server needs a credential.' }], mcp: info } };
+      await db.updateTable('spec_previews').set({ state: toJsonColumn(st) }).where('tenant_id', '=', tenantId).where('id', '=', id).execute();
+      const jobId = await c.jobs.start(tenantId, 'spec_preview', { previewId: id }, u.id, async () => previewOut(id, expires, st));
+      reply.status(202);
+      return { jobId, status: 'running' as const, previewId: id };
+    }
+    const info: McpPreviewInfo = { url: cfg.url, probe: { era: snap.info.era, protocolVersion: snap.info.protocolVersion, transport: snap.info.transport, serverInfo: snap.info.serverInfo ? { name: snap.info.serverInfo.name, ...(snap.info.serverInfo.title ? { title: snap.info.serverInfo.title } : {}), ...(snap.info.serverInfo.version ? { version: snap.info.serverInfo.version } : {}) } : null, capabilities: snap.info.capabilities, probedAt: toIso(c.clock.now()) }, auth, instructions: snap.info.instructions, error: null };
+    const base: Omit<PreviewState, 'result'> = { name: null, slug: null, format: 'mcp-tools', overlayYaml: '', environmentHint: { source: 'mcp_server', baseUrl: cfg.url, endpointPath: null, auth: null }, mcp: { config: cfg, info } };
+    const prevTools = serverId ? await (async () => {
+      const s = await serverOr404(c, req, serverId);
+      return s.latest_build_id ? (await v.buildTools(s.latest_build_id)).map((t) => t.def) : [];
+    })() : null;
+    await db.insertInto('spec_previews').values({ id, tenant_id: tenantId, server_id: serverId, status: 'compiling', content: Buffer.from(snap.bytes), source_url: cfg.url, source_kind: 'mcp', state: toJsonColumn({ ...base, heartbeatAt: c.clock.now(), result: compilingResult(stages, null) }), created_by: u.id, created_at: c.clock.now(), expires_at: expires }).execute();
+    const done = startPreviewCompile({ id, tenantId, expires, bytes: snap.bytes, base, stages, endpoint: null, headers: [], prevTools });
+    const jobId = await c.jobs.start(tenantId, 'spec_preview', { previewId: id }, u.id, () => done);
+    await Promise.race([done.catch(() => undefined), new Promise((r) => setTimeout(r, PREVIEW_SYNC_WAIT_MS).unref())]);
+    reply.status(202);
+    return { jobId, status: 'running' as const, previewId: id };
+  };
+
   route(app, 'specs.preview', api.specs.preview, async (req, reply) => {
     const u = requireUser(req);
     const body = req.body;
     if (u.anonymous && (('url' in body.source && body.source.url !== SAMPLE_SPEC_URL) || 'graphqlEndpoint' in body.source)) throw new AppError('forbidden', 'The public demo only previews pasted or uploaded specs', { extensions: { reason: 'demo_read_only' } });
     const started = c.clock.now();
     const source = body.source;
+    if ('mcpUrl' in source) return mcpPreview(req, reply, source, body.serverId ?? null, started);
     const endpoint: GraphqlEndpointSource | null = 'graphqlEndpoint' in source ? { url: source.graphqlEndpoint, ...(source.headerRef ? { headerRef: source.headerRef } : {}) } : null;
     const headers = 'headers' in source ? (source.headers ?? []) : [];
     // fetching stays in the request: a URL that cannot be fetched is an error of the source form

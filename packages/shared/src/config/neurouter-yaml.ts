@@ -41,7 +41,8 @@ export const YamlUpstreamAuth = z.discriminatedUnion('type', [
   z.strictObject({ type: z.literal('basic'), username: z.string().min(1).max(256), secret: SecretRefString }),
   z.strictObject({
     type: z.literal('oauth_client_credentials'),
-    oauth_client_credentials: z.strictObject({ tokenUrl: HttpUrl, clientId: z.string().min(1), clientSecret: SecretRefString, scopes: z.array(z.string()).default([]), audience: z.string().optional() }),
+    /** `tokenUrl` may be left out for an MCP-upstream server: it is discovered from the server's metadata. */
+    oauth_client_credentials: z.strictObject({ tokenUrl: HttpUrl.optional(), clientId: z.string().min(1), clientSecret: SecretRefString, scopes: z.array(z.string()).default([]), audience: z.string().optional() }),
   }),
   z
     .strictObject({
@@ -63,6 +64,26 @@ export const YamlUpstreamAuth = z.discriminatedUnion('type', [
    * API connect (no Neurouter account); absent or `members`: organization members only.
    */
   z.strictObject({ type: z.literal('login_exchange'), login_exchange: LoginExchangeConfig, access: EnvAccess.optional() }),
+  /**
+   * MCP-upstream servers (docs/mcp-upstreams.md): Neurouter signs in at the MCP server's own authorization server.
+   * `per_user` (default): each member signs in once; `shared`: an admin connects one account everybody uses.
+   */
+  z.strictObject({
+    type: z.literal('mcp_oauth'),
+    mcp_oauth: z
+      .strictObject({
+        mode: z.enum(['per_user', 'shared']).default('per_user'),
+        registration: z.enum(['auto', 'preregistered', 'cimd', 'dcr']).default('auto'),
+        clientId: z.string().min(1).max(512).optional(),
+        clientSecret: SecretRefString.optional(),
+        scopes: z.array(z.string().min(1)).default([]),
+        issuer: HttpUrl.optional(),
+      })
+      .default({ mode: 'per_user', registration: 'auto', scopes: [] }),
+    /** Forward an inbound external-issuer token whose audience names the upstream (off by default). */
+    forwardInboundToken: z.boolean().optional(),
+    upstreamAudience: z.string().min(1).optional(),
+  }),
 ]);
 export type YamlUpstreamAuth = z.infer<typeof YamlUpstreamAuth>;
 
@@ -134,6 +155,20 @@ export const YamlSpecSource = z
   .refine((s) => (s.url === undefined) !== (s.path === undefined), 'spec needs exactly one of url or path');
 export type YamlSpecSource = z.infer<typeof YamlSpecSource>;
 
+/** An existing MCP server as the source (docs/mcp-upstreams.md; needs NEUROUTER_MCP_UPSTREAMS=on). */
+export const YamlMcpSource = z.strictObject({
+  url: HttpUrl,
+  /** `sse` is the deprecated HTTP+SSE transport (protocol 2024-11-05); stdio servers are not supported. */
+  transport: z.enum(['auto', 'streamable_http', 'sse']).default('auto'),
+  sync: z
+    .strictObject({ interval: z.enum(['15m', '30m', '1h', '6h', '12h', 'daily', 'never']).default('6h'), accept: z.enum(['none', 'additive', 'all']).default('additive') })
+    .default({ interval: '6h', accept: 'additive' }),
+  annotationTrust: z.enum(['verify', 'trust', 'ignore']).default('verify'),
+  /** The environment whose credential lists the tools (default: the first non-mock one). */
+  sourceEnvironment: EnvSlugYaml.optional(),
+});
+export type YamlMcpSource = z.infer<typeof YamlMcpSource>;
+
 export const YamlExposure = z.strictObject({
   mode: ExposureMode.default('auto'),
   discovery: DiscoveryMode.default('auto'),
@@ -153,7 +188,9 @@ export const YamlServer = z
     slug: ServerSlug,
     name: z.string().min(1).max(100),
     description: z.string().max(2000).optional(),
-    spec: YamlSpecSource,
+    /** Exactly one of `spec` (an OpenAPI or GraphQL document) and `mcp` (an existing MCP server). */
+    spec: YamlSpecSource.optional(),
+    mcp: YamlMcpSource.optional(),
     /** Overlay file path (relative to the yaml file); when set, the overlay is file-managed. */
     overlay: z.string().min(1).optional(),
     exposure: YamlExposure.default({ mode: 'auto', discovery: 'auto', pinned: [] }),
@@ -162,6 +199,12 @@ export const YamlServer = z
     environments: z.array(YamlEnvironment).default([]),
   })
   .superRefine((s, ctx) => {
+    if ((s.spec === undefined) === (s.mcp === undefined)) ctx.addIssue({ code: 'custom', path: ['spec'], message: 'a server needs exactly one of spec or mcp' });
+    s.environments.forEach((e, i) => {
+      if (e.auth.type === 'mcp_oauth' && !s.mcp) ctx.addIssue({ code: 'custom', path: ['environments', i, 'auth'], message: 'auth type mcp_oauth is for MCP-upstream servers (mcp: { url })' });
+      if (e.auth.type === 'oauth_client_credentials' && !e.auth.oauth_client_credentials.tokenUrl && !s.mcp) ctx.addIssue({ code: 'custom', path: ['environments', i, 'auth', 'oauth_client_credentials', 'tokenUrl'], message: 'tokenUrl is required (it is discovered only for MCP-upstream servers)' });
+    });
+    if (s.mcp?.sourceEnvironment && !s.environments.some((e) => e.slug === s.mcp!.sourceEnvironment)) ctx.addIssue({ code: 'custom', path: ['mcp', 'sourceEnvironment'], message: `no environment "${s.mcp.sourceEnvironment}" in this server` });
     const seen = new Set<string>();
     s.environments.forEach((e, i) => {
       if (seen.has(e.slug)) ctx.addIssue({ code: 'custom', path: ['environments', i, 'slug'], message: `duplicate environment slug "${e.slug}"` });

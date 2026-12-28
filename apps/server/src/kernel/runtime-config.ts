@@ -90,6 +90,12 @@ export interface UpstreamAuthDescriptor {
   login?: LoginExchangeConfig;
   /** `login_exchange`: who may connect; absent = `members`. */
   access?: EnvAccess;
+  /** `mcp_oauth`: each user signs in (`per_user`, default) or one admin-connected account serves everybody (`shared`). */
+  mode?: 'per_user' | 'shared';
+  /** `mcp_oauth`: how Neurouter registers at the upstream authorization server. */
+  registration?: 'auto' | 'preregistered' | 'cimd' | 'dcr';
+  /** `mcp_oauth`: the authorization server pinned at first discovery. */
+  issuer?: string;
 }
 
 /** Basic YAML policy (§9.8). */
@@ -160,6 +166,8 @@ export interface EnvironmentRuntime {
   /** Per-environment contract / outputSchema (stored in `discovery_override` next to `discovery`). */
   contractOverride: ContractVersion | null;
   outputSchemaOverride: OutputSchemaMode | null;
+  /** MCP upstreams: tools blocked because the upstream raised their risk (until a build with it is accepted). */
+  upstreamBlocked?: string[];
 }
 
 export interface KillSwitch {
@@ -295,7 +303,19 @@ export function environmentRuntime(e: EnvRow): EnvironmentRuntime {
     discoveryOverride: typeof override === 'string' ? override : (ov?.discovery ?? null),
     contractOverride: ov?.contract === 1 || ov?.contract === 2 ? ov.contract : null,
     outputSchemaOverride: ov?.outputSchema === 'envelope' || ov?.outputSchema === 'none' || ov?.outputSchema === 'typed' ? ov.outputSchema : null,
+    ...upstreamBlockedOf(e.upstream_state),
   };
+}
+
+/** The blocked upstream tools of an environment's `upstream_state` (absent when none, so other bundles hash as before). */
+function upstreamBlockedOf(v: unknown): { upstreamBlocked?: string[] } {
+  try {
+    const s = parseJsonColumn<{ blockedTools?: unknown }>(v);
+    const list = Array.isArray(s?.blockedTools) ? s.blockedTools.filter((x): x is string => typeof x === 'string') : [];
+    return list.length ? { upstreamBlocked: [...list].sort() } : {};
+  } catch {
+    return {};
+  }
 }
 
 export function decodeGzipJson<T>(blob: Buffer | null | undefined): T | null {

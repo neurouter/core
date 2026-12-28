@@ -25,6 +25,8 @@ export interface OAuthRouteDeps {
   sessions: ConsoleSessionLookup;
   rateLimit?: RateLimitStore;
   upstream?: UpstreamOAuthService | null;
+  /** MCP upstreams: Neurouter's client ID metadata document (one per deployment; absent when the feature is off). */
+  mcpClientMetadata?: (() => Record<string, unknown>) | null;
 }
 
 const esc = (v: string) => v.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]!);
@@ -161,6 +163,11 @@ export async function oauthRoutes(app: FastifyInstance, d: OAuthRouteDeps): Prom
   const consentCookieOpts = (sameSite: 'strict' | 'lax') => ({ path: '/', httpOnly: true, secure, sameSite, maxAge: 600 });
   const asMetadata = async (_req: FastifyRequest, reply: FastifyReply) => reply.header('cache-control', 'public, max-age=3600').header('access-control-allow-origin', '*').send(authorizationServerMetadata(issuer, { dcrEnabled: await d.dcrEnabled() }));
   app.get('/.well-known/oauth-authorization-server', asMetadata);
+  if (d.mcpClientMetadata) {
+    const doc = d.mcpClientMetadata;
+    // public, cacheable: authorization servers fetch it to learn Neurouter's redirect URI (client ID metadata document)
+    app.get('/oauth/client-metadata.json', async (_req, reply) => reply.header('content-type', 'application/json').header('cache-control', 'public, max-age=3600').header('access-control-allow-origin', '*').send(doc()));
+  }
   app.get('/.well-known/openid-configuration', asMetadata);
 
   app.get('/oauth/authorize', async (req, reply) => {
@@ -330,7 +337,7 @@ export async function oauthRoutes(app: FastifyInstance, d: OAuthRouteDeps): Prom
     const safeBack = (v: unknown) => (typeof v === 'string' && isSafeReturnTo(v) && !v.startsWith('/api/') ? v : '/connect');
     const sendConnect = (reply: FastifyReply, status: number, v: ConnectView) =>
       reply.status(status).header('content-type', 'text/html; charset=utf-8').headers(NO_STORE).header('content-security-policy', "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'").send(connectPage(v));
-    app.get<{ Params: { environmentId: string }; Querystring: { returnTo?: string; for?: string } }>('/oauth/upstream/:environmentId/connect', async (req, reply) => {
+    app.get<{ Params: { environmentId: string }; Querystring: { returnTo?: string; for?: string; step_up?: string } }>('/oauth/upstream/:environmentId/connect', async (req, reply) => {
       const user = await d.sessions.userFromRequest(req);
       if (!user) return reply.headers(NO_STORE).redirect(d.sessions.loginUrl(req.url), 302);
       // a sign-in link from an agent (URL elicitation) is for the user who runs that agent
@@ -338,7 +345,7 @@ export async function oauthRoutes(app: FastifyInstance, d: OAuthRouteDeps): Prom
       try {
         const mode = await up.connectMode(req.params.environmentId, user);
         if (mode.kind === 'login') return sendConnect(reply, 200, { ...mode, csrfToken: user.csrfToken, returnTo: safeBack(req.query.returnTo) });
-        return reply.headers(NO_STORE).redirect(await up.authorizeUrl(req.params.environmentId, user, req.query.returnTo), 302);
+        return reply.headers(NO_STORE).redirect(await up.authorizeUrl(req.params.environmentId, user, req.query.returnTo, { stepUp: req.query.step_up === '1' }), 302);
       } catch (err) {
         return errorPage(reply, 400, 'connect_failed', (err as Error).message);
       }

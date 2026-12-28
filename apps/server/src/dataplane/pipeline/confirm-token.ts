@@ -86,8 +86,8 @@ export interface WritePlan {
  * else its first sentence). `tools` (the build's) tell whether a create can be undone (`writeReversible`).
  */
 export function writePlan(t: ToolDef, args: Record<string, unknown>, tools: readonly ToolDef[]): WritePlan {
-  const method = t.binding.type === 'http' ? t.binding.method : t.binding.type === 'graphql' ? 'POST' : 'SCRIPT';
-  const path = t.binding.type === 'http' ? t.binding.pathTemplate : t.binding.type === 'graphql' ? `graphql:${t.binding.operationType}` : t.name;
+  const method = t.binding.type === 'http' ? t.binding.method : t.binding.type === 'graphql' ? 'POST' : t.binding.type === 'mcp' ? 'MCP' : 'SCRIPT';
+  const path = t.binding.type === 'http' ? t.binding.pathTemplate : t.binding.type === 'graphql' ? `graphql:${t.binding.operationType}` : t.binding.type === 'mcp' ? `tools/call:${t.binding.toolName}` : t.name;
   const id = pathId(t, args);
   const paras = t.description.split(/\n\s*\n/).map((p) => p.replace(/\s+/g, ' ').trim()).filter(Boolean);
 

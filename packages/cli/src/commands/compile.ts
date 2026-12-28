@@ -5,18 +5,21 @@ import { neurouterYamlJsonSchema, type LintReport, type ToolDef } from '@neurout
 import { parseConfigYaml } from '@neurouter/server';
 import { readSpec } from './common.js';
 
-export async function cmdCompile(o: { spec?: string; overlay?: string; out?: string; stubs?: string; namespace?: string; graphqlEndpoint?: string }): Promise<void> {
+export async function cmdCompile(o: { spec?: string; overlay?: string; out?: string; stubs?: string; namespace?: string; graphqlEndpoint?: string; mcpUrl?: string; header?: string[]; annotationTrust?: 'verify' | 'trust' | 'ignore' }): Promise<void> {
   let bytes: Uint8Array;
-  if (o.graphqlEndpoint) {
+  if (o.mcpUrl) {
+    const { mcpSnapshotBytes } = await import('./mcp.js');
+    bytes = await mcpSnapshotBytes(o.mcpUrl, o.header);
+  } else if (o.graphqlEndpoint) {
     const res = await fetch(o.graphqlEndpoint, { method: 'POST', headers: { 'content-type': 'application/json', accept: GRAPHQL_ACCEPT }, body: JSON.stringify({ query: GRAPHQL_INTROSPECTION_QUERY, operationName: 'IntrospectionQuery' }) });
     const out = readIntrospectionResponse(await res.text());
     if (!out.ok) throw new Error(res.ok ? out.message : `${o.graphqlEndpoint} answered ${res.status}: ${out.message}`);
     bytes = new TextEncoder().encode(out.json);
   } else if (o.spec) bytes = await readSpec(o.spec);
-  else throw new Error('--spec or --graphql-endpoint is required');
+  else throw new Error('--spec, --graphql-endpoint or --mcp-url is required');
   const overlay = o.overlay ? readFileSync(o.overlay, 'utf8') : undefined;
-  const ns = o.namespace ?? pyNamespace((o.spec ?? 'api').split('/').pop()!.replace(/\.(ya?ml|json|graphql|gql)$/i, '').replace(/^openapi$/, 'api')) ?? 'api';
-  const r = await compile({ spec: { bytes }, ...(overlay ? { overlay } : {}), namespace: ns });
+  const ns = o.namespace ?? pyNamespace((o.spec ?? (o.mcpUrl ? new URL(o.mcpUrl).hostname.split('.')[0]! : 'api')).split('/').pop()!.replace(/\.(ya?ml|json|graphql|gql)$/i, '').replace(/^openapi$/, 'api')) ?? 'api';
+  const r = await compile({ spec: { bytes, ...(o.annotationTrust ? { mcp: { annotationTrust: o.annotationTrust } } : {}) }, ...(overlay ? { overlay } : {}), namespace: ns });
   const visible = r.tools.filter((t) => !t.hidden);
   for (const d of r.diagnostics) console.error(`${d.severity}: ${d.code}: ${d.message}${d.pointer ? ` (${d.pointer})` : ''}${d.line ? ` line ${d.line}` : ''}`);
   // an invalid overlay is not skipped: the result would silently differ from what the overlay asks for
@@ -83,10 +86,17 @@ export async function cmdValidate(o: { config: string; printSchema?: boolean }):
     for (const [i, s] of parsed.config.servers.entries()) {
       const line = parsed.lines.get(`servers.${i}`) ?? 1;
       try {
-        const src = s.spec as { url?: string; path?: string };
-        const bytes = await readSpec(src.url ?? (isAbsolute(src.path!) ? src.path! : resolve(base, src.path!)));
+        let bytes: Uint8Array;
+        if (s.mcp) {
+          // an MCP server: its tools are listed now, without a credential (a protected server needs the console)
+          const { mcpSnapshotBytes } = await import('./mcp.js');
+          bytes = await mcpSnapshotBytes(s.mcp.url, undefined, s.mcp.transport);
+        } else {
+          const src = s.spec as { url?: string; path?: string };
+          bytes = await readSpec(src.url ?? (isAbsolute(src.path!) ? src.path! : resolve(base, src.path!)));
+        }
         const overlay = s.overlay ? readFileSync(isAbsolute(s.overlay) ? s.overlay : resolve(base, s.overlay), 'utf8') : undefined;
-        const r = await compile({ spec: { bytes }, ...(overlay ? { overlay } : {}), namespace: pyNamespace(s.slug) });
+        const r = await compile({ spec: { bytes, ...(s.mcp ? { mcp: { annotationTrust: s.mcp.annotationTrust } } : {}) }, ...(overlay ? { overlay } : {}), namespace: pyNamespace(s.slug) });
         for (const d of r.diagnostics.filter((x) => x.severity !== 'info')) {
           console.error(`${o.config}:${line}:1: ${d.severity}: ${s.slug}: ${d.code}: ${d.message}`);
           if (d.severity === 'error') errors++;

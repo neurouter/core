@@ -276,6 +276,11 @@ export function principalEntities(ctx: PolicyCallContext): EntityJson[] {
 
 /* ------------------------------------------------------------------ resource (§5.3) */
 
+function mcpHints(a: unknown): Record<string, Json> {
+  const o = a && typeof a === 'object' ? (a as Record<string, unknown>) : {};
+  return { ...(typeof o.readOnlyHint === 'boolean' ? { upstream_read_only_hint: o.readOnlyHint } : {}), ...(typeof o.destructiveHint === 'boolean' ? { upstream_destructive_hint: o.destructiveHint } : {}) };
+}
+
 function toolAttrs(tool: ToolDef, only: readonly string[] | null): Record<string, Json> {
   const b = tool.binding;
   const all: Record<string, Json> = {
@@ -292,6 +297,8 @@ function toolAttrs(tool: ToolDef, only: readonly string[] | null): Record<string
     ...(b.type === 'http' ? { method: b.method, path_template: b.pathTemplate } : {}),
     ...(b.type === 'graphql' ? { operation: b.operationType } : {}),
     path_args: b.type === 'http' ? pathArgs(tool) : [],
+    // MCP upstreams: the upstream tool and what the server itself claims (Neurouter's own risk is `read_only` etc.)
+    ...(b.type === 'mcp' ? { operation: 'tools/call', upstream_tool: b.toolName, ...mcpHints(b.annotations) } : {}),
   };
   if (!only) return all;
   const out: Record<string, Json> = {};

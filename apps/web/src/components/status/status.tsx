@@ -176,6 +176,7 @@ const SPEC_LABEL: Record<SpecFormat, string> = {
   'openapi-3.1': 'OpenAPI 3.1',
   'graphql-sdl': 'GraphQL SDL',
   'graphql-introspection': 'GraphQL',
+  'mcp-tools': 'MCP tools',
 };
 export function specFormatLabel(f: SpecFormat | null | undefined): string {
   return f ? SPEC_LABEL[f] : 'Spec';

@@ -6,6 +6,7 @@ There are two steps between an MCP client and the API behind Neurouter:
 2. **Neurouter calls the API with a credential.** The environment's upstream auth chooses which one:
    - **Service credential**: one credential for every caller (`bearer`, `header`, `query`, `basic`, `oauth_client_credentials`).
    - **The user's own account**: `oauth_passthrough` (broker mode), when the API runs an OAuth authorization server, or `login_exchange`, when it only has a login call.
+   - **An MCP server's own sign-in**: `mcp_oauth`, when the upstream is itself an MCP server ([mcp-upstreams.md](mcp-upstreams.md)). Each user signs in with their own account (`mode: per_user`), or an admin connects one shared account (`mode: shared`).
 
 With per-user auth, every call runs as the person behind the agent: the API's own permissions, audit trail and data scoping apply.
 
@@ -77,6 +78,19 @@ GraphQL documents receive `$username` and `$password` (login) and `$refreshToken
 - Tokens are sealed with the tenant's data key and bound to (environment, user). Users of another organization can't open another organization's sign-in page.
 - An MCP client's Neurouter token is never sent to the API.
 
+## `mcp_oauth`: MCP servers as upstreams
+
+When the upstream is an MCP server ([mcp-upstreams.md](mcp-upstreams.md)) that signs users in with OAuth, Neurouter is an OAuth client of that server's authorization server:
+
+- It discovers the authorization server from the MCP server (RFC 9728 protected resource metadata, then RFC 8414 or OpenID Connect discovery), registers (a pre-registered client, a client ID metadata document at `/oauth/client-metadata.json`, or dynamic client registration), and signs users in with PKCE `S256` and the RFC 8707 `resource` parameter.
+- **The pages are the same as above.** A member signs in at `/oauth/upstream/{environmentId}/connect`, which sends them to the MCP server's authorization server; the browser comes back to `/oauth/upstream/callback`. A call that needs a sign-in answers with a URL elicitation (`-32042`) or `upstream_auth` with the link, as for `login_exchange`.
+- The callback also checks the `iss` parameter (RFC 9207), and the issuer is pinned: if the MCP server later names another authorization server, sign-in stops until an admin accepts the change on the environment page.
+- **Step-up.** When the MCP server answers `403 insufficient_scope`, the agent gets a link asking the user for the extra scopes (at most twice per user and environment per hour).
+- **Shared mode.** An admin connects one account on the environment page (`POST /api/environments/{id}/shared-connection`); every call runs as that account. Only admins can connect or end it.
+- **Who is connected.** The environment page lists connected members and their scopes (`GET /api/environments/{id}/upstream-connections`), and an admin can sign a member out.
+- **API customers can't use `mcp_oauth`.** It is for members of the organization.
+- The OAuth state of an MCP sign-in is kept in its own table (`upstream_mcp_states`), because an import signs in before the environment exists. The callback reads both state tables.
+
 ## Troubleshooting
 
 | Symptom | Cause |
@@ -84,6 +98,8 @@ GraphQL documents receive `$username` and `$password` (login) and `$refreshToken
 | Allow on the consent page does nothing | Fixed: the consent page's CSP `form-action` now names the client's redirect target, because browsers apply it to the redirect after the form post |
 | Agent says "Authentication required" and asks for a password | The environment's upstream auth is `none`, so the API sees no user. Configure `login_exchange` (or a service credential) |
 | `upstream_auth` with a sign-in link | The user's upstream sign-in is missing, expired or was revoked. The user opens the link and signs in again |
+| MCP upstream: "the authorization server changed" (409) | The MCP server names a different authorization server than the one pinned. An admin checks it and accepts it on the environment page; users sign in again |
+| MCP upstream: "no registration method" | The authorization server offers neither client ID metadata documents nor dynamic registration. Register `<PUBLIC_URL>/oauth/upstream/callback` with it and set `registration: preregistered` with the client ID and secret |
 
 ## The MCP URL is also a setup page
 

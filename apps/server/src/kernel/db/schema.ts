@@ -163,7 +163,7 @@ export interface ServersTable {
   slug: string;
   name: string;
   description: Generated<string>;
-  kind: 'openapi' | 'graphql';
+  kind: 'openapi' | 'graphql' | 'mcp';
   spec_source: Generated<string>;
   exposure: Generated<string>;
   ops_tools: Generated<string>;
@@ -187,7 +187,7 @@ export interface SpecRevisionsTable {
   tenant_id: string;
   server_id: string;
   rev: number;
-  format: 'openapi-3.0' | 'openapi-3.1' | 'graphql-sdl' | 'graphql-introspection';
+  format: 'openapi-3.0' | 'openapi-3.1' | 'graphql-sdl' | 'graphql-introspection' | 'mcp-tools';
   source_url: string | null;
   content_type: string | null;
   content_hash: string;
@@ -265,7 +265,7 @@ export interface ToolsTable {
   py_name: string;
   title: Generated<string>;
   description: Generated<string>;
-  kind: 'http' | 'graphql' | 'composite';
+  kind: 'http' | 'graphql' | 'composite' | 'mcp';
   write: Generated<BoolColumn>;
   hidden: Generated<BoolColumn>;
   pinned: Generated<BoolColumn>;
@@ -314,6 +314,8 @@ export interface EnvironmentsTable {
   config_line: number | null;
   created_at: number;
   updated_at: number;
+  /** MCP upstreams (0027): era probe, sync and drift state (JSON). */
+  upstream_state: string | null;
 }
 
 /** A customer of an environment open to `customers` (0017): a membership-less user, keyed by the API's subject. */
@@ -343,6 +345,12 @@ export interface UpstreamTokensTable {
   status: Generated<'active' | 'refresh_failed' | 'revoked'>;
   created_at: number;
   updated_at: number;
+  /** 0027: `shared` = one admin-connected account everybody uses (`user_id` is the admin who connected it). */
+  owner_kind: Generated<'user' | 'shared'>;
+  issuer: string | null;
+  resource: string | null;
+  granted_scopes: string | null;
+  pending_scopes: string | null;
 }
 
 export interface UpstreamOauthStatesTable {
@@ -365,6 +373,75 @@ export interface SpecPreviewsTable {
   state: Generated<string>;
   created_by: string | null;
   created_at: number;
+  expires_at: number;
+  /** 0027: a sealed upstream token from signing in during an MCP import. */
+  connection: Buffer | null;
+  source_kind: string | null;
+}
+
+export interface UpstreamAuthServersTable {
+  id: string;
+  tenant_id: string;
+  environment_id: string;
+  resource: string;
+  prm: string | null;
+  issuer: string | null;
+  as_metadata: string | null;
+  proposed_issuer: string | null;
+  challenge_scopes: string | null;
+  pinned: Generated<BoolColumn>;
+  status: 'ok' | 'issuer_changed' | 'failed' | 'not_needed';
+  error: string | null;
+  fetched_at: number;
+  expires_at: number;
+}
+
+export interface UpstreamOauthClientsTable {
+  id: string;
+  tenant_id: string;
+  environment_id: string;
+  issuer: string;
+  registration: 'preregistered' | 'cimd' | 'dcr';
+  client_id: string;
+  dek_id: string | null;
+  secret_nonce: Buffer | null;
+  secret_ciphertext: Buffer | null;
+  rat_nonce: Buffer | null;
+  rat_ciphertext: Buffer | null;
+  metadata: Generated<string>;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface UpstreamMcpStatesTable {
+  state_hash: Buffer;
+  tenant_id: string;
+  user_id: string;
+  environment_id: string | null;
+  preview_id: string | null;
+  purpose: 'connect' | 'step_up' | 'shared' | 'import';
+  issuer: string;
+  resource: string;
+  scopes: Generated<string>;
+  client: Generated<string>;
+  code_verifier_enc: Buffer;
+  redirect_after: string;
+  expires_at: number;
+}
+
+export interface UpstreamMcpSessionsTable {
+  id: string;
+  tenant_id: string;
+  environment_id: string;
+  owner_key: string;
+  conversation_key: string;
+  dek_id: string;
+  session_nonce: Buffer;
+  session_ciphertext: Buffer;
+  protocol_version: string;
+  capabilities: Generated<string>;
+  created_at: number;
+  last_used_at: number;
   expires_at: number;
 }
 
@@ -1152,6 +1229,10 @@ export interface MainDB {
   customer_identities: CustomerIdentitiesTable;
   upstream_oauth_states: UpstreamOauthStatesTable;
   spec_previews: SpecPreviewsTable;
+  upstream_auth_servers: UpstreamAuthServersTable;
+  upstream_oauth_clients: UpstreamOauthClientsTable;
+  upstream_mcp_states: UpstreamMcpStatesTable;
+  upstream_mcp_sessions: UpstreamMcpSessionsTable;
   api_keys: ApiKeysTable;
   oauth_clients: OauthClientsTable;
   oauth_authz_requests: OauthAuthzRequestsTable;
@@ -1226,11 +1307,15 @@ export const MAIN_TABLE_COLUMNS = {
   builds: ['id', 'tenant_id', 'server_id', 'spec_revision_id', 'overlay_revision_id', 'temporary', 'compiler_version', 'hash', 'status', 'diagnostics', 'tool_count', 'visible_count', 'write_tool_count', 'hidden_count', 'lint', 'lint_score', 'orphaned_overlay_keys', 'profiles', 'python_stubs', 'mock_model', 'created_at', 'policy_check'],
   tools: ['seq', 'id', 'tenant_id', 'build_id', 'server_id', 'key', 'name', 'py_name', 'title', 'description', 'kind', 'write', 'hidden', 'pinned', 'deprecated', 'tags', 'def', 'def_hash', 'search_text'],
   tool_embeddings: ['tool_id', 'tenant_id', 'tool_seq', 'model_id', 'dims', 'text_hash', 'embedding', 'updated_at'],
-  environments: ['id', 'tenant_id', 'server_id', 'slug', 'name', 'kind', 'base_url', 'build_id', 'auto_promote', 'auth', 'headers', 'writes', 'code_mode', 'limits', 'policies', 'discovery_override', 'allowed_hosts', 'allow_http', 'builtin', 'status', 'health', 'managed_by', 'config_path', 'config_line', 'created_at', 'updated_at'],
+  environments: ['id', 'tenant_id', 'server_id', 'slug', 'name', 'kind', 'base_url', 'build_id', 'auto_promote', 'auth', 'headers', 'writes', 'code_mode', 'limits', 'policies', 'discovery_override', 'allowed_hosts', 'allow_http', 'builtin', 'status', 'health', 'managed_by', 'config_path', 'config_line', 'created_at', 'updated_at', 'upstream_state'],
   customer_identities: ['id', 'tenant_id', 'environment_id', 'user_id', 'subject', 'label', 'created_at', 'last_sign_in_at'],
-  upstream_tokens: ['id', 'tenant_id', 'environment_id', 'user_id', 'dek_id', 'access_nonce', 'access_ciphertext', 'refresh_nonce', 'refresh_ciphertext', 'scopes', 'expires_at', 'status', 'created_at', 'updated_at'],
+  upstream_tokens: ['id', 'tenant_id', 'environment_id', 'user_id', 'dek_id', 'access_nonce', 'access_ciphertext', 'refresh_nonce', 'refresh_ciphertext', 'scopes', 'expires_at', 'status', 'created_at', 'updated_at', 'owner_kind', 'issuer', 'resource', 'granted_scopes', 'pending_scopes'],
   upstream_oauth_states: ['state_hash', 'tenant_id', 'user_id', 'environment_id', 'code_verifier_enc', 'redirect_after', 'expires_at'],
-  spec_previews: ['id', 'tenant_id', 'server_id', 'status', 'content', 'source_url', 'state', 'created_by', 'created_at', 'expires_at'],
+  spec_previews: ['id', 'tenant_id', 'server_id', 'status', 'content', 'source_url', 'state', 'created_by', 'created_at', 'expires_at', 'connection', 'source_kind'],
+  upstream_auth_servers: ['id', 'tenant_id', 'environment_id', 'resource', 'prm', 'issuer', 'as_metadata', 'proposed_issuer', 'challenge_scopes', 'pinned', 'status', 'error', 'fetched_at', 'expires_at'],
+  upstream_oauth_clients: ['id', 'tenant_id', 'environment_id', 'issuer', 'registration', 'client_id', 'dek_id', 'secret_nonce', 'secret_ciphertext', 'rat_nonce', 'rat_ciphertext', 'metadata', 'created_at', 'updated_at'],
+  upstream_mcp_states: ['state_hash', 'tenant_id', 'user_id', 'environment_id', 'preview_id', 'purpose', 'issuer', 'resource', 'scopes', 'client', 'code_verifier_enc', 'redirect_after', 'expires_at'],
+  upstream_mcp_sessions: ['id', 'tenant_id', 'environment_id', 'owner_key', 'conversation_key', 'dek_id', 'session_nonce', 'session_ciphertext', 'protocol_version', 'capabilities', 'created_at', 'last_used_at', 'expires_at'],
   api_keys: ['id', 'tenant_id', 'key_id', 'secret_hash', 'display_prefix', 'name', 'purpose', 'owner_user_id', 'server_id', 'environment_id', 'scopes', 'profile', 'rate_limit', 'expires_at', 'revoked_at', 'last_used_at', 'last_used_ip', 'created_at'],
   oauth_clients: ['id', 'tenant_id', 'client_id', 'registration_type', 'client_name', 'client_uri', 'logo_uri', 'redirect_uris', 'grant_types', 'response_types', 'token_endpoint_auth_method', 'client_secret_hash', 'application_type', 'metadata', 'metadata_fetched_at', 'metadata_expires_at', 'status', 'created_at', 'updated_at'],
   oauth_authz_requests: ['id', 'tenant_id', 'client_id', 'params', 'user_id', 'csrf_token', 'expires_at'],

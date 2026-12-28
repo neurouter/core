@@ -18,7 +18,7 @@ export { generateStubs, generateOpsStub, pySignatureFor, pyArgMap, pyNameMap, pa
 export { scriptApi, scriptPrelude, scriptCommonTypeStubs, generateOpsStubV2, scriptErrorType, scriptErrorClass, pyCallText, pyValue, firstSentence, docstringV2, NR_HOST_STUBS, SCRIPT_ERROR_CLASSES, type ScriptApi, type ScriptApiOptions } from './script-api.js';
 export { lint, LINT_WEIGHTS, type LintOptions } from './lint.js';
 export { diffSpecs, type SpecChangeSummary, type OpRef } from './diff.js';
-export { buildMockModel, objectProps, scalarTypeOf, type MockModel, type OpenApiMockModel, type GraphqlMockModel, type MockOperation, type MockResource, type MockOpKind } from './mock/model.js';
+export { buildMockModel, objectProps, scalarTypeOf, type MockModel, type OpenApiMockModel, type GraphqlMockModel, type McpMockModel, type MockOperation, type MockResource, type MockOpKind } from './mock/model.js';
 export {
   MockStore,
   MemoryMockStateStore,
@@ -52,6 +52,13 @@ export { handleGraphqlMock, graphqlSchemaOf, executableSchema, withoutIncrementa
 export { applySeedState, planSeedState, seedStateCollections, SeedStateError, SEED_STATE_SETTINGS, type SeedPlanEntry } from './mock/seed-state.js';
 export { generateValue, seededFaker, hashSeed, stringFits, exampleFits, mockDataVersionOf, withMockDataVersion, MOCK_DATA_VERSION, mockScaleOf, withMockScale, mockScaleSegment, normalizeMockScale, scaledCount, MOCK_SCALE_MAX, MOCK_SCALE_PAGE_MAX, type MockDataVersion, type MockScale } from './mock/generate.js';
 export { sha256Hex, jcsHash } from './util.js';
+export { compileMcp, mcpToolName, checkSchemaBounds, MCP_SCHEMA_LIMITS, type McpCompileOutput, type McpCompileOptions } from './mcp/compile-mcp.js';
+export { canonicalSnapshot, snapshotTool, isSnapshotDoc, readSnapshot, MCP_SNAPSHOT_FORMAT, type McpSnapshot, type McpSnapshotTool } from './mcp/snapshot.js';
+export { scanHeaderParams, stripHeaderDecls, encodeHeaderValue, headerParamHeaders, type HeaderParam, type HeaderScan } from './mcp/x-mcp-header.js';
+export { mcpRisk, writeVerbIn, firstSentenceOf, WRITE_VERBS, READ_VERBS, type AnnotationTrust, type McpRisk } from './mcp/risk.js';
+export { sanitizeText, looksLikeInjection, suspiciousSentences, withoutSuspicious, sanitizeSchemaStrings, MCP_DESCRIPTION_MAX, MCP_PARAM_DESCRIPTION_MAX } from './mcp/sanitize.js';
+export { classifyMcpChanges, autoAcceptable, mcpDrift, type McpToolChange, type McpChangeClass, type McpDrift } from './mcp/change-classify.js';
+export { mcpMockCall, type McpMockResult } from './mcp/mock.js';
 
 import type { MockStore } from './mock/store.js';
 /** Reseeds a mock namespace (`environments.resetMock`). */

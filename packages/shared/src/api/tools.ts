@@ -40,6 +40,8 @@ export const BindingView = z.discriminatedUnion('type', [
   z.object({ type: z.literal('http'), method: z.string(), pathTemplate: z.string(), params: z.array(z.object({ arg: z.string(), in: z.string(), name: z.string(), required: z.boolean() })), bodyContentType: z.string().nullable(), successStatuses: z.array(z.number().int()) }),
   z.object({ type: z.literal('graphql'), operationType: z.enum(['query', 'mutation']), document: z.string() }),
   z.object({ type: z.literal('composite'), script: z.string() }),
+  /** MCP upstreams: the upstream tool, the arguments sent as `Mcp-Param-*` headers, the server's own annotations */
+  z.object({ type: z.literal('mcp'), toolName: z.string(), headerParams: z.array(z.string()), annotations: z.record(z.string(), z.unknown()).nullable(), outputSchemaPresent: z.boolean() }),
 ]);
 export type BindingView = z.infer<typeof BindingView>;
 

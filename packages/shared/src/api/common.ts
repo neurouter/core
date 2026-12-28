@@ -132,6 +132,7 @@ export const PROBLEM_CODES = {
   llm_key_missing: { status: 412, title: 'Model provider key missing' },
   executor_unavailable: { status: 503, title: 'Code-mode executor unavailable' },
   job_running: { status: 409, title: 'A job is already running' },
+  feature_disabled: { status: 422, title: 'Feature turned off on this deployment' },
 } as const satisfies Record<string, { status: number; title: string }>;
 
 export type ProblemCode = keyof typeof PROBLEM_CODES;

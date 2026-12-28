@@ -1,3 +1,5 @@
+import type { McpSyncService } from '../servers/mcp-sync.service.js';
+import type { McpOAuthService } from '../upstream-oauth/mcp-oauth.service.js';
 import type { ApprovalsService } from '../../kernel/approvals/service.js';
 import type { ApprovalsExtension } from '../../extensions.js';
 import type { Logger } from 'pino';
@@ -99,8 +101,16 @@ export interface ApiContext {
   approvals?: ApprovalsService;
   /** `extensions.approvals` (step-up verification). */
   approvalsExt?: ApprovalsExtension;
+  /** MCP upstreams (`NEUROUTER_MCP_UPSTREAMS=on`); absent when the feature is off (routes answer 422 `feature_disabled`). */
+  mcpUpstreams?: McpUpstreams;
   /** Audit post-commit hooks (SSE `call.recorded`). */
   postCommit: Array<(rows: readonly CommittedAuditRow[]) => void>;
+}
+
+/** MCP upstream services of the console. */
+export interface McpUpstreams {
+  sync: McpSyncService;
+  oauth: McpOAuthService;
 }
 
 /** Embedder status values the console understands (idle → loading). */

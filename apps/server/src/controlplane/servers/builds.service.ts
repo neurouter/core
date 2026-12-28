@@ -1,7 +1,7 @@
 import { promisify } from 'node:util';
 import { gunzipSync, gzip, gzipSync } from 'node:zlib';
 import type { Kysely, Selectable } from 'kysely';
-import { buildHash, COMPILER_VERSION, diffSpecs, stubsInNamespace, toolInNamespace, type CompileResult } from '@neurouter/compiler';
+import { buildHash, COMPILER_VERSION, diffSpecs, stubsInNamespace, toolInNamespace, withoutSuspicious, type CompileResult } from '@neurouter/compiler';
 import type { Diagnostic, SpecFormat, ToolDef } from '@neurouter/shared';
 import type { CoordinationStore } from '../../kernel/coordination/types.js';
 import type { BuildsTable, MainDB } from '../../kernel/db/schema.js';
@@ -39,10 +39,24 @@ export interface PackedCompile {
 const TOOL_ROWS_PER_INSERT = 25;
 
 /** Text indexed for search beyond name/title/description: Python signature, params, example titles (§9.4). */
+/**
+ * Whether the tool's upstream text was flagged as instructions to the model (an MCP tool with lint
+ * `description_suspicious`): its flagged sentences stay out of the search index (docs/mcp-upstreams.md, "Security").
+ */
+function flagged(t: ToolDef): boolean {
+  return t.binding.type === 'mcp' && !!t.binding.upstream?.suspicious?.length;
+}
+
+/** The description the search index gets (the `tools.description` column feeds only search; agents read `def`). */
+export function searchDescription(t: ToolDef): string {
+  return flagged(t) ? withoutSuspicious(t.description) : t.description;
+}
+
 export function searchText(t: ToolDef): string {
   const props = (t.inputSchema.properties ?? {}) as Record<string, { description?: string }>;
+  const clean = flagged(t) ? withoutSuspicious : (x: string) => x;
   const params = Object.entries(props)
-    .map(([k, v]) => `${k} ${typeof v?.description === 'string' ? v.description.slice(0, 120) : ''}`)
+    .map(([k, v]) => `${k} ${typeof v?.description === 'string' ? clean(v.description).slice(0, 120) : ''}`)
     .join(' ');
   const ex = t.examples.map((e) => e.title ?? '').join(' ');
   return `${t.pySignature} ${params} ${ex} ${t.tags.join(' ')}`.slice(0, 4000);
@@ -65,11 +79,11 @@ export function gunz<T>(b: Buffer | null | undefined): T | null {
 
 /** The compile of a server row's spec + overlay: what every build of it compiles (namespace from the slug). */
 export function compileJobOf(s: { slug: string; spec_source: unknown; exposure: unknown }, spec: { bytes: Uint8Array; format: SpecFormat }, overlayYaml: string | null): CompileJob {
-  const src = parseJsonColumn<{ graphql?: { selectionDepth?: number; endpointPath?: string } }>(s.spec_source) ?? {};
+  const src = parseJsonColumn<{ graphql?: { selectionDepth?: number; endpointPath?: string }; mcp?: { annotationTrust?: 'verify' | 'trust' | 'ignore' } }>(s.spec_source) ?? {};
   const exposure = parseJsonColumn<{ discovery?: 'auto' | 'full' | 'search'; pinned?: string[] }>(s.exposure) ?? {};
   return {
     input: {
-      spec: { bytes: spec.bytes, format: spec.format, ...(src.graphql ? { graphql: src.graphql } : {}) },
+      spec: { bytes: spec.bytes, format: spec.format, ...(src.graphql ? { graphql: src.graphql } : {}), ...(src.mcp?.annotationTrust ? { mcp: { annotationTrust: src.mcp.annotationTrust } } : {}) },
       ...(overlayYaml ? { overlay: overlayYaml } : {}),
       namespace: s.slug.replace(/-/g, '_'),
       options: { ...(exposure.discovery ? { discovery: exposure.discovery } : {}), ...(exposure.pinned ? { pinned: exposure.pinned } : {}) },
@@ -80,7 +94,7 @@ export function compileJobOf(s: { slug: string; spec_source: unknown; exposure: 
 /** The cache key of a compile job (`CompileCache`). */
 export function compileKeyOf(job: CompileJob): CompileKeyInput {
   const i = job.input;
-  return { bytes: i.spec.bytes, format: i.spec.format, graphql: i.spec.graphql, overlay: i.overlay, namespace: i.namespace, discovery: i.options?.discovery, pinned: i.options?.pinned };
+  return { bytes: i.spec.bytes, format: i.spec.format, graphql: i.spec.graphql, overlay: i.overlay, namespace: i.namespace, discovery: i.options?.discovery, pinned: i.options?.pinned, annotationTrust: i.spec.mcp?.annotationTrust };
 }
 
 /**
@@ -116,6 +130,11 @@ export class BuildsService {
        * policies fail validation against it. They keep their current build; the check is recorded on the build.
        */
       policyGate?: (serverId: string, buildId: string, environmentIds: string[]) => Promise<Set<string>>;
+      /**
+       * MCP upstreams (docs/mcp-upstreams.md, "Changes"): the environments that hold a new build for review (a tool
+       * added on prod, a raised risk, a changed schema). They keep their build until an administrator accepts it.
+       */
+      upstreamGate?: (serverId: string, buildId: string, environmentIds: string[]) => Promise<Set<string>>;
     } = {},
   ) {}
 
@@ -267,7 +286,7 @@ export class BuildsService {
               name: t.name,
               py_name: t.pyName,
               title: t.title,
-              description: t.description,
+              description: searchDescription(t),
               kind: t.kind,
               write: t.risk.write ? (1 as const) : (0 as const),
               hidden: t.hidden ? (1 as const) : (0 as const),
@@ -317,6 +336,7 @@ export class BuildsService {
     // environments already on a build keep it when their policies fail on the new one (an unpinned one gets it anyway)
     const moving = envs.filter((e) => follows(e) && e.build_id && e.build_id !== buildId).map((e) => e.id);
     const blocked = moving.length && this.opts.policyGate ? await this.opts.policyGate(serverId, buildId, moving) : new Set<string>();
+    if (moving.length && this.opts.upstreamGate) for (const id of await this.opts.upstreamGate(serverId, buildId, moving)) blocked.add(id);
     for (const e of envs) {
       if (!follows(e)) {
         // tenant-scope: child-of-scoped (environments of a tenant-scoped server)

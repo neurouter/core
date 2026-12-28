@@ -6,6 +6,7 @@ import { evalEndpoints, readinessEndpoints, suggestionEndpoints } from './evals.
 import { inboxEndpoints } from './inbox.js';
 import { approvalEndpoints } from './approvals.js';
 import { keyEndpoints, oauthClientEndpoints, oauthGrantEndpoints } from './keys.js';
+import { mcpUpstreamEndpoints } from './mcp-upstreams.js';
 import { metricsEndpoints } from './metrics.js';
 import { overlayEndpoints } from './overlays.js';
 import { policyEndpoints } from './policies.js';
@@ -31,6 +32,7 @@ export const api = {
   servers: serverEndpoints,
   opsTools: opsToolEndpoints,
   specs: specEndpoints,
+  mcpUpstreams: mcpUpstreamEndpoints,
   builds: buildEndpoints,
   tools: toolEndpoints,
   overlays: overlayEndpoints,

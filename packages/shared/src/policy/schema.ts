@@ -232,7 +232,7 @@ export function cedarSchema(tools: readonly ToolDef[], o: SchemaOptions = {}): s
     'entity ApiKey = { name: String, purpose: String, profile?: String, scopes: Set<String>, owner: User };',
     'entity External in [Group] = { name: String, issuer: String, subject: String, scopes: Set<String>, claims: Claims };',
     'entity Server = { slug: String };',
-    'entity Tool in [Server] = { name: String, kind: String, tags: Set<String>, read_only: Bool, write: Bool, destructive: Bool, idempotent: Bool, open_world: Bool, deprecated: Bool, pinned: Bool, method?: String, path_template?: String, operation?: String, path_args: Set<String> };',
+    'entity Tool in [Server] = { name: String, kind: String, tags: Set<String>, read_only: Bool, write: Bool, destructive: Bool, idempotent: Bool, open_world: Bool, deprecated: Bool, pinned: Bool, method?: String, path_template?: String, operation?: String, path_args: Set<String>, upstream_tool?: String, upstream_read_only_hint?: Bool, upstream_destructive_hint?: Bool };',
     'entity Call tags String;',
     'type Env = { slug: String, kind: String };',
     'type Task = { present: Bool, ok_tools: Set<String>, ok_tags: Set<String>, calls: Long };',

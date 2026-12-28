@@ -43,7 +43,7 @@ type Step = (typeof STEPS)[number];
 const search = z.object({
   step: z.enum(STEPS).optional().catch(undefined),
   draft: z.string().optional().catch(undefined),
-  tab: z.enum(['url', 'upload', 'paste', 'graphql']).optional().catch(undefined),
+  tab: z.enum(['url', 'upload', 'paste', 'graphql', 'mcp']).optional().catch(undefined),
   sample: z.coerce.number().optional().catch(undefined),
   /** Created server and its quick-eval run (step 5), so a refresh resumes. */
   server: z.string().optional().catch(undefined),
@@ -97,6 +97,8 @@ export function envDraftFromHint(h: SpecPreview['environmentHint']): EnvDraft {
   const a0 = h.auth;
   const auth = a0 && a0.type !== 'query' ? { ...a0, type: a0.type } : null;
   const withAuth = (a: NonNullable<typeof auth>): EnvDraft => ({ ...env, authType: a.type, headerName: a.type === 'header' ? a.headerName : DEFAULT_ENV.headerName, secretRef: a.secretRef ?? '' });
+  // an MCP server whose tools were just listed is a live upstream too: the environment starts ON at its URL
+  if (h.source === 'mcp_server') return auth ? { ...withAuth(auth), add: true } : { ...env, add: true, authType: 'none' };
   if (h.source !== 'graphql_endpoint') return auth ? withAuth(auth) : env;
   if (!auth) return { ...env, add: true, authType: 'none' };
   return { ...withAuth(auth), add: true };
@@ -290,7 +292,10 @@ function diagnosticsOf(err: ApiError): { message: string }[] {
 function SourceStep({ onCompiled }: { onCompiled: (previewId: string) => void }) {
   const s = Route.useSearch();
   const navigate = useNavigate({ from: Route.fullPath });
-  const [tab, setTab] = useState<'url' | 'upload' | 'paste' | 'graphql'>(s.tab ?? 'url');
+  const [tab, setTab] = useState<'url' | 'upload' | 'paste' | 'graphql' | 'mcp'>(s.tab ?? 'url');
+  const [mcpUrl, setMcpUrl] = useState('');
+  const [mcpHeaderName, setMcpHeaderName] = useState('Authorization');
+  const [mcpHeaderValue, setMcpHeaderValue] = useState('');
   const [url, setUrl] = useState(s.sample ? SAMPLE_URL : '');
   const [gqlUrl, setGqlUrl] = useState('');
   const [gqlHeaderName, setGqlHeaderName] = useState('Authorization');
@@ -299,7 +304,7 @@ function SourceStep({ onCompiled }: { onCompiled: (previewId: string) => void })
   const [file, setFile] = useState<{ name: string; content: string } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const create = useMutation({
-    mutationFn: (source: { url: string } | { content: string; filename?: string } | { graphqlEndpoint: string; headers?: { name: string; value: string }[] }) => apiFetch(api.specs.preview, { body: { source } }),
+    mutationFn: (source: { url: string } | { content: string; filename?: string } | { graphqlEndpoint: string; headers?: { name: string; value: string }[] } | { mcpUrl: string; headers?: { name: string; value: string }[] }) => apiFetch(api.specs.preview, { body: { source } }),
     onSuccess: (r) => onCompiled(r.previewId),
     onError: (err) => setError(sourceErrorMessage(err)),
   });
@@ -308,10 +313,11 @@ function SourceStep({ onCompiled }: { onCompiled: (previewId: string) => void })
     setError(null);
     if (tab === 'url') create.mutate({ url: url.trim() });
     else if (tab === 'graphql') create.mutate({ graphqlEndpoint: gqlUrl.trim(), ...(gqlHeaderName.trim() && gqlHeaderValue ? { headers: [{ name: gqlHeaderName.trim(), value: gqlHeaderValue }] } : {}) });
+    else if (tab === 'mcp') create.mutate({ mcpUrl: mcpUrl.trim(), ...(mcpHeaderName.trim() && mcpHeaderValue ? { headers: [{ name: mcpHeaderName.trim(), value: mcpHeaderValue }] } : {}) });
     else if (tab === 'upload' && file) create.mutate({ content: file.content, filename: file.name });
     else if (tab === 'paste') create.mutate({ content: paste });
   };
-  const ready = tab === 'url' ? /^https?:\/\/.+/.test(url.trim()) : tab === 'graphql' ? /^https?:\/\/.+/.test(gqlUrl.trim()) : tab === 'upload' ? !!file : paste.trim().length > 0;
+  const ready = tab === 'url' ? /^https?:\/\/.+/.test(url.trim()) : tab === 'graphql' ? /^https?:\/\/.+/.test(gqlUrl.trim()) : tab === 'mcp' ? /^https?:\/\/.+/.test(mcpUrl.trim()) : tab === 'upload' ? !!file : paste.trim().length > 0;
   // the plan's server limit, before any step (0.5.3: it surfaced only as a 403 after all five steps)
   const atLimit = usePlanLimit('server').reached;
   return (
@@ -331,6 +337,7 @@ function SourceStep({ onCompiled }: { onCompiled: (previewId: string) => void })
             { value: 'upload', label: 'Upload' },
             { value: 'paste', label: 'Paste' },
             { value: 'graphql', label: 'GraphQL endpoint' },
+            { value: 'mcp', label: 'MCP server' },
           ]}
         />
         <div role="tabpanel" id={`panel-${tab}`} aria-labelledby={`tab-${tab}`}>
@@ -358,6 +365,26 @@ function SourceStep({ onCompiled }: { onCompiled: (previewId: string) => void })
                 </div>
               </div>
               <p className="text-[12.5px] text-muted-foreground">Sent with the introspection request only; never stored.</p>
+            </div>
+          ) : null}
+          {tab === 'mcp' ? (
+            <div className="flex flex-col gap-1.5">
+              <Label htmlFor="mcp-url">MCP server URL</Label>
+              <Input id="mcp-url" type="url" inputMode="url" placeholder="https://mcp.example.com/mcp" value={mcpUrl} onChange={(e) => setMcpUrl(e.target.value)} />
+              <p className="text-[12.5px] text-muted-foreground">
+                An existing remote MCP server (streamable HTTP or the older HTTP+SSE transport). Neurouter lists its tools once from the server; agents then reach them through Neurouter, with its policies, approvals and audit. Local (stdio) servers are not supported.
+              </p>
+              <div className="mt-2 flex flex-wrap gap-3">
+                <div className="flex min-w-40 flex-col gap-1.5">
+                  <Label htmlFor="mcp-header-name">Header (optional)</Label>
+                  <Input id="mcp-header-name" placeholder="Authorization" value={mcpHeaderName} onChange={(e) => setMcpHeaderName(e.target.value)} />
+                </div>
+                <div className="flex min-w-64 flex-1 flex-col gap-1.5">
+                  <Label htmlFor="mcp-header-value">Value</Label>
+                  <Input id="mcp-header-value" type="password" autoComplete="off" placeholder="Bearer …" value={mcpHeaderValue} onChange={(e) => setMcpHeaderValue(e.target.value)} />
+                </div>
+              </div>
+              <p className="text-[12.5px] text-muted-foreground">Sent with the tool listing only; never stored. A server that signs in with OAuth offers a sign-in link instead.</p>
             </div>
           ) : null}
           {tab === 'upload' ? <FileDrop accept=".yaml,.yml,.json,.graphql,.gql" maxBytes={SPEC_MAX_BYTES} file={file} onFile={(f) => setFile(f)} onError={setError} /> : null}
@@ -395,7 +422,7 @@ function SourceStep({ onCompiled }: { onCompiled: (previewId: string) => void })
         next={
           <GatedButton cap="servers:write" demoOp="specs.preview" size="lg" type="submit" form="source-form" disabled={!ready || create.isPending || atLimit}>
             {create.isPending ? <LoaderCircleIcon className="animate-spin" /> : <FileUpIcon />}
-            {create.isPending ? (tab === 'url' ? 'Fetching the spec…' : tab === 'graphql' ? 'Introspecting…' : 'Uploading…') : tab === 'url' || tab === 'graphql' ? 'Fetch and compile' : 'Compile'}
+            {create.isPending ? (tab === 'url' ? 'Fetching the spec…' : tab === 'graphql' ? 'Introspecting…' : tab === 'mcp' ? 'Listing tools…' : 'Uploading…') : tab === 'url' || tab === 'graphql' ? 'Fetch and compile' : tab === 'mcp' ? 'List tools and compile' : 'Compile'}
           </GatedButton>
         }
       />
@@ -404,6 +431,30 @@ function SourceStep({ onCompiled }: { onCompiled: (previewId: string) => void })
 }
 
 /* ================================================================== step 2: compile */
+
+/** What the import found about an MCP server: protocol, and a sign-in link when it lists tools only after OAuth. */
+function McpPreviewNote({ mcp }: { mcp: NonNullable<SpecPreview['mcp']> }) {
+  return (
+    <div className="flex max-w-2xl flex-col gap-2 rounded-xl border p-3 text-[13.5px]">
+      {mcp.probe ? (
+        <p>
+          MCP protocol {mcp.probe.protocolVersion} over {mcp.probe.transport === 'sse' ? 'HTTP+SSE (deprecated)' : 'streamable HTTP'}
+          {mcp.probe.serverInfo?.name ? <> &middot; {mcp.probe.serverInfo.title ?? mcp.probe.serverInfo.name}</> : null}
+        </p>
+      ) : null}
+      {mcp.auth.authorizeUrl && !mcp.auth.connected ? (
+        <p>
+          This server lists its tools only after you sign in{mcp.auth.issuer ? <> at {mcp.auth.issuer}</> : null}.{' '}
+          <a className="font-medium text-primary hover:underline" href={mcp.auth.authorizeUrl}>
+            Sign in and list the tools
+          </a>
+        </p>
+      ) : null}
+      {mcp.auth.kind === 'token' ? <p>This server needs a key or token: go back and add it as a header.</p> : null}
+      {mcp.error ? <p className="text-destructive">{mcp.error}</p> : null}
+    </div>
+  );
+}
 
 function useDraftUpdate(previewId: string) {
   const qc = useQueryClient();
@@ -578,6 +629,7 @@ function CompileStep({ preview, onBack, onNext }: { preview: SpecPreview; onBack
           ))}
         </ol>
         {compiling ? <CompileProgress stages={preview.stages} slow={slow} onCancel={() => cancel.mutate()} /> : null}
+        {preview.mcp ? <McpPreviewNote mcp={preview.mcp} /> : null}
         {ready ? (
           <>
             <dl className="grid max-w-2xl grid-cols-2 gap-3 sm:grid-cols-4">

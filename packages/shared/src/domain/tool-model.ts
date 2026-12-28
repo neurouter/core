@@ -84,7 +84,48 @@ export interface CompositeBinding {
   namespace: string;
 }
 
-export type ToolBinding = HttpBinding | GraphqlBinding | CompositeBinding;
+/**
+ * What Neurouter recorded about an MCP upstream tool when it compiled the snapshot (docs/mcp-upstreams.md): the
+ * fingerprints the change review and drift checks compare, independent of the overlay.
+ */
+export interface McpUpstreamFingerprint {
+  /** sha256 of the canonical upstream tool definition (name, title, description, schemas, annotations, execution) */
+  hash: string;
+  /** sha256 of the upstream description (after sanitizing) */
+  descriptionHash: string;
+  /** sha256 of the canonical upstream input schema */
+  inputSchemaHash: string;
+  /** required top-level argument names (upstream names) */
+  required: string[];
+  /** top-level argument names → JSON Schema type (for "type narrowed" checks) */
+  argTypes: Record<string, string>;
+  /** the risk Neurouter computed from the upstream definition, before the overlay */
+  risk: ToolRisk;
+  /** why the computed risk differs from the server's own annotations (lint `risk_disagrees`) */
+  riskNote?: string;
+  /** `x-mcp-header` declarations, sorted (`path=Header`) */
+  headers: string[];
+  /** the description held text that looks like an instruction to the model (the sentences, clipped) */
+  suspicious?: string[];
+  outputSchemaPresent: boolean;
+}
+
+/** An MCP upstream tool (docs/mcp-upstreams.md): called with `tools/call` on the environment's MCP endpoint. */
+export interface McpBinding {
+  type: 'mcp';
+  /** exact upstream tool name, sent in `tools/call` and `Mcp-Name` */
+  toolName: string;
+  /** valid `x-mcp-header` parameters: the upstream argument path and the `Mcp-Param-{header}` name */
+  headerParams?: Array<{ path: string[]; header: string }>;
+  /** 2025-11-25 `execution.taskSupport` (absent = forbidden) */
+  taskSupport?: 'forbidden' | 'optional' | 'required';
+  /** upstream annotations as received (review and policy context; untrusted) */
+  annotations?: Record<string, unknown>;
+  outputSchemaPresent: boolean;
+  upstream: McpUpstreamFingerprint;
+}
+
+export type ToolBinding = HttpBinding | GraphqlBinding | CompositeBinding | McpBinding;
 
 /** Response shaping from the overlay (§8.4 `response`). Paths use the JSONPath subset (`a.b`, `a[]`, `[].x`). */
 export interface ResponseShaping {
@@ -103,7 +144,7 @@ export interface ToolExample {
   source?: 'spec' | 'overlay';
 }
 
-export type ToolSourceRef = { operationId?: string; method?: string; path?: string; pointer: string } | { rootType: 'Query' | 'Mutation'; field: string };
+export type ToolSourceRef = { operationId?: string; method?: string; path?: string; pointer: string } | { rootType: 'Query' | 'Mutation'; field: string } | { mcpTool: string; pointer: string };
 
 /** Argument transforms the request builder applies (overlay `args`). Keys are agent-visible names. */
 export interface ArgTransforms {
@@ -138,7 +179,7 @@ export interface ToolDef {
   args?: ArgTransforms;
   /** Overlay selector keys that touched this tool. */
   overlayApplied: string[];
-  /** Stable selector key of the source operation: `operationId:<id>`, `"<METHOD> <path>"`, `graphql:<Root>.<field>` or `composite:<name>`. */
+  /** Stable selector key of the source operation: `operationId:<id>`, `"<METHOD> <path>"`, `graphql:<Root>.<field>`, `mcp:<upstream name>` or `composite:<name>`. */
   key: string;
   /** sha256(JCS of the agent-visible definition). */
   defHash: string;
@@ -184,6 +225,9 @@ export const LintRule = z.enum([
   'first_sentence',
   'description_length',
   'enum_in_schema',
+  // MCP upstreams (docs/mcp-upstreams.md)
+  'risk_disagrees',
+  'description_suspicious',
 ]);
 export type LintRule = z.infer<typeof LintRule>;
 
@@ -204,7 +248,7 @@ export const LintReport = z.object({ score: z.number().int().min(0).max(100), ru
 export type LintReport = z.infer<typeof LintReport>;
 
 export interface CompileInput {
-  spec: { bytes: Uint8Array; format?: SpecFormat | 'openapi' | 'graphql-sdl' | 'graphql-introspection'; baseUrlHint?: string; graphql?: { selectionDepth?: number; endpointPath?: string } };
+  spec: { bytes: Uint8Array; format?: SpecFormat | 'openapi' | 'graphql-sdl' | 'graphql-introspection'; baseUrlHint?: string; graphql?: { selectionDepth?: number; endpointPath?: string }; mcp?: { annotationTrust?: 'verify' | 'trust' | 'ignore' } };
   overlay?: string;
   /** Python namespace (the server slug with `-` → `_`). */
   namespace: string;

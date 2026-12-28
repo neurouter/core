@@ -113,7 +113,9 @@ export async function toolRoutes(app: FastifyInstance, c: ApiContext): Promise<v
         ? { type: 'http' as const, method: b.method, pathTemplate: b.pathTemplate, params: b.params.map((p) => ({ arg: p.arg, in: p.in, name: p.name, required: p.required })), bodyContentType: b.body?.contentType ?? null, successStatuses: b.successStatuses }
         : b.type === 'graphql'
           ? { type: 'graphql' as const, operationType: b.operationType, document: b.document }
-          : { type: 'composite' as const, script: b.script };
+          : b.type === 'mcp'
+            ? { type: 'mcp' as const, toolName: b.toolName, headerParams: (b.headerParams ?? []).map((h) => h.header), annotations: (b.annotations as Record<string, unknown> | undefined) ?? null, outputSchemaPresent: b.outputSchemaPresent }
+            : { type: 'composite' as const, script: b.script };
     return {
       ...v.toolRow(r.id, r.build_id, t, {
         writeEnabledIn: envs.filter((e) => !t.risk.write || (environmentRuntime(e).writes.enabled && (environmentRuntime(e).writes.tools === null || environmentRuntime(e).writes.tools!.includes(t.name)))).map((e) => e.slug),
