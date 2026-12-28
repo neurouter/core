@@ -91,6 +91,7 @@ const BODIES: Record<string, (f: Fixture) => unknown> = {
   'overlays.publish': () => ({ message: 'x' }),
   'overlays.revert': () => ({ toRev: 1 }),
   'overlays.preview': () => ({ toolName: 'add_pet' }),
+  'overlays.searchPreview': () => ({ queries: ['pet'] }),
   'environments.create': () => ({ slug: 'xt-env', name: 'xt', kind: 'dev', baseUrl: 'https://api.example.test' }),
   'environments.setWrites': () => ({ enabled: true, confirm: 'none' }),
   'overlays.updateDraft': () => ({ yaml: 'tools: {}' }),
@@ -114,6 +115,7 @@ const QUERIES: Record<string, (f: Fixture) => Record<string, string>> = {
   'specs.diff': (f) => ({ against: f.spec }),
   'tools.diff': (f) => ({ against: f.build }),
   'tools.search': () => ({ q: 'pet' }),
+  'tools.byKey': () => ({ key: 'operationId:addPet' }),
   'overlays.diff': () => ({ from: '0', to: 'draft' }),
 };
 

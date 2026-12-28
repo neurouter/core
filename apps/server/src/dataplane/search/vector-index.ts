@@ -34,6 +34,11 @@ export interface VectorIndex {
   covered?(allowedIds: readonly string[], modelId: string): Promise<number>;
   /** Existing (tool id → text hash) for one model. */
   hashes(modelId: string): Promise<Map<string, string>>;
+  /**
+   * Gives each row the vector another tool of the same tenant already has for the same document and model (the same
+   * `text_hash`): a new build's unchanged tools need no embedding (L5). Returns the tool ids that got one.
+   */
+  copyByHash?(rows: ReadonlyArray<{ tenantId: string; toolId: string; toolSeq: number; textHash: string }>, modelId: string, now: number): Promise<Set<string>>;
   clear(): Promise<void>;
 }
 
@@ -67,6 +72,36 @@ abstract class BaseVectorIndex implements VectorIndex {
       .execute();
   }
 
+  /** A stored embedding as read back (sqlite: a BLOB; pgvector: number[] or its text form), ready to insert again. */
+  protected abstract reencode(raw: unknown): Buffer | string;
+
+  async copyByHash(rows: ReadonlyArray<{ tenantId: string; toolId: string; toolSeq: number; textHash: string }>, modelId: string, now: number): Promise<Set<string>> {
+    const done = new Set<string>();
+    const byTenant = new Map<string, typeof rows>();
+    for (const r of rows) byTenant.set(r.tenantId, [...(byTenant.get(r.tenantId) ?? []), r]);
+    for (const [tenantId, list] of byTenant) {
+      const hashes = [...new Set(list.map((r) => r.textHash))];
+      for (let i = 0; i < hashes.length; i += 200) {
+        const chunk = hashes.slice(i, i + 200);
+        const src = await this.db.selectFrom('tool_embeddings').select(['text_hash', 'dims', 'embedding']).where('tenant_id', '=', tenantId).where('model_id', '=', modelId).where('text_hash', 'in', chunk).execute();
+        const byHash = new Map<string, { dims: number; embedding: unknown }>();
+        for (const r of src) if (!byHash.has(r.text_hash)) byHash.set(r.text_hash, { dims: r.dims, embedding: r.embedding });
+        const values = list
+          .filter((r) => chunk.includes(r.textHash) && byHash.has(r.textHash))
+          .map((r) => {
+            const v = byHash.get(r.textHash)!;
+            return { tenant_id: tenantId, tool_id: r.toolId, tool_seq: r.toolSeq, model_id: modelId, dims: v.dims, text_hash: r.textHash, embedding: this.reencode(v.embedding), updated_at: now };
+          });
+        for (let j = 0; j < values.length; j += 100) {
+          const part = values.slice(j, j + 100);
+          await this.db.insertInto('tool_embeddings').values(part as never).onConflict((oc) => oc.column('tool_id').doNothing()).execute();
+          for (const v of part) done.add(v.tool_id);
+        }
+      }
+    }
+    return done;
+  }
+
   async hashes(modelId: string): Promise<Map<string, string>> {
     // tenant-scope: system-job (index maintenance across tenants)
     const rows = await this.db.selectFrom('tool_embeddings').select(['tool_id', 'text_hash']).where('model_id', '=', modelId).execute();
@@ -84,6 +119,10 @@ abstract class BaseVectorIndex implements VectorIndex {
 export class SqliteVectorIndex extends BaseVectorIndex {
   protected encode(v: Float32Array): Buffer {
     return toBlob(v);
+  }
+
+  protected reencode(raw: unknown): Buffer {
+    return Buffer.from(raw as Uint8Array);
   }
 
   async search(query: Float32Array, allowedIds: readonly string[], modelId: string, limit: number): Promise<VectorHit[]> {
@@ -111,6 +150,10 @@ export class SqliteVectorIndex extends BaseVectorIndex {
 export class PgVectorIndex extends BaseVectorIndex {
   protected encode(v: Float32Array): string {
     return toSql(Array.from(v))!;
+  }
+
+  protected reencode(raw: unknown): string {
+    return typeof raw === 'string' ? raw : toSql(Array.from(raw as ArrayLike<number>))!;
   }
 
   async search(query: Float32Array, allowedIds: readonly string[], modelId: string, limit: number): Promise<VectorHit[]> {

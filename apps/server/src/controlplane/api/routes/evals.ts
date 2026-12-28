@@ -12,6 +12,7 @@ import { clampLimit, decodeCursor, toPage } from '../../../kernel/lib/pagination
 import { EvalsService, type EvalRunRowDb, type EvalSuiteRowDb, type EvalTaskRowDb, type SuggestionRowDb } from '../../evals/evals.service.js';
 import type { ApiContext } from '../context.js';
 import { route } from '../routes.js';
+import { OverlayPublisher } from '../overlay-publisher.js';
 import { OverlayDrafts } from './overlays.js';
 import { serverOr404 } from './servers.js';
 
@@ -25,6 +26,7 @@ export async function evalsRoutes(app: FastifyInstance, c0: ApiContext): Promise
   const ev = c.evals;
   const db = c.dbs.main.db;
   const drafts = new OverlayDrafts(c);
+  const publisher = new OverlayPublisher(c);
 
   const suiteRow = async (s: EvalSuiteRowDb): Promise<EvalSuiteRow> => {
     const tasks = await db.selectFrom('eval_tasks').where('tenant_id', '=', s.tenant_id).select(['category']).where('suite_id', '=', s.id).execute();
@@ -343,12 +345,26 @@ export async function evalsRoutes(app: FastifyInstance, c0: ApiContext): Promise
     const ops = EvalsService.patchOf(sg).ops;
     const mode = req.body?.mode ?? 'draft';
     if (mode === 'publish') {
-      const r = await ev.apply(tenantOf(req), sg.id, 'publish', req.body?.message ?? null, userOf(req));
-      const rev = await db.selectFrom('overlay_revisions').where('tenant_id', '=', tenantOf(req)).selectAll().where('id', '=', r.revisionId!).executeTakeFirstOrThrow();
-      // the build the publish made or reused (a reused build keeps the revision it was first made for: N-1)
-      const b = await db.selectFrom('builds').where('tenant_id', '=', tenantOf(req)).selectAll().where('id', '=', r.buildId!).executeTakeFirstOrThrow();
-      const pinned = await db.selectFrom('environments').where('tenant_id', '=', tenantOf(req)).select(['id', 'slug']).where('build_id', '=', b.id).execute();
-      return { suggestion: await suggestionRow(r.suggestion), publish: { revision: await c.views.overlayRow(rev), build: await c.views.buildRow(b), pinnedEnvironments: pinned } };
+      // only the suggestion's ops, onto the published overlay: the shared draft (someone's unfinished work) is kept
+      const pub = await publisher.published(s);
+      let yaml: string;
+      try {
+        yaml = applyOverlayPatch(pub.yaml, ops as never).yaml;
+      } catch (err) {
+        throw new AppError('overlay_invalid', (err as Error).message, { extensions: { diagnostics: [] } });
+      }
+      const publish = await publisher.publish(s, {
+        yaml,
+        message: req.body?.message ?? `Apply suggestion ${sg.kind} (${(parseJsonColumn<string[]>(sg.tools) ?? []).join(', ')})`,
+        source: 'suggestion',
+        actorUserId: userOf(req),
+        expectedRev: pub.rev ?? 0,
+        draft: 'rebase',
+        audit: 'overlay.suggestion_apply',
+        auditExtra: { suggestionId: sg.id, kind: sg.kind },
+      });
+      await db.updateTable('suggestions').where('tenant_id', '=', tenantOf(req)).set({ status: 'applied', updated_at: c.clock.now() }).where('id', '=', sg.id).execute();
+      return { suggestion: await suggestionRow(await ev.suggestion(tenantOf(req), sg.id)), publish };
     }
     const cur = await drafts.current(s);
     const yaml = applyOverlayPatch(cur.yaml, ops as never).yaml;

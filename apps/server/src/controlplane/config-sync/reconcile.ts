@@ -14,6 +14,7 @@ import { newId } from '../../kernel/lib/ids.js';
 import { parseJsonColumn, toJsonColumn } from '../../kernel/lib/json.js';
 import { CONFIG_CHANGED, parseExposure, type UpstreamAuthDescriptor } from '../../kernel/runtime-config.js';
 import type { SettingsService } from '../../kernel/settings/settings.service.js';
+import { emitOverlayEvent, rebaseDraft } from '../servers/overlay-drafts.js';
 import type { ServersService } from '../servers/servers.service.js';
 import type { SpecFetcher } from '../servers/fetch-spec.js';
 import { configWarnings } from './file-env.js';
@@ -121,6 +122,34 @@ export class ConfigSync {
     return t;
   }
 
+  /**
+   * A file-managed overlay: published only when the file changed since the last sync (`servers.overlay_file_hash`),
+   * never because the published revision differs. A revision published by another path in between (before the
+   * console refused it) is reported as drift and stays until the file changes. The first sync of a server whose
+   * published overlay is not the file's takes it over (audited). Returns whether a revision was published.
+   */
+  private async syncOverlay(tenantId: string, server: { id: string; tenant_id: string; published_overlay_revision_id: string | null; overlay_file_hash: string | null }, yaml: string, file: string, out: ReconcileResult): Promise<boolean> {
+    const fileHash = sha256Hex(yaml);
+    const cur = server.published_overlay_revision_id ? await this.d.db.selectFrom('overlay_revisions').select(['hash', 'rev', 'source']).where('id', '=', server.published_overlay_revision_id).where('tenant_id', '=', tenantId).executeTakeFirst() : undefined;
+    if (server.overlay_file_hash === fileHash) {
+      if (cur && cur.hash !== fileHash) out.diagnostics.push({ severity: 'warning', code: 'overlay_drift', message: `${file}: the published overlay (v${cur.rev}) differs from the file; it is replaced the next time the file changes` });
+      return false;
+    }
+    const remember = () => this.d.db.updateTable('servers').set({ overlay_file_hash: fileHash }).where('tenant_id', '=', tenantId).where('id', '=', server.id).execute();
+    if (cur?.hash === fileHash) {
+      await remember();
+      return false;
+    }
+    const takeover = server.overlay_file_hash === null && cur !== undefined && cur.source !== 'file';
+    const res = await this.d.servers.publishOverlay(tenantId, server.id, yaml, { message: `from ${file}`, source: 'file', createdBy: null, basedOnRev: cur?.rev ?? null });
+    await remember();
+    const rev = await this.d.db.selectFrom('overlay_revisions').select(['rev']).where('id', '=', res.revisionId).where('tenant_id', '=', tenantId).executeTakeFirstOrThrow();
+    await rebaseDraft(this.d.db, this.d.coord, server, rev.rev, yaml);
+    await emitOverlayEvent(this.d.coord, tenantId, { event: 'overlay.published', serverId: server.id, rev: rev.rev });
+    this.d.audit.system(tenantId, takeover ? 'overlay.file_takeover' : 'overlay.file_sync', { targetType: 'server', targetId: server.id, changes: { file, rev: rev.rev, previousRev: cur?.rev ?? null, ...(takeover ? { previousSource: cur?.source } : {}), build: res.build.build.id } });
+    return true;
+  }
+
   async loadFile(path: string, opts: { dryRun?: boolean } = {}): Promise<ReconcileResult> {
     let text: string;
     try {
@@ -220,6 +249,7 @@ export class ConfigSync {
             createdBy: null,
           });
           server = created.server;
+          if (r.overlay !== null) await this.d.db.updateTable('servers').set({ overlay_file_hash: sha256Hex(r.overlay) }).where('tenant_id', '=', tenantId).where('id', '=', server.id).execute();
           out.servers.created.push(s.slug);
           for (const d of created.build.info.diagnostics.filter((x) => x.severity === 'error')) out.diagnostics.push({ ...d, message: `${s.slug}: ${d.message}` });
         } else {
@@ -229,11 +259,11 @@ export class ConfigSync {
             .where('id', '=', server.id)
             .execute();
           const re = await this.d.servers.reimport(tenantId, server.id, { bytes: r.bytes, sourceUrl: r.sourceUrl }, null);
-          if (r.overlay !== null) {
-            const cur = await this.d.db.selectFrom('overlay_revisions').select(['hash']).where('id', '=', server.published_overlay_revision_id ?? '').where('tenant_id', '=', tenantId).executeTakeFirst();
-            if (cur?.hash !== sha256Hex(r.overlay)) await this.d.servers.publishOverlay(tenantId, server.id, r.overlay, { message: `from ${s.overlay}`, source: 'file', createdBy: null, basedOnRev: null });
-          }
-          if (!re.unchanged || r.overlay !== null) out.servers.updated.push(s.slug);
+          // an entry that no longer names an overlay file hands the overlay to the console: forget the file's hash, so
+          // naming the file again later takes the overlay over (rule 4) instead of reporting drift
+          if (r.overlay === null && server.overlay_file_hash !== null) await this.d.db.updateTable('servers').set({ overlay_file_hash: null }).where('tenant_id', '=', tenantId).where('id', '=', server.id).execute();
+          const overlayPublished = r.overlay !== null ? await this.syncOverlay(tenantId, server, r.overlay, s.overlay ?? 'overlay', out) : false;
+          if (!re.unchanged || overlayPublished) out.servers.updated.push(s.slug);
           server = await this.d.servers.get(tenantId, server.id);
         }
       } catch (err) {

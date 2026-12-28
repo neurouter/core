@@ -9,6 +9,8 @@ export { snakeCase, toToolName, nameFromMethodPath, uniquify, pyNamespace, pyIde
 export { parseOverlay, selectorLine, type ParsedOverlay } from './overlay/parse.js';
 export { applyOverlay, matchesSelector, selectorClass, compositeTool, type ApplyResult } from './overlay/apply.js';
 export { applyOverlayPatch, diffOverlays, OverlayPatchError, type PatchResult } from './overlay/patch.js';
+export { overlaySelectors } from './overlay/selectors.js';
+export { reservedToolName } from './overlay/apply.js';
 export { parsePath, formatPath, getAll, deleteAt, replaceAt, includePaths, flattenAt, validatePaths, PathSyntaxError, type PathSeg } from './overlay/paths.js';
 export { listSlot, schemaListKey, toolListKey, namesOneObject, PAGE_META_KEY, IDENTITY_KEY, RESULT_FACET_KEY, type ListSlot } from './list-shape.js';
 export { shapeResponse, shapeOutputSchema, wrapStructured, clipToFit, fitJsonChars, cutJsonText, REDACTED_VALUE, type ShapeResult, type ShapeOptions, type TruncationInfo } from './shape.js';

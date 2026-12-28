@@ -1,6 +1,6 @@
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import type { Kysely } from 'kysely';
-import { DEMO_ANONYMOUS_ALLOW, hasCapability, type Capability } from '@neurouter/shared';
+import { DEMO_ANONYMOUS_ALLOW, hasCapability, type Capability, type EndpointKey } from '@neurouter/shared';
 import type { AuditRecorder } from '../../kernel/audit/recorder.js';
 import type { MainDB } from '../../kernel/db/schema.js';
 import { timingSafeEqualStr } from '../../kernel/lib/crypto.js';
@@ -30,6 +30,12 @@ declare module 'fastify' {
 
 const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
 const DEMO_ALLOW = new Set<string>(DEMO_ANONYMOUS_ALLOW);
+/**
+ * Requests that change nothing live, so they are not audited: overlay checks and previews (searchPreview's temporary
+ * build is internal and swept) and draft saves (the draft keeps `updated_by`; publishing it is audited as
+ * `overlay.publish`). The overlay editor sends them as the user types, and auditing each one buried the real changes.
+ */
+const NOT_AUDITED = new Set<string>(['overlays.validate', 'overlays.preview', 'overlays.impact', 'overlays.searchPreview', 'overlays.updateDraft'] satisfies EndpointKey[]);
 
 /**
  * `/api/*` session + CSRF + access gate (ADAPT Hub auth/web/guards.ts): loads the session user
@@ -87,7 +93,7 @@ export function installWebAuth(app: FastifyInstance, deps: { db: Kysely<MainDB>;
   app.addHook('onResponse', async (req, reply) => {
     const cfg = req.routeOptions.config as { key?: string } | undefined;
     if (SAFE_METHODS.has(req.method) || !cfg?.key || !req.webAuth || req.webAuth.user.anonymous) return;
-    if (reply.statusCode >= 300 || cfg.key.startsWith('auth.')) return;
+    if (reply.statusCode >= 300 || cfg.key.startsWith('auth.') || NOT_AUDITED.has(cfg.key)) return;
     const params = (req.params ?? {}) as Record<string, string>;
     const targetId = params.id ?? params.groupId ?? params.reportId ?? params.auditId ?? null;
     deps.audit.admin({ tenantId: req.tenantCtx?.tenant.id ?? null, actorUserId: req.webAuth.user.id, action: cfg.key, targetType: cfg.key.split('.')[0]!, targetId, after: sanitizeBody(req.body), ip: req.ip, userAgent: typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'].slice(0, 512) : null });
@@ -116,6 +122,11 @@ export function requireCap(req: FastifyRequest, cap: Capability): ConsoleUser {
 /** The membership role that drives capability checks; a context without a role (data plane, public pages) gets the viewer set. */
 function roleOf(ctx: TenantContext) {
   return ctx.role ?? 'viewer';
+}
+
+/** Whether the request's member role has a capability (for detail inside a response, beyond the endpoint's access). */
+export function canDo(req: FastifyRequest, cap: Capability): boolean {
+  return hasCapability(roleOf(requireTenant(req)), cap);
 }
 
 /** The request's tenant context; 403 `no_tenant` when the user has no membership (spec §3.3). */

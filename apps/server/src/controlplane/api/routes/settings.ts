@@ -15,6 +15,7 @@ import type { InstanceSettingKey } from '../../../kernel/settings/settings.servi
 import { parseConfigYaml } from '../../config-sync/reconcile.js';
 import { clearProviderKey, LAST4_SETTING, providerKey, providerSecret, SECRET_ID_SETTING, storeProviderKey } from '../../evals/model-keys.js';
 import { tenantEntitlements, type ApiContext } from '../context.js';
+import { OVERLAY_EVENTS } from '../overlay-publisher.js';
 import { route } from '../routes.js';
 
 export const ANTHROPIC_SECRET = providerSecret('anthropic');
@@ -434,11 +435,16 @@ export async function settingsRoutes(app: FastifyInstance, c: ApiContext): Promi
     const { tenantId, ...rest } = (p ?? {}) as Record<string, unknown>;
     emit('eval.progress', tenantId, rest);
   });
+  c.coord.subscribe(OVERLAY_EVENTS, (p) => {
+    const { tenantId, event, serverId, rev } = (p ?? {}) as { tenantId?: unknown; event?: unknown; serverId?: unknown; rev?: unknown };
+    if (event === 'overlay.published' && typeof serverId === 'string' && typeof rev === 'number') emit('overlay.published', tenantId, { serverId, rev });
+    else if (event === 'overlay.draft_changed' && typeof serverId === 'string') emit('overlay.draft_changed', tenantId, { serverId });
+  });
   c.postCommit.push((rows: readonly CommittedAuditRow[]) => {
     if (!listeners.size) return;
     for (const r of rows) if (r.kind === 'tool_call' || r.kind === 'script_run') emit('call.recorded', r.tenant_id, { auditId: r.id, taskId: r.task_id });
   });
-  const TOPIC_OF: Record<string, string> = { 'task.updated': 'tasks', 'call.recorded': 'calls', 'eval.progress': 'evals', 'inbox.changed': 'inbox' };
+  const TOPIC_OF: Record<string, string> = { 'task.updated': 'tasks', 'call.recorded': 'calls', 'eval.progress': 'evals', 'inbox.changed': 'inbox', 'overlay.published': 'overlays', 'overlay.draft_changed': 'overlays' };
 
   route(app, 'events.stream', api.events.stream, async (req, reply) => {
     const topics = new Set((req.query.topics ?? 'tasks,calls,evals,inbox').split(',').map((t) => t.trim()));

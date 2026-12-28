@@ -45,6 +45,11 @@ export interface PublishOptions {
    * asked again. `approvedBy` must differ from the author (`actorUserId`); both are recorded in the admin audit event.
    */
   approval?: { id: string; approvedBy: string };
+  /**
+   * Validate against this build for the server's environments instead of the build each runs now: an overlay publish
+   * that renames a tool updates the policies that name it, validated against the build it is about to publish.
+   */
+  buildFor?: { serverId: string; buildId: string };
 }
 
 export interface PublishOutcome {
@@ -135,11 +140,33 @@ export class PoliciesService {
     return rows.map((r) => parseJsonColumn<ToolDef>(r.def)!);
   }
 
+  /** Other names the build's tools had in the server's (non-temporary) builds: `name → current name`, by stable key. */
+  private async aliasesOf(tenantId: string, serverId: string, tools: readonly ToolDef[]): Promise<Record<string, string>> {
+    const current = new Map(tools.filter((t) => t.key).map((t) => [t.key, t.name] as const));
+    if (!current.size) return {};
+    const rows = await this.d.db
+      .selectFrom('tools as t')
+      .innerJoin('builds as b', 'b.id', 't.build_id')
+      .select(['t.name', 't.key'])
+      .distinct()
+      .where('t.tenant_id', '=', tenantId)
+      .where('t.server_id', '=', serverId)
+      .where('b.temporary', '=', 0)
+      .where('t.key', 'in', [...current.keys()])
+      .execute();
+    const out: Record<string, string> = {};
+    for (const r of rows) {
+      const now = r.key ? current.get(r.key) : undefined;
+      if (now && r.name !== now) out[r.name] = now;
+    }
+    return out;
+  }
+
   /**
    * The builds a layer applies to: an environment's pinned build (else its server's latest); for the org layer every
    * build pinned by an active environment of an active server (§12.2).
    */
-  async targets(tenantId: string, l: LayerRef, override?: { environmentId: string; buildId: string }): Promise<BuildTarget[]> {
+  async targets(tenantId: string, l: LayerRef, override?: { environmentId: string; buildId: string }, buildFor?: { serverId: string; buildId: string }): Promise<BuildTarget[]> {
     let q = this.d.db
       .selectFrom('environments as e')
       .innerJoin('servers as s', 's.id', 'e.server_id')
@@ -150,7 +177,7 @@ export class PoliciesService {
     const envs = await q.execute();
     const byBuild = new Map<string, { serverId: string; serverSlug: string; envs: string[] }>();
     for (const e of envs) {
-      const buildId = override && override.environmentId === e.id ? override.buildId : (e.build_id ?? e.latest_build_id);
+      const buildId = override && override.environmentId === e.id ? override.buildId : buildFor && buildFor.serverId === e.server_id ? buildFor.buildId : (e.build_id ?? e.latest_build_id);
       if (!buildId) continue;
       const cur = byBuild.get(buildId) ?? { serverId: e.server_id, serverSlug: e.server_slug, envs: [] };
       cur.envs.push(e.slug);
@@ -162,7 +189,8 @@ export class PoliciesService {
     for (const b of builds) {
       if (b.status !== 'ok') continue;
       const m = byBuild.get(b.id)!;
-      out.push({ serverId: m.serverId, serverSlug: m.serverSlug, buildId: b.id, buildHash: b.hash, environments: m.envs.sort(), tools: await this.toolsOf(tenantId, b.id) });
+      const tools = await this.toolsOf(tenantId, b.id);
+      out.push({ serverId: m.serverId, serverSlug: m.serverSlug, buildId: b.id, buildHash: b.hash, environments: m.envs.sort(), tools, aliases: await this.aliasesOf(tenantId, m.serverId, tools) });
     }
     return out.sort((a, b) => (a.serverSlug < b.serverSlug ? -1 : a.serverSlug > b.serverSlug ? 1 : 0));
   }
@@ -221,7 +249,7 @@ export class PoliciesService {
       shorthand: input.shorthand ?? cur.content.shorthand,
       cedar: input.cedar === undefined ? cur.content.cedar : input.cedar?.trim() ? input.cedar : null,
     };
-    const validation = await this.validate(tenantId, l, next);
+    const validation = await this.validate(tenantId, l, next, o.buildFor ? { targets: await this.targets(tenantId, l, undefined, o.buildFor) } : {});
     if (!validation.ok) {
       throw new AppError('policy_invalid', `The policies have ${errorCount(validation)} error(s)`, {
         extensions: { validation: { ...validation, checkedAt: new Date(validation.checkedAt).toISOString() } },
@@ -515,7 +543,12 @@ export class PoliciesService {
     if (!b || b.status !== 'ok' || !s) return out;
     const envs = await this.d.db.selectFrom('environments').select(['id', 'slug']).where('tenant_id', '=', tenantId).where('id', 'in', [...environmentIds]).execute();
     let tools: ToolDef[] | null = null;
-    const target = async (slugs: string[]): Promise<BuildTarget[]> => [{ serverId, serverSlug: s.slug, buildId, buildHash: b.hash, environments: slugs, tools: (tools ??= await this.toolsOf(tenantId, buildId)) }];
+    let aliases: Record<string, string> | null = null;
+    const target = async (slugs: string[]): Promise<BuildTarget[]> => {
+      tools ??= await this.toolsOf(tenantId, buildId);
+      aliases ??= await this.aliasesOf(tenantId, serverId, tools);
+      return [{ serverId, serverSlug: s.slug, buildId, buildHash: b.hash, environments: slugs, tools, aliases }];
+    };
     const org = await this.published(tenantId, { scope: 'org' });
     const orgHas = org.content.shorthand.length > 0 || Boolean(org.content.cedar);
     const orgErrors = orgHas ? flatErrors(validateLayer({ scope: 'org', defaultEffect: 'allow', shorthand: org.content.shorthand, cedar: org.content.cedar }, await target(envs.map((e) => e.slug)))) : [];

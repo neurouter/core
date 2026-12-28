@@ -10,6 +10,8 @@ export function registerJobs(scheduler: JobScheduler, s: Services, extra: Array<
   scheduler.register({ name: 'tasks.close-idle', schedule: '0 * * * * *', run: async () => void (await s.tracker.closeIdle()) });
   // R-05: servers built by an older compiler are compiled again, one at a time, shortly after boot
   scheduler.register({ name: 'builds.compiler-upgrade', schedule: '20 */2 * * * *', leaseMs: 60 * 60_000, run: async ({ signal }) => void (await s.compilerUpgrade.run({ signal })) });
+  // temporary builds of overlay search previews and publish pre-checks: an hour is enough to publish from a preview
+  scheduler.register({ name: 'builds.temporary-sweep', schedule: '50 */10 * * * *', leaseMs: 10 * 60_000, run: async () => void (await s.builds.sweepTemporary(60 * 60_000)) });
   scheduler.register({ name: 'search.index-build', schedule: '45 */2 * * * *', leaseMs: 10 * 60_000, run: async () => void (await s.indexer.run()) });
   scheduler.register({
     name: 'retention.sweep',

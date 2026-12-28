@@ -194,6 +194,12 @@ export interface SchemaOptions {
   zones?: readonly string[];
   /** Derived booleans the policy set uses (`context.derived`), besides `nr_raw_url`. */
   derived?: readonly string[];
+  /**
+   * Former tool names declared as actions too (`former → current`), with the current tool's context. Only for
+   * validation, and only for policies that name the current tool next to the former one: an overlay rename keeps both
+   * names in a policy until no environment runs a build with the old one.
+   */
+  aliases?: Readonly<Record<string, string>>;
 }
 
 const CLAIM_TEXT: Record<ClaimType, string> = { string: 'String', long: 'Long', bool: 'Bool', set: 'Set<String>' };
@@ -238,6 +244,11 @@ export function cedarSchema(tools: readonly ToolDef[], o: SchemaOptions = {}): s
   for (const t of visible) {
     lines.push(`type ${t.name}_Args = ${typeText(argsTypeOf(t.inputSchema))};`);
     lines.push(`action ${cedarString(t.name)} in [Action::"tools/call"] appliesTo { principal: [User, Customer, ApiKey, External], resource: [Tool], context: { ${contextText(o, `${t.name}_Args`)} } };`);
+  }
+  const names = new Set(visible.map((t) => t.name));
+  for (const [former, current] of Object.entries(o.aliases ?? {}).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
+    if (names.has(former) || !names.has(current)) continue;
+    lines.push(`action ${cedarString(former)} in [Action::"tools/call"] appliesTo { principal: [User, Customer, ApiKey, External], resource: [Tool], context: { ${contextText(o, `${current}_Args`)} } };`);
   }
   return `${lines.join('\n')}\n`;
 }

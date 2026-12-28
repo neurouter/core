@@ -6,11 +6,11 @@
 import { HttpResponse } from 'msw';
 import { ENV_TEST_DRAFT_BASE_URL } from '@/lib/env-test';
 import {
-  INVITE_TTL_MS, LLM_PROVIDER_KINDS, Me, type Capability, type EndpointDef, type InviteRole, type MemberPatch, PROBLEM_CONTENT_TYPE, PROVIDER_ENV_KEYS, PROVIDER_LABELS, PROVIDER_MODELS, capabilitiesFor, providerForModel, problemType, readinessBand, type Badges, type EnvironmentDetail, type EvalRunRow, type OverlayDraft, type OverlayPatchOp, type ReadinessComponent,
+  INVITE_TTL_MS, LLM_PROVIDER_KINDS, Me, type Capability, type EndpointDef, type InviteRole, type MemberPatch, PROBLEM_CONTENT_TYPE, PROVIDER_ENV_KEYS, PROVIDER_LABELS, PROVIDER_MODELS, capabilitiesFor, providerForModel, problemType, readinessBand, type Badges, type EnvironmentDetail, type EvalRunRow, type OverlayDraft, type OverlayImpact, type OverlayPatchOp, type ReadinessComponent,
   SPEC_MAX_BYTES, type SpecPreview, SpecPreviewUpdate, staticHeaderProblem, type UpstreamAuthIn, type UpstreamAuthOut,
 } from '@neurouter/shared';
 import {
-  DAY, HOUR, MIN, auditRows, buildRow, createDb, draftChanges, effectiveEntry, entryYaml, generateTask, keyOf, matrixFrom, overlayYaml, parseToolId, readinessFor, serverDetail, serverRow, shapingPreview,
+  DAY, HOUR, MIN, auditRows, buildRow, createDb, riskOf, draftChanges, effectiveEntry, entryYaml, generateTask, keyOf, matrixFrom, overlayYaml, parseToolId, readinessFor, serverDetail, serverRow, shapingPreview,
   taskDetail, taskResults, tickRun, tokens, toolDetail, toolId, toolName, toolRow, toolVisible, visibleCount, type Entry, type MockDb, type RunState, type ServerState, type SuggestionState,
 } from './db';
 import { policyFixtures } from './policies';
@@ -147,36 +147,126 @@ export function applyOps(s: ServerState, ops: OverlayPatchOp[]): Response | null
     if (Object.keys(d).length) s.draft[key] = d;
     else delete s.draft[key];
   }
+  s.draftYaml = null;
   s.draftRev++;
   s.draftUpdatedAt = Date.now();
   return null;
 }
 
+/** Seeded servers run their latest revision everywhere until something is published. */
+function ensureEnvAssignments(s: ServerState) {
+  if (s.versions.length && !s.versions.some((v) => v.environments.length)) s.versions[0]!.environments = s.envs.map((e) => e.slug);
+}
+
+/** A file-managed overlay (srv_lumen is configured in neurouter.yaml). */
+export function managedByOf(s: ServerState): OverlayDraft['managedBy'] {
+  return s.seed.id === 'srv_lumen' ? { kind: 'file', path: 'neurouter.yaml', line: 42, overlayPath: 'overlays/lumen.overlay.yaml' } : null;
+}
+
+/**
+ * Validation of draft YAML (`overlays.validate`, a whole-YAML save): a line-based check good enough for the demo:
+ * the `overlay: 1` header, boolean fields and unknown selectors.
+ */
+export function validateOverlayYaml(s: ServerState, yaml: string) {
+  const diagnostics: { severity: 'error' | 'warning'; code: string; message: string; line: number; col: number }[] = [];
+  const lines = yaml.split('\n');
+  if (!/^overlay:\s*1\s*$/m.test(yaml)) diagnostics.push({ severity: 'error', code: 'overlay_version', message: 'The file must start with overlay: 1', line: 1, col: 1 });
+  let inTools = false;
+  lines.forEach((l, i) => {
+    if (/^tools:/.test(l)) inTools = true;
+    else if (/^\S/.test(l)) inTools = false;
+    const sel = inTools ? /^ {2}("([^"]+)"|'([^']+)'|([^\s"':#][^:#]*)):\s*(\{\s*\})?\s*$/.exec(l) : null;
+    if (sel) {
+      const key = sel[2] ?? sel[3] ?? sel[4]!.trim();
+      if (key !== '*' && !key.startsWith('tag:') && !s.tools.some((t) => keyOf(t) === key || `${t.method} ${t.path}` === key || t.orig === key)) diagnostics.push({ severity: 'warning', code: 'unknown_selector', message: `No tool matches ${key}`, line: i + 1, col: 3 });
+    }
+    const b = /^(\s+)(hidden|pinned|deprecated|readOnly|write|destructive|idempotent|openWorld):\s*(\S+)\s*$/.exec(l);
+    if (b && b[3] !== 'true' && b[3] !== 'false') diagnostics.push({ severity: 'error', code: 'invalid_type', message: `${b[2]} must be true or false`, line: i + 1, col: b[1]!.length + b[2]!.length + 3 });
+  });
+  return { ok: !diagnostics.some((d) => d.severity === 'error'), diagnostics };
+}
+
+/** What publishing the draft changes (`overlays.impact`): renames and their references, risk changes, environments. */
+export function impactOf(s: ServerState, pinTo?: string[]): OverlayImpact {
+  const renames: OverlayImpact['renames'] = [];
+  const riskChanges: OverlayImpact['riskChanges'] = [];
+  for (const [key, d] of Object.entries(s.draft)) {
+    const t = s.tools.find((x) => keyOf(x) === key);
+    if (!t) continue;
+    const from = toolName(s, t, false);
+    if (d.name && d.name !== from) {
+      const references: OverlayImpact['renames'][number]['references'] = [];
+      for (const e of s.envs) if (e.writes.enabledToolNames.includes(from)) references.push({ kind: 'write_allowlist', blocking: true, detail: `env ${e.slug} · write allowlist names ${from}`, environment: { id: e.id, slug: e.slug }, fixable: true });
+      if (s.exposure.pinned.includes(from)) references.push({ kind: 'exposure_pinned', blocking: false, detail: `exposure · pinned tools name ${from}`, environment: null, fixable: true });
+      renames.push({ key, from, to: d.name, references });
+    }
+    if (d.risk) {
+      const before = riskOf(t, s.published[key] ?? {});
+      const after = riskOf(t, effectiveEntry(s, key, true));
+      for (const f of ['readOnly', 'write', 'destructive', 'idempotent', 'openWorld'] as const) {
+        if (before[f] === after[f]) continue;
+        const loosens = (f === 'readOnly' && after[f]) || (f === 'write' && !after[f]) || (f === 'destructive' && !after[f]);
+        riskChanges.push({
+          key, name: toolName(s, t, true), field: f, from: before[f], to: after[f],
+          effects: [f === 'readOnly' || f === 'write' ? (after.write ? 'Write confirmation and dry runs apply' : 'No longer needs write confirmation; dry runs skip it') : f === 'destructive' ? (after[f] ? 'Policies that deny destructive tools now match it' : 'Policies that deny destructive tools no longer match it') : `Agents see ${f}Hint: ${after[f]}`],
+          acknowledgement: loosens ? `${key}:${f}` : null,
+        });
+      }
+    }
+  }
+  const pins = pinTo ?? s.envs.filter((e) => e.kind !== 'prod').map((e) => e.id);
+  const environments = s.envs.map((e) => ({ id: e.id, slug: e.slug, kind: e.kind, moved: pins.includes(e.id), ...(pins.includes(e.id) ? {} : { reason: e.kind === 'prod' ? ('prod_manual' as const) : ('not_selected' as const) }) }));
+  const counts = { before: { toolCount: s.tools.length, visibleCount: visibleCount(s, false), lintScore: 76 }, after: { toolCount: s.tools.length, visibleCount: visibleCount(s, true), lintScore: 76 } };
+  return { renames, riskChanges, environments, counts, blocking: renames.some((r) => r.references.some((x) => x.blocking)), acknowledgements: riskChanges.flatMap((r) => (r.acknowledgement ? [r.acknowledgement] : [])), diagnostics: [] };
+}
+
 export function draftOf(s: ServerState): OverlayDraft {
   const changes = draftChanges(s);
   return {
-    yaml: overlayYaml(s, true),
+    yaml: s.draftYaml ?? overlayYaml(s, true),
     basedOnRev: s.versions[0]?.rev ?? null,
     changeCount: changes.length,
     changes,
     etag: `W/"${s.seed.id}-${s.draftRev}"`,
     validation: { ok: true, diagnostics: [] },
     preview: { toolCount: s.tools.length, visibleCount: visibleCount(s, true), lintScore: 76 },
-    fileManaged: false,
+    fileManaged: !!managedByOf(s),
+    managedBy: managedByOf(s),
+    fileDrift: null,
     updatedAt: changes.length ? iso(s.draftUpdatedAt) : null,
     updatedBy: changes.length ? { id: PEOPLE.maya.id, name: PEOPLE.maya.name } : null,
   };
 }
 
-function publish(s: ServerState, message: string, pinTo?: string[], source: 'console' | 'revert' | 'suggestion' = 'console') {
+function publish(s: ServerState, message: string, pinTo?: string[], source: 'console' | 'revert' | 'suggestion' = 'console', fixReferences = false) {
   const changed = new Set(draftChanges(s).map((c) => c.target));
+  const fixed: string[] = [];
+  if (fixReferences) {
+    for (const r of impactOf(s, pinTo).renames) {
+      for (const e of s.envs) {
+        const i = e.writes.enabledToolNames.indexOf(r.from);
+        if (i >= 0) {
+          e.writes.enabledToolNames[i] = r.to;
+          fixed.push(`env ${e.slug} · write allowlist: ${r.from} → ${r.to}`);
+        }
+      }
+      const j = s.exposure.pinned.indexOf(r.from);
+      if (j >= 0) {
+        s.exposure.pinned[j] = r.to;
+        fixed.push(`exposure · pinned: ${r.from} → ${r.to}`);
+      }
+    }
+  }
+  ensureEnvAssignments(s);
+  const yamlOverride = s.draftYaml ?? null;
+  s.draftYaml = null;
   for (const [k, d] of Object.entries(s.draft)) s.published[k] = { ...(s.published[k] ?? {}), ...d, ...(d.response || s.published[k]?.response ? { response: { ...(s.published[k]?.response ?? {}), ...(d.response ?? {}) } } : {}) };
   s.draft = {};
   s.draftRev++;
   const rev = (s.versions[0]?.rev ?? 0) + 1;
-  const row = { id: `ovl_${s.seed.slug}_${rev}`, rev, hash: `h${rev}${Date.now().toString(16).slice(-6)}`, message, source, basedOnRev: rev - 1 || null, createdBy: { id: PEOPLE.maya.id, name: PEOPLE.maya.name }, createdAt: iso(Date.now()), toolChanges: changed.size };
-  s.versions.unshift({ ...row, yaml: overlayYaml(s, false) });
   const pins = pinTo ?? s.envs.filter((e) => e.kind !== 'prod').map((e) => e.id);
+  const row = { id: `ovl_${s.seed.slug}_${rev}`, rev, hash: `h${rev}${Date.now().toString(16).slice(-6)}`, message, source, basedOnRev: rev - 1 || null, createdBy: { id: PEOPLE.maya.id, name: PEOPLE.maya.name }, createdAt: iso(Date.now()), toolChanges: changed.size, environments: s.envs.filter((e) => pins.includes(e.id)).map((e) => e.slug) };
+  s.versions.unshift({ ...row, yaml: yamlOverride ?? overlayYaml(s, false) });
   const build = buildRow(s, rev, []);
   for (const e of s.envs) {
     if (!pins.includes(e.id)) continue;
@@ -184,7 +274,17 @@ function publish(s: ServerState, message: string, pinTo?: string[], source: 'con
     e.build = { ...build, environments: [e.slug] };
   }
   const pinned = s.envs.filter((e) => pins.includes(e.id));
-  return { revision: row, build: { ...build, environments: pinned.map((e) => e.slug) }, pinnedEnvironments: pinned.map((e) => ({ id: e.id, slug: e.slug })) };
+  // older revisions no longer run where this one was pinned
+  for (const v of s.versions.slice(1)) v.environments = v.environments.filter((slug) => !pinned.some((e) => e.slug === slug));
+  return {
+    revision: row,
+    build: { ...build, environments: pinned.map((e) => e.slug) },
+    pinnedEnvironments: pinned.map((e) => ({ id: e.id, slug: e.slug })),
+    environments: s.envs.map((e) => ({ id: e.id, slug: e.slug, kind: e.kind, moved: pins.includes(e.id), ...(pins.includes(e.id) ? {} : { reason: e.kind === 'prod' ? ('prod_manual' as const) : ('not_selected' as const) }) })),
+    warnings: [],
+    fixed,
+    draft: null,
+  };
 }
 
 /* ================================================================== spec previews (wizard) */
@@ -609,7 +709,7 @@ export function contractFixtures(db: MockDb, opts: { demo?: boolean; me?: Me } =
       const seed = { id, slug, name: b.name ?? pv.name ?? 'Imported API', description: b.description ?? '', kind: pv.kind ?? 'openapi', specFormat: (pv.format ?? 'openapi-3.1') as 'openapi-3.1', specTitle: pv.title ?? '', operations: pv.operationCount, specRev: 1, overlayRev: 1, envs: ['mock'], importedDaysAgo: 0 };
       const tpl = db.servers[0]!;
       const s: ServerState = { ...tpl, seed, name: seed.name, description: seed.description, tools, published: {}, draft: {}, draftRev: 1, draftUpdatedAt: Date.now(), versions: [], specs: [], envs: [], publicReport: false, exposure: { mode: 'auto', discovery: 'auto', pinned: [] }, opsTools: { ...tpl.opsTools } };
-      s.versions = [{ id: `ovl_${slug}_1`, rev: 1, hash: 'h1', message: 'Initial import', source: 'console', basedOnRev: null, createdBy: { id: PEOPLE.maya.id, name: PEOPLE.maya.name }, createdAt: iso(Date.now()), toolChanges: Object.keys(entry.draftOps).length, yaml: '' }];
+      s.versions = [{ id: `ovl_${slug}_1`, rev: 1, hash: 'h1', message: 'Initial import', source: 'console', basedOnRev: null, createdBy: { id: PEOPLE.maya.id, name: PEOPLE.maya.name }, createdAt: iso(Date.now()), toolChanges: Object.keys(entry.draftOps).length, environments: [], yaml: '' }];
       s.specs = [{ id: `spec_${slug}_1`, rev: 1, format: seed.specFormat, title: seed.specTitle, apiVersion: null, operationCount: seed.operations, contentHash: 'c1', contentBytes: 12_000, sourceUrl: null, createdAt: iso(Date.now()), createdBy: { id: PEOPLE.maya.id, name: PEOPLE.maya.name } }];
       const build = buildRow(s, 1, []);
       const mk = (slugE: string, kind: 'dev' | 'qa' | 'prod', isMock: boolean, baseUrl: string, auth: UpstreamAuthIn): EnvironmentDetail => ({
@@ -821,6 +921,15 @@ export function contractFixtures(db: MockDb, opts: { demo?: boolean; me?: Me } =
       const d = toolDetail(x.s, x.t);
       return { ...d, overlayEntry: x.s.draft[keyOf(x.t)] ? effectiveEntry(x.s, keyOf(x.t), true) : d.overlayEntry };
     },
+    'tools.byKey': (ctx) => {
+      const s = srv(ctx);
+      if (!s) return notFound('Server');
+      const key = q(ctx).get('key') ?? '';
+      const t = s.tools.find((x) => keyOf(x) === key);
+      if (!t) return notFound('Tool');
+      const d = toolDetail(s, t);
+      return { ...d, overlayEntry: s.draft[key] ? effectiveEntry(s, key, true) : d.overlayEntry };
+    },
     'tools.search': (ctx) => {
       const s = srv(ctx);
       if (!s) return notFound('Server');
@@ -860,26 +969,44 @@ export function contractFixtures(db: MockDb, opts: { demo?: boolean; me?: Me } =
       if (!s) return notFound('Server');
       const ifMatch = ctx.request.headers.get('if-match');
       if (ifMatch && ifMatch !== draftOf(s).etag) return problem(409, 'draft_conflict', 'Draft changed', 'The draft changed since you loaded it.');
-      const b = await body<{ ops?: OverlayPatchOp[] }>(ctx);
+      const b = await body<{ ops?: OverlayPatchOp[]; yaml?: string }>(ctx);
+      if (b.yaml !== undefined) {
+        const v = validateOverlayYaml(s, b.yaml);
+        if (!v.ok) return problem(422, 'overlay_invalid', 'Invalid overlay', v.diagnostics.find((d) => d.severity === 'error')!.message, { diagnostics: v.diagnostics });
+        s.draftYaml = b.yaml;
+        s.draftRev++;
+        s.draftUpdatedAt = Date.now();
+        return draftOf(s);
+      }
       return applyOps(s, b.ops ?? []) ?? draftOf(s);
     },
     'overlays.discardDraft': (ctx) => {
       const s = srv(ctx);
       if (!s) return notFound('Server');
       s.draft = {};
+      s.draftYaml = null;
       s.draftRev++;
       return null;
     },
     'overlays.publish': async (ctx) => {
       const s = srv(ctx);
       if (!s) return notFound('Server');
-      if (!draftChanges(s).length) return problem(409, 'conflict', 'Nothing to publish', 'The draft has no changes.');
-      const b = await body<{ message: string; pinTo?: string[] }>(ctx);
-      return publish(s, b.message, b.pinTo);
+      if (managedByOf(s)) return problem(409, 'config_managed', 'Managed by neurouter.yaml', 'This overlay is managed by neurouter.yaml: commit the draft to publish it.');
+      if (!draftChanges(s).length && !s.draftYaml) return problem(409, 'conflict', 'Nothing to publish', 'The draft has no changes.');
+      const b = await body<{ message: string; pinTo?: string[]; expectedRev?: number | null; acknowledge?: string[]; fixReferences?: boolean }>(ctx);
+      const current = s.versions[0]?.rev ?? 0;
+      if (b.expectedRev !== undefined && b.expectedRev !== null && b.expectedRev !== current) return problem(409, 'overlay_conflict', 'Overlay changed', `Overlay v${current} was published after v${b.expectedRev}, which this draft is based on.`);
+      const impact = impactOf(s, b.pinTo);
+      if (impact.blocking && !b.fixReferences) return problem(422, 'overlay_rename_referenced', 'Renamed tool still referenced', 'A renamed tool is still named elsewhere.', { renames: impact.renames });
+      const missing = impact.acknowledgements.filter((a) => !(b.acknowledge ?? []).includes(a));
+      if (missing.length) return problem(422, 'overlay_ack_required', 'Acknowledge the risk changes', 'Risk changes need acknowledging.', { acknowledgements: missing });
+      return publish(s, b.message, b.pinTo, 'console', !!b.fixReferences);
     },
     'overlays.versions': (ctx) => {
       const s = srv(ctx);
-      return s ? page(s.versions.map(({ yaml: _y, ...r }) => r), ctx) : notFound('Server');
+      if (!s) return notFound('Server');
+      ensureEnvAssignments(s);
+      return page(s.versions.map(({ yaml: _y, ...r }) => r), ctx);
     },
     'overlays.getVersion': (ctx) => {
       for (const s of db.servers) {
@@ -903,16 +1030,82 @@ export function contractFixtures(db: MockDb, opts: { demo?: boolean; me?: Me } =
     'overlays.revert': async (ctx) => {
       const s = srv(ctx);
       if (!s) return notFound('Server');
-      const b = await body<{ toRev: number; message?: string }>(ctx);
-      if (!s.versions.find((v) => v.rev === b.toRev)) return notFound('Overlay version');
-      s.draft = { 'operationId:customersSearch': { description: 'Search customers.' } };
-      return publish(s, b.message ?? `Revert to v${b.toRev}`, undefined, 'revert');
+      if (managedByOf(s)) return problem(409, 'config_managed', 'Managed by neurouter.yaml', 'This overlay is managed by neurouter.yaml: revert the file instead.');
+      const b = await body<{ toRev: number; message?: string; expectedRev?: number | null }>(ctx);
+      // revision 0: no overlay (undoes the first publish)
+      const target = b.toRev === 0 ? { yaml: '' } : s.versions.find((v) => v.rev === b.toRev);
+      if (!target) return notFound('Overlay version');
+      const current = s.versions[0]?.rev ?? 0;
+      if (b.expectedRev !== undefined && b.expectedRev !== null && b.expectedRev !== current) return problem(409, 'overlay_conflict', 'Overlay changed', `Overlay v${current} was published after v${b.expectedRev}.`);
+      // the mock keeps the draft's entries (kept and rebased) and publishes the old revision's YAML
+      const kept = s.draft;
+      s.draft = {};
+      s.draftYaml = target.yaml || null;
+      const r = publish(s, b.message ?? `Revert to v${b.toRev}`, undefined, 'revert');
+      s.draft = kept;
+      return { ...r, draft: Object.keys(kept).length ? { kept: true, basedOnRev: r.revision.rev } : null };
     },
     'overlays.download': (ctx) => {
       const s = srv(ctx);
       return new HttpResponse(s ? overlayYaml(s, false) : '', { headers: { 'content-type': 'text/yaml', 'content-disposition': 'attachment; filename="overlay.yaml"' } });
     },
-    'overlays.validate': () => ({ ok: true, diagnostics: [], preview: { toolCount: 46, visibleCount: 31, lintScore: 76 } }),
+    'overlays.validate': async (ctx) => {
+      const b = await body<{ serverId: string; yaml: string }>(ctx);
+      const s = db.servers.find((x) => x.seed.id === b.serverId);
+      if (!s) return { ok: true, diagnostics: [], preview: { toolCount: 46, visibleCount: 31, lintScore: 76 } };
+      const v = validateOverlayYaml(s, b.yaml);
+      return { ...v, preview: v.ok ? { toolCount: s.tools.length, visibleCount: visibleCount(s, true), lintScore: 76 } : null };
+    },
+    'overlays.impact': async (ctx) => {
+      const s = srv(ctx);
+      if (!s) return notFound('Server');
+      const b = await body<{ ops?: OverlayPatchOp[]; pinTo?: string[] }>(ctx);
+      if (b.ops?.length) {
+        // impact of unsaved edits: apply them to a copy of the draft
+        const copy: ServerState = { ...s, draft: structuredClone(s.draft) };
+        const err = applyOps(copy, b.ops);
+        if (err) return err;
+        return impactOf(copy, b.pinTo);
+      }
+      return impactOf(s, b.pinTo);
+    },
+    'overlays.searchPreview': async (ctx) => {
+      const s = srv(ctx);
+      if (!s) return notFound('Server');
+      const b = await body<{ queries: string[]; toolKey?: string }>(ctx);
+      const rank = (withDraft: boolean, query: string) => {
+        const words = query.toLowerCase().split(/\s+/).filter((w) => w.length > 2);
+        return s.tools
+          .filter((t) => toolVisible(s, t, withDraft))
+          .map((t) => {
+            const e = effectiveEntry(s, keyOf(t), withDraft);
+            const name = e.name ?? t.name;
+            const hay = `${name.replaceAll('_', ' ')} ${e.title ?? ''} ${e.description ?? t.description}`.toLowerCase();
+            const score = words.reduce((a, w) => a + (name.includes(w) ? 2 : 0) + (hay.includes(w) ? 1 : 0) + (hay.includes(w.replace(/s$/, '')) ? 0.5 : 0), 0) / Math.max(1, words.length * 3.5);
+            return { key: keyOf(t), name, title: e.title ?? name.replaceAll('_', ' '), score: Math.round(Math.min(1, score) * 100) / 100 };
+          })
+          .filter((h) => h.score > 0)
+          .sort((x, y) => y.score - x.score || x.name.localeCompare(y.name));
+      };
+      const pos = (hits: { key: string }[]) => {
+        const i = b.toolKey ? hits.findIndex((h) => h.key === b.toolKey) : -1;
+        return i >= 0 && i < 25 ? i + 1 : null;
+      };
+      return { mode: 'hybrid', diagnostics: [], results: b.queries.map((query) => ({ query, before: pos(rank(false, query)), after: pos(rank(true, query)), top: rank(true, query).slice(0, 5) })) };
+    },
+    'overlays.selectors': (ctx) => {
+      const s = srv(ctx);
+      if (!s) return notFound('Server');
+      const tags = [...new Set(s.tools.flatMap((t) => toolRow(s, t).tags))];
+      return {
+        items: [
+          { selector: '*', kind: 'all', detail: 'Every tool' },
+          ...s.tools.map((t) => ({ selector: keyOf(t), kind: t.field ? ('graphql' as const) : ('operationId' as const), detail: t.field ? `${toolName(s, t)}` : `${t.method} ${t.path} · ${toolName(s, t)}` })),
+          ...s.tools.filter((t) => t.path).map((t) => ({ selector: `${t.method} ${t.path}`, kind: 'path' as const, detail: toolName(s, t) })),
+          ...tags.map((tag) => ({ selector: `tag:${tag}`, kind: 'tag' as const, detail: `${s.tools.filter((t) => toolRow(s, t).tags.includes(tag)).length} tools` })),
+        ],
+      };
+    },
     'overlays.preview': async (ctx) => {
       const s = srv(ctx);
       if (!s) return notFound('Server');

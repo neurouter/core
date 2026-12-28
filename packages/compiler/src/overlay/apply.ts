@@ -4,7 +4,7 @@
  * file order within each class.
  */
 import type { GraphQLSchema } from 'graphql';
-import type { ArgTransforms, CompositeBinding, Diagnostic, GraphqlBinding, HttpBinding, JsonSchema, Overlay, OverlayToolEntry, ToolDef } from '@neurouter/shared';
+import { META_TOOL_NAMES, OPS_PREFIX, type ArgTransforms, type CompositeBinding, type Diagnostic, type GraphqlBinding, type HttpBinding, type JsonSchema, type Overlay, type OverlayToolEntry, type ToolDef } from '@neurouter/shared';
 import { documentWithSelection } from '../graphql/compile-graphql.js';
 import { uniquify } from '../naming.js';
 import { clone, isObj } from '../util.js';
@@ -41,6 +41,13 @@ interface Ctx {
   diagnostics: Diagnostic[];
   graphqlSchema: GraphQLSchema | null;
   lineOf: (selector: string) => number | undefined;
+  /** tools the overlay named (`name:`), with the selector that named them last */
+  named: Map<ToolDef, string>;
+}
+
+/** Names agents already know as Neurouter's own tools: the meta-tools and the `neurouter_` ops tools. */
+export function reservedToolName(name: string): boolean {
+  return (META_TOOL_NAMES as readonly string[]).includes(name) || name.startsWith(OPS_PREFIX);
 }
 
 function props(tool: ToolDef): Record<string, JsonSchema> {
@@ -149,7 +156,10 @@ function applyArgs(tool: ToolDef, selector: string, args: NonNullable<OverlayToo
 }
 
 function applyEntry(tool: ToolDef, selector: string, e: OverlayToolEntry, ctx: Ctx): void {
-  if (e.name !== undefined) tool.name = e.name;
+  if (e.name !== undefined) {
+    tool.name = e.name;
+    ctx.named.set(tool, selector);
+  }
   if (e.title !== undefined) tool.title = e.title;
   if (e.description !== undefined) tool.description = cleanDescription(undefined, e.description, tool.description).text;
   if (e.hidden !== undefined) tool.hidden = e.hidden;
@@ -246,7 +256,7 @@ export function compositeTool(name: string, c: NonNullable<Overlay['composites']
 
 export function applyOverlay(baseTools: ToolDef[], overlay: Overlay | null, opts: { namespace: string; graphqlSchema: GraphQLSchema | null; lineOf?: (selector: string) => number | undefined }): ApplyResult {
   const diagnostics: Diagnostic[] = [];
-  const ctx: Ctx = { diagnostics, graphqlSchema: opts.graphqlSchema, lineOf: opts.lineOf ?? (() => undefined) };
+  const ctx: Ctx = { diagnostics, graphqlSchema: opts.graphqlSchema, lineOf: opts.lineOf ?? (() => undefined), named: new Map() };
   const tools = baseTools.map((t) => clone(t));
   if (!overlay) return { tools, diagnostics, orphanedOverlayKeys: [], profiles: {} };
   const originalTags = tools.map((t) => [...t.tags]);
@@ -268,6 +278,25 @@ export function applyOverlay(baseTools: ToolDef[], overlay: Overlay | null, opts
   for (const t of tools) remapSpecExamples(t);
   for (const [name, c] of Object.entries(overlay.composites ?? {})) tools.push(compositeTool(name, c, opts.namespace));
 
+  // a name the overlay gives must be free: not a Neurouter tool's, not another tool's (the spec's own clashes are
+  // suffixed with a warning, as the compiler always did; one the overlay makes is an error, so it never publishes)
+  for (const [t, sel] of ctx.named) {
+    if (reservedToolName(t.name)) diagnostics.push({ severity: 'error', code: 'overlay_name_reserved', message: `${sel}: "${t.name}" is reserved for Neurouter's own tools (search_tools, call_tool, run_script, neurouter_*); pick another name`, overlayPath: `tools["${sel}"].name`, line: ctx.lineOf(sel) });
+  }
+  for (const [name, c] of Object.entries(overlay.composites ?? {})) {
+    if (reservedToolName(name)) diagnostics.push({ severity: 'error', code: 'overlay_name_reserved', message: `composites.${name}: "${name}" is reserved for Neurouter's own tools; pick another name`, overlayPath: `composites.${name}` });
+    void c;
+  }
+  const byName = new Map<string, ToolDef[]>();
+  for (const t of tools) byName.set(t.name, [...(byName.get(t.name) ?? []), t]);
+  for (const [name, group] of byName) {
+    if (group.length < 2) continue;
+    const mine = group.filter((t) => ctx.named.has(t) || t.kind === 'composite');
+    if (!mine.length) continue;
+    const sel = ctx.named.get(mine[0]!);
+    const others = group.filter((t) => t !== mine[0]).map((t) => (t.kind === 'composite' ? `composite ${t.name}` : t.key));
+    diagnostics.push({ severity: 'error', code: 'overlay_name_collision', message: `${sel ?? `composites.${name}`}: "${name}" is already the name of ${others.join(', ')}; tool names must be unique`, overlayPath: sel ? `tools["${sel}"].name` : `composites.${name}`, ...(sel ? { line: ctx.lineOf(sel) } : {}) });
+  }
   // names may collide after renames
   const { names, collided } = uniquify(tools.map((t) => t.name));
   for (const i of collided) {

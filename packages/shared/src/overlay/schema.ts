@@ -121,7 +121,7 @@ export const Overlay = z
   .strict();
 export type Overlay = z.infer<typeof Overlay>;
 
-export const OVERLAY_TOOL_FIELDS = ['name', 'title', 'description', 'hidden', 'pinned', 'tags', 'risk', 'args', 'response', 'examples', 'readBack'] as const;
+export const OVERLAY_TOOL_FIELDS = ['name', 'title', 'description', 'hidden', 'pinned', 'deprecated', 'tags', 'risk', 'args', 'response', 'examples', 'readBack'] as const;
 export const OverlayToolField = z.enum(OVERLAY_TOOL_FIELDS);
 export type OverlayToolField = z.infer<typeof OverlayToolField>;
 

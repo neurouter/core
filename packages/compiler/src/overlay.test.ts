@@ -131,10 +131,21 @@ profiles:
     expect(r.diagnostics.some((d) => d.code === 'profile_unknown_tool')).toBe(true);
   });
 
-  it('suffixes names that collide after renames', async () => {
+  it('a rename onto another tool\'s name is an error (overlay_name_collision), with the selector\'s line', async () => {
     const r = await compileText(NOTES_SPEC, `overlay: 1\ntools:\n  "operationId:getNote": { name: list_notes }\n`);
-    expect(r.tools.map((t) => t.name)).toContain('list_notes_2');
-    expect(r.diagnostics.some((d) => d.code === 'name_collision')).toBe(true);
+    const d = r.diagnostics.find((x) => x.code === 'overlay_name_collision');
+    expect(d).toMatchObject({ severity: 'error', line: 3, overlayPath: 'tools["operationId:getNote"].name' });
+    expect(d!.message).toContain('list_notes');
+    expect(r.diagnostics.some((x) => x.code === 'name_collision')).toBe(true);
+  });
+
+  it('a reserved name (meta-tool or neurouter_*) is an error (overlay_name_reserved)', async () => {
+    for (const name of ['search_tools', 'run_script', 'neurouter_whoami']) {
+      const r = await compileText(NOTES_SPEC, `overlay: 1\ntools:\n  "operationId:getNote": { name: ${name} }\n`);
+      expect(r.diagnostics.find((x) => x.code === 'overlay_name_reserved'), name).toMatchObject({ severity: 'error', line: 3 });
+    }
+    const ok = await compileText(NOTES_SPEC, `overlay: 1\ntools:\n  "operationId:getNote": { name: fetch_note }\n`);
+    expect(ok.diagnostics.filter((x) => x.severity === 'error')).toEqual([]);
   });
 
   it('sets the idempotency header on HTTP tools', async () => {
@@ -167,5 +178,25 @@ describe('parseOverlay', () => {
   });
   it('rejects invalid tool names', () => {
     expect(parseOverlay('overlay: 1\ntools:\n  "*": { name: Bad-Name }\n').overlay).toBeNull();
+  });
+});
+
+describe('overlay editor support', () => {
+  it('lists selectors of a compiled tool set for completion: *, operationId:, METHOD path, tag:', async () => {
+    const { overlaySelectors } = await import('./overlay/selectors.js');
+    const r = await compileText(NOTES_SPEC);
+    const s = overlaySelectors(r.tools);
+    expect(s[0]).toEqual({ selector: '*', kind: 'all', detail: 'every tool' });
+    expect(s.find((x) => x.selector === 'operationId:getNote')).toMatchObject({ kind: 'operationId', detail: 'get_note' });
+    expect(s.some((x) => x.kind === 'path' && /^GET \//.test(x.selector))).toBe(true);
+    expect(new Set(s.map((x) => x.selector)).size).toBe(s.length);
+  });
+
+  it('`deprecated` is a patch-op field and reaches the compiled tool', async () => {
+    const { applyOverlayPatch } = await import('./overlay/patch.js');
+    const y = applyOverlayPatch('overlay: 1\n', [{ op: 'set', selector: 'operationId:getNote', field: 'deprecated', value: true }]).yaml;
+    expect(y).toContain('deprecated: true');
+    const r = await compileText(NOTES_SPEC, y);
+    expect(tool(r, 'get_note').deprecated).toBe(true);
   });
 });

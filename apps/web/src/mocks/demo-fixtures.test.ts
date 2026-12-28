@@ -13,7 +13,7 @@ describe('demo fixtures', () => {
     'audit.get': 'aud_admin_0', 'evals.suite': 'suite_acme-orders_2', 'jobs.get': 'job_audit_verify', 'specs.diff': 'spec_acme-orders_3',
     'policies.getEnv': 'env_acme-orders_prod', 'policies.envRevisions': 'env_acme-orders_prod', 'policies.envRevision': 'env_acme-orders_prod', 'policies.envDraft': 'env_acme-orders_prod',
   };
-  const query: Record<string, string> = { 'evals.compare': '?base=run_14&head=run_18', 'overlays.diff': '?from=4&to=draft', 'specs.diff': '?against=spec_acme-orders_2', 'tools.search': '?q=refund', 'tools.searchAll': '?q=order', 'tools.diff': '?against=bld_acme-orders_3', 'metrics.timeseries': '?metric=calls' };
+  const query: Record<string, string> = { 'evals.compare': '?base=run_14&head=run_18', 'overlays.diff': '?from=4&to=draft', 'specs.diff': '?against=spec_acme-orders_2', 'tools.search': '?q=refund', 'tools.byKey': '?key=operationId%3AcustomersSearch', 'tools.searchAll': '?q=order', 'tools.diff': '?against=bld_acme-orders_3', 'metrics.timeseries': '?metric=calls' };
   const db = createDb({ speed: 0 });
   const fixtures = contractFixtures(db);
   for (const { key, def } of ALL_ENDPOINTS) {

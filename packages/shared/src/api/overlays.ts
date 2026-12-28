@@ -19,6 +19,8 @@ export const OverlayRevisionRow = z.object({
   createdAt: IsoDateTime,
   /** Number of tools whose agent-visible definition this revision changed. */
   toolChanges: z.number().int().nonnegative(),
+  /** Slugs of the environments that run this revision now (matched by overlay content, newest revision first). */
+  environments: z.array(z.string()).default([]),
 });
 export type OverlayRevisionRow = z.infer<typeof OverlayRevisionRow>;
 
@@ -31,6 +33,10 @@ export type OverlayValidation = z.infer<typeof OverlayValidation>;
 export const OverlayPreviewCounts = z.object({ toolCount: z.number().int(), visibleCount: z.number().int(), lintScore: z.number().int().min(0).max(100) });
 export type OverlayPreviewCounts = z.infer<typeof OverlayPreviewCounts>;
 
+/** Where a file-managed overlay is defined: the `neurouter.yaml` entry and the overlay file it names. */
+export const OverlayManagedBy = z.object({ kind: z.literal('file'), path: z.string(), line: z.number().int().nullable(), overlayPath: z.string().nullable() });
+export type OverlayManagedBy = z.infer<typeof OverlayManagedBy>;
+
 /** The server's overlay draft. Empty draft = the published YAML (`changeCount: 0`). `etag` is also the `ETag` header. */
 export const OverlayDraft = z.object({
   yaml: z.string(),
@@ -40,8 +46,15 @@ export const OverlayDraft = z.object({
   etag: z.string(),
   validation: OverlayValidation,
   preview: OverlayPreviewCounts,
-  /** True when the overlay is file-managed (publish disabled; download and commit instead). */
+  /** True when the overlay is file-managed (publish disabled; download and commit instead). Kept one release; read `managedBy`. */
   fileManaged: z.boolean(),
+  /** The file that manages the overlay (publish and revert refused; export the draft and commit it), or null. */
+  managedBy: OverlayManagedBy.nullable().default(null),
+  /**
+   * File-managed only: the published revision differs from the overlay file (e.g. published by another path before
+   * this check existed). Config sync does not revert it; the next change to the file replaces it.
+   */
+  fileDrift: z.object({ publishedRev: z.number().int().nullable() }).nullable().default(null),
   updatedAt: IsoDateTime.nullable(),
   updatedBy: Ref.nullable(),
 });
@@ -55,13 +68,51 @@ export const OverlayPublish = z.object({
   message: z.string().min(1).max(500),
   /** Environment ids to pin the new build to; default: the server's dev/qa environments (prod never by default). */
   pinTo: z.array(Id).optional(),
+  /**
+   * The published revision the draft was based on (0: none yet). A publish from another path in between (revert,
+   * suggestion, config sync) answers 409 `overlay_conflict` instead of overwriting it. Absent: not checked.
+   */
+  expectedRev: z.number().int().min(0).nullable().optional(),
+  /** Ids of the impact warnings the author consents to (`OverlayImpact.acknowledgements`); 422 `overlay_ack_required` otherwise. */
+  acknowledge: z.array(z.string().max(200)).max(200).optional(),
+  /**
+   * Also update what still names a renamed tool (shorthand policies, native Cedar `Action::` ids, write allow-lists,
+   * kill switches, pinned tools, overlay profiles), published together with the overlay or not at all. Without it, a
+   * rename that is still referenced answers 422 `overlay_rename_referenced`.
+   */
+  fixReferences: z.boolean().optional(),
 });
 export type OverlayPublish = z.infer<typeof OverlayPublish>;
 
-export const OverlayPublishResult = z.object({ revision: OverlayRevisionRow, build: BuildRow, pinnedEnvironments: z.array(z.object({ id: Id, slug: z.string() })) });
+/** Why an environment did not move to the new build. */
+export const EnvironmentNotMovedReason = z.enum(['prod_manual', 'policy_blocked', 'not_selected']);
+export const OverlayEnvironmentOutcome = z.object({ id: Id, slug: z.string(), kind: z.string(), moved: z.boolean(), reason: EnvironmentNotMovedReason.optional() });
+export type OverlayEnvironmentOutcome = z.infer<typeof OverlayEnvironmentOutcome>;
+
+export const OverlayPublishResult = z.object({
+  revision: OverlayRevisionRow,
+  build: BuildRow,
+  pinnedEnvironments: z.array(z.object({ id: Id, slug: z.string() })),
+  /** Every environment of the server: whether it runs the new build now, and why not. */
+  environments: z.array(OverlayEnvironmentOutcome).default([]),
+  /** Non-blocking findings of the publish (orphaned selectors, string references to a renamed tool, …). */
+  warnings: z.array(Diagnostic).default([]),
+  /** References updated with `fixReferences` (one line each). */
+  fixed: z.array(z.string()).default([]),
+  /** The draft after a revert or a suggestion publish: kept and rebased onto the new revision. */
+  draft: z.object({ kept: z.boolean(), basedOnRev: z.number().int().nullable() }).nullable().default(null),
+});
 export type OverlayPublishResult = z.infer<typeof OverlayPublishResult>;
 
-export const OverlayRevert = z.object({ toRev: z.number().int().min(1), message: z.string().min(1).max(500).optional() });
+export const OverlayRevert = z.object({
+  /** The revision to publish again; 0: no overlay at all (undoes the first publish). */
+  toRev: z.number().int().min(0),
+  message: z.string().min(1).max(500).optional(),
+  /** The published revision the revert is based on (409 `overlay_conflict` when another publish came first). */
+  expectedRev: z.number().int().min(0).nullable().optional(),
+  /** Keep the current draft and rebase it onto the new revision (default true); false discards it. */
+  keepDraft: z.boolean().optional(),
+});
 export type OverlayRevert = z.infer<typeof OverlayRevert>;
 
 /** `rev` number or `draft`. */
@@ -94,6 +145,83 @@ export const OverlayToolPreview = z.object({
 });
 export type OverlayToolPreview = z.infer<typeof OverlayToolPreview>;
 
+/* ------------------------------------------------------------------ impact, search preview, selectors (overlay editor) */
+
+export const OverlayImpactBody = z.object({ ops: z.array(OverlayPatchOp).max(200).optional(), pinTo: z.array(Id).optional() });
+export type OverlayImpactBody = z.infer<typeof OverlayImpactBody>;
+
+/** What still names a renamed tool. `blocking`: the publish is refused until it is fixed (`fixReferences`). */
+export const RenameReference = z.object({
+  kind: z.enum(['policy_shorthand', 'policy_cedar_action', 'policy_cedar_string', 'write_allowlist', 'kill_switch', 'exposure_pinned', 'overlay_profile']),
+  blocking: z.boolean(),
+  /** One line naming where (`env dev · rule no-delete`, `kill switch petstore/dev/delete_pet`). */
+  detail: z.string(),
+  environment: z.object({ id: Id, slug: z.string() }).nullable(),
+  /** `fixReferences` can update it. */
+  fixable: z.boolean(),
+});
+export type RenameReference = z.infer<typeof RenameReference>;
+
+export const OverlayRename = z.object({ key: z.string(), from: z.string(), to: z.string(), references: z.array(RenameReference) });
+export type OverlayRename = z.infer<typeof OverlayRename>;
+
+export const OverlayRiskChange = z.object({
+  key: z.string(),
+  name: z.string(),
+  field: z.enum(['readOnly', 'write', 'destructive', 'idempotent', 'openWorld']),
+  from: z.boolean(),
+  to: z.boolean(),
+  /** One line per effect (policies whose outcome can change, write confirmation, dry runs). */
+  effects: z.array(z.string()),
+  /** Set when the change needs explicit consent: pass it in `OverlayPublish.acknowledge`. */
+  acknowledgement: z.string().nullable(),
+});
+export type OverlayRiskChange = z.infer<typeof OverlayRiskChange>;
+
+export const OverlayImpact = z.object({
+  renames: z.array(OverlayRename),
+  riskChanges: z.array(OverlayRiskChange),
+  /** Every environment: whether it would move to the published build, and why not. */
+  environments: z.array(OverlayEnvironmentOutcome),
+  counts: z.object({ before: OverlayPreviewCounts, after: OverlayPreviewCounts }),
+  /** A blocking reference exists (publish needs `fixReferences`, or the reference fixed first). */
+  blocking: z.boolean(),
+  /** Acknowledgement ids a publish must carry. */
+  acknowledgements: z.array(z.string()),
+  diagnostics: z.array(Diagnostic),
+});
+export type OverlayImpact = z.infer<typeof OverlayImpact>;
+
+export const OverlaySearchPreviewBody = z.object({
+  queries: z.array(z.string().trim().min(1).max(500)).min(1).max(5),
+  /** Extra ops on top of the draft (unsaved form edits). */
+  ops: z.array(OverlayPatchOp).max(50).optional(),
+  /** The tool whose rank is reported (its stable key); absent: only the top results. */
+  toolKey: z.string().max(500).optional(),
+  environmentId: Id.optional(),
+});
+export type OverlaySearchPreviewBody = z.infer<typeof OverlaySearchPreviewBody>;
+
+export const SearchPreviewHit = z.object({ key: z.string(), name: z.string(), title: z.string(), score: z.number() });
+export const OverlaySearchPreview = z.object({
+  /** `keyword` when the embedding model is off or not ready (vectors are not used). */
+  mode: z.enum(['hybrid', 'keyword']),
+  results: z.array(
+    z.object({
+      query: z.string(),
+      /** 1-based rank of `toolKey` among the results (null: not in the first 25). */
+      before: z.number().int().nullable(),
+      after: z.number().int().nullable(),
+      top: z.array(SearchPreviewHit),
+    }),
+  ),
+  diagnostics: z.array(Diagnostic),
+});
+export type OverlaySearchPreview = z.infer<typeof OverlaySearchPreview>;
+
+export const OverlaySelector = z.object({ selector: z.string(), kind: z.enum(['operationId', 'path', 'graphql', 'tag', 'all']), detail: z.string() });
+export type OverlaySelector = z.infer<typeof OverlaySelector>;
+
 const ServerIdParams = z.object({ id: Id });
 
 export const overlayEndpoints = {
@@ -111,7 +239,7 @@ export const overlayEndpoints = {
   }),
   publish: endpoint({
     method: 'POST', path: '/api/servers/:id/overlay/publish', kind: 'json', access: ['overlays:write'],
-    summary: 'Publish the draft as a new overlay revision and build (If-Match required; 409 draft_conflict / config_managed; 422 build_failed)', params: ServerIdParams, body: OverlayPublish, response: OverlayPublishResult,
+    summary: 'Publish the draft as a new overlay revision and build (If-Match required; 409 draft_conflict / overlay_conflict / config_managed; 422 build_failed / overlay_rename_referenced / overlay_ack_required)', params: ServerIdParams, body: OverlayPublish, response: OverlayPublishResult,
   }),
   versions: endpoint({
     method: 'GET', path: '/api/servers/:id/overlay/versions', kind: 'json', access: ['tools:read'],
@@ -127,7 +255,7 @@ export const overlayEndpoints = {
   }),
   revert: endpoint({
     method: 'POST', path: '/api/servers/:id/overlay/revert', kind: 'json', access: ['overlays:write'],
-    summary: 'Publish an older revision as a new revision (source: revert)', params: ServerIdParams, body: OverlayRevert, response: OverlayPublishResult,
+    summary: 'Publish an older revision as a new revision (source: revert; keeps and rebases the draft; 409 overlay_conflict / config_managed)', params: ServerIdParams, body: OverlayRevert, response: OverlayPublishResult,
   }),
   download: endpoint({
     method: 'GET', path: '/api/servers/:id/overlay/download', kind: 'download', access: ['tools:read'],
@@ -140,5 +268,17 @@ export const overlayEndpoints = {
   preview: endpoint({
     method: 'POST', path: '/api/servers/:id/overlay/preview', kind: 'json', access: ['tools:read'],
     summary: 'Preview one tool with the draft (+ ops) applied: agent view, shaped sample, token estimates (allowed in demo)', params: ServerIdParams, body: OverlayToolPreviewBody, response: OverlayToolPreview,
+  }),
+  impact: endpoint({
+    method: 'POST', path: '/api/servers/:id/overlay/impact', kind: 'json', access: ['tools:read'],
+    summary: 'What publishing the draft (+ ops) would change: renames and what still names them, risk changes and their effects, environments that would or would not move', params: ServerIdParams, body: OverlayImpactBody, response: OverlayImpact,
+  }),
+  searchPreview: endpoint({
+    method: 'POST', path: '/api/servers/:id/overlay/search-preview', kind: 'json', access: ['tools:read'],
+    summary: 'search_tools ranks for up to 5 queries before and after the draft (+ ops), on a temporary build', params: ServerIdParams, body: OverlaySearchPreviewBody, response: OverlaySearchPreview,
+  }),
+  selectors: endpoint({
+    method: 'GET', path: '/api/servers/:id/overlay/selectors', kind: 'json', access: ['tools:read'],
+    summary: 'Overlay selectors of the current spec (editor completion): operationIds, METHOD paths, GraphQL fields, tags', params: ServerIdParams, response: z.object({ items: z.array(OverlaySelector) }),
   }),
 } as const;

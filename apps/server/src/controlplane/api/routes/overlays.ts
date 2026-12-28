@@ -1,19 +1,23 @@
 import type { FastifyInstance, FastifyRequest } from 'fastify';
-import { applyOverlayPatch, COMPILER_VERSION, diffOverlays, parseOverlay, shapeResponse } from '@neurouter/compiler';
+import { applyOverlayPatch, COMPILER_VERSION, diffOverlays, overlaySelectors, parseOverlay, shapeResponse } from '@neurouter/compiler';
 import { api, type Diagnostic, type OverlayDraft, type ToolDef } from '@neurouter/shared';
 import { toIso } from '../../../kernel/lib/clock.js';
 import { sha256Hex } from '../../../kernel/lib/crypto.js';
 import { AppError } from '../../../kernel/lib/errors.js';
 import { parseJsonColumn, toJsonColumn } from '../../../kernel/lib/json.js';
 import { clampLimit, decodeCursor, toPage } from '../../../kernel/lib/pagination.js';
-import { requireUser, tenantOf } from '../../auth/guards.js';
+import { canDo, requireUser, tenantOf } from '../../auth/guards.js';
+import { withoutPolicyNames } from '../../servers/overlay-impact.js';
 import type { ServerRowDb } from '../../servers/servers.service.js';
 import type { ApiContext } from '../context.js';
+import { OVERLAY_EVENTS, OverlayPublisher } from '../overlay-publisher.js';
 import { route } from '../routes.js';
 import { serverOr404 } from './servers.js';
 import { agentView, viewEnvironment } from './tools.js';
 
 const EMPTY = 'overlay: 1\n';
+/** Search previews per tenant and minute (each may write a temporary build). */
+export const SEARCH_PREVIEW_PER_MINUTE = 30;
 const tokens = (v: unknown) => Math.ceil(Buffer.byteLength(JSON.stringify(v ?? null) ?? '', 'utf8') / 4);
 
 /** Overlay drafts → publish (§14.6): YAML on the server, structured patch ops (comment-preserving), ETag/If-Match. */
@@ -76,10 +80,16 @@ export class OverlayDrafts {
       etag: this.etag(cur.yaml, cur.basedOnRev),
       validation: { ok: val.ok, diagnostics: val.diagnostics },
       preview: val.preview ?? { toolCount: 0, visibleCount: 0, lintScore: 0 },
-      fileManaged: Boolean(s.overlay_path) && s.managed_by === 'file' && this.c.config.configMode !== 'console',
+      fileManaged: this.fileManaged(s),
+      managedBy: this.fileManaged(s) ? { kind: 'file', path: s.config_path ?? 'neurouter.yaml', line: s.config_line ?? null, overlayPath: s.overlay_path } : null,
+      fileDrift: this.fileManaged(s) && s.overlay_file_hash && sha256Hex(cur.pub.yaml) !== s.overlay_file_hash ? { publishedRev: cur.pub.rev } : null,
       updatedAt: cur.updatedAt ? toIso(cur.updatedAt) : null,
       updatedBy: await this.c.views.userRef(cur.updatedBy),
     };
+  }
+
+  fileManaged(s: ServerRowDb): boolean {
+    return Boolean(s.overlay_path) && s.managed_by === 'file' && this.c.config.configMode !== 'console';
   }
 
   checkIfMatch(req: FastifyRequest, expected: string): void {
@@ -93,28 +103,16 @@ export class OverlayDrafts {
     const changes = diffOverlays(pub.yaml, yaml);
     const row = { yaml, based_on_rev: basedOnRev, change_count: changes.length, changes: toJsonColumn(changes), updated_by: userId, updated_at: this.c.clock.now() };
     await this.c.dbs.main.db.insertInto('overlay_drafts').values({ server_id: s.id, tenant_id: s.tenant_id, ...row }).onConflict((oc) => oc.column('server_id').doUpdateSet(row)).execute();
+    // open editors of the same server reload the shared draft
+    await this.c.coord.publish(OVERLAY_EVENTS, { tenantId: s.tenant_id, event: 'overlay.draft_changed', serverId: s.id }).catch(() => undefined);
   }
-}
-
-async function publishResult(c: ApiContext, revisionId: string, buildId: string, pinTo: string[] | undefined) {
-  const db = c.dbs.main.db;
-  // tenant-scope: child-of-scoped (revision and build just published for a tenant-scoped server)
-  const rev = await db.selectFrom('overlay_revisions').selectAll().where('id', '=', revisionId).executeTakeFirstOrThrow();
-  // tenant-scope: child-of-scoped (revision and build just published for a tenant-scoped server)
-  const b = await db.selectFrom('builds').selectAll().where('id', '=', buildId).executeTakeFirstOrThrow();
-  // tenant-scope: child-of-scoped (revision and build just published for a tenant-scoped server)
-  const pinned = await db.selectFrom('environments').select(['id', 'slug']).where('build_id', '=', buildId).execute();
-  void pinTo;
-  return { revision: await c.views.overlayRow(rev), build: await c.views.buildRow(b), pinnedEnvironments: pinned };
 }
 
 /** `overlays.*` (§14.6, §14.15). */
 export async function overlayRoutes(app: FastifyInstance, c: ApiContext): Promise<void> {
   const db = c.dbs.main.db;
   const drafts = new OverlayDrafts(c);
-  const fileOverlayGuard = (s: ServerRowDb) => {
-    if (s.overlay_path && s.managed_by === 'file' && c.config.configMode !== 'console') throw new AppError('config_managed', 'The overlay is file-managed: download overlay.yaml and commit it', { extensions: { configPath: s.config_path ?? s.overlay_path, configLine: s.config_line ?? null } });
-  };
+  const publisher = new OverlayPublisher(c);
   const withEtag = async (reply: { header: (k: string, v: string) => unknown }, s: ServerRowDb) => {
     const out = await drafts.view(s);
     reply.header('etag', out.etag);
@@ -145,22 +143,106 @@ export async function overlayRoutes(app: FastifyInstance, c: ApiContext): Promis
 
   route(app, 'overlays.discardDraft', api.overlays.discardDraft, async (req) => {
     const s = await serverOr404(c, req, req.params.id);
+    const d = await db.selectFrom('overlay_drafts').select(['change_count', 'based_on_rev']).where('tenant_id', '=', tenantOf(req)).where('server_id', '=', s.id).executeTakeFirst();
     await db.deleteFrom('overlay_drafts').where('tenant_id', '=', tenantOf(req)).where('server_id', '=', s.id).execute();
+    if (d) {
+      c.audit.admin({ tenantId: tenantOf(req), actorUserId: requireUser(req).id, action: 'overlay.draft_discard', targetType: 'server', targetId: s.id, serverId: s.id, before: { basedOnRev: d.based_on_rev, changeCount: d.change_count } });
+      await publisher.emit(tenantOf(req), { event: 'overlay.draft_changed', serverId: s.id });
+    }
   });
 
   route(app, 'overlays.publish', api.overlays.publish, async (req) => {
     const u = requireUser(req);
     const s = await serverOr404(c, req, req.params.id);
-    fileOverlayGuard(s);
+    publisher.assertConsoleManaged(s);
     const cur = await drafts.current(s);
     drafts.checkIfMatch(req, drafts.etag(cur.yaml, cur.basedOnRev));
-    if (req.body.pinTo) {
-      const own = await db.selectFrom('environments').where('tenant_id', '=', tenantOf(req)).select('id').where('server_id', '=', s.id).where('id', 'in', req.body.pinTo.length ? req.body.pinTo : ['-']).execute();
-      if (own.length !== req.body.pinTo.length) throw AppError.validation('pinTo contains environments of another server', [{ path: ['pinTo'], message: 'unknown environment', code: 'environment_mismatch' }]);
+    // the draft was based on a revision: another publish since then (revert, suggestion, config sync) is not overwritten
+    const expectedRev = req.body.expectedRev !== undefined ? req.body.expectedRev : cur.updatedAt !== null ? (cur.basedOnRev ?? 0) : undefined;
+    return publisher.publish(s, {
+      yaml: cur.yaml,
+      message: req.body.message,
+      source: 'console',
+      actorUserId: u.id,
+      ...(expectedRev !== undefined ? { expectedRev } : {}),
+      ...(req.body.acknowledge ? { acknowledge: req.body.acknowledge } : {}),
+      ...(req.body.fixReferences ? { fixReferences: true } : {}),
+      ...(req.body.pinTo ? { pinTo: req.body.pinTo } : {}),
+      draft: 'delete',
+      audit: 'overlay.publish',
+    });
+  });
+
+  /** The draft with the request's unsaved ops applied (a 422 for ops that do not apply). */
+  const draftWith = async (s: ServerRowDb, ops: readonly unknown[] | undefined): Promise<string> => {
+    const cur = await drafts.current(s);
+    if (!ops?.length) return cur.yaml;
+    try {
+      return applyOverlayPatch(cur.yaml, ops as never).yaml;
+    } catch (err) {
+      throw new AppError('overlay_invalid', (err as Error).message, { extensions: { diagnostics: [] } });
     }
-    const out = await c.servers.publishOverlay(tenantOf(req), s.id, cur.yaml, { message: req.body.message, source: 'console', createdBy: u.id, basedOnRev: cur.basedOnRev, ...(req.body.pinTo ? { pinTo: req.body.pinTo } : {}) });
-    await db.deleteFrom('overlay_drafts').where('tenant_id', '=', tenantOf(req)).where('server_id', '=', s.id).execute();
-    return publishResult(c, out.revisionId, out.build.build.id, req.body.pinTo);
+  };
+
+  route(app, 'overlays.impact', api.overlays.impact, async (req) => {
+    const s = await serverOr404(c, req, req.params.id);
+    const { input: _input, ...impact } = await publisher.impact(s, await draftWith(s, req.body.ops), req.body.pinTo ? { pinTo: req.body.pinTo } : {});
+    // the endpoint needs tools:read; which policy rules name a tool is for those who can read policies
+    return canDo(req, 'policies:read') ? impact : withoutPolicyNames(impact);
+  });
+
+  route(app, 'overlays.searchPreview', api.overlays.searchPreview, async (req) => {
+    const u = requireUser(req);
+    const s = await serverOr404(c, req, req.params.id);
+    if (!s.current_spec_revision_id || !s.latest_build_id) throw AppError.conflict('The server has no build yet');
+    // each preview may compile the whole spec into a temporary build (and embed its changed tools): bounded per tenant
+    if (c.rateLimit) {
+      const r = await c.rateLimit.take(`overlay-search-preview:${tenantOf(req)}`, { capacity: SEARCH_PREVIEW_PER_MINUTE, refillPerMs: SEARCH_PREVIEW_PER_MINUTE / 60_000 });
+      if (!r.allowed) throw AppError.rateLimited(Math.max(1, Math.ceil(r.retryAfterMs / 1000)));
+    }
+    const yaml = await draftWith(s, req.body.ops);
+    const diagnostics: Diagnostic[] = parseOverlay(yaml).diagnostics.filter((d) => d.severity === 'error');
+    // the environment whose build is "before" (default: the console's view environment of the latest build)
+    let envId = req.body.environmentId ?? null;
+    if (envId) {
+      const own = await db.selectFrom('environments').select('id').where('tenant_id', '=', tenantOf(req)).where('server_id', '=', s.id).where('id', '=', envId).executeTakeFirst();
+      if (!own) throw AppError.notFound('Environment');
+    } else envId = await viewEnvironment(c, tenantOf(req), s.id, s.latest_build_id);
+    if (!envId) throw AppError.conflict('No active environment runs the latest build');
+    const env = await db.selectFrom('environments').select(['build_id']).where('tenant_id', '=', tenantOf(req)).where('id', '=', envId).executeTakeFirstOrThrow();
+    const beforeId = env.build_id ?? s.latest_build_id;
+    // the draft as a temporary build (reused when it compiles to an existing one); its vectors are copied or embedded
+    // before the build returns, so the preview ranks with embeddings when the model is ready
+    let afterId: string | null = null;
+    if (!diagnostics.length) {
+      const b = await c.builds.build(s.id, s.current_spec_revision_id, null, { temporary: true, overlayYaml: yaml });
+      if (b.build.status === 'ok') afterId = b.build.id;
+      else diagnostics.push(...b.info.diagnostics.filter((d) => d.severity === 'error'));
+    }
+    const keysOf = async (buildId: string) => new Map((await db.selectFrom('tools').select(['name', 'key']).where('tenant_id', '=', tenantOf(req)).where('build_id', '=', buildId).execute()).map((t) => [t.name, t.key]));
+    const beforeKeys = await keysOf(beforeId);
+    const afterKeys = afterId ? await keysOf(afterId) : beforeKeys;
+    const rank = (hits: Array<{ name: string }> | undefined, keys: Map<string, string>) => {
+      if (!req.body.toolKey || !hits) return null;
+      const i = hits.findIndex((h) => keys.get(h.name) === req.body.toolKey);
+      return i >= 0 ? i + 1 : null;
+    };
+    let mode: 'hybrid' | 'keyword' = 'keyword';
+    const results = [];
+    for (const q of req.body.queries) {
+      const before = await c.ports.searchBuild(tenantOf(req), envId, beforeId, q, 25, u.id);
+      const after = afterId ? await c.ports.searchBuild(tenantOf(req), envId, afterId, q, 25, u.id) : before;
+      if ((after ?? before)?.mode === 'hybrid') mode = 'hybrid';
+      const top = (after?.tools ?? []).slice(0, 5).map((t) => ({ key: afterKeys.get(t.name) ?? t.name, name: t.name, title: t.title, score: t.score }));
+      results.push({ query: q, before: rank(before?.tools, beforeKeys), after: rank(after?.tools, afterKeys), top });
+    }
+    return { mode, results, diagnostics };
+  });
+
+  route(app, 'overlays.selectors', api.overlays.selectors, async (req) => {
+    const s = await serverOr404(c, req, req.params.id);
+    const tools = s.latest_build_id ? await c.builds.tools(s.latest_build_id) : (await c.builds.compileWith(s.id, (await drafts.published(s)).yaml)).tools;
+    return { items: overlaySelectors(tools) };
   });
 
   route(app, 'overlays.versions', api.overlays.versions, async (req) => {
@@ -210,12 +292,21 @@ export async function overlayRoutes(app: FastifyInstance, c: ApiContext): Promis
   route(app, 'overlays.revert', api.overlays.revert, async (req) => {
     const u = requireUser(req);
     const s = await serverOr404(c, req, req.params.id);
-    fileOverlayGuard(s);
+    publisher.assertConsoleManaged(s);
     const yaml = await yamlAt(s, req.body.toRev);
-    const cur = await drafts.published(s);
-    const out = await c.servers.publishOverlay(tenantOf(req), s.id, yaml, { message: req.body.message ?? `Revert to v${req.body.toRev}`, source: 'revert', createdBy: u.id, basedOnRev: cur.rev });
-    await db.deleteFrom('overlay_drafts').where('tenant_id', '=', tenantOf(req)).where('server_id', '=', s.id).execute();
-    return publishResult(c, out.revisionId, out.build.build.id, undefined);
+    return publisher.publish(s, {
+      yaml,
+      message: req.body.message ?? (req.body.toRev === 0 ? 'Remove the overlay' : `Revert to v${req.body.toRev}`),
+      source: 'revert',
+      actorUserId: u.id,
+      ...(req.body.expectedRev !== undefined ? { expectedRev: req.body.expectedRev } : {}),
+      // a revert restores names the policies may have followed since: they keep both names, nothing to block
+      fixReferences: true,
+      acknowledge: (await publisher.impact(s, yaml)).acknowledgements,
+      draft: req.body.keepDraft === false ? 'delete' : 'rebase',
+      audit: 'overlay.revert',
+      auditExtra: { toRev: req.body.toRev },
+    });
   });
 
   route(app, 'overlays.download', api.overlays.download, async (req, reply) => {

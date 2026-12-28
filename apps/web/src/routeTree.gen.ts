@@ -43,6 +43,7 @@ import { Route as AppServersServerIdSettingsRouteImport } from './routes/_app/se
 import { Route as AppServersServerIdSpecRouteImport } from './routes/_app/servers/$serverId/spec'
 import { Route as AppServersServerIdToolsIndexRouteImport } from './routes/_app/servers/$serverId/tools/index'
 import { Route as AppServersServerIdToolsToolIdRouteImport } from './routes/_app/servers/$serverId/tools/$toolId'
+import { Route as AppServersServerIdToolsByKeyKeyRouteImport } from './routes/_app/servers/$serverId/tools/by-key.$key'
 
 const AppRoute = AppRouteImport.update({
   id: '/_app',
@@ -219,6 +220,12 @@ const AppServersServerIdToolsToolIdRoute =
     path: '/tools/$toolId',
     getParentRoute: () => AppServersServerIdRouteRoute,
   } as any)
+const AppServersServerIdToolsByKeyKeyRoute =
+  AppServersServerIdToolsByKeyKeyRouteImport.update({
+    id: '/tools/by-key/$key',
+    path: '/tools/by-key/$key',
+    getParentRoute: () => AppServersServerIdRouteRoute,
+  } as any)
 
 export interface FileRoutesByFullPath {
   '/': typeof AppIndexRoute
@@ -254,6 +261,7 @@ export interface FileRoutesByFullPath {
   '/servers/$serverId/': typeof AppServersServerIdIndexRoute
   '/servers/$serverId/tools/$toolId': typeof AppServersServerIdToolsToolIdRoute
   '/servers/$serverId/tools/': typeof AppServersServerIdToolsIndexRoute
+  '/servers/$serverId/tools/by-key/$key': typeof AppServersServerIdToolsByKeyKeyRoute
 }
 export interface FileRoutesByTo {
   '/invite': typeof InviteRoute
@@ -288,6 +296,7 @@ export interface FileRoutesByTo {
   '/servers/$serverId': typeof AppServersServerIdIndexRoute
   '/servers/$serverId/tools/$toolId': typeof AppServersServerIdToolsToolIdRoute
   '/servers/$serverId/tools': typeof AppServersServerIdToolsIndexRoute
+  '/servers/$serverId/tools/by-key/$key': typeof AppServersServerIdToolsByKeyKeyRoute
 }
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
@@ -325,6 +334,7 @@ export interface FileRoutesById {
   '/_app/servers/$serverId/': typeof AppServersServerIdIndexRoute
   '/_app/servers/$serverId/tools/$toolId': typeof AppServersServerIdToolsToolIdRoute
   '/_app/servers/$serverId/tools/': typeof AppServersServerIdToolsIndexRoute
+  '/_app/servers/$serverId/tools/by-key/$key': typeof AppServersServerIdToolsByKeyKeyRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
@@ -362,6 +372,7 @@ export interface FileRouteTypes {
     | '/servers/$serverId/'
     | '/servers/$serverId/tools/$toolId'
     | '/servers/$serverId/tools/'
+    | '/servers/$serverId/tools/by-key/$key'
   fileRoutesByTo: FileRoutesByTo
   to:
     | '/invite'
@@ -396,6 +407,7 @@ export interface FileRouteTypes {
     | '/servers/$serverId'
     | '/servers/$serverId/tools/$toolId'
     | '/servers/$serverId/tools'
+    | '/servers/$serverId/tools/by-key/$key'
   id:
     | '__root__'
     | '/_app'
@@ -432,6 +444,7 @@ export interface FileRouteTypes {
     | '/_app/servers/$serverId/'
     | '/_app/servers/$serverId/tools/$toolId'
     | '/_app/servers/$serverId/tools/'
+    | '/_app/servers/$serverId/tools/by-key/$key'
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
@@ -682,6 +695,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AppServersServerIdToolsToolIdRouteImport
       parentRoute: typeof AppServersServerIdRouteRoute
     }
+    '/_app/servers/$serverId/tools/by-key/$key': {
+      id: '/_app/servers/$serverId/tools/by-key/$key'
+      path: '/tools/by-key/$key'
+      fullPath: '/servers/$serverId/tools/by-key/$key'
+      preLoaderRoute: typeof AppServersServerIdToolsByKeyKeyRouteImport
+      parentRoute: typeof AppServersServerIdRouteRoute
+    }
   }
 }
 
@@ -694,6 +714,7 @@ interface AppServersServerIdRouteRouteChildren {
   AppServersServerIdIndexRoute: typeof AppServersServerIdIndexRoute
   AppServersServerIdToolsToolIdRoute: typeof AppServersServerIdToolsToolIdRoute
   AppServersServerIdToolsIndexRoute: typeof AppServersServerIdToolsIndexRoute
+  AppServersServerIdToolsByKeyKeyRoute: typeof AppServersServerIdToolsByKeyKeyRoute
 }
 
 const AppServersServerIdRouteRouteChildren: AppServersServerIdRouteRouteChildren =
@@ -706,6 +727,7 @@ const AppServersServerIdRouteRouteChildren: AppServersServerIdRouteRouteChildren
     AppServersServerIdIndexRoute: AppServersServerIdIndexRoute,
     AppServersServerIdToolsToolIdRoute: AppServersServerIdToolsToolIdRoute,
     AppServersServerIdToolsIndexRoute: AppServersServerIdToolsIndexRoute,
+    AppServersServerIdToolsByKeyKeyRoute: AppServersServerIdToolsByKeyKeyRoute,
   }
 
 const AppServersServerIdRouteRouteWithChildren =

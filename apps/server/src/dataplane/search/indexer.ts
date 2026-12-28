@@ -90,6 +90,11 @@ export class SearchIndexer {
       const hash = textHash(doc, modelId);
       if (stored.get(t.id) !== hash) todo.push({ id: t.id, tenantId: t.tenant_id, seq: Number(t.seq), doc, hash });
     }
+    // unchanged documents of another build (a rebuild, a re-import) take the vector they already have (L5)
+    if (!opts.force && todo.length && vectors.copyByHash) {
+      const copied = await vectors.copyByHash(todo.map((d) => ({ tenantId: d.tenantId, toolId: d.id, toolSeq: d.seq, textHash: d.hash })), modelId, this.d.clock.now());
+      if (copied.size) todo.splice(0, todo.length, ...todo.filter((d) => !copied.has(d.id)));
+    }
     const size = this.d.batchSize ?? EMBED_BATCH_SIZE;
     let embedded = 0;
     let failed = 0;
@@ -117,6 +122,49 @@ export class SearchIndexer {
     this.lastRun = { ...result, at: this.d.clock.now() };
     if (embedded || failed) this.d.log.info(result, 'search index updated');
     return result;
+  }
+
+  /**
+   * A new build's tools (L5): each visible tool whose search document is unchanged gets the vector of the previous
+   * row with the same `text_hash` (copied, not embedded again), so a publish re-embeds only the tools it changed,
+   * typically one to five. Those are embedded right away (no debounce, no wait for the compile queue): search stays
+   * hybrid right after a publish instead of keyword-only until the whole server is embedded again. Returns what was
+   * copied and embedded; `null` when the model is not ready (the periodic pass catches up).
+   */
+  async indexBuild(buildId: string, opts: { inlineMax?: number } = {}): Promise<{ copied: number; embedded: number; failed: number; background: boolean } | null> {
+    const { embedder, vectors } = this.d;
+    if (this.closed || embedder.status() !== 'ready') return null;
+    const modelId = embedder.modelId;
+    // tenant-scope: child-of-scoped (the tools of a build just written for a tenant-scoped server)
+    const tools = await this.d.db.selectFrom('tools').select(['id', 'tenant_id', 'seq', 'name', 'title', 'description', 'search_text']).where('build_id', '=', buildId).where('hidden', '=', 0).orderBy('seq').execute();
+    if (!tools.length) return { copied: 0, embedded: 0, failed: 0, background: false };
+    const docs = tools.map((t) => {
+      const doc = toolDocument({ exposedName: t.name, title: t.title, description: t.description, inputSchema: null, extra: t.search_text });
+      return { id: t.id, tenantId: t.tenant_id, seq: Number(t.seq), doc, hash: textHash(doc, modelId) };
+    });
+    const copied = vectors.copyByHash ? await vectors.copyByHash(docs.map((d) => ({ tenantId: d.tenantId, toolId: d.id, toolSeq: d.seq, textHash: d.hash })), modelId, this.d.clock.now()) : new Set<string>();
+    const todo = docs.filter((d) => !copied.has(d.id));
+    // many changed tools (a bulk edit, a new spec): the debounced pass embeds them, between compiles
+    if (opts.inlineMax !== undefined && todo.length > opts.inlineMax) {
+      this.kick();
+      return { copied: copied.size, embedded: 0, failed: 0, background: true };
+    }
+    let embedded = 0;
+    let failed = 0;
+    for (let i = 0; i < todo.length && !this.closed; i += this.d.batchSize ?? EMBED_BATCH_SIZE) {
+      const batch = todo.slice(i, i + (this.d.batchSize ?? EMBED_BATCH_SIZE));
+      try {
+        const vecs = await embedder.embedDocuments(batch.map((b) => b.doc));
+        await vectors.upsert(batch.map((b, j) => ({ tenantId: b.tenantId, toolId: b.id, toolSeq: b.seq, modelId, textHash: b.hash, vector: vecs[j]! })), this.d.clock.now());
+        embedded += batch.length;
+      } catch (err) {
+        failed += batch.length;
+        this.d.log.warn({ err, build: buildId }, 'embedding the changed tools of a build failed; the periodic pass retries');
+        if (embedder.status() !== 'ready') break;
+      }
+    }
+    if (embedded || failed) this.d.log.info({ build: buildId, copied: copied.size, embedded, failed }, 'search index updated for a new build');
+    return { copied: copied.size, embedded, failed, background: false };
   }
 
   /** Re-embeds every tool (admin reindex job, or after an EMBEDDINGS_MODEL change). */
