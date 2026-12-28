@@ -250,6 +250,7 @@ export interface BuildsTable {
   python_stubs: Buffer | null;
   mock_model: Buffer | null;
   created_at: number;
+  /** The published policy sets re-validated against this build (0022; promotion gate). */
   policy_check: string | null;
 }
 
@@ -315,6 +316,18 @@ export interface EnvironmentsTable {
   updated_at: number;
   /** MCP upstreams (0027): era probe, sync and drift state (JSON). */
   upstream_state: string | null;
+}
+
+/** A customer of an environment open to `customers` (0017): a membership-less user, keyed by the API's subject. */
+export interface CustomerIdentitiesTable {
+  id: string;
+  tenant_id: string;
+  environment_id: string;
+  user_id: string;
+  subject: string;
+  label: string;
+  created_at: number;
+  last_sign_in_at: number;
 }
 
 export interface UpstreamTokensTable {
@@ -754,6 +767,7 @@ export interface EvalTasksTable {
   tags: Generated<string>;
   enabled: Generated<BoolColumn>;
   source: Generated<'generated' | 'manual'>;
+  /** Per-task attempt limit overrides (JSON; 0013). */
   limits: string | null;
 }
 
@@ -927,17 +941,6 @@ export interface InvitesTable {
   revoked_at: number | null;
 }
 
-export interface CustomerIdentitiesTable {
-  id: string;
-  tenant_id: string;
-  environment_id: string;
-  user_id: string;
-  subject: string;
-  label: string;
-  created_at: number;
-  last_sign_in_at: number;
-}
-
 export interface UserClaimsTable {
   user_id: string;
   provider: string;
@@ -954,6 +957,7 @@ export interface TaskPolicyHistoryTable {
   created_at: number;
 }
 
+/** Policy sets, revisions and drafts (0023; Cedar design §12.3). */
 export interface PolicySetsTable {
   id: string;
   tenant_id: string;
@@ -997,6 +1001,7 @@ export interface PolicyDraftsTable {
   updated_at: number;
 }
 
+/** Suspended scripts and their batch approvals (0024; docs/approvals.md). */
 export interface ScriptSuspensionsTable {
   id: string;
   tenant_id: string;
@@ -1033,7 +1038,7 @@ export interface ApprovalsTable {
   status: 'pending' | 'approved' | 'declined' | 'expired' | 'cancelled';
   assurance: 'client' | 'human' | 'step_up';
   quorum: number;
-  self_approve: BoolColumn;
+  self_approve: number;
   requirements: string;
   policy_ids: string;
   plan: string;
@@ -1130,6 +1135,7 @@ export interface AuditLogTable {
   user_agent: string | null;
   prev_hash: string;
   hash: string;
+  /** Opt-in snapshot of the caller's mapped IdP groups and chosen claims (0025), redacted; chained only when set. */
   principal_attrs: string | null;
 }
 
@@ -1251,6 +1257,7 @@ export interface MainDB {
   tool_embeddings: ToolEmbeddingsTable;
   environments: EnvironmentsTable;
   upstream_tokens: UpstreamTokensTable;
+  customer_identities: CustomerIdentitiesTable;
   upstream_oauth_states: UpstreamOauthStatesTable;
   spec_previews: SpecPreviewsTable;
   upstream_auth_servers: UpstreamAuthServersTable;
@@ -1289,7 +1296,6 @@ export interface MainDB {
   user_identities: UserIdentitiesTable;
   memberships: MembershipsTable;
   invites: InvitesTable;
-  customer_identities: CustomerIdentitiesTable;
   user_claims: UserClaimsTable;
   task_policy_history: TaskPolicyHistoryTable;
   policy_sets: PolicySetsTable;
