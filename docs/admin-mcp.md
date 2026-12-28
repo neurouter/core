@@ -149,7 +149,7 @@ gateway policies don't apply to admin tools. The built-in rules:
 | --- | --- |
 | `admin-scope-write`, `admin-scope-keys`, `admin-scope-secrets` | Refuse a call the scopes in effect don't cover. |
 | `admin-destructive` | A change that can't be undone (deleting a server, environment, key or secret) needs an approval. |
-| `admin-security` | A change to who can do what needs an approval: keys, OAuth clients and grants, policies (also through `update_environment`), overriding policy errors, accepting an MCP upstream's held build or new authorization server, ending its sign-ins, trusting its annotations, and, in any environment, changing where its credential goes (base URL, allowed hosts, plain HTTP, auth, headers) or naming a deployment variable (`env:NAME`, also in a spec source). |
+| `admin-security` | A change to who can do what needs an approval: rotating or revoking keys (creating one needs it only for `tools:write` or `code:run` on a production environment), OAuth clients and grants, policies (also through `update_environment`), overriding policy errors, accepting an MCP upstream's held build or new authorization server, ending its sign-ins, trusting its annotations, and, in any environment, changing where its credential goes (base URL, allowed hosts, plain HTTP, auth, headers) or naming a deployment variable (`env:NAME`, also in a spec source). |
 | `admin-prod` | A change that adds power in a production environment or across the organization needs an approval: for example, turning on writes in prod, publishing an overlay or re-importing a spec that a prod environment follows, or changing code mode, audit or retention settings. |
 | `admin-owner` | Deleting a server that has production environments needs an owner's approval. |
 

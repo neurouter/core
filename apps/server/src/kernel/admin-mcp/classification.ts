@@ -173,9 +173,9 @@ export const CLASSIFICATION: Record<string, Classification> = {
 
   // ---- overlays
   'overlays.getDraft': R('get_overlay_draft', 'Get the overlay draft of a server as YAML, with its etag. Pass the etag to edit_overlay_draft and publish_overlay.'),
-  'overlays.updateDraft': W('edit_overlay_draft', 'Change the overlay draft of a server with patch ops or new YAML. Needs the etag from get_overlay_draft; on draft_conflict read the draft again. Drafts are not served until published.'),
+  'overlays.updateDraft': W('edit_overlay_draft', 'Change the overlay draft of a server with patch ops (applied to the draft as it is now) or new YAML (replaces the whole draft: read it first with get_overlay_draft). Drafts are not served until published.'),
   'overlays.discardDraft': W('discard_overlay_draft', 'Discard the overlay draft of a server.'),
-  'overlays.publish': W('publish_overlay', 'Publish the overlay draft as a new revision and build (needs the etag). Needs your approval when a prod environment follows the server automatically or pinTo names one.', { tags: ['risk:prod-capable'], target: { kind: 'promote', arg: 'id' } }),
+  'overlays.publish': W('publish_overlay', 'Publish the overlay draft as a new revision and build. Needs your approval when a prod environment follows the server automatically or pinTo names one.', { tags: ['risk:prod-capable'], target: { kind: 'promote', arg: 'id' } }),
   'overlays.versions': R('list_overlay_versions', 'List the published overlay revisions of a server, newest first.'),
   'overlays.getVersion': R('get_overlay_version', 'Get one published overlay revision with its YAML.'),
   'overlays.diff': R('diff_overlay', 'Compare two overlay revisions, or a revision with the draft, as YAML and per tool.'),

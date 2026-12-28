@@ -148,6 +148,30 @@ describe('Admin MCP end to end', () => {
     expect(audit.r.isError, audit.text).toBeFalsy();
   });
 
+  it('edits the overlay draft (also when one exists) and publishes it, without passing an ETag', async () => {
+    const op = (d: string) => ({ id: serverId, body: { ops: [{ op: 'set', selector: 'operationId:getPetById', field: 'description', value: d }] } });
+    // search doesn't mark a write tool as needing admin:write for an agent that has it
+    const found = await call(agent, 'search_tools', { query: 'edit overlay draft' });
+    const hit = (found.b.tools as Array<{ name: string; policy?: { reason?: string } }>).find((x) => x.name === 'edit_overlay_draft');
+    expect(hit, found.text).toBeTruthy();
+    expect(hit!.policy?.reason ?? '', found.text).not.toContain('admin:write');
+    const first = await call(agent, 'edit_overlay_draft', op('Look up one pet (first edit).'));
+    expect(first.r.isError, first.text).toBeFalsy();
+    // a draft exists now: the console API wants its ETag, which the agent can't send
+    const second = await call(agent, 'edit_overlay_draft', op('Look up one pet by its id.'));
+    expect(second.r.isError, second.text).toBeFalsy();
+    const draft = await t.json(t.admin, { url: `/api/servers/${serverId}/overlay/draft` }, 200);
+    expect(draft.yaml).toContain('Look up one pet by its id.');
+    const args = { id: serverId, message: 'describe get pet (agent)' };
+    let pub = await call(agent, 'publish_overlay', args);
+    if (pub.e.error?.code === 'approval_pending') {
+      await approve(t, t.admin, pub.e.data.approval.approval_id);
+      pub = await call(agent, 'publish_overlay', args);
+    }
+    expect(pub.r.isError, pub.text).toBeFalsy();
+    expect(pub.text).toContain('describe get pet (agent)');
+  });
+
   it('records every change with the agent identity and never a secret value', async () => {
     await s.services.auditStore.flush();
     const rows = await s.services.dbs.audit.db.selectFrom('audit_log').selectAll().where('kind', '=', 'admin_action').execute();

@@ -136,6 +136,78 @@ function variantsOf(cedar: Cedar, set: CompiledPolicySet, ctx: PolicyCallContext
 }
 
 /** The mark under one principal variant (null: none, or an evaluation failure). */
+/**
+ * Cedar's partial evaluation leaves `context.x` unresolved when the context record holds any unknown (`args`,
+ * `call`, `task`, …), so a forbid whose condition reads only known context fields (the Admin MCP's
+ * `context.scopes`, `context.target`) stays a residual and the tool would be marked restricted for everyone.
+ * This settles a residual expression where it reads known values: attribute access on record literals, `has`, `!`,
+ * `&&` / `||` (short-circuiting on the left only, like Cedar), `==` and `contains` on primitives. Anything else stays
+ * unknown (null), so the mark is never weaker than Cedar's own answer.
+ */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any -- Cedar residual JSON (EST); every read is shape-checked
+type Expr = Record<string, any>;
+function recordOf(e: unknown): Record<string, Expr> | null {
+  if (!e || typeof e !== 'object') return null;
+  const x = e as Expr;
+  if (x.Record && typeof x.Record === 'object') return x.Record as Record<string, Expr>;
+  if (x['.']) {
+    const r = recordOf(x['.'].left);
+    return r && Object.hasOwn(r, x['.'].attr) ? recordOf(r[x['.'].attr]) : null;
+  }
+  return null;
+}
+const primitive = (v: unknown): v is string | number | boolean => typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean';
+export function settleResidual(e: unknown): { v: unknown } | null {
+  if (!e || typeof e !== 'object') return null;
+  const x = e as Expr;
+  if ('Value' in x) return { v: x.Value };
+  if (Array.isArray(x.Set)) {
+    const xs: Array<{ v: unknown } | null> = x.Set.map(settleResidual);
+    return xs.every((y) => y !== null && primitive(y.v)) ? { v: xs.map((y) => y!.v) } : null;
+  }
+  if (x['.']) {
+    const r = recordOf(x['.'].left);
+    return r && Object.hasOwn(r, x['.'].attr) ? settleResidual(r[x['.'].attr]) : null;
+  }
+  if (x.has) {
+    const r = recordOf(x.has.left);
+    return r ? { v: Object.hasOwn(r, x.has.attr) } : null;
+  }
+  if (x['!']) {
+    const a = settleResidual(x['!'].arg);
+    return a && typeof a.v === 'boolean' ? { v: !a.v } : null;
+  }
+  if (x['&&'] || x['||']) {
+    const and = Boolean(x['&&']);
+    const op = x['&&'] ?? x['||'];
+    const l = settleResidual(op.left);
+    if (!l || typeof l.v !== 'boolean') return null;
+    if (l.v === !and) return { v: l.v };
+    const r = settleResidual(op.right);
+    return r && typeof r.v === 'boolean' ? r : null;
+  }
+  if (x['=='] || x['!=']) {
+    const op = x['=='] ?? x['!='];
+    const l = settleResidual(op.left), r = settleResidual(op.right);
+    if (!l || !r || !primitive(l.v) || !primitive(r.v)) return null;
+    return { v: x['=='] ? l.v === r.v : l.v !== r.v };
+  }
+  if (x.contains) {
+    const l = settleResidual(x.contains.left), r = settleResidual(x.contains.right);
+    return l && r && Array.isArray(l.v) && primitive(r.v) ? { v: l.v.includes(r.v) } : null;
+  }
+  return null;
+}
+/** Whether a residual policy can't apply: one of its conditions settles against it. */
+function settlesOff(policy: unknown): boolean {
+  const conds = (policy as { conditions?: Array<{ kind: string; body: unknown }> } | undefined)?.conditions;
+  if (!Array.isArray(conds)) return false;
+  return conds.some((c) => {
+    const v = settleResidual(c.body);
+    return v !== null && typeof v.v === 'boolean' && v.v === (c.kind === 'unless');
+  });
+}
+
 function markOf(cedar: Cedar, set: CompiledPolicySet, req: ReturnType<typeof partialRequest>, v: ReturnType<typeof variantsOf>[number]): PolicyMark | null | 'failed' {
   const r = cedar.isAuthorizedPartial({ principal: v.principal, action: req.request.action, resource: req.request.resource, context: req.context as never, entities: v.entities as never, policies: { staticPolicies: set.policies } });
   if (r.type !== 'residuals') return 'failed';
@@ -147,7 +219,8 @@ function markOf(cedar: Cedar, set: CompiledPolicySet, req: ReturnType<typeof par
     const first = byOrder(res.mustBeDetermining, false)[0];
     if (first) return { status: 'forbidden', reason: reason(first) };
   }
-  const all = [...new Set([...res.mayBeDetermining, ...res.nontrivialResiduals, ...res.mustBeDetermining])];
+  const residuals = (res as { residuals?: Record<string, unknown> }).residuals ?? {};
+  const all = [...new Set([...res.mayBeDetermining, ...res.nontrivialResiduals, ...res.mustBeDetermining])].filter((id) => !settlesOff(residuals[id]));
   const maybe = byOrder(all, false);
   if (maybe.length) return { status: 'restricted', reason: restrictedReason(maybe.map(reason)) };
   const approval = byOrder(all, true)[0];

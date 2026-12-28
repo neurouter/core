@@ -65,8 +65,23 @@ export class ControlPlaneSystemUpstream implements SystemUpstream {
 
   async handle(req: SystemRequest, signal?: AbortSignal): Promise<SystemResponse> {
     if (req.path.startsWith('/_admin/')) return this.virtual(req, signal);
-    const res = await this.call(req, req.method, req.path, req.query, req.body, req.headers);
+    const res = await this.call(req, req.method, req.path, req.query, req.body, await this.withDraftEtag(req));
     return this.post(req, res);
+  }
+
+  /**
+   * Saving or publishing an overlay draft needs `If-Match` with the draft's ETag (the console sends the one it
+   * loaded). Agent tools have no header arguments, so when the call brings none, the current draft's ETag is used:
+   * patch ops apply to the draft as it is now, and a publish is still guarded by `expectedRev`.
+   */
+  private async withDraftEtag(req: SystemRequest): Promise<Record<string, string>> {
+    const headers = req.headers ?? {};
+    if (Object.keys(headers).some((k) => k.toLowerCase() === 'if-match')) return headers;
+    const m = /^\/api\/servers\/([^/]+)\/overlay\/(draft|publish)$/.exec(req.path);
+    if (!m || !((m[2] === 'draft' && req.method === 'PATCH') || (m[2] === 'publish' && req.method === 'POST'))) return headers;
+    const cur = await this.call(req, 'GET', `/api/servers/${m[1]}/overlay/draft`, {}, undefined);
+    const etag = cur.status === 200 ? cur.headers.etag : undefined;
+    return etag ? { ...headers, 'if-match': etag } : headers;
   }
 
   /** One in-process console request as the call's user. */
