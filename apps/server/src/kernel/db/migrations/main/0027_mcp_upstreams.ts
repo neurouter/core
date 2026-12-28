@@ -77,11 +77,22 @@ async function widenSqlite(db: Kysely<unknown>, lists: typeof WIDEN, dir: 'up' |
   try {
     const fk = await sql<{ foreign_keys: number }>`pragma foreign_keys`.execute(db);
     if (Number(fk.rows[0]?.foreign_keys ?? 1) !== 0) throw new Error('0027: foreign keys could not be turned off (inside a transaction?); refusing to rebuild tables');
-    await sql`pragma legacy_alter_table = off`.execute(db);
-    for (const w of lists) await sqliteSetCheck(db, w.table, w.column, dir === 'up' ? w.from : w.to, dir === 'up' ? w.to : w.from);
-    const bad = await sql<{ table: string }>`pragma foreign_key_check`.execute(db);
-    if (bad.rows.length) throw new Error(`0027: foreign key check failed after the rebuild (${bad.rows.length} rows)`);
+    // sqlite.org/lang_altertable.html "other kinds of table schema changes": the rebuild runs in one transaction, so a
+    // failure or a crash leaves the old tables, and with legacy_alter_table on the rename does not re-check views and
+    // triggers that name the (just dropped) table, so those keep working.
+    await sql`pragma legacy_alter_table = on`.execute(db);
+    await sql`begin immediate`.execute(db);
+    try {
+      for (const w of lists) await sqliteSetCheck(db, w.table, w.column, dir === 'up' ? w.from : w.to, dir === 'up' ? w.to : w.from);
+      const bad = await sql<{ table: string }>`pragma foreign_key_check`.execute(db);
+      if (bad.rows.length) throw new Error(`0027: foreign key check failed after the rebuild (${bad.rows.length} rows)`);
+      await sql`commit`.execute(db);
+    } catch (e) {
+      await sql`rollback`.execute(db);
+      throw e;
+    }
   } finally {
+    await sql`pragma legacy_alter_table = off`.execute(db);
     await sql`pragma foreign_keys = on`.execute(db);
   }
 }
