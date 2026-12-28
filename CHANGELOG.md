@@ -46,8 +46,9 @@
     Publish.
 - **A rename that policies, write allow-lists or kill switches still name is refused**
   (`422 overlay_rename_referenced`), or fixed together with the publish (`fixReferences: true`): shorthand rules,
-  allow-lists and kill switches get the new name next to the old one; native Cedar `Action::"…"` ids are replaced,
-  validated against the new build.
+  allow-lists, kill switches and native Cedar `Action::"…"` ids get the new name next to the old one
+  (`action in [Action::"old", Action::"new"]`, validated against the new build), so a forbid holds on the old build
+  and the new one. Policy validation accepts a tool's former name only next to its current name.
 - **Turning a write tool into a read tool on a prod environment that moves needs an acknowledgement**
   (`422 overlay_ack_required`, `acknowledge: ["risk_write_off:<key>"]`).
 - **Concurrent publishes are refused:** publish and revert take `expectedRev`; a publish based on an older revision
@@ -58,6 +59,7 @@
   for a rename to a name another server's tool already has (the rule would deny that tool too).
 - Revert takes `toRev: 0` (no overlay), so the first publish can be undone too.
 - Search previews are limited to 30 a minute per organization (`429 rate_limited`).
+- The overlay impact check shows which policy rules name a tool only to members with `policies:read`.
 - Overlay validation, previews, impact checks, search previews and draft saves are not written to the audit log.
 - API: `POST /api/servers/:id/overlay/impact`, `POST /api/servers/:id/overlay/search-preview`,
   `GET /api/servers/:id/overlay/selectors`, `GET /api/servers/:id/tools/by-key`; `ToolDetail.formerNames`;

@@ -96,8 +96,14 @@ references** (`fixReferences: true` in the API). Then the publish also:
 - adds the new name next to the old one in shorthand rules, write allow-lists and kill switches. The old name stays,
   so there is no moment when neither matches; the policy editor later flags it as an unknown tool, and you can remove
   it;
-- replaces `Action::"old"` with `Action::"new"` in the native Cedar of environments that move. The changed policies
-  are validated against the new build before anything is published;
+- adds `Action::"new"` next to `Action::"old"` in the native Cedar of environments that move:
+  `action == Action::"old"` becomes `action in [Action::"old", Action::"new"]`, and a list gets the new name added. A
+  `forbid` then holds whichever build the environment runs (before it moves, after it moves, or after a rollback).
+  The changed policies are validated against the new build before anything is published. Validation accepts a former
+  name of a tool only in a policy that also names its current name, so a policy that names only the old name still
+  fails on the new build. You can remove the old name once no environment runs a build that has it; keeping it is
+  harmless. If the old name is used another way (for example `action != Action::"old"`), the reference is not
+  updated for you;
 - updates overlay profiles in the draft itself.
 
 The reference updates and the publish succeed or fail together: if the publish fails after some references were
@@ -149,6 +155,9 @@ A published change is live on every replica within about two seconds:
   protocol may cache `tools/list` for ten seconds.
 - Search covers the new build right away: vectors of unchanged tools are reused, and up to 20 changed tools are
   embedded before the build goes live (more are embedded in the background, with keyword search meanwhile).
+
+The impact check (`POST /api/servers/:id/overlay/impact`) names the policy rules that still name a tool only to
+members who can read policies (`policies:read`); for others it says that a policy names the tool.
 
 ## API
 

@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { ROLE_CAPABILITIES, type Capability } from '@neurouter/shared';
 import { createTestContext, importPetstore, type TestContext } from '../../../test/fakes/app-context.js';
 
 /**
@@ -165,5 +166,82 @@ describe('the audit log records changes, not the editor checking a draft', () =>
     const actions = (await t.s.services.dbs.audit.db.selectFrom('audit_log').select('action').where('action', 'like', 'overlay%').execute()).map((r) => r.action ?? '');
     expect(actions.filter((a) => ['overlays.validate', 'overlays.preview', 'overlays.impact', 'overlays.searchPreview', 'overlays.updateDraft'].includes(a))).toEqual([]);
     expect(actions).toEqual(expect.arrayContaining(['overlays.publish', 'overlay.publish']));
+  });
+});
+
+describe('a native Cedar forbid keeps the old tool name until no environment runs it', () => {
+  let t: TestContext;
+  afterAll(async () => t?.close());
+  const call = (envId: string, toolName: string) => t.json(t.admin, { method: 'POST', url: `/api/environments/${envId}/test`, payload: { toolName, arguments: { pet_id: 1 } } }, 200);
+
+  it('an environment still on the old build keeps the forbid after a rename with fixReferences, and the revert keeps both', async () => {
+    t = await createTestContext();
+    const id = (await importPetstore(t)).id;
+    const mock = (await t.json(t.admin, { url: `/api/servers/${id}/environments` }, 200)).items.find((e: { slug: string }) => e.slug === 'mock');
+    await t.json(t.admin, { method: 'PUT', url: `/api/environments/${mock.id}/policies`, payload: { cedar: '@id("pet-one") @message("Pet 1 is private.")\nforbid (principal, action == Action::"get_pet_by_id", resource) when { context.args.pet_id == 1 };' } }, 200);
+    expect((await call(mock.id, 'get_pet_by_id')).ok).toBe(false);
+    const oldBuild = (await t.json(t.admin, { url: `/api/environments/${mock.id}` }, 200)).buildId as string;
+
+    const d0 = await t.json(t.admin, { url: `/api/servers/${id}/overlay/draft` }, 200);
+    const d = await t.json(t.admin, { method: 'PATCH', url: `/api/servers/${id}/overlay/draft`, payload: { yaml: 'overlay: 1\ntools:\n  "operationId:getPetById":\n    name: fetch_pet\n' }, headers: { 'if-match': d0.etag } }, 200);
+    const pub = await t.json(t.admin, { method: 'POST', url: `/api/servers/${id}/overlay/publish`, payload: { message: 'rename', expectedRev: 0, fixReferences: true }, headers: { 'if-match': d.etag } }, 200);
+    expect(pub.environments.find((e: { slug: string }) => e.slug === 'mock').moved).toBe(true);
+    const cedar = (await t.json(t.admin, { url: `/api/environments/${mock.id}/policies` }, 200)).published.cedar as string;
+    expect(cedar).toContain('Action::"get_pet_by_id"');
+    expect(cedar).toContain('Action::"fetch_pet"');
+    expect((await call(mock.id, 'fetch_pet')).detail).toBe('Pet 1 is private. (policy env:pet-one)');
+
+    // the moment before the environment moves, or a rollback: the old build with the published policies
+    const back = await t.as(t.admin, { method: 'PUT', url: `/api/environments/${mock.id}/build`, payload: { buildId: oldBuild } });
+    expect(back.statusCode, back.body).toBe(200);
+    expect((await call(mock.id, 'get_pet_by_id')).detail).toBe('Pet 1 is private. (policy env:pet-one)');
+    await t.json(t.admin, { method: 'PUT', url: `/api/environments/${mock.id}/build`, payload: { buildId: pub.build.id } }, 200);
+
+    // the revert renames back: both names are already there, nothing blocks and the forbid holds on either build
+    const rev = await t.json(t.admin, { method: 'POST', url: `/api/servers/${id}/overlay/revert`, payload: { toRev: 0, expectedRev: 1 } }, 200);
+    expect(rev.revision.rev).toBe(2);
+    const after = (await t.json(t.admin, { url: `/api/environments/${mock.id}/policies` }, 200)).published.cedar as string;
+    expect(after).toContain('Action::"get_pet_by_id"');
+    expect(after).toContain('Action::"fetch_pet"');
+    expect((await call(mock.id, 'get_pet_by_id')).detail).toBe('Pet 1 is private. (policy env:pet-one)');
+  });
+
+  it('a Cedar policy that names only a former tool name still fails on the new build (the promotion gate holds)', async () => {
+    const id = (await t.json(t.admin, { url: '/api/servers' }, 200)).items[0].id;
+    const mock = (await t.json(t.admin, { url: `/api/servers/${id}/environments` }, 200)).items.find((e: { slug: string }) => e.slug === 'mock');
+    const r = await t.as(t.admin, { method: 'PUT', url: `/api/environments/${mock.id}/policies`, payload: { cedar: '@id("only-old")\nforbid (principal, action == Action::"fetch_pet", resource);' } });
+    expect(r.statusCode, r.body).toBe(422);
+    expect(JSON.parse(r.body).code).toBe('policy_invalid');
+  });
+});
+
+describe('impact: policy rule names only for those who can read policies', () => {
+  let t: TestContext;
+  afterAll(async () => t?.close());
+
+  it('a role with tools:read but not policies:read sees that a policy names the tool, not which rule', async () => {
+    t = await createTestContext();
+    const id = (await importPetstore(t)).id;
+    const mock = (await t.json(t.admin, { url: `/api/servers/${id}/environments` }, 200)).items.find((e: { slug: string }) => e.slug === 'mock');
+    await t.json(t.admin, { method: 'PUT', url: `/api/environments/${mock.id}/policies`, payload: { shorthand: [{ name: 'secret-rule-name', deny: { tools: ['delete_pet'] } }], cedar: '@id("hidden-cedar") forbid (principal, action == Action::"delete_pet", resource);' } }, 200);
+    await t.json(t.admin, { method: 'PUT', url: '/api/policies/org', payload: { shorthand: [{ name: 'org-secret', deny: { tools: ['delete_pet'] } }] } }, 200);
+    const d0 = await t.json(t.admin, { url: `/api/servers/${id}/overlay/draft` }, 200);
+    await t.json(t.admin, { method: 'PATCH', url: `/api/servers/${id}/overlay/draft`, payload: { yaml: 'overlay: 1\ntools:\n  "operationId:deletePet":\n    name: remove_pet\n' }, headers: { 'if-match': d0.etag } }, 200);
+    const viewer = await t.user('viewer@test.dev', 'viewer');
+    const details = async () => (await t.json(viewer, { method: 'POST', url: `/api/servers/${id}/overlay/impact`, payload: {} }, 200)).renames[0].references.map((r: { kind: string; detail: string }) => `${r.kind}: ${r.detail}`).join('\n');
+
+    expect(await details()).toContain('secret-rule-name');
+    // a tools-only role (no such built-in role today; API scopes may add one): strip policies:read from the viewer set
+    const caps = ROLE_CAPABILITIES.viewer as Capability[];
+    const at = caps.indexOf('policies:read');
+    caps.splice(at, 1);
+    try {
+      const out = await details();
+      expect(out).not.toMatch(/secret-rule-name|org-secret|hidden-cedar|Action::/);
+      expect(out).toContain('policy_shorthand: env mock · a policy names this tool');
+      expect(out).toContain('policy_shorthand: org policies · a policy names this tool');
+    } finally {
+      caps.splice(at, 0, 'policies:read');
+    }
   });
 });

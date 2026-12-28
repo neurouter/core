@@ -124,6 +124,11 @@ function roleOf(ctx: TenantContext) {
   return ctx.role ?? 'viewer';
 }
 
+/** Whether the request's member role has a capability (for detail inside a response, beyond the endpoint's access). */
+export function canDo(req: FastifyRequest, cap: Capability): boolean {
+  return hasCapability(roleOf(requireTenant(req)), cap);
+}
+
 /** The request's tenant context; 403 `no_tenant` when the user has no membership (spec §3.3). */
 export function requireTenant(req: FastifyRequest): TenantContext {
   if (!req.tenantCtx) {

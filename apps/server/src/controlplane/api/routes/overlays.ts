@@ -6,7 +6,8 @@ import { sha256Hex } from '../../../kernel/lib/crypto.js';
 import { AppError } from '../../../kernel/lib/errors.js';
 import { parseJsonColumn, toJsonColumn } from '../../../kernel/lib/json.js';
 import { clampLimit, decodeCursor, toPage } from '../../../kernel/lib/pagination.js';
-import { requireUser, tenantOf } from '../../auth/guards.js';
+import { canDo, requireUser, tenantOf } from '../../auth/guards.js';
+import { withoutPolicyNames } from '../../servers/overlay-impact.js';
 import type { ServerRowDb } from '../../servers/servers.service.js';
 import type { ApiContext } from '../context.js';
 import { OVERLAY_EVENTS, OverlayPublisher } from '../overlay-publisher.js';
@@ -186,7 +187,8 @@ export async function overlayRoutes(app: FastifyInstance, c: ApiContext): Promis
   route(app, 'overlays.impact', api.overlays.impact, async (req) => {
     const s = await serverOr404(c, req, req.params.id);
     const { input: _input, ...impact } = await publisher.impact(s, await draftWith(s, req.body.ops), req.body.pinTo ? { pinTo: req.body.pinTo } : {});
-    return impact;
+    // the endpoint needs tools:read; which policy rules name a tool is for those who can read policies
+    return canDo(req, 'policies:read') ? impact : withoutPolicyNames(impact);
   });
 
   route(app, 'overlays.searchPreview', api.overlays.searchPreview, async (req) => {
