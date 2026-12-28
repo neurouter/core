@@ -70,6 +70,9 @@ const SPEC_KEYS = [
   // MCP upstreams (docs/mcp-upstreams.md)
   'mcpUpstreams.sync', 'mcpUpstreams.get', 'mcpUpstreams.update', 'mcpUpstreams.accept', 'mcpUpstreams.authDiscovery', 'mcpUpstreams.authRefresh',
   'mcpUpstreams.acceptIssuer', 'mcpUpstreams.sharedConnect', 'mcpUpstreams.sharedDisconnect', 'mcpUpstreams.connections', 'mcpUpstreams.revokeConnection',
+  // Admin MCP (docs/admin-mcp.md)
+  'adminMcp.get', 'adminMcp.update', 'adminMcp.createKey', 'adminMcp.revokeKey', 'adminMcp.revokeGrant', 'adminMcp.emergencyStop', 'adminMcp.openapi',
+  'secretRequests.create', 'secretRequests.get', 'keyReveals.get', 'keyReveals.reveal',
 ] as const;
 
 /** Keys of §14 that are aliases of another key (registered once). */

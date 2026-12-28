@@ -24,6 +24,11 @@ policies:
 mcpUpstreams:
   enabled: false
 
+# The Admin MCP (docs/admin-mcp.md, NEUROUTER_ADMIN_MCP): off hides it; read lets organizations turn it on read-only;
+# on also allows write scopes. Each organization still turns it on in Settings > Agents.
+adminMcp:
+  mode: "off"
+
 database:
   # Postgres URL (pgvector extension required). Use existingSecret in production.
   url: ""

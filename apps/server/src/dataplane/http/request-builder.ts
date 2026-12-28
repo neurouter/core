@@ -130,7 +130,7 @@ export function hostAllowed(url: URL, allowedHosts: readonly string[]): boolean 
 
 /**
  * HTTP request building (§9.9): `baseUrl` + `pathTemplate` with every path param
- * `encodeURIComponent`-encoded (no `/` or `..` survives), query per OpenAPI style/explode, headers
+ * `encodeURIComponent`-encoded (no `/` survives; `.` and `..` are refused), query per OpenAPI style/explode, headers
  * from params + static env headers + credentials, JSON or form body (spread reassembled). The
  * outbound host must be in the environment's `allowedHosts` (§18.5).
  */
@@ -156,6 +156,9 @@ export function buildHttpRequest(
     consumed.add(p.arg);
     if (v === undefined || v === null || v === '') throw new RequestBuildError(`missing path parameter ${p.arg}`, 'invalid_args');
     const s = PRIMITIVE(v);
+    // "." and ".." stay dot segments even percent-encoded (`%2E`, WHATWG URL), which would move the request to
+    // another path of the API: never an identifier
+    if (s === '.' || s === '..') throw new RequestBuildError(`path parameter ${p.arg} must be an identifier, not "${s}"`, 'invalid_args');
     path = path.split(`{${p.name}}`).join(encodeURIComponent(s).replace(/\./g, '%2E'));
   }
   const basePath = base.pathname.replace(/\/$/, '');

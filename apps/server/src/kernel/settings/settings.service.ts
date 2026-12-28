@@ -61,6 +61,8 @@ export interface SettingValues {
    * policy over identity can be replayed later. Off by default (`groups: false`, no claims); redacted like params.
    */
   auditPrincipalAttrs: { groups: boolean; claims: string[] };
+  /** Admin MCP (docs/admin-mcp.md): the organization switch and scope ceiling, console only. */
+  adminMcp: { enabled: boolean; maxScopes: Array<'read' | 'write' | 'keys' | 'secrets'> };
 }
 
 export type SettingKey = keyof SettingValues;
@@ -102,6 +104,7 @@ export const SETTING_DEFAULTS: SettingValues = {
   firstAdminSignedIn: false,
   identityMapping: null,
   auditPrincipalAttrs: { groups: false, claims: [] },
+  adminMcp: { enabled: false, maxScopes: ['read'] },
 };
 
 /**

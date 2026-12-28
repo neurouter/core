@@ -12,6 +12,7 @@ describe('demo fixtures', () => {
     'suggestions.get': 'sug_rename_list_orders', 'specs.get': 'spec_acme-orders_3', 'overlays.getVersion': 'ovl_acme-orders_4', 'builds.get': 'bld_acme-orders_4', 'builds.stubs': 'bld_acme-orders_4', 'environments.get': 'env_acme-orders_prod',
     'audit.get': 'aud_admin_0', 'evals.suite': 'suite_acme-orders_2', 'jobs.get': 'job_audit_verify', 'specs.diff': 'spec_acme-orders_3',
     'policies.getEnv': 'env_acme-orders_prod', 'policies.envRevisions': 'env_acme-orders_prod', 'policies.envRevision': 'env_acme-orders_prod', 'policies.envDraft': 'env_acme-orders_prod',
+    'secretRequests.get': 'sreq_billing', 'keyReveals.get': 'krev_new',
   };
   const query: Record<string, string> = { 'evals.compare': '?base=run_14&head=run_18', 'overlays.diff': '?from=4&to=draft', 'specs.diff': '?against=spec_acme-orders_2', 'tools.search': '?q=refund', 'tools.byKey': '?key=operationId%3AcustomersSearch', 'tools.searchAll': '?q=order', 'tools.diff': '?against=bld_acme-orders_3', 'metrics.timeseries': '?metric=calls' };
   const db = createDb({ speed: 0 });

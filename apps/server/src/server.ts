@@ -144,6 +144,8 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     },
     plugins: routePlugins(services),
   });
+  // Admin MCP calls are dispatched into this app's console routes (docs/admin-mcp.md)
+  services.adminUpstream.bind(app);
   const listen = opts.listen ?? true;
   let url = config.publicUrl;
   if (listen) {

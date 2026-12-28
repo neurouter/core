@@ -135,7 +135,7 @@ export function isBlockedDecision(d: AuditDecision): boolean {
   return d.startsWith('denied_');
 }
 
-export const Via = z.enum(['direct', 'call_tool', 'script', 'console', 'eval']);
+export const Via = z.enum(['direct', 'call_tool', 'script', 'console', 'eval', 'admin_mcp']);
 export type Via = z.infer<typeof Via>;
 
 export const CallMode = z.enum(['tool', 'code']);

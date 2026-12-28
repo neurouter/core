@@ -1,5 +1,9 @@
 import { clientMetadataDocument } from './controlplane/upstream-oauth/mcp-oauth.service.js';
 import { SETTINGS_CHANNEL } from './kernel/settings/settings.service.js';
+import { ALL_ENDPOINTS, adminScopesForRole, effectiveAdminScopes, hasCapability, type Capability } from '@neurouter/shared';
+import { exposedTools, toolTags } from './kernel/admin-mcp/classification.js';
+import { requiredAdminScope, roleAllows } from './kernel/admin-mcp/policies.js';
+import type { AdminRouteHooks } from './dataplane/mcp/route.js';
 import type { FastifyInstance } from 'fastify';
 import type { Services } from './deps.js';
 import { mcpRoutes } from './dataplane/mcp/route.js';
@@ -47,6 +51,7 @@ export function routePlugins(s: Services, extra: Array<(app: FastifyInstance) =>
         tenancy: s.tenancy,
         maintenance: () => s.config.env.NEUROUTER_MAINTENANCE,
         mockNamespaces: s.mockNamespaces,
+        ...(s.adminMcp.mode !== 'off' ? { admin: adminRouteHooks(s) } : {}),
       });
     },
     async (app) => {
@@ -68,4 +73,32 @@ export function routePlugins(s: Services, extra: Array<(app: FastifyInstance) =>
     ...(s.extensions.routes ?? []).map((r) => (app: FastifyInstance) => r(app, s)),
     ...extra,
   ];
+}
+
+/** The MCP route's view of the Admin MCP (docs/admin-mcp.md). */
+function adminRouteHooks(s: Services): AdminRouteHooks {
+  const tools = exposedTools(s.adminHost);
+  const accessOf = new Map<string, readonly string[]>();
+  for (const { key, def } of ALL_ENDPOINTS) accessOf.set(key, def.access as readonly string[]);
+  for (const h of s.extensions.adminApi?.endpoints ?? []) accessOf.set(h.key, h.def.access as readonly string[]);
+  return {
+    available: async (tenantId) => (await s.adminMcp.enabled(tenantId)) && (await s.adminMcp.systemOf(tenantId)) !== null,
+    scopes: async (tenantId, role, granted) => {
+      const ceiling = (await s.adminMcp.settingsOf(tenantId)).maxScopes;
+      const byRole = adminScopesForRole(role ?? 'viewer');
+      const mode = s.adminMcp.mode;
+      const grantable = effectiveAdminScopes(byRole, ceiling, mode);
+      return { effective: effectiveAdminScopes(granted.filter((g) => byRole.includes(g)), ceiling, mode), grantable };
+    },
+    requiredScope: (name) => {
+      const t = tools.get(name);
+      return t ? requiredAdminScope({ tags: toolTags(t.c), risk: { write: t.c.class !== 'R' } }) : undefined;
+    },
+    roleAllows: (name, role) => {
+      const t = tools.get(name);
+      if (!t) return true;
+      if (t.key.startsWith('admin.')) return t.c.class === 'R' || role !== 'viewer';
+      return roleAllows(role ?? null, accessOf.get(t.key) ?? [], (r, cap) => hasCapability(r, cap as Capability));
+    },
+  };
 }

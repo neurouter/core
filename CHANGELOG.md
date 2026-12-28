@@ -102,6 +102,28 @@
   - Database migration `0027_mcp_upstreams`, which adds tables for authorization servers, OAuth clients, sign-in
     states and sessions, and widens the server-kind, spec-format and tool-kind enums.
 - `oauth_client_credentials.tokenUrl` is optional for MCP servers (discovered); it is still required otherwise.
+- **Admin MCP** ([docs/admin-mcp.md](docs/admin-mcp.md)): an MCP server per organization (`/mcp/_admin`, or
+  `/mcp/<organization>/_admin` with several organizations) through which an AI agent sets up and runs Neurouter as the
+  user who connected it. About 160 tools, generated from the console API (an OpenAPI 3.1 document compiled by
+  Neurouter's own compiler); every console endpoint is a tool or deliberately excluded, and a test fails when a new
+  endpoint lands without a decision.
+  - Off unless the deployment allows it (`NEUROUTER_ADMIN_MCP=off|read|on`, default `off`); each organization turns
+    it on in **Settings → Agents**, read-only at first.
+  - Scopes `admin:read`, `admin:write`, `admin:keys`, `admin:secrets`, limited by the user's role and the
+    organization's ceiling. OAuth sign-in with a red admin consent page and 15-minute tokens
+    (`ADMIN_MCP_ACCESS_TOKEN_TTL_SEC`); admin keys for headless agents.
+  - Built-in approval rules: destructive, security-relevant and production changes need a person's approval on the
+    console page; deleting a server with production environments needs an owner. The agent can't approve, edit
+    members, invites or sign-in settings, change the Admin MCP or its rules, or see secret values.
+  - Secrets are entered by the user on a console page (`request_secret`, URL elicitation); new API key tokens are
+    shown once to the user on a reveal page, never to the agent.
+  - Audit records `via: admin_mcp` with the key or OAuth client and the client's name; rate limits per credential and
+    organization (`ADMIN_MCP_READS_PER_MINUTE`, `ADMIN_MCP_WRITES_PER_MINUTE`, `ADMIN_MCP_ORG_PER_MINUTE`); an
+    emergency stop for every admin write.
+  - API: `/api/admin-mcp` (settings, admin keys, grants, emergency stop), `/api/secret-requests`,
+    `/api/key-reveals`, and `/api/openapi.json` (signed-in users). `Me.features.adminMcp`. `Via` gains `admin_mcp`.
+  - Console: Settings → Agents, and the `/agent/secret/<id>` and `/agent/reveal/<id>` pages.
+  - Extensions: `adminApi` (host endpoints as admin tools, plan rate limits).
 
 - Batch approvals for code mode ([docs/approvals.md](docs/approvals.md)). A native Cedar `forbid` with `@approval`
   (`@quorum`, `@ttl`, `@assurance`, `@self_approve`) asks for an approval instead of refusing:
@@ -162,6 +184,8 @@
 
 - Applying a suggestion to the draft counted the suggestion's operations as the draft's changes and recorded no
   change list; the draft's changes are now computed against the published overlay.
+- A path argument of `.` or `..` is refused (`invalid_args`). Percent-encoded, either was still a dot segment that
+  moved an upstream request to another path of the API.
 - Per-user sign-in (`oauth_passthrough`) with Slack: a user-scope install answers the user token under
   `authed_user`, with no top-level `access_token`, and the connection was refused ("token endpoint answered 200").
   The user token is now read from `authed_user` when the top level has none, and stored and refreshed like any other.
@@ -181,6 +205,8 @@
 
 ### Database
 
+- Migration `0028_admin_mcp`: `resource_kind` on `oauth_consents`, `oauth_codes` and `oauth_tokens`; the
+  `secret_requests` and `key_reveals` tables. Down revokes admin tokens, grants and keys first.
 - Migration `0026_overlay_editing`: `overlay_revisions.source` accepts `api` and `mcp` (SQLite rebuilds the table);
   `overlay_revisions.approval_id`, `approved_by`; `servers.overlay_file_hash`; indexes on `tools (server_id, key,
   build_id)` and `tool_embeddings (tenant_id, model_id, text_hash)`.

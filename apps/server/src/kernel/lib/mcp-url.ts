@@ -18,3 +18,13 @@ export function mcpUrl(publicUrl: string, server: string, env: string, tenant?: 
 export function resourceMetadataUrl(publicUrl: string, server: string, env: string, tenant?: string | null): string {
   return `${publicUrl}/.well-known/oauth-protected-resource/mcp/${mcpResourcePath(server, env, tenant)}`;
 }
+
+/** The Admin MCP URL of an organization (docs/admin-mcp.md): `/mcp/{tenant}/_admin` (multi-tenant), `/mcp/_admin` (single). */
+export function adminMcpUrl(publicUrl: string, tenant?: string | null): string {
+  return tenant ? `${publicUrl}/mcp/${tenant}/_admin` : `${publicUrl}/mcp/_admin`;
+}
+
+/** RFC 9728 PRM location of the Admin MCP. */
+export function adminResourceMetadataUrl(publicUrl: string, tenant?: string | null): string {
+  return tenant ? `${publicUrl}/.well-known/oauth-protected-resource/mcp/${tenant}/_admin` : `${publicUrl}/.well-known/oauth-protected-resource/mcp/_admin`;
+}

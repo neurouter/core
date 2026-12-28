@@ -63,6 +63,7 @@ export async function buildMe(c: ApiContext, req: FastifyRequest, user: ConsoleU
       configMode: c.config.configMode,
       policies: c.config.env.NEUROUTER_POLICIES === 'on',
       policyTools: await policyToolsFor(c, t),
+      adminMcp: { mode: c.adminMcp?.mode ?? 'off', enabled: t && c.adminMcp && c.adminMcp.mode !== 'off' ? (await c.adminMcp.settingsOf(t.id)).enabled : false },
     },
     badges: await badges(c, t?.id ?? null),
     instance: { name: (t ? await c.settings.get('orgName', t.id) : null) ?? c.config.env.ORG_NAME, version: c.version, demoReadOnly: c.config.env.NEUROUTER_DEMO_READ_ONLY },

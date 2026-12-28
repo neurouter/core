@@ -57,34 +57,37 @@ export class OAuthTokensService {
     private readonly clock: Clock,
     private readonly coord: CoordinationStore,
     private readonly audit: AuditRecorder,
-    private readonly o: { pepper: string; accessTtlSec: number; refreshTtlDays: number; resourceBase?: ResourceBase },
+    private readonly o: { pepper: string; accessTtlSec: number; refreshTtlDays: number; resourceBase?: ResourceBase; /** Admin MCP access tokens (docs/admin-mcp.md); default 15 minutes */ adminAccessTtlSec?: number },
   ) {}
 
   private hash(token: string): Buffer {
     return hmacSha256(this.o.pepper, token);
   }
 
-  async issueCode(input: { clientRowId: string; userId: string; serverId: string; environmentId: string; redirectUri: string; codeChallenge: string; scopes: string[]; resource: string; tenantId: string }): Promise<string> {
+  async issueCode(input: { clientRowId: string; userId: string; serverId: string; environmentId: string; redirectUri: string; codeChallenge: string; scopes: string[]; resource: string; tenantId: string; resourceKind?: 'environment' | 'admin' }): Promise<string> {
     const code = randomToken(32);
     await this.db
       .insertInto('oauth_codes')
-      .values({ code_hash: this.hash(code), tenant_id: input.tenantId, client_id: input.clientRowId, user_id: input.userId, server_id: input.serverId, environment_id: input.environmentId, redirect_uri: input.redirectUri, code_challenge: input.codeChallenge, scopes: input.scopes.join(' '), resource: input.resource, expires_at: this.clock.now() + CODE_TTL_MS, consumed_at: null })
+      .values({ code_hash: this.hash(code), resource_kind: input.resourceKind ?? 'environment', tenant_id: input.tenantId, client_id: input.clientRowId, user_id: input.userId, server_id: input.serverId, environment_id: input.environmentId, redirect_uri: input.redirectUri, code_challenge: input.codeChallenge, scopes: input.scopes.join(' '), resource: input.resource, expires_at: this.clock.now() + CODE_TTL_MS, consumed_at: null })
       .execute();
     return code;
   }
 
-  private async mint(input: { tenantId: string; clientRowId: string; userId: string; serverId: string; environmentId: string; scopes: string; resource: string; familyId: string; parentId: string | null; withRefresh: boolean }): Promise<TokenResponse> {
+  private async mint(input: { tenantId: string; clientRowId: string; userId: string; serverId: string; environmentId: string; scopes: string; resource: string; familyId: string; parentId: string | null; withRefresh: boolean; resourceKind?: 'environment' | 'admin' }): Promise<TokenResponse> {
     const now = this.clock.now();
-    const base = { tenant_id: input.tenantId, client_id: input.clientRowId, user_id: input.userId, server_id: input.serverId, environment_id: input.environmentId, scopes: input.scopes, resource: input.resource, family_id: input.familyId, parent_id: input.parentId, revoked_at: null, last_used_at: null, created_at: now };
+    const kind = input.resourceKind ?? 'environment';
+    // Admin MCP tokens live 15 minutes (the refresh token keeps the connection for 30 days, while the consent stands)
+    const ttl = kind === 'admin' ? (this.o.adminAccessTtlSec ?? 900) : this.o.accessTtlSec;
+    const base = { resource_kind: kind, tenant_id: input.tenantId, client_id: input.clientRowId, user_id: input.userId, server_id: input.serverId, environment_id: input.environmentId, scopes: input.scopes, resource: input.resource, family_id: input.familyId, parent_id: input.parentId, revoked_at: null, last_used_at: null, created_at: now };
     const access = `${ACCESS_PREFIX}${randomToken(32)}`;
-    const rows: Insertable<OauthTokensTable>[] = [{ ...base, id: newId(), token_hash: this.hash(access), kind: 'access', expires_at: now + this.o.accessTtlSec * 1000 }];
+    const rows: Insertable<OauthTokensTable>[] = [{ ...base, id: newId(), token_hash: this.hash(access), kind: 'access', expires_at: now + ttl * 1000 }];
     let refresh: string | undefined;
     if (input.withRefresh) {
       refresh = `${REFRESH_PREFIX}${randomToken(32)}`;
       rows.push({ ...base, id: newId(), token_hash: this.hash(refresh), kind: 'refresh', expires_at: now + this.o.refreshTtlDays * 86_400_000 });
     }
     await this.db.insertInto('oauth_tokens').values(rows).execute();
-    return { access_token: access, token_type: 'Bearer', expires_in: this.o.accessTtlSec, ...(refresh ? { refresh_token: refresh } : {}), scope: input.scopes };
+    return { access_token: access, token_type: 'Bearer', expires_in: ttl, ...(refresh ? { refresh_token: refresh } : {}), scope: input.scopes };
   }
 
   async revokeFamily(familyId: string, tenantId: string, reason: string): Promise<number> {
@@ -118,7 +121,7 @@ export class OAuthTokensService {
     if (!p.resource) throw new OAuthError('invalid_target', 'resource is required (RFC 8707)');
     if (!sameResource(p.resource, row.resource, this.o.resourceBase)) throw new OAuthError('invalid_target', 'resource does not match the authorization request');
     const grants = parseJsonColumn<string[]>(client.grant_types) ?? ['authorization_code'];
-    const out = await this.mint({ tenantId: row.tenant_id, clientRowId: client.id, userId: row.user_id, serverId: row.server_id, environmentId: row.environment_id, scopes: row.scopes, resource: row.resource, familyId, parentId: null, withRefresh: grants.includes('refresh_token') });
+    const out = await this.mint({ tenantId: row.tenant_id, clientRowId: client.id, userId: row.user_id, serverId: row.server_id, environmentId: row.environment_id, scopes: row.scopes, resource: row.resource, familyId, parentId: null, withRefresh: grants.includes('refresh_token'), resourceKind: row.resource_kind });
     this.audit.auth({ tenantId: row.tenant_id, userId: row.user_id, action: 'oauth.token.issue', reason: `client ${client.client_id} → ${row.resource}` });
     return out;
   }
@@ -155,8 +158,8 @@ export class OAuthTokensService {
       await this.revokeFamily(t.family_id, t.tenant_id, 'concurrent refresh token reuse');
       throw new OAuthError('invalid_grant', 'Refresh token is no longer valid');
     }
-    const scopes = p.scope ? [...new Set(['mcp:tools', ...p.scope.split(/\s+/).filter(Boolean)])].join(' ') : t.scopes;
-    return this.mint({ tenantId: t.tenant_id, clientRowId: client.id, userId: t.user_id, serverId: t.server_id, environmentId: t.environment_id, scopes, resource: t.resource, familyId: t.family_id, parentId: t.id, withRefresh: true });
+    const scopes = p.scope ? [...new Set([t.resource_kind === 'admin' ? 'admin:read' : 'mcp:tools', ...p.scope.split(/\s+/).filter(Boolean)])].join(' ') : t.scopes;
+    return this.mint({ tenantId: t.tenant_id, clientRowId: client.id, userId: t.user_id, serverId: t.server_id, environmentId: t.environment_id, scopes, resource: t.resource, familyId: t.family_id, parentId: t.id, withRefresh: true, resourceKind: t.resource_kind });
   }
 
   /** RFC 7009: refresh token → whole family; access token → that token. Unknown tokens are ignored. */

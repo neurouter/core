@@ -254,6 +254,10 @@ export function buildApiContext(s: Services, opts: { oidcProvider?: OidcProvider
   };
 
   return {
+    adminMcp: s.adminMcp,
+    adminCalls: s.adminCalls,
+    handoffs: s.handoffs,
+    adminHost: s.adminHost,
     config,
     logger: s.logger,
     clock: s.clock,

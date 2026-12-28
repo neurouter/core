@@ -259,6 +259,9 @@ Local dev uses SQLite (no Docker). Production uses Postgres with pgvector.
 - Policies: the Cedar engine decides every tool call. `NEUROUTER_POLICIES=off` (Helm `policies.enabled: false`)
   turns the policy step off; kill switches, scopes, the read-only default and argument validation still apply
   ([docs/policy-engine.md](docs/policy-engine.md)).
+- Admin MCP: `NEUROUTER_ADMIN_MCP=read|on` (Helm `adminMcp.mode`, default `off`) lets each organization turn on an MCP
+  server through which AI agents set up and run Neurouter as the signed-in user, with approvals for risky changes
+  ([docs/admin-mcp.md](docs/admin-mcp.md)).
 - Cloud Run demo: `deploy/cloudrun/setup.sh` and `deploy/cloudrun/deploy.sh` (reviewed and run by a human).
 
 Console sign-in (Google, GitHub, Microsoft, any OIDC provider, one-time links): [docs/sign-in.md](docs/sign-in.md). IdP groups and claims for policies: [docs/groups-and-claims.md](docs/groups-and-claims.md). Turning policies on or off (`NEUROUTER_POLICIES`), script-run policies and policy outcomes in dry runs: [docs/policy-engine.md](docs/policy-engine.md). Policies (shorthand and Cedar, org and environment layers, revisions, CLI): [docs/policies.md](docs/policies.md).

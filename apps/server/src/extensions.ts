@@ -28,6 +28,8 @@
  * `netPolicy` (per-tenant upstream policy; needs tenant-aware upstream fetchers, P2/P3),
  * `identityProviders` (P2).
  */
+import type { AdminLimits } from './kernel/admin-mcp/hooks.js';
+import type { HostAdminEndpoint } from './kernel/admin-mcp/spec.js';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import type { Migration } from 'kysely/migration';
 import type { Executor } from '@neurouter/executor';
@@ -166,6 +168,18 @@ export interface NeurouterExtensions {
   approvals?: ApprovalsExtension;
   /** Policy authoring tools beyond core (features `policies.*`): an editor, simulation, formal analysis, a publish gate. */
   policies?: PolicyExtensions;
+  /** The Admin MCP beyond core (feature `adminMcp`, docs/admin-mcp.md): per-plan rate limits and host endpoints as admin tools. */
+  adminApi?: AdminApiExtension;
+}
+
+/**
+ * Host additions to the Admin MCP. `endpoints`: host routes (under `/api/`) to expose as admin tools, each with its
+ * contract and classification (the generator and the call guard treat them as core endpoints). A host route that
+ * serves admin calls reads the caller with `Services.adminCalls.resolve(...)` (no cookie, no CSRF on those calls).
+ */
+export interface AdminApiExtension {
+  limits?: (t: TenantRef) => Promise<Partial<AdminLimits>> | Partial<AdminLimits>;
+  endpoints?: HostAdminEndpoint[];
 }
 
 /**

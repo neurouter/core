@@ -6,7 +6,7 @@
 import { HttpResponse } from 'msw';
 import { ENV_TEST_DRAFT_BASE_URL } from '@/lib/env-test';
 import {
-  INVITE_TTL_MS, LLM_PROVIDER_KINDS, Me, type Capability, type EndpointDef, type InviteRole, type MemberPatch, PROBLEM_CONTENT_TYPE, PROVIDER_ENV_KEYS, PROVIDER_LABELS, PROVIDER_MODELS, capabilitiesFor, providerForModel, problemType, readinessBand, type Badges, type EnvironmentDetail, type EvalRunRow, type OverlayDraft, type OverlayImpact, type OverlayPatchOp, type ReadinessComponent,
+  INVITE_TTL_MS, LLM_PROVIDER_KINDS, Me, type AdminKeyRow, type AdminMcpView, type Capability, type EndpointDef, type InviteRole, type MemberPatch, PROBLEM_CONTENT_TYPE, PROVIDER_ENV_KEYS, PROVIDER_LABELS, PROVIDER_MODELS, capabilitiesFor, providerForModel, problemType, readinessBand, type Badges, type EnvironmentDetail, type EvalRunRow, type OverlayDraft, type OverlayImpact, type OverlayPatchOp, type ReadinessComponent,
   SPEC_MAX_BYTES, type SpecPreview, SpecPreviewUpdate, staticHeaderProblem, type UpstreamAuthIn, type UpstreamAuthOut,
 } from '@neurouter/shared';
 import {
@@ -57,7 +57,7 @@ type MePatch = { demoReadOnly?: boolean; badges?: Partial<Badges>; features?: Pa
 function meBase(patch: MePatch) {
   return {
     csrfToken: 'csrf-test-token',
-    features: { codeMode: true, embeddings: 'ready', evals: true, oauthBroker: true, externalAs: false, events: false, configMode: 'hybrid', ...patch.features },
+    features: { codeMode: true, embeddings: 'ready', evals: true, oauthBroker: true, externalAs: false, events: false, configMode: 'hybrid', adminMcp: { mode: 'on', enabled: true }, ...patch.features },
     badges: { inboxOpen: 6, evalsRunning: 0, ...patch.badges },
     instance: { name: INSTANCE.name, version: INSTANCE.version, demoReadOnly: patch.demoReadOnly ?? false },
   };
@@ -1212,6 +1212,8 @@ export function contractFixtures(db: MockDb, opts: { demo?: boolean; me?: Me } =
       const x = envById(p(ctx, 'id'));
       if (!x) return notFound('Environment');
       const name = p(ctx, 'name');
+      // a pending agent request for this secret is fulfilled (docs/admin-mcp.md)
+      for (const r of db.secretRequests) if (r.environment.id === x.e.id && r.name === name) r.status = 'set';
       return { name, ref: `secret:${name}`, updatedAt: iso(Date.now()) };
     },
     'environments.deleteSecret': () => null,
@@ -1684,6 +1686,62 @@ export function contractFixtures(db: MockDb, opts: { demo?: boolean; me?: Me } =
         policyTrail: call?.policyTrail ?? [], changes: row.kind === 'admin_action' ? { before: { enabled: false }, after: { enabled: true } } : null, target: row.action ? { type: row.action.split('.')[0]!, id: row.server?.id ?? '' } : null,
         ip: row.kind === 'admin_action' ? '10.20.4.17' : null, userAgent: row.client?.name ?? null, spanId: call?.spanId ?? null, protocolVersion: call ? '2025-11-25' : null, chain: { seq: row.seq, prevHash: 'a91f0c2e7d4b9c11', hash: '3be04d61f2a8e090' },
       };
+    },
+
+    /* ---------------------------------------------------------------- Admin MCP (Settings → Agents, hand-off pages) */
+    'adminMcp.get': withCap('settings:read', () => db.adminMcp),
+    'adminMcp.update': withCap('settings:write', async (_c, ctx) => {
+      const b = await body<{ enabled?: boolean; maxScopes?: AdminMcpView['maxScopes'] }>(ctx);
+      if (b.enabled !== undefined) {
+        db.adminMcp.enabled = b.enabled;
+        db.adminMcp.url = b.enabled ? 'https://neurouter.acme.test/mcp/_admin' : null;
+        if (!b.enabled) db.adminMcp.grants = [];
+      }
+      if (b.maxScopes) db.adminMcp.maxScopes = b.maxScopes;
+      return db.adminMcp;
+    }),
+    'adminMcp.createKey': withCap('settings:write', async (c, ctx) => {
+      const b = await body<{ name: string; scopes?: AdminKeyRow['scopes']; expiresInDays?: number }>(ctx);
+      const scopes = b.scopes ?? ['admin:read'];
+      const beyond = scopes.find((s) => !db.adminMcp.maxScopes.includes(s.slice(6) as AdminMcpView['maxScopes'][number]));
+      if (beyond) return problem(422, 'invalid_request', 'Scope not allowed', `${beyond} is beyond what this organization allows.`, { reason: 'scope_ceiling' });
+      const key: AdminKeyRow = { id: `akey_${db.adminMcp.keys.length + 1}`, name: b.name, displayPrefix: 'nrk_live_Zx9w', scopes, profile: null, owner: { id: c.user.id, name: c.user.name }, expiresAt: iso(Date.now() + (b.expiresInDays ?? 30) * 86_400_000), revokedAt: null, lastUsedAt: null, createdAt: iso(Date.now()) };
+      db.adminMcp.keys = [key, ...db.adminMcp.keys];
+      return { key, token: 'nrk_live_Zx9wmockadminkeymockadminkeymockadmin' };
+    }),
+    'adminMcp.revokeKey': withCap('settings:write', (_c, ctx) => {
+      const k = db.adminMcp.keys.find((x) => x.id === p(ctx, 'id'));
+      if (!k) return notFound('Admin key');
+      k.revokedAt = iso(Date.now());
+      return k;
+    }),
+    'adminMcp.revokeGrant': withCap('settings:write', (_c, ctx) => {
+      if (!db.adminMcp.grants.some((g) => g.id === p(ctx, 'id'))) return notFound('Grant');
+      db.adminMcp.grants = db.adminMcp.grants.filter((g) => g.id !== p(ctx, 'id'));
+      return null;
+    }),
+    'adminMcp.emergencyStop': withCap('settings:write', async (_c, ctx) => {
+      db.adminMcp.emergencyStop = (await body<{ enabled: boolean }>(ctx)).enabled;
+      return db.adminMcp;
+    }),
+    'adminMcp.openapi': () => ({ openapi: '3.1.0', info: { title: 'Neurouter console API', version: INSTANCE.version }, paths: {} }),
+    'secretRequests.create': withCap('environments:write', async (_c, ctx) => {
+      const b = await body<{ environmentId: string; name: string }>(ctx);
+      return { id: 'sreq_new', status: 'pending', ref: `secret:${b.name}`, url: '/agent/secret/sreq_new', expiresAt: iso(Date.now() + 15 * 60_000), updatedAt: null };
+    }),
+    'secretRequests.get': (ctx) => db.secretRequests.find((r) => r.id === p(ctx, 'id')) ?? notFound('Secret request'),
+    'keyReveals.get': (ctx) => {
+      const r = db.keyReveals.find((x) => x.id === p(ctx, 'id'));
+      if (!r) return notFound('Key reveal');
+      const { token: _token, ...view } = r;
+      return view;
+    },
+    'keyReveals.reveal': (ctx) => {
+      const r = db.keyReveals.find((x) => x.id === p(ctx, 'id'));
+      if (!r) return notFound('Key reveal');
+      if (r.status !== 'available') return problem(409, 'conflict', 'Conflict', 'This key was already shown once. Rotate it to get a new one.', { reason: r.status });
+      r.status = 'revealed';
+      return { token: r.token, key: r.key };
     },
 
     /* ---------------------------------------------------------------- settings */

@@ -8,6 +8,7 @@ import { parseJsonColumn, toJsonColumn } from '../../kernel/lib/json.js';
 import { OAuthError } from './cimd.js';
 import type { OAuthClientsService, ResolvedClient } from './clients.service.js';
 import { parseScope, SCOPE_DESCRIPTIONS, type McpOAuthScope } from './metadata.js';
+import { ADMIN_OAUTH_SCOPES, ADMIN_SCOPE_DESCRIPTIONS, parseAdminScope, type AdminOAuthScope } from '@neurouter/shared';
 import { PKCE_CHALLENGE_RE } from './pkce.js';
 import { isLoopbackRedirect, redirectUriMatches, withParams } from './redirect-uri.js';
 import { resolveResource, type ResolvedResource } from './resource.js';
@@ -20,9 +21,11 @@ export const AUTHZ_REQUEST_TTL_MS = 10 * 60_000;
 
 interface AuthzParams {
   redirect_uri: string;
-  requested: McpOAuthScope[];
+  requested: string[];
   /** Scopes the user may grant for this environment (others are never offered). */
-  grantable: McpOAuthScope[];
+  grantable: string[];
+  /** The Admin MCP (admin scopes; docs/admin-mcp.md) */
+  kind?: 'environment' | 'admin';
   state: string | null;
   code_challenge: string;
   resource: string;
@@ -62,8 +65,10 @@ export interface ConsentView {
   server: { slug: string; name: string };
   environment: { id: string; slug: string; name: string; kind: 'dev' | 'qa' | 'prod' };
   tenantId: string;
-  scopes: Array<{ name: McpOAuthScope; description: string; checked: boolean; disabled: boolean; note?: string }>;
+  scopes: Array<{ name: string; description: string; checked: boolean; disabled: boolean; note?: string }>;
   user: { email: string };
+  /** The Admin MCP: the agent will act as this user across the organization (the consent page says so plainly). */
+  admin?: boolean;
 }
 
 /** Scopes this environment can grant (§13.3): mcp:tools always; mcp:write only with writes on; mcp:code only with code mode on. */
@@ -101,13 +106,20 @@ export class AuthorizationService {
       tenancy: Pick<TenantResolver, 'forMcp' | 'multi'>;
       resourceAliases?: readonly string[];
       loginUrl: (returnTo: string) => string;
+      /** The Admin MCP (docs/admin-mcp.md): on in the organization, and what this user may grant (role ∩ ceiling ∩ deployment mode). */
+      admin?: { mode?: 'off' | 'read' | 'on'; enabled: (tenantId: string) => Promise<boolean>; grantable: (tenantId: string, userId: string) => Promise<AdminOAuthScope[]> };
     },
   ) {
     this.cookieKey = hmacSha256(o.pepper, 'neurouter-core:oauth-consent-cookie');
   }
 
+  /** AS metadata lists the admin scopes only where the Admin MCP can be turned on. */
+  get adminScopesAdvertised(): boolean {
+    return !!this.o.admin && this.o.admin.mode !== 'off';
+  }
+
   private base() {
-    return { publicUrl: this.o.publicUrl, aliases: this.o.resourceAliases ?? [], tenancy: this.o.tenancy };
+    return { publicUrl: this.o.publicUrl, aliases: this.o.resourceAliases ?? [], tenancy: this.o.tenancy, ...(this.o.admin ? { adminEnabled: this.o.admin.enabled } : {}) };
   }
 
   consentCookieValue(requestId: string, userId: string): string {
@@ -142,6 +154,19 @@ export class AuthorizationService {
     if (!q.resource) return back('invalid_target', `resource is required (RFC 8707); use ${this.o.publicUrl}/mcp/{server}/{environment}`);
     const target = await resolveResource(this.db, this.base(), q.resource);
     if (!target) return back('invalid_target', 'Unknown or disabled resource; expected an MCP endpoint of this server');
+    // the Admin MCP: admin scopes, members only, never more than the user's role and the organization's ceiling allow
+    if (target.kind === 'admin') {
+      const asked = parseAdminScope(q.scope);
+      if (!asked) return back('invalid_scope', `Unsupported scope; supported: ${ADMIN_OAUTH_SCOPES.join(' ')}`);
+      if (!user) return { kind: 'login', location: this.o.loginUrl(resumeUrl) };
+      if (!(await this.o.isMember(target.tenantId, user.id))) return page('access_denied', 'You are not a member of the organization this Admin MCP belongs to. Sign in with another account.', 403);
+      if (await isClientBlocked(this.db, target.tenantId, client.row.id)) return back('access_denied', 'This client has been blocked by an administrator');
+      const grantable = (await this.o.admin?.grantable(target.tenantId, user.id)) ?? ['admin:read'];
+      const id = newId();
+      const params: AuthzParams = { redirect_uri: redirectUri, requested: asked, grantable, state, code_challenge: q.code_challenge, resource: target.resource, environment_id: target.environment.id, server_id: target.server.id, kind: 'admin' };
+      await this.db.insertInto('oauth_authz_requests').values({ id, tenant_id: target.tenantId, client_id: client.row.id, params: toJsonColumn(params), user_id: user.id, csrf_token: randomToken(16), expires_at: this.clock.now() + AUTHZ_REQUEST_TTL_MS }).execute();
+      return { kind: 'consent', location: `/oauth/consent?request=${id}`, requestId: id, cookieValue: this.consentCookieValue(id, user.id) };
+    }
     const requested = parseScope(q.scope);
     if (!requested) return back('invalid_scope', 'Unsupported scope; supported: mcp:tools mcp:write mcp:code');
     // customer access: the API's own sign-in identifies the user; no Neurouter session is needed (or used)
@@ -270,7 +295,8 @@ export class AuthorizationService {
       server: { slug: target.server.slug, name: target.server.name },
       environment: { id: target.environment.id, slug: target.environment.slug, name: target.environment.name, kind: target.environment.kind },
       tenantId: target.tenantId,
-      scopes: (['mcp:tools', 'mcp:write', 'mcp:code'] as McpOAuthScope[]).map((name) => {
+      ...(params.kind === 'admin' ? { admin: true } : {}),
+      scopes: params.kind === 'admin' ? adminScopeView(params) : (['mcp:tools', 'mcp:write', 'mcp:code'] as McpOAuthScope[]).map((name) => {
         const can = params.grantable.includes(name);
         return {
           name,
@@ -298,18 +324,36 @@ export class AuthorizationService {
     }
     if (!(await this.o.isMember(r.tenant_id, viewer.id))) throw new OAuthError('access_denied', 'You are not a member of the organization that owns this resource', 403);
     if (await isClientBlocked(this.db, r.tenant_id, client.id)) throw new OAuthError('access_denied', 'This client has been blocked by an administrator', 403);
-    // granted = mcp:tools ∪ (checked ∩ grantable); never wider than what this environment allows
-    const scopes = [...new Set(['mcp:tools', ...(body.scopes ?? []).filter((s): s is McpOAuthScope => params.grantable.includes(s as McpOAuthScope))])];
+    // granted = mcp:tools ∪ (checked ∩ grantable); never wider than what this environment allows. Admin MCP: admin:read
+    // ∪ (checked ∩ grantable), grantable being re-read now (a role or ceiling change since the request applies)
+    const admin = params.kind === 'admin';
+    const grantable = admin ? ((await this.o.admin?.grantable(r.tenant_id, viewer.id)) ?? ['admin:read']).filter((s) => params.grantable.includes(s)) : params.grantable;
+    const scopes = [...new Set([admin ? 'admin:read' : 'mcp:tools', ...(body.scopes ?? []).filter((s) => grantable.includes(s))])];
+    const resourceKind = admin ? ('admin' as const) : ('environment' as const);
     const now = this.clock.now();
     await this.db
       .insertInto('oauth_consents')
-      .values({ id: newId(), tenant_id: r.tenant_id, user_id: viewer.id, client_id: client.id, environment_id: params.environment_id, scopes: scopes.join(' '), redirect_uri: params.redirect_uri, created_at: now, revoked_at: null })
+      .values({ id: newId(), tenant_id: r.tenant_id, user_id: viewer.id, client_id: client.id, environment_id: params.environment_id, scopes: scopes.join(' '), redirect_uri: params.redirect_uri, created_at: now, revoked_at: null, resource_kind: resourceKind })
       .onConflict((oc) => oc.columns(['user_id', 'client_id', 'environment_id']).doUpdateSet({ scopes: scopes.join(' '), redirect_uri: params.redirect_uri, created_at: now, revoked_at: null }))
       .execute();
-    const code = await this.tokens.issueCode({ tenantId: r.tenant_id, clientRowId: client.id, userId: viewer.id, serverId: params.server_id, environmentId: params.environment_id, redirectUri: params.redirect_uri, codeChallenge: params.code_challenge, scopes, resource: params.resource });
+    const code = await this.tokens.issueCode({ tenantId: r.tenant_id, clientRowId: client.id, userId: viewer.id, serverId: params.server_id, environmentId: params.environment_id, redirectUri: params.redirect_uri, codeChallenge: params.code_challenge, scopes, resource: params.resource, resourceKind });
     this.audit.auth({ tenantId: r.tenant_id, userId: viewer.id, action: 'oauth.consent.approve', reason: `client ${client.client_id} → ${params.resource} (${scopes.join(' ')})`, ...meta });
     return { redirectTo: withParams(params.redirect_uri, { code, ...base }) };
   }
+}
+
+/** The consent page's scopes for the Admin MCP: admin:read always; the others checked when the agent asked and the user may grant them. */
+function adminScopeView(params: AuthzParams): ConsentView['scopes'] {
+  return ADMIN_OAUTH_SCOPES.map((name) => {
+    const can = params.grantable.includes(name);
+    return {
+      name,
+      description: ADMIN_SCOPE_DESCRIPTIONS[name],
+      checked: name === 'admin:read' || (can && params.requested.includes(name)),
+      disabled: name === 'admin:read' || !can,
+      ...(can ? {} : { note: "beyond your role or the organization's Admin MCP settings" }),
+    };
+  });
 }
 
 function hostOf(uri: string): string {

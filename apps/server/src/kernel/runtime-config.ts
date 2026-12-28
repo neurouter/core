@@ -1,4 +1,6 @@
 import { gunzipSync } from 'node:zlib';
+import { ADMIN_BASE_URL } from '@neurouter/shared';
+import { ADMIN_BUILTIN_CEDAR } from './admin-mcp/policies.js';
 import type { Kysely, Selectable } from 'kysely';
 import {
   clampCodeLimits,
@@ -500,7 +502,11 @@ export class DbRuntimeConfigSource implements RuntimeConfigSource {
     if (!build) return null;
     const ks = await this.db.selectFrom('kill_switches').selectAll().where('tenant_id', '=', tenantId).execute();
     const killSwitches: KillSwitch[] = ks.map((k) => ({ scope: k.scope, target: k.target, kind: k.kind, reason: k.reason }));
-    const environment = applyPublishedLayers(environmentRuntime(e), await loadPublishedLayers(this.db, tenantId, e.id));
+    const published = await loadPublishedLayers(this.db, tenantId, e.id);
+    // the Admin MCP's system environment (docs/admin-mcp.md): the built-in admin rules take the organization layer's
+    // place (the organization's gateway policies do not apply to admin tools); its own set is the organization's admin layer
+    if (e.base_url === ADMIN_BASE_URL) published.org = { setId: 'nr:admin-builtin', rev: 0, defaultEffect: 'allow', shorthand: [], cedar: ADMIN_BUILTIN_CEDAR };
+    const environment = applyPublishedLayers(environmentRuntime(e), published);
     if (environment.policyLayers) this.layers.set(e.id, environment.policyLayers);
     else this.layers.delete(e.id);
     // the instance cap wins over per-environment code limits (§10.5)

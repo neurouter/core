@@ -36,6 +36,10 @@ import type { TenantRef, TenantResolver } from '../../kernel/tenancy/types.js';
 import type { EnvRefGate } from '../../kernel/secrets/env-refs.js';
 import type { ModelKeyPolicy } from '../../kernel/tenancy/types.js';
 import type { QuotaEnforcer } from '../../kernel/quotas/quotas.js';
+import type { AdminMcpService } from '../admin-mcp/service.js';
+import type { InternalCalls } from '../admin-mcp/internal-calls.js';
+import type { AgentHandoffs } from '../admin-mcp/handoff.js';
+import type { Classification } from '../../kernel/admin-mcp/classification.js';
 
 /** Everything the console API needs, built by the composition root (no data-plane types). */
 export interface ApiContext {
@@ -105,6 +109,14 @@ export interface ApiContext {
   mcpUpstreams?: McpUpstreams;
   /** Audit post-commit hooks (SSE `call.recorded`). */
   postCommit: Array<(rows: readonly CommittedAuditRow[]) => void>;
+  /** The Admin MCP (docs/admin-mcp.md); optional so route tests can build a context without it. */
+  adminMcp?: AdminMcpService;
+  /** In-process admin calls (checked by `installWebAuth`). */
+  adminCalls?: InternalCalls;
+  /** Secret requests and key reveals (the console pages agents hand users to). */
+  handoffs?: AgentHandoffs;
+  /** Host endpoints exposed as admin tools (`extensions.adminApi.endpoints`), by key. */
+  adminHost?: Record<string, Classification>;
 }
 
 /** MCP upstream services of the console. */

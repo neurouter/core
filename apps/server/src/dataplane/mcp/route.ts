@@ -13,7 +13,9 @@ import { originOf, principalUserId, RC_KEY, traceIdOf, type ClientInfo, type Pri
 import type { Confirmer, ConfirmOutcome, Pipeline } from '../pipeline/pipeline.js';
 import type { TaskTracker } from '../tasks/tracker.js';
 import { startCallTrace } from '../../kernel/observability/tracing.js';
-import { bearerChallenge, mcpUrl, protectedResourceMetadata } from './challenge.js';
+import { adminBearerChallenge, adminProtectedResourceMetadata, bearerChallenge, mcpUrl, protectedResourceMetadata } from './challenge.js';
+import { adminMcpUrl } from '../../kernel/lib/mcp-url.js';
+import { ADMIN_ENV_SLUG, ADMIN_SERVER_SLUG, CALL_TOOL as CALL_TOOL_NAME, type AdminOAuthScope } from '@neurouter/shared';
 import { isCustomerAccess, signInLinkFor } from '../../kernel/connect-url.js';
 import { landingPage, wantsLandingPage } from './landing.js';
 import { randomBytes } from 'node:crypto';
@@ -59,6 +61,23 @@ export interface McpRouteDeps {
   maintenance?: () => boolean;
   /** Accepts the eval mock-state header only when bound to this tenant/environment/run (G13). */
   mockNamespaces: MockNamespaceBinder;
+  /** The Admin MCP (docs/admin-mcp.md): `/mcp/{tenant}/_admin` (multi-tenant), `/mcp/_admin` (single). Absent: no admin route. */
+  admin?: AdminRouteHooks;
+}
+
+/** What the MCP route asks the Admin MCP (wired in deps.ts). */
+export interface AdminRouteHooks {
+  /** Usable in this organization (deployment mode not off, organization switch on, system server provisioned). */
+  available(tenantId: string): Promise<boolean>;
+  /**
+   * The scopes in effect for this call: granted ∩ the user's role ∩ the organization ceiling ∩ the deployment mode
+   * (`admin:read` always), and what the credential could still be granted (for a step-up challenge).
+   */
+  scopes(tenantId: string, role: 'owner' | 'admin' | 'viewer' | undefined, granted: readonly AdminOAuthScope[]): Promise<{ effective: AdminOAuthScope[]; grantable: AdminOAuthScope[] }>;
+  /** The admin scope a tool needs, by tool name (undefined: an ops or unknown tool, `admin:read`). */
+  requiredScope(toolName: string): AdminOAuthScope | undefined;
+  /** Whether the user's role may use the tool (the console's capability check for its endpoint). */
+  roleAllows(toolName: string, role: 'owner' | 'admin' | 'viewer' | undefined): boolean;
 }
 
 /** What the HTTP layer hands the SDK factory (per HTTP request). */
@@ -85,6 +104,8 @@ interface RequestCtx {
   envelopeCaps?: Record<string, unknown> | null;
   /** `Mcp-Session-Id` (contract 2 infers one task per session, D1) */
   sessionId?: string;
+  /** Admin MCP: the scopes in effect and the user's role */
+  admin?: { scopes: AdminOAuthScope[]; role: 'owner' | 'admin' | 'viewer' | undefined };
 }
 
 /**
@@ -182,6 +203,7 @@ async function runContext(d: McpRouteDeps, rc: RequestCtx, c: ServerContext, ser
     ...(rc.fullObjects ? { fullObjects: true } : {}),
     contract,
     outputSchema: outputSchemaSetting(b),
+    ...(rc.admin ? { admin: { scopes: rc.admin.scopes } } : {}),
   };
 }
 
@@ -259,19 +281,22 @@ export function buildServerFactory(d: McpRouteDeps) {
       ...(rc.exposureOverride ? { exposureOverride: rc.exposureOverride } : {}),
       contract: negotiateContract(b, rc.legacyClient?.capabilities ?? rc.envelopeCaps, rc.contractHeader),
       outputSchema: outputSchemaSetting(b),
+      ...(rc.admin ? { admin: { scopes: rc.admin.scopes } } : {}),
     };
     const surfaceOpts = { approvals: d.pipeline.policy.approvalSets(b.environment.id, b.environment.policies) !== null, executorHealthy: d.executorHealthy(), usagePinned: d.usagePinned?.(b.environment.id) ?? [], nativeSearchClients: d.nativeSearchClients?.() ?? [], typedIssues: d.dispatcher.typedIssues };
     const provisionalSurface = buildSurface(provisional, surfaceOpts);
     // contract 2 reports the active version in serverInfo._meta (contract-v2 §1); contract 1 keeps the 0.2.x serverInfo
     const server = new Server(
-      { name: `neurouter-${b.server.slug}`, title: `${b.server.name} via Neurouter`, version: d.version, ...(provisional.contract === 2 ? { _meta: { [META_CONTRACT]: 2 } } : {}) } as never,
+      { name: rc.admin ? 'neurouter-admin' : `neurouter-${b.server.slug}`, title: rc.admin ? 'Neurouter Admin' : `${b.server.name} via Neurouter`, version: d.version, ...(provisional.contract === 2 ? { _meta: { [META_CONTRACT]: 2 } } : {}) } as never,
       { capabilities: { tools: { listChanged: true } }, instructions: instructions(provisional, provisionalSurface), cacheHints: { 'tools/list': { ttlMs: TOOLS_LIST_CACHE_TTL_MS, cacheScope: 'private' } } } as never,
     );
     server.setRequestHandler('tools/list', async (_req, c) => {
       const ctx = await runContext(d, rc, c as ServerContext, server, mctx.era, false);
       const surface = buildSurface(ctx, surfaceOpts);
-      d.audit.record({ ...d.pipeline.auditBase(ctx), kind: 'tools_list', decision: 'allowed', status: 'ok', output: { count: surface.tools.length, mode: surface.mode, discovery: surface.discovery } });
-      return { tools: surface.tools.map((t) => structuredClone(t)) as never };
+      // the Admin MCP lists what the user's role and the scopes in effect allow (calls are checked again)
+      const listed = rc.admin && d.admin ? surface.tools.filter((t) => adminListed(d.admin!, rc.admin!, t.name)) : surface.tools;
+      d.audit.record({ ...d.pipeline.auditBase(ctx), kind: 'tools_list', decision: 'allowed', status: 'ok', output: { count: listed.length, mode: surface.mode, discovery: surface.discovery } });
+      return { tools: listed.map((t) => structuredClone(t)) as never };
     });
     server.setRequestHandler('tools/call', async (req, c) => {
       const base = await runContext(d, rc, c as ServerContext, server, mctx.era, true);
@@ -316,7 +341,7 @@ export function buildServerFactory(d: McpRouteDeps) {
         const approval = ctx.approvalLink?.url;
         if (approval && supportsUrlElicitation(ctx.client.caps)) {
           error = 'approval_pending';
-          throw new UrlElicitationRequiredError([{ mode: 'url', elicitationId: newId(), url: approval, message: ctx.approvalLink?.message ?? 'Open the page to review and approve the changes.' }], 'A batch approval is needed');
+          throw new UrlElicitationRequiredError([{ mode: 'url', elicitationId: newId(), url: approval, message: ctx.approvalLink?.message ?? 'Open the page to review and approve the changes.' }], ctx.approvalLink?.title ?? 'A batch approval is needed');
         }
         return server.projectCallToolResult(out.result as never, undefined);
       } catch (err) {
@@ -343,9 +368,14 @@ export async function mcpRoutes(app: FastifyInstance, d: McpRouteDeps): Promise<
   const callHandler = createMcpHandler(factory, { ...common, responseMode: 'sse' });
   const defaultHandler = createMcpHandler(factory, { ...common, responseMode: 'auto' });
 
-  const prm = async (req: FastifyRequest<{ Params: McpParams }>, reply: FastifyReply) =>
-    reply.header('cache-control', 'public, max-age=3600').header('access-control-allow-origin', '*').send(protectedResourceMetadata(d.publicUrl, req.params.server, req.params.env, d.externalIssuer, req.params.tenant ?? null));
+  const prm = async (req: FastifyRequest<{ Params: McpParams }>, reply: FastifyReply) => {
+    reply.header('cache-control', 'public, max-age=3600').header('access-control-allow-origin', '*');
+    // `/mcp/{tenant}/_admin` shares the two-segment shape on a multi-tenant deployment
+    if (d.admin && d.tenancy.multi && req.params.tenant === undefined && req.params.env === ADMIN_SERVER_SLUG) return reply.send(adminProtectedResourceMetadata(d.publicUrl, req.params.server));
+    return reply.send(protectedResourceMetadata(d.publicUrl, req.params.server, req.params.env, d.externalIssuer, req.params.tenant ?? null));
+  };
   app.get<{ Params: McpParams }>('/.well-known/oauth-protected-resource/mcp/:server/:env', prm);
+  if (d.admin && !d.tenancy.multi) app.get('/.well-known/oauth-protected-resource/mcp/_admin', async (_req, reply) => reply.header('cache-control', 'public, max-age=3600').header('access-control-allow-origin', '*').send(adminProtectedResourceMetadata(d.publicUrl, null)));
   // the tenant's own resource URI (spec §3.2, D5): only on a multi-tenant deployment
   if (d.tenancy.multi) app.get<{ Params: McpParams }>('/.well-known/oauth-protected-resource/mcp/:tenant/:server/:env', prm);
 
@@ -353,13 +383,16 @@ export async function mcpRoutes(app: FastifyInstance, d: McpRouteDeps): Promise<
     scope.removeAllContentTypeParsers();
     scope.addContentTypeParser('*', { parseAs: 'string', bodyLimit: 4 * 1024 * 1024 }, (_req, body, done) => done(null, body));
 
-    const handle = async (req: FastifyRequest<{ Params: McpParams }>, reply: FastifyReply) => {
-      const { server: serverSlug, env: envSlug } = req.params;
-      const tenantSlug = req.params.tenant ?? null;
+    const handle = async (req: FastifyRequest<{ Params: Partial<McpParams> }>, reply: FastifyReply) => {
+      // the Admin MCP: `/mcp/_admin` (single-tenant) or `/mcp/{tenant}/_admin` (multi-tenant, the two-segment shape)
+      const adminUrl = !!d.admin && (req.params.server === undefined || (d.tenancy.multi && req.params.tenant === undefined && req.params.env === ADMIN_SERVER_SLUG));
+      const serverSlug = adminUrl ? ADMIN_SERVER_SLUG : req.params.server!;
+      const envSlug = adminUrl ? ADMIN_ENV_SLUG : req.params.env!;
+      const tenantSlug = adminUrl ? (req.params.server ?? null) : (req.params.tenant ?? null);
       if (!originAllowed(header(req, 'origin'), d.publicUrl, d.allowedOrigins)) {
         return reply.status(403).type('application/json').send({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Origin not allowed' } });
       }
-      const challenge = (error?: 'invalid_token' | 'insufficient_scope') => bearerChallenge(d.publicUrl, serverSlug, envSlug, error, undefined, tenantSlug);
+      const challenge = (error?: 'invalid_token' | 'insufficient_scope', scope?: string) => (adminUrl ? adminBearerChallenge(d.publicUrl, tenantSlug, error, scope) : bearerChallenge(d.publicUrl, serverSlug, envSlug, error, undefined, tenantSlug));
       const authz = header(req, 'authorization');
       // maintenance window (spec §11 M3): no MCP traffic while the database is being moved
       if (d.maintenance?.()) return reply.status(503).header('retry-after', '120').type('application/json').send({ error: 'maintenance', error_description: 'Neurouter is in maintenance; retry shortly' });
@@ -367,7 +400,9 @@ export async function mcpRoutes(app: FastifyInstance, d: McpRouteDeps): Promise<
       // deleted tenants and tenants pending deletion read as unknown
       const found = await d.tenancy.forMcp({ tenantSlug, serverSlug, envSlug });
       const tenant = found && found.status !== 'deleted' && found.status !== 'pending_deletion' ? found : null;
-      const bundle = tenant ? await d.runtime.get(tenant.id, serverSlug, envSlug) : null;
+      // the system server answers only on the admin URL, and only while the organization has the Admin MCP on
+      const reachable = adminUrl ? !!tenant && (await d.admin!.available(tenant.id)) : serverSlug !== ADMIN_SERVER_SLUG;
+      const bundle = tenant && reachable ? await d.runtime.get(tenant.id, serverSlug, envSlug) : null;
       // a person opening the URL in a browser: how to add this service to an AI agent (no sign-in needed)
       if (wantsLandingPage(req.method, header(req, 'accept'), authz)) {
         const html = (status: number, body: string, nonce?: string) =>
@@ -393,7 +428,7 @@ export async function mcpRoutes(app: FastifyInstance, d: McpRouteDeps): Promise<
               environmentName: bundle.environment.name ?? bundle.environment.slug,
               production: bundle.environment.kind === 'prod',
               organization: tenant!.name,
-              url: mcpUrl(d.publicUrl, serverSlug, envSlug, tenantSlug === null ? null : tenant!.slug),
+              url: adminUrl ? adminMcpUrl(d.publicUrl, tenantSlug === null ? null : tenant!.slug) : mcpUrl(d.publicUrl, serverSlug, envSlug, tenantSlug === null ? null : tenant!.slug),
               access: isCustomerAccess(auth) ? 'customers' : 'members',
               perUser: auth.type === 'login_exchange' || (auth.type === 'oauth_passthrough' && !auth.forwardInboundToken),
             },
@@ -407,8 +442,8 @@ export async function mcpRoutes(app: FastifyInstance, d: McpRouteDeps): Promise<
         return reply.status(404).type('application/json').send({ error: 'not_found', error_description: `No MCP endpoint for server "${serverSlug.slice(0, 64)}" and environment "${envSlug.slice(0, 64)}". Copy the URL from the console's Connect page: a key works only on the endpoint it was made for.` });
       }
       // the canonical resource: the tenant's current slug (an alias URL authenticates against it)
-      const resourceUri = mcpUrl(d.publicUrl, serverSlug, envSlug, tenantSlug === null ? null : tenant!.slug);
-      const auth = await d.authenticator.authenticate(authz, { tenantId: bundle.tenantId, serverId: bundle.server.id, environmentId: bundle.environment.id, resourceUri }, { ip: req.ip });
+      const resourceUri = adminUrl ? adminMcpUrl(d.publicUrl, tenantSlug === null ? null : tenant!.slug) : mcpUrl(d.publicUrl, serverSlug, envSlug, tenantSlug === null ? null : tenant!.slug);
+      const auth = await d.authenticator.authenticate(authz, { tenantId: bundle.tenantId, serverId: bundle.server.id, environmentId: bundle.environment.id, resourceUri, ...(adminUrl ? { kind: 'admin' as const } : {}) }, { ip: req.ip });
       if (!auth.ok) {
         d.onAuthFailure?.(auth.reason, /^bearer\s+nrk_at_/i.test(authz ?? '') ? 'oauth' : /^bearer\s+nrk_/i.test(authz ?? '') ? 'api_key' : 'external');
         const status = auth.error === 'insufficient_scope' ? 403 : 401;
@@ -428,6 +463,23 @@ export async function mcpRoutes(app: FastifyInstance, d: McpRouteDeps): Promise<
       const ua = header(req, 'user-agent');
       const body = req.method === 'POST' ? ((req.body as string | undefined) ?? '') : undefined;
       const rpc = inspectJsonRpc(body);
+      // the Admin MCP: the scopes in effect for this call; a call that needs a scope the credential could still be
+      // granted gets a step-up challenge (HTTP 403 insufficient_scope with the scopes to ask for)
+      let admin: RequestCtx['admin'];
+      if (adminUrl) {
+        const role = auth.principal.type === 'external' ? undefined : auth.principal.account?.role;
+        if (!role) return reply.status(403).type('application/json').send({ error: 'forbidden', error_description: 'Only members of the organization can use its Admin MCP' });
+        const granted = auth.adminScopes ?? ['admin:read'];
+        const sc = await d.admin!.scopes(bundle.tenantId, role, granted);
+        if (auth.principal.type === 'user') {
+          const need = toolNamesOf(body).map((n) => d.admin!.requiredScope(n)).filter((x): x is AdminOAuthScope => !!x && !sc.effective.includes(x) && sc.grantable.includes(x));
+          if (need.length) {
+            const scope = [...new Set([...granted, ...need])].sort().join(' ');
+            return reply.status(403).header('www-authenticate', challenge('insufficient_scope', scope)).type('application/json').send({ error: 'insufficient_scope', error_description: `This tool needs ${[...new Set(need)].join(', ')}; reconnect with scope "${scope}"`, scope });
+          }
+        }
+        admin = { scopes: sc.effective, role };
+      }
       // a 2025-era `initialize` without a session id gets one (`Mcp-Session-Id`), which the client sends on every
       // later request of this connection: each conversation is its own task (data-flow rules are scoped to it). The
       // server stays stateless (no session store): the id is only the conversation's task key.
@@ -462,6 +514,7 @@ export async function mcpRoutes(app: FastifyInstance, d: McpRouteDeps): Promise<
         ...(header(req, HEADER_CONTRACT) ? { contractHeader: header(req, HEADER_CONTRACT)!.slice(0, 20) } : {}),
         ...(rpc.envelopeCaps ? { envelopeCaps: rpc.envelopeCaps } : {}),
         ...(sessionId ? { sessionId } : {}),
+        ...(admin ? { admin } : {}),
       };
       const abort = new AbortController();
       const releases = rpc.calls.map((id) => inflight.register(auth.credentialKey, id, abort));
@@ -505,6 +558,10 @@ export async function mcpRoutes(app: FastifyInstance, d: McpRouteDeps): Promise<
       scope.post('/mcp/:tenant/:server/:env', handle);
       scope.get('/mcp/:tenant/:server/:env', handle);
       scope.delete('/mcp/:tenant/:server/:env', handle);
+    } else if (d.admin) {
+      scope.post('/mcp/_admin', handle);
+      scope.get('/mcp/_admin', handle);
+      scope.delete('/mcp/_admin', handle);
     }
   });
   return { handlers: [callHandler, defaultHandler] };
@@ -530,4 +587,34 @@ export function authWhy(reason: string): string {
     default:
       return '';
   }
+}
+
+/** Tool names a JSON-RPC body calls (`tools/call`, and the tool `call_tool` names, one or a batch). */
+export function toolNamesOf(body: string | undefined): string[] {
+  if (!body) return [];
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(body);
+  } catch {
+    return [];
+  }
+  const out: string[] = [];
+  for (const m of Array.isArray(parsed) ? parsed : [parsed]) {
+    const msg = m as { method?: unknown; params?: { name?: unknown; arguments?: Record<string, unknown> } } | null;
+    if (!msg || msg.method !== 'tools/call' || typeof msg.params?.name !== 'string') continue;
+    const name = msg.params.name;
+    if (name === CALL_TOOL_NAME) {
+      const a = msg.params.arguments ?? {};
+      if (typeof a.name === 'string') out.push(a.name);
+      if (Array.isArray(a.calls)) for (const c of a.calls) if (c && typeof (c as { name?: unknown }).name === 'string') out.push((c as { name: string }).name);
+    } else out.push(name);
+  }
+  return out;
+}
+
+/** Whether a tool is listed on the Admin MCP for this user and these scopes (ops and meta tools always are). */
+function adminListed(h: AdminRouteHooks, a: NonNullable<RequestCtx['admin']>, name: string): boolean {
+  const need = h.requiredScope(name);
+  if (!need) return true;
+  return a.scopes.includes(need) && h.roleAllows(name, a.role);
 }

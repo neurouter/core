@@ -111,6 +111,7 @@ export function consentCsp(redirectUri: string): string {
 
 /** Server-rendered consent page (§13.3; ADAPT Hub): client, server, environment (PROD badge), scope checkboxes. */
 export function consentPage(v: ConsentView, opts: { signInUrl?: string | null } = {}): string {
+  if (v.admin) return adminConsentPage(v);
   const prod = v.environment.kind === 'prod' ? '<span class="prod">PROD</span>' : '';
   const scopes = v.scopes
     .map(
@@ -125,6 +126,27 @@ export function consentPage(v: ConsentView, opts: { signInUrl?: string | null } 
 <p>Environment: <strong>${esc(v.environment.name)}</strong> <code>${esc(v.server.slug)}/${esc(v.environment.slug)}</code>${prod}</p>
 <p class="muted">Signed in as ${esc(v.user.email)}. After approval you return to <code>${esc(v.client.redirectHost)}</code>${v.client.localhostOnly ? ' (this computer)' : ''}.</p>
 ${opts.signInUrl ? `<p class="muted">${esc(v.server.name)} also needs your own sign-in. Your agent will ask for it the first time it needs ${esc(v.server.name)}, or <a href="${esc(opts.signInUrl)}">sign in now</a>.</p>` : ''}
+<form method="post" action="/oauth/consent">
+<input type="hidden" name="request" value="${esc(v.requestId)}"><input type="hidden" name="csrf" value="${esc(v.csrfToken)}">
+${scopes}
+<div class="row"><button class="primary" type="submit" name="decision" value="approve">Allow</button><button type="submit" name="decision" value="deny">Deny</button></div>
+</form></main></body></html>`;
+}
+
+/**
+ * The Admin MCP consent (docs/admin-mcp.md): the agent acts as this user across the organization, so the page says
+ * that plainly, lists what it can never do, and offers only the scopes the user's role and the ceiling allow.
+ */
+export function adminConsentPage(v: ConsentView): string {
+  const scopes = v.scopes
+    .map((s) => `<label class="${s.disabled && s.name !== 'admin:read' ? 'off' : ''}"><input type="checkbox" name="scope" value="${esc(s.name)}"${s.checked ? ' checked' : ''}${s.disabled ? ' disabled' : ''}> <code>${esc(s.name)}</code> ${esc(s.description)}${s.note ? ` <span class="muted">(${esc(s.note)})</span>` : ''}</label>${s.name === 'admin:read' ? '<input type="hidden" name="scope" value="admin:read">' : ''}`)
+    .join('');
+  const who = v.client.verified ? `<span class="muted">${esc(v.client.idHost ?? '')}</span>` : '<span class="muted">(self-registered, unverified)</span>';
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Allow ${esc(v.client.name)} to administer Neurouter</title><style>${STYLE}.admin{border:1px solid #b91c1c;background:#fef2f2;color:#7f1d1d;border-radius:6px;padding:.75rem 1rem;margin:.75rem 0}</style></head>
+<body><main>
+<h1 style="font-size:1.125rem;margin:0 0 .5rem">Allow <strong>${esc(v.client.name)}</strong> ${who} to administer Neurouter as you?</h1>
+<div class="admin" role="alert"><strong>This agent will act as ${esc(v.user.email)}</strong> in this organization, with your role. It can read its configuration, and change it if you allow the scopes below. Risky changes still ask you to approve them in Neurouter. It can never approve anything, change members or sign-in settings, change these Admin MCP rules, or see secret values.</div>
+<p class="muted">After approval you return to <code>${esc(v.client.redirectHost)}</code>${v.client.localhostOnly ? ' (this computer)' : ''}. You can disconnect it any time on Settings → Agents.</p>
 <form method="post" action="/oauth/consent">
 <input type="hidden" name="request" value="${esc(v.requestId)}"><input type="hidden" name="csrf" value="${esc(v.csrfToken)}">
 ${scopes}
@@ -161,7 +183,7 @@ export async function oauthRoutes(app: FastifyInstance, d: OAuthRouteDeps): Prom
   const secure = d.publicUrl.startsWith('https://');
   // Path=/ is required: on https the cookie is `__Host-neurouter_consent`, and browsers drop a `__Host-` cookie with any other path
   const consentCookieOpts = (sameSite: 'strict' | 'lax') => ({ path: '/', httpOnly: true, secure, sameSite, maxAge: 600 });
-  const asMetadata = async (_req: FastifyRequest, reply: FastifyReply) => reply.header('cache-control', 'public, max-age=3600').header('access-control-allow-origin', '*').send(authorizationServerMetadata(issuer, { dcrEnabled: await d.dcrEnabled() }));
+  const asMetadata = async (_req: FastifyRequest, reply: FastifyReply) => reply.header('cache-control', 'public, max-age=3600').header('access-control-allow-origin', '*').send(authorizationServerMetadata(issuer, { dcrEnabled: await d.dcrEnabled(), adminScopes: d.authorization.adminScopesAdvertised }));
   app.get('/.well-known/oauth-authorization-server', asMetadata);
   if (d.mcpClientMetadata) {
     const doc = d.mcpClientMetadata;

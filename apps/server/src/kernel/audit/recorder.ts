@@ -18,6 +18,16 @@ export interface AdminAuditInput {
   after?: unknown;
   ip?: string | null;
   userAgent?: string | null;
+  /** Admin MCP calls (docs/admin-mcp.md): `admin_mcp`, and the agent's identity; the outer tool_call row's request id. */
+  via?: string;
+  apiKeyId?: string | null;
+  oauthClientId?: string | null;
+  clientName?: string | null;
+  clientVersion?: string | null;
+  requestId?: string | null;
+  credentialKey?: string | null;
+  principalType?: string | null;
+  taskId?: string | null;
 }
 
 export interface AuthAuditInput {
@@ -74,6 +84,7 @@ export class AuditRecorder {
       changes: e.before === undefined && e.after === undefined ? null : { before: e.before ?? null, after: e.after ?? null },
       ip: e.ip ?? null,
       userAgent: e.userAgent ?? null,
+      ...(e.via ? { via: e.via as 'admin_mcp', apiKeyId: e.apiKeyId ?? null, oauthClientId: e.oauthClientId ?? null, clientName: e.clientName ?? null, clientVersion: e.clientVersion ?? null, requestId: e.requestId ?? null, credentialKey: e.credentialKey ?? null, principalType: (e.principalType ?? null) as 'user' | null, taskId: e.taskId ?? null } : {}),
     });
   }
 
