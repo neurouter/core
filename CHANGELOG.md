@@ -104,7 +104,7 @@
 - `oauth_client_credentials.tokenUrl` is optional for MCP servers (discovered); it is still required otherwise.
 - **Admin MCP** ([docs/admin-mcp.md](docs/admin-mcp.md)): an MCP server per organization (`/mcp/_admin`, or
   `/mcp/<organization>/_admin` with several organizations) through which an AI agent sets up and runs Neurouter as the
-  user who connected it. About 140 tools, generated from the console API (an OpenAPI 3.1 document compiled by
+  user who connected it. About 160 tools, generated from the console API (an OpenAPI 3.1 document compiled by
   Neurouter's own compiler); every console endpoint is a tool or deliberately excluded, and a test fails when a new
   endpoint lands without a decision.
   - Off unless the deployment allows it (`NEUROUTER_ADMIN_MCP=off|read|on`, default `off`); each organization turns

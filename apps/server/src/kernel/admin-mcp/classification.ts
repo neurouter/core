@@ -127,7 +127,7 @@ export const CLASSIFICATION: Record<string, Classification> = {
 
   // ---- servers
   'servers.list': R('list_servers', 'List the API servers of the organization with their environments and readiness. Start here to find a server id or slug.', { pinned: true }),
-  'servers.create': W('create_server', 'Create a server from a spec preview (previewId from preview_spec) or from a spec source, with its environments. Environment auth takes secret references only (secret:NAME); set values with request_secret. A prod environment needs your approval.', { tags: ['risk:prod-capable', 'risk:open-world'], target: { kind: 'newServer' }, security: (a) => usesEnvRef(argOf(a, 'environments')) }),
+  'servers.create': W('create_server', 'Create a server from a spec preview (previewId from preview_spec) or from a spec source, with its environments. Environment auth takes secret references only (secret:NAME); set values with request_secret. A prod environment needs your approval.', { tags: ['risk:prod-capable', 'risk:open-world'], target: { kind: 'newServer' }, security: (a) => usesEnvRef([argOf(a, 'environments'), argOf(a, 'source')]) }),
   'servers.rebuild': W('rebuild_server', 'Compile the current spec and published overlay again (after a Neurouter upgrade). Returns a jobId; wait with get_job.', { target: { kind: 'server', arg: 'id' } }),
   'servers.get': R('get_server', 'Get one server: spec, build, exposure, ops tools, environments.', { pinned: true }),
   'servers.update': W('update_server', 'Change a server: exposure, ops tools, public report, status. Disabling a server that has prod environments needs your approval.', { tags: ['risk:prod-capable'], target: { kind: 'server', arg: 'id' }, gated: (a) => argOf(a, 'status') === 'disabled' }),
@@ -138,14 +138,27 @@ export const CLASSIFICATION: Record<string, Classification> = {
 
   // ---- specs, builds
   'specs.list': R('list_spec_revisions', 'List the imported spec revisions of a server, newest first.'),
-  'specs.reimport': W('reimport_spec', 'Import the spec of a server again (from its URL, or pasted content). Returns a jobId; wait with get_job. The result lists added, changed and removed operations. Needs your approval when a prod environment follows the server automatically (the new tools would reach it).', { tags: ['risk:open-world', 'risk:prod-capable'], target: { kind: 'promote', arg: 'id' } }),
+  'specs.reimport': W('reimport_spec', 'Import the spec of a server again (from its URL, or pasted content). Returns a jobId; wait with get_job. The result lists added, changed and removed operations. Needs your approval when a prod environment follows the server automatically (the new tools would reach it).', { tags: ['risk:open-world', 'risk:prod-capable'], target: { kind: 'promote', arg: 'id' }, security: (a) => usesEnvRef(argOf(a, 'source')) }),
   'specs.get': R('get_spec_revision', 'Get one spec revision with its change summary.'),
   'specs.download': R('get_spec_content', 'Get the original spec text of a revision (large specs are cut at 256 KiB).'),
   'specs.diff': R('diff_spec', 'Compare two spec revisions operation by operation.'),
-  'specs.preview': W('preview_spec', 'Compile a spec (URL or pasted content) without creating anything; kept 24 hours. Returns a jobId: wait with get_job, then read operation count, lint findings and proposed tool names with get_spec_preview. Nothing else changes.', { tags: ['risk:open-world'], why: 'scratch: a preview kept 24 h, no configuration changes', hideArgs: ['source.headers'] }),
+  'specs.preview': W('preview_spec', 'Compile a spec (URL or pasted content) without creating anything; kept 24 hours. Returns a jobId: wait with get_job, then read operation count, lint findings and proposed tool names with get_spec_preview. Nothing else changes.', { tags: ['risk:open-world'], why: 'scratch: a preview kept 24 h, no configuration changes', hideArgs: ['source.headers'], security: (a) => usesEnvRef(argOf(a, 'source')) }),
   'specs.draft': R('get_spec_preview', 'Get a spec preview: proposed slug, tools, lint findings and auth hint.', { why: 'GET of a scratch object; the console needs servers:write to see it' }),
   'specs.draftUpdate': W('update_spec_preview', 'Change a spec preview before create_server: name, slug, or overlay operations applied to its tools.', { why: 'scratch object' }),
   'specs.cancelPreview': W('discard_spec_preview', 'Discard a spec preview.', { why: 'scratch object, not destructive' }),
+  // ---- MCP upstreams (docs/mcp-upstreams.md)
+  'mcpUpstreams.sync': W('sync_mcp_upstream', 'Take a snapshot of an MCP server now: its tools are compared with the last build and the changes classified. Returns a jobId; wait with get_job. Environments that follow builds take what the sync settings allow; prod never changes without a review.', { tags: ['risk:open-world', 'risk:prod-capable'], target: { kind: 'promote', arg: 'id' } }),
+  'mcpUpstreams.get': R('get_mcp_upstream', 'Get an MCP upstream: protocol, last sync, per-environment drift, and tools waiting for a review.'),
+  'mcpUpstreams.update': W('update_mcp_upstream', 'Change how an MCP upstream syncs: interval, which changes environments take without review, transport, annotation trust, source environment. Needs your approval when it trusts the server\'s own annotations, takes every change without review, or changes the source environment.', { target: { kind: 'server', arg: 'id' }, security: (a) => argOf(a, 'annotationTrust') === 'trust' || (argOf(a, 'sync') as { accept?: unknown } | undefined)?.accept === 'all' || argOf(a, 'sourceEnvironmentId') !== undefined }),
+  'mcpUpstreams.accept': W('accept_mcp_upstream_build', 'Accept a reviewed build of an MCP upstream for some environments, after a sync held it (for example, a tool whose risk rose). Always needs your approval.', { tags: ['risk:security'], target: { kind: 'server', arg: 'id' } }),
+  'mcpUpstreams.authDiscovery': R('get_mcp_upstream_auth', 'Get the OAuth discovery of an MCP-upstream environment: resource, authorization server, registration and whether it changed.'),
+  'mcpUpstreams.authRefresh': W('refresh_mcp_upstream_auth', 'Run the OAuth discovery of an MCP-upstream environment again. A changed authorization server is only proposed; accepting it is a separate, approved step.', { tags: ['risk:open-world'], target: { kind: 'env', arg: 'id' } }),
+  'mcpUpstreams.acceptIssuer': W('accept_mcp_upstream_issuer', 'Accept a changed authorization server for an MCP-upstream environment (Neurouter registers again; users sign in again). Always needs your approval.', { tags: ['risk:security'], target: { kind: 'env', arg: 'id' } }),
+  'mcpUpstreams.sharedConnect': no('Connects an account in a person\'s browser (the shared upstream sign-in); the console does it'),
+  'mcpUpstreams.sharedDisconnect': D('disconnect_mcp_upstream_shared', 'End the shared OAuth connection of an MCP-upstream environment; calls stop until an admin connects again in the console. Always needs a human approval.', { tags: ['risk:security'], target: { kind: 'env', arg: 'id' } }),
+  'mcpUpstreams.connections': R('list_mcp_upstream_connections', 'List who is connected to an MCP upstream (per-user and shared sign-ins, with their scopes; never tokens).'),
+  'mcpUpstreams.revokeConnection': D('revoke_mcp_upstream_connection', 'Sign a member out of an MCP upstream (deletes their sign-in and sessions). Always needs a human approval.', { tags: ['risk:security'], target: { kind: 'env', arg: 'id' } }),
+
   'builds.list': R('list_builds', 'List the builds of a server, newest first (did a rebuild change the tools?).'),
   'builds.get': R('get_build', 'Get one build with its diagnostics, lint report and orphaned overlay keys.'),
   'builds.stubs': R('get_python_stubs', 'Get the Python stubs (.pyi) agents see in code mode for one build.'),
@@ -156,6 +169,7 @@ export const CLASSIFICATION: Record<string, Classification> = {
   'tools.search': R('search_api_tools', 'Run search_tools against one server as an agent would, to check which tools a query finds.'),
   'tools.diff': R('diff_tool', 'Compare the agent-visible definition of a tool with another build.'),
   'tools.searchAll': R('search_all_tools', 'Keyword search across the latest builds of every server.'),
+  'tools.byKey': R('get_tool_by_key', 'Get one tool by its stable key (it survives renames) in an environment\'s build, default the latest, with its former names.'),
 
   // ---- overlays
   'overlays.getDraft': R('get_overlay_draft', 'Get the overlay draft of a server as YAML, with its etag. Pass the etag to edit_overlay_draft and publish_overlay.'),
@@ -168,6 +182,9 @@ export const CLASSIFICATION: Record<string, Classification> = {
   'overlays.revert': W('revert_overlay', 'Publish an older overlay revision as a new revision. Same approval rule as publish_overlay.', { tags: ['risk:prod-capable'], target: { kind: 'promote', arg: 'id' } }),
   'overlays.download': R('get_overlay_yaml', 'Get overlay.yaml of a server (latest revision unless rev is given).'),
   'overlays.validate': R('validate_overlay', 'Check overlay YAML against a server without saving anything: diagnostics and the resulting tools.', { why: 'POST without side effects' }),
+  'overlays.impact': R('check_overlay_impact', 'Before publish_overlay: what publishing the draft (plus extra ops) would change: renamed tools and the policies, allow-lists and kill switches that still name them, risk changes, and which environments would move to the new build and why the others would not.', { why: 'POST without side effects' }),
+  'overlays.searchPreview': R('preview_overlay_search', 'Rank up to five search queries before and after the draft (plus extra ops) on a temporary build, to check a rename or description change helps agents find the tool. Limited to 30 a minute per organization.', { why: 'POST without side effects (a temporary build, deleted after)', tags: ['risk:cost'] }),
+  'overlays.selectors': R('list_overlay_selectors', 'List the selectors an overlay can target in the current spec: operationIds, METHOD paths, GraphQL fields and tags.'),
   'overlays.preview': R('preview_overlay_tool', 'Preview one tool with the draft (plus extra ops) applied: what the agent sees, a shaped sample, a token estimate.', { why: 'POST without side effects' }),
 
   // ---- environments

@@ -59,6 +59,29 @@ describe('Admin MCP classification', () => {
     expect(toolTags(CLASSIFICATION['servers.delete'] as never)).toEqual(expect.arrayContaining(['risk:destructive', 'risk:owner-if-prod']));
   });
 
+  it('MCP upstreams: accepting held builds or a new authorization server, and ending sign-ins, always need an approval; trust and env refs too', () => {
+    const c = (k: string) => CLASSIFICATION[k] as Extract<(typeof CLASSIFICATION)[string], { expose: true }>;
+    for (const k of ['mcpUpstreams.accept', 'mcpUpstreams.acceptIssuer', 'mcpUpstreams.sharedDisconnect', 'mcpUpstreams.revokeConnection']) {
+      expect(isExposed(CLASSIFICATION[k]), k).toBe(true);
+      expect(toolTags(c(k)), k).toContain('risk:security');
+    }
+    // the shared sign-in happens in a person's browser
+    expect(isExposed(CLASSIFICATION['mcpUpstreams.sharedConnect'])).toBe(false);
+    const upd = c('mcpUpstreams.update').security!;
+    expect(upd({ id: 'x', annotationTrust: 'trust' })).toBe(true);
+    expect(upd({ id: 'x', sync: { accept: 'all' } })).toBe(true);
+    expect(upd({ id: 'x', sourceEnvironmentId: 'e' })).toBe(true);
+    expect(upd({ id: 'x', sync: { interval: '1h', accept: 'additive' }, annotationTrust: 'verify' })).toBe(false);
+    // a deployment variable sent to a URL the agent chose (GraphQL introspection header)
+    const src = { source: { graphqlEndpoint: 'https://example.test/graphql', headerRef: { name: 'Authorization', secretRef: 'env:SOME_TOKEN' } } };
+    for (const k of ['specs.preview', 'specs.reimport', 'servers.create']) {
+      expect(c(k).security!(src), k).toBe(true);
+      expect(c(k).security!({ source: { url: 'https://example.test/openapi.json' } }), k).toBe(false);
+    }
+    // the overlay editor's checks are reads
+    for (const k of ['overlays.impact', 'overlays.searchPreview', 'overlays.selectors', 'tools.byKey']) expect(c(k).class, k).toBe('R');
+  });
+
   it('hidden argument paths exist in the request body they hide', () => {
     for (const { key, def } of ALL_ENDPOINTS) {
       const c = CLASSIFICATION[key];

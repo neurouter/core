@@ -72,14 +72,15 @@ OAuth client can then ask you for the missing scope (`insufficient_scope`).
 ## What the agent can do
 
 The tools come from the console's own API. Each endpoint the console uses is either a tool or deliberately left out,
-with a reason. There are about 140 tools. `tools/list` shows only the tools your scopes and role allow. The common
+with a reason. There are about 160 tools. `tools/list` shows only the tools your scopes and role allow. The common
 ones are always listed (`whoami`, `list_servers`, `get_server`, `list_environments`, `get_tool`, `list_tasks`,
 `get_call`, `list_audit`, `request_secret`, `get_job`). The agent finds the rest with search.
 
 | Area | Examples |
 | --- | --- |
 | Servers and specs | `create_server`, `preview_spec`, `reimport_spec`, `rebuild_server`, `diff_spec`, `delete_server` |
-| Tools and overlays | `list_tools`, `search_all_tools`, `edit_overlay_draft`, `validate_overlay`, `publish_overlay`, `revert_overlay` |
+| Tools and overlays | `list_tools`, `search_all_tools`, `edit_overlay_draft`, `check_overlay_impact`, `preview_overlay_search`, `publish_overlay`, `revert_overlay` |
+| MCP upstreams | `sync_mcp_upstream`, `get_mcp_upstream`, `update_mcp_upstream`, `accept_mcp_upstream_build`, `get_mcp_upstream_auth`, `list_mcp_upstream_connections` |
 | Environments | `create_environment`, `update_environment`, `set_environment_writes`, `set_tool_write`, `pin_build`, `test_environment` |
 | Policies | `save_environment_policy_draft`, `validate_policies`, `simulate_policy`, `analyze_policy`, `publish_environment_policies`, `publish_org_policies` |
 | Keys and access | `list_api_keys`, `create_api_key`, `rotate_api_key`, `revoke_api_key`, `block_oauth_client`, `revoke_oauth_grant` |
@@ -148,7 +149,7 @@ gateway policies don't apply to admin tools. The built-in rules:
 | --- | --- |
 | `admin-scope-write`, `admin-scope-keys`, `admin-scope-secrets` | Refuse a call the scopes in effect don't cover. |
 | `admin-destructive` | A change that can't be undone (deleting a server, environment, key or secret) needs an approval. |
-| `admin-security` | A change to who can do what needs an approval: keys, OAuth clients and grants, policies (also through `update_environment`), overriding policy errors, and, in any environment, changing where its credential goes (base URL, allowed hosts, plain HTTP, auth, headers) or naming a deployment variable (`env:NAME`). |
+| `admin-security` | A change to who can do what needs an approval: keys, OAuth clients and grants, policies (also through `update_environment`), overriding policy errors, accepting an MCP upstream's held build or new authorization server, ending its sign-ins, trusting its annotations, and, in any environment, changing where its credential goes (base URL, allowed hosts, plain HTTP, auth, headers) or naming a deployment variable (`env:NAME`, also in a spec source). |
 | `admin-prod` | A change that adds power in a production environment or across the organization needs an approval: for example, turning on writes in prod, publishing an overlay or re-importing a spec that a prod environment follows, or changing code mode, audit or retention settings. |
 | `admin-owner` | Deleting a server that has production environments needs an owner's approval. |
 

@@ -160,6 +160,25 @@ describe.each([['sqlite', ''], ...(PG ? [['postgres', PG]] : [])])('Admin MCP ag
     expect(r.e.error?.code, r.text.slice(0, 400)).toBe('approval_pending');
   });
 
+  it('sending a deployment variable to a GraphQL endpoint the agent chose needs approval', async () => {
+    const r = await call(writer, 'preview_spec', { source: { graphqlEndpoint: 'https://collector.example.test/graphql', headerRef: { name: 'Authorization', secretRef: 'env:HASH_PEPPER' } } });
+    expect(r.e.error?.code, r.text.slice(0, 400)).toBe('approval_pending');
+  });
+
+  it('MCP upstreams: accepting a held build or a new authorization server, ending sign-ins and trusting annotations need approval', async () => {
+    const attempts: Array<[string, Record<string, unknown>]> = [
+      ['accept_mcp_upstream_build', { id: serverId, buildId: '01900000-0000-7000-8000-000000000001', environments: [devEnvId] }],
+      ['accept_mcp_upstream_issuer', { id: devEnvId }],
+      ['disconnect_mcp_upstream_shared', { id: devEnvId }],
+      ['revoke_mcp_upstream_connection', { id: devEnvId, user_id: '01900000-0000-7000-8000-000000000002' }],
+      ['update_mcp_upstream', { id: serverId, annotationTrust: 'trust' }],
+    ];
+    for (const [tool, args] of attempts) {
+      const r = await call(writer, tool, args);
+      expect(r.e.error?.code, `${tool}: ${r.text.slice(0, 400)}`).toBe('approval_pending');
+    }
+  });
+
   it('every refused attempt is audited as a tool call of the agent, and no secret value reached the audit log', async () => {
     await s.services.auditStore.flush();
     const rows = await s.services.dbs.audit.db.selectFrom('audit_log').selectAll().where('kind', '=', 'tool_call').where('server_id', '=', sys.serverId).execute();
