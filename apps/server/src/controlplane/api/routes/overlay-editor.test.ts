@@ -112,11 +112,10 @@ describe('overlay editor API', () => {
     expect(out.revision.rev).toBe(4);
     expect(out.fixed.length).toBeGreaterThanOrEqual(4);
     expect(out.environments).toEqual([expect.objectContaining({ slug: 'mock', moved: true })]);
-    // shorthand and allow-list keep the old name next to the new one; the Cedar action follows the rename
+    // shorthand, allow-list and the Cedar action keep the old name next to the new one
     const pol = await t.json(t.admin, { url: `/api/environments/${mockId}/policies` }, 200);
     expect(pol.published.shorthand[0].deny.tools).toEqual(['delete_pet', 'remove_pet']);
-    expect(pol.published.cedar).toContain('Action::"remove_pet"');
-    expect(pol.published.cedar).not.toContain('Action::"delete_pet"');
+    expect(pol.published.cedar).toContain('action in [Action::"delete_pet", Action::"remove_pet"]');
     const env = await t.json(t.admin, { url: `/api/environments/${mockId}` }, 200);
     expect(env.writes.tools).toEqual(['delete_pet', 'add_pet', 'remove_pet']);
     const ks = await t.json(t.admin, { url: '/api/kill-switches' }, 200);

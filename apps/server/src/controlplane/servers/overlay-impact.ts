@@ -52,7 +52,6 @@ const pinnedOf = (s: ImpactInput['server']): string[] => (parseJsonColumn<{ pinn
 /** Every tool name a shorthand rule names (`deny.tools`, or a sequence's `first`/`then` tools). */
 const shorthandNames = (p: ShorthandPolicy): string[] => namedSelectors(p).tools;
 
-const actionRe = (name: string) => new RegExp(`Action::"${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}"`, 'g');
 const stringRe = (name: string) => new RegExp(`(?<!Action::)"${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}"`, 'g');
 
 /** Kill switch targets that name a tool of this server: `<server>/<env>/<tool>` or `<server>/*\/<tool>`. */
@@ -77,11 +76,15 @@ function referencesOf(from: string, to: string, i: ImpactInput, moving: Set<stri
   for (const e of i.environments) {
     for (const p of e.policies.shorthand) if (shorthandNames(p).includes(from)) out.push({ kind: 'policy_shorthand', blocking: true, detail: `env ${e.row.slug} · rule ${p.name}`, environment: envRef(e), fixable: e.policiesEditable });
     const cedar = e.policies.cedar ?? '';
-    if (actionRe(from).test(cedar)) {
+    const widen = widenCedarAction(cedar, from, to);
+    if (widen.state !== 'none' && widen.state !== 'covered') {
       // an environment that moves to the new build: its policies must name the new tool (else the promotion gate holds
       // it back). One that stays keeps its build, where the old name is right; its promotion is gated until fixed.
+      // A policy that already names both (an earlier rename, or the revert of one) needs nothing.
       const moves = moving.has(e.row.id);
-      out.push({ kind: 'policy_cedar_action', blocking: moves, detail: moves ? `env ${e.row.slug} · native Cedar Action::"${from}"` : `env ${e.row.slug} · native Cedar Action::"${from}" (stays on its build; update it when you promote)`, environment: envRef(e), fixable: moves && e.policiesEditable });
+      const manual = widen.state === 'manual';
+      const detail = !moves ? `env ${e.row.slug} · native Cedar Action::"${from}" (stays on its build; update it when you promote)` : manual ? `env ${e.row.slug} · native Cedar Action::"${from}" (not updated: it is named outside \`action == …\` or \`action in […]\`; add Action::"${to}" by hand)` : `env ${e.row.slug} · native Cedar Action::"${from}"`;
+      out.push({ kind: 'policy_cedar_action', blocking: moves, detail, environment: envRef(e), fixable: moves && !manual && e.policiesEditable });
     }
     if (stringRe(from).test(cedar)) out.push({ kind: 'policy_cedar_string', blocking: false, detail: `env ${e.row.slug} · native Cedar compares a string to "${from}"; check it by hand`, environment: envRef(e), fixable: false });
     const w = writesOf(e.row);
@@ -143,6 +146,22 @@ export function computeImpact(i: ImpactInput, lint: { before: number; after: num
   };
 }
 
+const POLICY_KINDS = new Set<RenameReference['kind']>(['policy_shorthand', 'policy_cedar_action', 'policy_cedar_string']);
+
+/**
+ * The impact without policy rule names and Cedar text, for a caller who cannot read policies (`policies:read`): a
+ * policy reference keeps its kind, environment, blocking and fixable flags, and says only that a policy names the tool.
+ */
+export function withoutPolicyNames(impact: OverlayImpact): OverlayImpact {
+  return {
+    ...impact,
+    renames: impact.renames.map((r) => ({
+      ...r,
+      references: r.references.map((x) => (POLICY_KINDS.has(x.kind) ? { ...x, detail: `${x.environment ? `env ${x.environment.slug}` : 'org policies'} · a policy names this tool (reading policies needs the policies:read permission)` } : x)),
+    })),
+  };
+}
+
 /* ------------------------------------------------------------------ fixes */
 
 /** A shorthand rule list with `to` added next to every `from` (the old name stays: no window where neither matches). */
@@ -172,16 +191,77 @@ export function fixShorthand(rules: readonly ShorthandPolicy[], renames: Readonl
   return { rules: next, changed };
 }
 
-/** Native Cedar with `Action::"from"` replaced by `Action::"to"` (the action id is the tool name). */
+/** Policy texts of a layer (split on top-level `;`, outside strings and comments), each with its separator. */
+function splitPolicies(text: string): string[] {
+  const out: string[] = [];
+  let start = 0;
+  let quote = false;
+  for (let k = 0; k < text.length; k++) {
+    const ch = text[k];
+    if (quote) {
+      if (ch === '\\') k++;
+      else if (ch === '"') quote = false;
+    } else if (ch === '"') quote = true;
+    else if (ch === '/' && text[k + 1] === '/') {
+      const nl = text.indexOf('\n', k);
+      k = nl < 0 ? text.length : nl;
+    } else if (ch === ';') {
+      out.push(text.slice(start, k + 1));
+      start = k + 1;
+    }
+  }
+  if (start < text.length) out.push(text.slice(start));
+  return out;
+}
+
+/**
+ * Native Cedar with `Action::"to"` added next to every `Action::"from"`, in each policy that names `from` and not yet
+ * `to`: `action == Action::"from"` and `action in Action::"from"` become `action in [Action::"from", Action::"to"]`, and
+ * `action in [..., Action::"from", ...]` gets `Action::"to"` appended. Both names stay, so a forbid holds on a build that
+ * still has the old name (an environment that has not moved yet, or a rollback) and on the new one; validation accepts
+ * the old name only next to the new one. `state`: `none` (not named), `covered` (every policy that names it names `to`
+ * too), `fixable`, or `manual` (named some other way, e.g. `action != …`: left to a person).
+ */
+export function widenCedarAction(text: string, from: string, to: string): { text: string; state: 'none' | 'covered' | 'fixable' | 'manual' } {
+  const a = (n: string) => `Action::${JSON.stringify(n)}`;
+  const esc = (n: string) => a(n).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const parts = splitPolicies(text);
+  const naming = parts.filter((p) => p.includes(a(from)));
+  if (!naming.length) return { text, state: 'none' };
+  if (naming.every((p) => p.includes(a(to)))) return { text, state: 'covered' };
+  const single = new RegExp(`(?<![\\w.])action\\s*(?:==|in)\\s*${esc(from)}`, 'g');
+  const list = /(?<![\w.])action\s+in\s*\[([^\]]*)\]/g;
+  let manual = false;
+  const next = parts.map((p) => {
+    if (!p.includes(a(from)) || p.includes(a(to))) return p;
+    const total = p.split(a(from)).length - 1;
+    let used = 0;
+    // lists first (`to` is not in this policy yet), then the single forms; whatever is left is named some other way
+    let q = p.replace(list, (m, inner: string) => {
+      const n = inner.split(a(from)).length - 1;
+      if (!n) return m;
+      used += n;
+      return m.replace(/\]$/, `, ${a(to)}]`);
+    });
+    q = q.replace(single, () => {
+      used++;
+      return `action in [${a(from)}, ${a(to)}]`;
+    });
+    if (used < total) manual = true;
+    return q;
+  });
+  return manual ? { text, state: 'manual' } : { text: next.join(''), state: 'fixable' };
+}
+
+/** Native Cedar with the new name added next to each renamed `Action::"old"` (`widenCedarAction`). */
 export function fixCedarActions(text: string, renames: ReadonlyArray<{ from: string; to: string }>): { text: string; changed: string[] } {
   let out = text;
   const changed: string[] = [];
   for (const r of renames) {
-    const re = actionRe(r.from);
-    if (re.test(out)) {
-      out = out.replace(actionRe(r.from), `Action::"${r.to}"`);
-      changed.push(`Action::"${r.from}" → Action::"${r.to}"`);
-    }
+    const w = widenCedarAction(out, r.from, r.to);
+    if (w.state !== 'fixable') continue;
+    out = w.text;
+    changed.push(`Action::"${r.from}": added Action::"${r.to}"`);
   }
   return { text: out, changed };
 }

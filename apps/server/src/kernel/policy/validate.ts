@@ -18,6 +18,11 @@ export interface BuildTarget {
   tools: readonly ToolDef[];
   /** A Cedar schema to validate against instead of generating one from `tools` (the CLI's `--schema`). */
   schema?: string;
+  /**
+   * Other names the build's tools had in the server's builds (`name → current name`, same stable key). A native policy
+   * may name one only next to the current name (see `pairedAliases`).
+   */
+  aliases?: Readonly<Record<string, string>>;
 }
 
 export interface LayerInput {
@@ -57,15 +62,32 @@ export interface LayerValidation {
 const schemaCache = new Map<string, string>();
 const SCHEMA_CACHE_MAX = 16;
 
-export function schemaFor(b: Pick<BuildTarget, 'buildId' | 'tools'>, zones: readonly string[], derived: readonly string[]): string {
-  const key = `${b.buildId}|${zones.join(',')}|${derived.join(',')}`;
+export function schemaFor(b: Pick<BuildTarget, 'buildId' | 'tools'>, zones: readonly string[], derived: readonly string[], aliases: Readonly<Record<string, string>> = {}): string {
+  const aliasKey = Object.entries(aliases).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([f, c]) => `${f}>${c}`).join(',');
+  const key = `${b.buildId}|${zones.join(',')}|${derived.join(',')}|${aliasKey}`;
   let s = schemaCache.get(key);
   if (s === undefined) {
-    s = cedarSchema(b.tools, { zones, derived });
+    s = cedarSchema(b.tools, { zones, derived, aliases });
     if (schemaCache.size >= SCHEMA_CACHE_MAX) schemaCache.delete(schemaCache.keys().next().value!);
     schemaCache.set(key, s);
   }
   return s;
+}
+
+const actionText = (name: string) => `Action::${JSON.stringify(name)}`;
+
+/**
+ * The former tool names the layer may name on a build: each one that every native policy naming it also names the
+ * tool's current name in. An overlay rename widens `Action::"old"` to both names, so a forbid holds on the old build and
+ * the new one; a policy that names only the old name still fails validation (the promotion gate holds the environment).
+ */
+export function pairedAliases(texts: readonly string[], aliases: Readonly<Record<string, string>> = {}): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [former, current] of Object.entries(aliases)) {
+    const naming = texts.filter((x) => x.includes(actionText(former)));
+    if (naming.length && naming.every((x) => x.includes(actionText(current)))) out[former] = current;
+  }
+  return out;
 }
 
 const issue = (severity: 'error' | 'warning', code: string, message: string, policyId: string | null = null): PolicyIssue => ({ severity, code, message, policyId });
@@ -143,7 +165,7 @@ function validateWith(cedar: Cedar | null, input: LayerInput, targets: readonly 
     for (const t of targets) {
       const errors: PolicyIssue[] = [];
       const warnings: PolicyIssue[] = [];
-      const schema = t.schema ?? schemaFor(t, compiled.needs.zones, derivedKeys);
+      const schema = t.schema ?? schemaFor(t, compiled.needs.zones, derivedKeys, pairedAliases(native.map((p) => p.text), t.aliases));
       const r = cedar.validate({ schema, policies: { staticPolicies: records }, validationSettings: { mode: 'strict' } });
       if (r.type === 'failure') errors.push(...r.errors.map((e) => issue('error', 'cedar_validation', e.message)));
       else {

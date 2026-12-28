@@ -258,8 +258,9 @@ export class OverlayPublisher {
 
   /**
    * Updates what still names a renamed tool. Shorthand rules, write allow-lists and kill switches get the new name next
-   * to the old one (no moment where neither matches; the old name is flagged later as unknown); native Cedar
-   * `Action::"old"` ids are replaced, validated against the build about to be published.
+   * to the old one (no moment where neither matches; the old name is flagged later as unknown); native Cedar gets
+   * `Action::"new"` next to `Action::"old"` (`widenCedarAction`), validated against the build about to be published,
+   * so a forbid holds whichever build an environment runs. The old name can be removed once nothing runs it.
    */
   private async fixReferences(s: ServerRowDb, input: ImpactInput, renames: Array<{ from: string; to: string }>, buildId: string, actor: string | null, undo: Array<{ label: string; run: () => Promise<void> }>): Promise<string[]> {
     const tenantId = s.tenant_id;

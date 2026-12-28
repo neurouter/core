@@ -104,6 +104,17 @@ describe('validateLayer', () => {
     expect(v.compiled).toContain('@id("typo")');
   });
 
+  it('a former tool name validates only next to the current name (an overlay rename keeps both until nothing runs the old one)', () => {
+    const renamed: BuildTarget = { ...target, buildId: 'b-renamed', tools: tools.map((t) => (t.name === 'get_pet_by_id' ? { ...t, name: 'fetch_pet' } : t)), aliases: { get_pet_by_id: 'fetch_pet' } };
+    const layer = (text: string) => validateLayer({ scope: 'env', defaultEffect: 'allow', shorthand: [], cedar: text }, [renamed], { cedar });
+    expect(layer('@id("both") forbid (principal, action in [Action::"get_pet_by_id", Action::"fetch_pet"], resource) when { context.args.pet_id == 1 };').ok).toBe(true);
+    expect(layer('@id("old") forbid (principal, action == Action::"get_pet_by_id", resource);').ok).toBe(false);
+    // one policy pairing the names does not let another name the old one alone
+    expect(layer('@id("both") forbid (principal, action in [Action::"get_pet_by_id", Action::"fetch_pet"], resource);\n@id("old") forbid (principal, action == Action::"get_pet_by_id", resource);').ok).toBe(false);
+    // without the alias (no build of the server had the name), the old name is unknown
+    expect(validateLayer({ scope: 'env', defaultEffect: 'allow', shorthand: [], cedar: '@id("both") forbid (principal, action in [Action::"get_pet_by_id", Action::"fetch_pet"], resource);' }, [{ ...renamed, buildId: 'b-renamed-2', aliases: {} }], { cedar }).ok).toBe(false);
+  });
+
   it('org layer: defaultEffect deny is an error', () => {
     expect(validateLayer({ scope: 'org', defaultEffect: 'deny', shorthand: [], cedar: null }, [target]).issues.map((i) => i.code)).toContain('org_default_effect');
   });
