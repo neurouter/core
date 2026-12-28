@@ -55,10 +55,20 @@ export class McpSyncService {
       state: UpstreamStateStore;
       fetchFor: (allowHttp: boolean) => FetchLike;
       listHeaders: McpListHeaders;
+      isMember: (tenantId: string, userId: string) => Promise<boolean>;
       version: string;
       log: { warn: (o: object, m: string) => void; info: (o: object, m: string) => void };
     },
   ) {}
+
+  /** The stored sync identity of an environment, while that user is still a member of the tenant. */
+  private async syncIdentity(tenantId: string, environmentId: string): Promise<string | null> {
+    const id = (await this.d.state.get(tenantId, environmentId)).syncUserId ?? null;
+    if (!id) return null;
+    if (await this.d.isMember(tenantId, id)) return id;
+    await this.d.state.patch(tenantId, environmentId, { syncUserId: null });
+    return null;
+  }
 
   private async server(tenantId: string, serverId: string) {
     const s = await this.d.servers.get(tenantId, serverId);
@@ -121,7 +131,10 @@ export class McpSyncService {
     const now = this.d.clock.now();
     let snap: TakenSnapshot;
     try {
-      const h = src ? await this.d.listHeaders(tenantId, src.id, actorUserId) : ({ ok: true, headers: {}, credential: 'none' } as const);
+      // a sync without an actor lists as the member who last synced by hand (a per-user credential needs a user)
+      const identity = actorUserId ?? (src ? await this.syncIdentity(tenantId, src.id) : null);
+      const h = src ? await this.d.listHeaders(tenantId, src.id, identity) : ({ ok: true, headers: {}, credential: 'none' } as const);
+      if (src && actorUserId && h.ok && h.credential === 'operator') await this.d.state.patch(tenantId, src.id, { syncUserId: actorUserId });
       const headers = h.ok ? h.headers : {};
       snap = await this.snapshotUrl(url, headers, cfg.transport, src?.allow_http === 1, h.ok ? h.credential : 'none', h.ok && 'query' in h ? (h.query ?? {}) : {});
     } catch (err) {

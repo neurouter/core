@@ -504,7 +504,7 @@ export function createServices(input: ServiceInputs) {
   let mcpSync: McpSyncService | null = null;
   if (mcpOn) {
     mcpSync = new McpSyncService({
-      db, clock, coord, audit, servers, builds, state: upstreamState, fetchFor: upstreamFetchFor, version: input.version, log: logger,
+      db, clock, coord, audit, servers, builds, state: upstreamState, fetchFor: upstreamFetchFor, version: input.version, log: logger, isMember,
       // listing uses the environment's credential as the acting user (or the shared account); without one, none
       listHeaders: async (tenantId, environmentId, userId) => {
         const e = (await runtime.getByEnvironmentId(tenantId, environmentId).catch(() => null))?.environment;

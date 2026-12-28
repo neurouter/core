@@ -8,6 +8,11 @@ export interface UpstreamState {
   /** the last era probe: what the server speaks (never drives behavior beyond the protocol choice) */
   probe?: McpEraInfo & { probedAt: number; url: string };
   lastSyncAt?: number;
+  /**
+   * the member whose per-user credential lists the tools when a sync has no actor (scheduled or call-triggered):
+   * the user of the last successful manual sync that needed a credential; used only while they are a member
+   */
+  syncUserId?: string | null;
   lastSyncError?: string | null;
   /** sha256 of the canonical snapshot this environment's upstream offered at the last check */
   toolsHash?: string;

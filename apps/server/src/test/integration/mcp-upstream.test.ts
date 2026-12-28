@@ -167,6 +167,34 @@ describe('MCP upstream, end to end', () => {
     expect(devView().pendingBuildId).toBeNull();
   });
 
+  it('scheduled syncs of a per-user upstream list with the identity of the last manual sync (and none for a removed member)', async () => {
+    const admin = await s.services.users.ensureBootstrapAdmin();
+    const tenantId = admin.tenant_id;
+    const sync = s.services.mcpSync! as unknown as { d: { listHeaders: (t: string, e: string, u: string | null) => Promise<unknown> } };
+    const original = sync.d.listHeaders;
+    const asked: Array<string | null> = [];
+    // the environment's credential is a per-user one: only a user id gets one
+    sync.d.listHeaders = async (_t, _e, u) => {
+      asked.push(u);
+      return { ok: true, headers: {}, credential: u ? 'operator' : 'none' };
+    };
+    try {
+      await s.services.mcpSync!.sync(tenantId, serverId, admin.id, { reason: 'manual' });
+      await s.services.mcpSync!.sync(tenantId, serverId, null, { reason: 'scheduled' });
+      expect(asked).toEqual([admin.id, admin.id]);
+      // a stored identity that is no longer a member is dropped: the sync lists without a user
+      const dev = await s.services.dbs.main.db.selectFrom('environments').select('id').where('server_id', '=', serverId).where('slug', '=', 'dev').executeTakeFirstOrThrow();
+      const { UpstreamStateStore } = await import('../../kernel/mcp-upstream/state.js');
+      const st = new UpstreamStateStore(s.services.dbs.main.db);
+      await st.patch(tenantId, dev.id, { syncUserId: 'no-such-user' });
+      await s.services.mcpSync!.sync(tenantId, serverId, null, { reason: 'scheduled' }).catch(() => undefined);
+      expect(asked[2]).toBeNull();
+      expect((await st.get(tenantId, dev.id)).syncUserId).toBeNull();
+    } finally {
+      sync.d.listHeaders = original;
+    }
+  });
+
   it('only an administrator may make Neurouter trust the server’s annotations (the bootstrap admin may; audited)', async () => {
     const r = await api('PATCH', `/api/servers/${serverId}/upstream`, { annotationTrust: 'trust' });
     expect(r.status, JSON.stringify(r.json)).toBe(200);
