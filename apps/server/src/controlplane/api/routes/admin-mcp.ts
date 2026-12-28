@@ -146,10 +146,10 @@ export async function adminMcpRoutes(app: FastifyInstance, c: ApiContext): Promi
     const { row, status } = await handoffs().secretRequest(t.id, req.params.id, u.id);
     const [s, e] = await Promise.all([
       db.selectFrom('servers').select(['id', 'slug', 'name']).where('tenant_id', '=', t.id).where('id', '=', row.server_id).executeTakeFirst(),
-      db.selectFrom('environments').select(['id', 'slug', 'name', 'kind']).where('tenant_id', '=', t.id).where('id', '=', row.environment_id).executeTakeFirst(),
+      db.selectFrom('environments').select(['id', 'slug', 'name', 'kind', 'base_url']).where('tenant_id', '=', t.id).where('id', '=', row.environment_id).executeTakeFirst(),
     ]);
     if (!s || !e) throw AppError.notFound('Secret request');
-    return { id: row.id, status, name: row.name, ref: `secret:${row.name}`, organization: { id: t.id, name: t.name }, server: s, environment: e, client: row.client_name, expiresAt: toIso(row.expires_at), createdAt: toIso(row.created_at) };
+    return { id: row.id, status, name: row.name, ref: `secret:${row.name}`, organization: { id: t.id, name: t.name }, server: s, environment: { id: e.id, slug: e.slug, name: e.name, kind: e.kind, baseUrl: e.base_url }, client: row.client_name, expiresAt: toIso(row.expires_at), createdAt: toIso(row.created_at) };
   });
 
   /* ------------------------------------------------------------------ key reveals */

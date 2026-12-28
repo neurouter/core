@@ -54,6 +54,12 @@ describe('key reveal sealing', () => {
     await s.services.dbs.main.db.updateTable('key_reveals').set({ expires_at: Date.now() - 1 }).where('tenant_id', '=', DEFAULT_TENANT_ID).where('id', '=', r.id).execute();
     expect((await h.reveal(DEFAULT_TENANT_ID, r.id, user, false)).status).toBe('expired');
     await expect(h.reveal(DEFAULT_TENANT_ID, r.id, user, true)).rejects.toMatchObject({ code: 'conflict' });
+    // an expired link's sealed token does not stay in the database: housekeeping erases it (the row stays, for the page)
+    expect((await row(r.id)).sealed).not.toBeNull();
+    const out = await h.cleanup();
+    expect(out.erased).toBeGreaterThanOrEqual(1);
+    expect((await row(r.id)).sealed).toBeNull();
+    expect((await h.reveal(DEFAULT_TENANT_ID, r.id, user, false)).status).toBe('expired');
   });
 });
 

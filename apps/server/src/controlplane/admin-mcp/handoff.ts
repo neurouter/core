@@ -35,15 +35,48 @@ export interface SecretRequestOutcome {
 
 export class AgentHandoffs {
   constructor(
-    private readonly d: { db: Kysely<MainDB>; clock: Clock; keyring: Keyring; namedSecrets: NamedSecrets; audit: AuditRecorder; publicUrl: string },
+    private readonly d: {
+      db: Kysely<MainDB>;
+      clock: Clock;
+      keyring: Keyring;
+      namedSecrets: NamedSecrets;
+      audit: AuditRecorder;
+      publicUrl: string;
+      /**
+       * The organization's slug on a multi-tenant deployment (null on a single-organization one). Hand-off links carry
+       * it as `?org=` so the console tab opens the page in the request's organization, whichever one it was on.
+       */
+      orgSlug?: (tenantId: string) => Promise<string | null>;
+    },
   ) {}
 
-  secretUrl(id: string): string {
-    return `${this.d.publicUrl}/agent/secret/${id}`;
+  private async link(kind: 'secret' | 'reveal', id: string, tenantId: string): Promise<string> {
+    const slug = this.d.orgSlug ? await this.d.orgSlug(tenantId) : null;
+    return `${this.d.publicUrl}/agent/${kind}/${id}${slug ? `?org=${encodeURIComponent(slug)}` : ''}`;
   }
 
-  revealUrl(id: string): string {
-    return `${this.d.publicUrl}/agent/reveal/${id}`;
+  secretUrl(id: string, tenantId: string): Promise<string> {
+    return this.link('secret', id, tenantId);
+  }
+
+  revealUrl(id: string, tenantId: string): Promise<string> {
+    return this.link('reveal', id, tenantId);
+  }
+
+  /**
+   * Housekeeping: a sealed token is erased once its link expires (the row stays, so the page can say it expired), and
+   * hand-off rows older than 30 days are deleted.
+   */
+  async cleanup(now = this.d.clock.now()): Promise<{ erased: number; deleted: number }> {
+    const db = this.d.db;
+    // tenant-scope: system-job (expired hand-offs of every tenant)
+    const erased = await db.updateTable('key_reveals').set({ sealed: null }).where('expires_at', '<=', now).where('sealed', 'is not', null).executeTakeFirst();
+    const old = now - 30 * 86_400_000;
+    // tenant-scope: system-job (old hand-offs of every tenant)
+    const reveals = await db.deleteFrom('key_reveals').where('expires_at', '<=', old).executeTakeFirst();
+    // tenant-scope: system-job (old hand-offs of every tenant)
+    const requests = await db.deleteFrom('secret_requests').where('expires_at', '<=', old).executeTakeFirst();
+    return { erased: Number(erased.numUpdatedRows ?? 0), deleted: Number(reveals.numDeletedRows ?? 0) + Number(requests.numDeletedRows ?? 0) };
   }
 
   /** `request_secret`: the pending request (new or existing), or `set` once the user has entered the value. */
@@ -69,7 +102,7 @@ export class AgentHandoffs {
         }
         return { id: latest.id, status: 'set', name: p.name, ref, url: null, expiresAt: latest.expires_at, updatedAt: meta.updatedAt };
       }
-      if (latest.status === 'pending' && latest.expires_at > now) return { id: latest.id, status: 'pending', name: p.name, ref, url: this.secretUrl(latest.id), expiresAt: latest.expires_at, updatedAt: null };
+      if (latest.status === 'pending' && latest.expires_at > now) return { id: latest.id, status: 'pending', name: p.name, ref, url: await this.secretUrl(latest.id, p.tenantId), expiresAt: latest.expires_at, updatedAt: null };
       if (latest.status === 'pending') {
         await db.updateTable('secret_requests').set({ status: 'expired' }).where('tenant_id', '=', p.tenantId).where('id', '=', latest.id).execute();
         this.d.audit.admin({ tenantId: p.tenantId, actorUserId: p.userId, action: 'secret_request.expire', targetType: 'environment', targetId: p.environmentId, after: { name: p.name, requestId: latest.id } });
@@ -83,7 +116,7 @@ export class AgentHandoffs {
       .values({ id, tenant_id: p.tenantId, user_id: p.userId, server_id: p.serverId, environment_id: p.environmentId, name: p.name, credential_key: p.credentialKey, client_name: p.clientName?.slice(0, 200) ?? null, status: 'pending', created_at: now, expires_at: expiresAt })
       .execute();
     this.d.audit.admin({ tenantId: p.tenantId, actorUserId: p.userId, action: 'secret_request.create', targetType: 'environment', targetId: p.environmentId, after: { name: p.name, requestId: id, client: p.clientName } });
-    return { id, status: 'pending', name: p.name, ref, url: this.secretUrl(id), expiresAt, updatedAt: null };
+    return { id, status: 'pending', name: p.name, ref, url: await this.secretUrl(id, p.tenantId), expiresAt, updatedAt: null };
   }
 
   /** The secret page: only the user who started the request sees it. */
@@ -104,7 +137,7 @@ export class AgentHandoffs {
     const sealed = pack(seal(hkdf(this.d.keyring.derivationKey(kekId), REVEAL_INFO), Buffer.from(p.token, 'utf8'), aad({ id, tenantId: p.tenantId, userId: p.userId, apiKeyId: p.apiKeyId })));
     const expiresAt = now + HANDOFF_TTL_MS;
     await this.d.db.insertInto('key_reveals').values({ id, tenant_id: p.tenantId, user_id: p.userId, api_key_id: p.apiKeyId, kek_id: kekId, sealed, client_name: p.clientName?.slice(0, 200) ?? null, created_at: now, expires_at: expiresAt }).execute();
-    return { id, url: this.revealUrl(id), expiresAt };
+    return { id, url: await this.revealUrl(id, p.tenantId), expiresAt };
   }
 
   async reveal(tenantId: string, id: string, userId: string, consume: boolean) {

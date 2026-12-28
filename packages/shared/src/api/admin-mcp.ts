@@ -102,7 +102,8 @@ export const SecretRequestView = z.object({
   ref: z.string(),
   organization: z.object({ id: Id, name: z.string() }),
   server: z.object({ id: Id, slug: z.string(), name: z.string() }),
-  environment: z.object({ id: Id, slug: z.string(), name: z.string(), kind: z.string() }),
+  /** `baseUrl`: where the environment sends its credential (the page shows it, so the user sees where the value goes). */
+  environment: z.object({ id: Id, slug: z.string(), name: z.string(), kind: z.string(), baseUrl: z.string() }),
   /** The agent that asked (client name), when known. */
   client: z.string().nullable(),
   expiresAt: IsoDateTime,

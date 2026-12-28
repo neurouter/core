@@ -901,7 +901,7 @@ export function createDb(opts: { speed?: number } = {}): MockDb {
       grants: [{ id: 'agr_claude', user: { id: PEOPLE.maya.id, name: PEOPLE.maya.name, email: PEOPLE.maya.email }, client: { id: 'cli_desktop', name: 'Desktop agent' }, scopes: ['admin:read'], lastUsedAt: ago(HOUR), createdAt: ago(3 * 24 * HOUR) }],
     },
     secretRequests: [
-      { id: 'sreq_billing', status: 'pending', name: 'BILLING_API_TOKEN', ref: 'secret:BILLING_API_TOKEN', organization: { id: 'ten_acme', name: INSTANCE.name }, server: { id: 'srv_acme_orders', slug: 'acme-orders', name: 'Acme Orders' }, environment: { id: 'env_acme-orders_qa', slug: 'qa', name: 'QA', kind: 'qa' }, client: 'Desktop agent', expiresAt: ago(-0.2 * HOUR), createdAt: ago(0.05 * HOUR) },
+      { id: 'sreq_billing', status: 'pending', name: 'BILLING_API_TOKEN', ref: 'secret:BILLING_API_TOKEN', organization: { id: 'ten_acme', name: INSTANCE.name }, server: { id: 'srv_acme_orders', slug: 'acme-orders', name: 'Acme Orders' }, environment: { id: 'env_acme-orders_qa', slug: 'qa', name: 'QA', kind: 'qa', baseUrl: 'https://qa.api.acme.example' }, client: 'Desktop agent', expiresAt: ago(-0.2 * HOUR), createdAt: ago(0.05 * HOUR) },
     ],
     keyReveals: [
       { id: 'krev_new', status: 'available', key: { id: 'key_agent_new', name: 'support-bot', displayPrefix: 'nrk_live_Ab12', server: 'Acme Orders', environment: 'qa', scopes: ['tools:read'] }, client: 'Desktop agent', expiresAt: ago(-0.2 * HOUR), token: 'nrk_live_Ab12mockmockmockmockmockmockmockmock' },

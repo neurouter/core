@@ -184,6 +184,8 @@
 
 - Applying a suggestion to the draft counted the suggestion's operations as the draft's changes and recorded no
   change list; the draft's changes are now computed against the published overlay.
+- A path argument of `.` or `..` is refused (`invalid_args`). Percent-encoded, either was still a dot segment that
+  moved an upstream request to another path of the API.
 - Per-user sign-in (`oauth_passthrough`) with Slack: a user-scope install answers the user token under
   `authed_user`, with no top-level `access_token`, and the connection was refused ("token endpoint answered 200").
   The user token is now read from `authed_user` when the top level has none, and stored and refreshed like any other.
@@ -204,7 +206,7 @@
 ### Database
 
 - Migration `0028_admin_mcp`: `resource_kind` on `oauth_consents`, `oauth_codes` and `oauth_tokens`; the
-  `secret_requests` and `key_reveals` tables.
+  `secret_requests` and `key_reveals` tables. Down revokes admin tokens, grants and keys first.
 - Migration `0026_overlay_editing`: `overlay_revisions.source` accepts `api` and `mcp` (SQLite rebuilds the table);
   `overlay_revisions.approval_id`, `approved_by`; `servers.overlay_file_hash`; indexes on `tools (server_id, key,
   build_id)` and `tool_embeddings (tenant_id, model_id, text_hash)`.

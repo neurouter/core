@@ -55,7 +55,8 @@ describe('Admin MCP authorization (single organization)', () => {
     // a key beyond the ceiling is refused
     const r = await t.as(t.admin, { method: 'POST', url: '/api/admin-mcp/keys', payload: { name: 'too wide', scopes: ['admin:write'] } });
     expect(r.statusCode).toBe(422);
-  });
+    // enabling compiles the admin build (seconds on a loaded machine)
+  }, 60_000);
 
   it('viewers configure nothing: no settings access, and admin keys never exceed their role', async () => {
     expect((await t.as(viewer, { method: 'PATCH', url: '/api/admin-mcp', payload: { enabled: false } })).statusCode).toBe(403);
@@ -336,5 +337,26 @@ describe('Admin MCP tenant isolation', () => {
     expect((await as(bob, 'beta', { url: `/api/secret-requests/${reqId}` })).statusCode).toBe(200);
     expect((await as(t.admin, 'default', { url: `/api/key-reveals/${newId()}` })).statusCode).toBe(404);
     expect((await as(t.admin, 'default', { method: 'DELETE', url: `/api/admin-mcp/grants/${newId()}` })).statusCode).toBe(404);
+  });
+
+  it('hand-off links name their organization (?org=), so a tab on another organization opens them in the right one', async () => {
+    await as(bob, 'beta', { method: 'PATCH', url: '/api/admin-mcp', payload: { enabled: true, maxScopes: ['read', 'write', 'keys', 'secrets'] } });
+    const b = JSON.parse((await as(bob, 'beta', { method: 'POST', url: '/api/admin-mcp/keys', payload: { name: 'links', scopes: ['admin:read', 'admin:write', 'admin:keys', 'admin:secrets'] } })).body);
+    const out = JSON.parse((await as(bob, 'beta', { method: 'POST', url: '/api/servers', payload: { slug: 'petstore', name: 'Petstore', source: { content: await readFile(PETSTORE, 'utf8') } } })).body);
+    await s.services.jobs.idle();
+    const mock = (await s.services.servers.environments(out.server.id)).find((e) => e.slug === 'mock')!;
+    const agent = await adminClient(s, b.token, { path: '/mcp/beta/_admin' });
+    try {
+      const secret = await call(agent, 'request_secret', { environmentId: mock.id, name: 'LINK_TOKEN' });
+      expect(String(secret.b.url)).toMatch(/\/agent\/secret\/[^/?]+\?org=beta$/);
+      const key = await call(agent, 'create_api_key', { name: 'linked', serverId: out.server.id, environmentId: mock.id, scopes: ['tools:read'] });
+      expect(String(key.b.reveal.url)).toMatch(/\/agent\/reveal\/[^/?]+\?org=beta$/);
+      // the link's organization is the one its page resolves (the console stores ?org= for the tab and sends it as the tenant)
+      const id = String(secret.b.url).split('/').at(-1)!.split('?')[0]!;
+      const page = JSON.parse((await as(bob, 'beta', { url: `/api/secret-requests/${id}` })).body);
+      expect(page).toMatchObject({ organization: { id: B }, environment: { id: mock.id, baseUrl: 'mock:' } });
+    } finally {
+      await agent.close();
+    }
   });
 });

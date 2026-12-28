@@ -409,7 +409,7 @@ export function createServices(input: ServiceInputs) {
   });
   // the Admin MCP (docs/admin-mcp.md): the system environment's upstream is the console API, in-process
   const adminCalls = new InternalCalls();
-  const handoffs = new AgentHandoffs({ db, clock, keyring, namedSecrets, audit, publicUrl: config.publicUrl });
+  const handoffs = new AgentHandoffs({ db, clock, keyring, namedSecrets, audit, publicUrl: config.publicUrl, ...(tenancy.multi ? { orgSlug: async (id: string) => (await tenancy.byId(id))?.slug ?? null } : {}) });
   const adminHost: Record<string, Classification> = Object.fromEntries((ext.adminApi?.endpoints ?? []).map((e) => [e.key, e.classification]));
   let adminMcpRef: AdminMcpService | null = null;
   const adminUpstream = new ControlPlaneSystemUpstream({ db, calls: adminCalls, handoffs, get admin() { return adminMcpRef!; }, now });

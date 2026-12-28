@@ -68,6 +68,7 @@ export function registerJobs(scheduler: JobScheduler, s: Services, extra: Array<
     run: async () => {
       await s.oauthTokens.cleanup();
       await s.upstreamOAuth.cleanupStates();
+      await s.handoffs.cleanup();
     },
   });
   scheduler.register({

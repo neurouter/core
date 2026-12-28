@@ -79,6 +79,7 @@ describe('agent hand-off pages', () => {
     const { user } = await renderRoute('/agent/secret/sreq_billing', { db });
     expect(await screen.findByRole('heading', { name: 'Enter BILLING_API_TOKEN' })).toBeInTheDocument();
     expect(screen.getByText(/Desktop agent needs a secret/)).toBeInTheDocument();
+    expect(screen.getByText('https://qa.api.acme.example')).toBeInTheDocument();
     const input = screen.getByLabelText('BILLING_API_TOKEN');
     expect(input).toHaveAttribute('type', 'password');
     await user.type(input, 'super-secret-value');

@@ -12,7 +12,8 @@ import { dropTables, type DialectMigration } from '../types.js';
  *   and shown once, to the same user, on the console's reveal page.
  *
  * The system server and environment are ordinary `servers` / `environments` rows (slug `_admin`, base URL
- * `system:admin`), so no column becomes nullable. Down: drop the tables and the columns; admin tokens stop working.
+ * `system:admin`), so no column becomes nullable. Down: revoke admin tokens, grants and keys, then drop the tables and
+ * the columns.
  */
 export const RESOURCE_KINDS = ['environment', 'admin'] as const;
 export const SECRET_REQUEST_STATUSES = ['pending', 'set', 'expired'] as const;
@@ -59,6 +60,17 @@ export const m0028_admin_mcp: DialectMigration = {
     await db.schema.createIndex('idx_key_reveals_tenant').on('key_reveals').columns(['tenant_id', 'created_at']).execute();
   },
   async down(db) {
+    // admin credentials stop working explicitly: without `resource_kind` an admin token would read as a gateway token,
+    // and admin keys stay bound to the system environment (its base URL is the in-process console API)
+    const now = Date.now();
+    await db.updateTable('oauth_tokens').set({ revoked_at: now }).where('resource_kind', '=', 'admin').where('revoked_at', 'is', null).execute();
+    await db.updateTable('oauth_consents').set({ revoked_at: now }).where('resource_kind', '=', 'admin').where('revoked_at', 'is', null).execute();
+    await db
+      .updateTable('api_keys')
+      .set({ revoked_at: now })
+      .where('revoked_at', 'is', null)
+      .where('environment_id', 'in', db.selectFrom('environments').select('id').where('base_url', '=', 'system:admin'))
+      .execute();
     await dropTables(db, ['key_reveals', 'secret_requests']);
     for (const table of ['oauth_consents', 'oauth_codes', 'oauth_tokens']) await db.schema.alterTable(table).dropColumn('resource_kind').execute();
   },

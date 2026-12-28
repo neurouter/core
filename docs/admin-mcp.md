@@ -101,7 +101,9 @@ others, the agent shows you the link. On that page, signed in as yourself, you t
 encrypted, and the agent gets only the reference `secret:<NAME>` to use in the environment's auth or headers. The
 agent repeats `request_secret` to check: `pending` until you save it, then `set`.
 
-The link works for 15 minutes, only for the user whose agent asked.
+The page shows the URL Neurouter sends the value to; check it is the API you expect. The link works for 15 minutes,
+only for the user whose agent asked. With several organizations it names its organization (`?org=`), so it opens in
+the right one whichever organization your console tab is on.
 
 ### New API keys: shown to you, not to the agent
 
@@ -122,7 +124,8 @@ These limits hold whatever the scopes, the role and the organization's policies 
   isn't available.
 - **Change the Admin MCP itself.** Its switch, scopes, keys, rules and emergency stop are console-only. Neither the
   Admin MCP's own server and environment nor their policies, keys or kill switches can be read or changed through
-  it. A call that names them answers "The Admin MCP can't read or change its own configuration".
+  it, by id in any spelling. A call that names them answers "The Admin MCP can't read or change its own
+  configuration". Each call also reaches only the console endpoint of its own tool.
 - **Create keys broader than its user.** Keys follow the console's rules for the user's role. Admin keys can only be
   created in the console.
 - **See secret values.** Secret fields are left out of tool inputs, and secret-like values are removed from results.
@@ -145,8 +148,8 @@ gateway policies don't apply to admin tools. The built-in rules:
 | --- | --- |
 | `admin-scope-write`, `admin-scope-keys`, `admin-scope-secrets` | Refuse a call the scopes in effect don't cover. |
 | `admin-destructive` | A change that can't be undone (deleting a server, environment, key or secret) needs an approval. |
-| `admin-security` | A change to who can do what needs an approval: keys, OAuth clients and grants, org policies, overriding policy errors. |
-| `admin-prod` | A change that adds power in a production environment or across the organization needs an approval: for example, turning on writes in prod, or changing code mode, audit or retention settings. |
+| `admin-security` | A change to who can do what needs an approval: keys, OAuth clients and grants, policies (also through `update_environment`), overriding policy errors, and, in any environment, changing where its credential goes (base URL, allowed hosts, plain HTTP, auth, headers) or naming a deployment variable (`env:NAME`). |
+| `admin-prod` | A change that adds power in a production environment or across the organization needs an approval: for example, turning on writes in prod, publishing an overlay or re-importing a spec that a prod environment follows, or changing code mode, audit or retention settings. |
 | `admin-owner` | Deleting a server that has production environments needs an owner's approval. |
 
 Changes that only take power away, such as setting a kill switch, never need an approval.

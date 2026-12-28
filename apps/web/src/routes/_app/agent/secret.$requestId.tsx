@@ -64,6 +64,9 @@ function SecretRequestPage() {
           <p className="flex items-center gap-2 text-[13.5px] text-muted-foreground">
             <LockIcon className="size-4" aria-hidden="true" /> Stored encrypted in Neurouter. The agent never receives it. Expires {formatRelative(r.expiresAt)}.
           </p>
+          <p className="text-[13.5px] text-muted-foreground">
+            Neurouter sends it to <code className="font-mono text-foreground">{r.environment.baseUrl}</code>. Check that this is the API you expect before you save.
+          </p>
           <div className="flex flex-col gap-1.5">
             <Label htmlFor="secret-value">{r.name}</Label>
             <Input id="secret-value" type="password" autoComplete="off" required value={value} onChange={(e) => setValue(e.target.value)} className="font-mono" />
