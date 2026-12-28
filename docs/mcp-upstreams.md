@@ -161,6 +161,8 @@ describes:
 - **Discovery.** Neurouter reads the server's `401` challenge, then the protected resource metadata (RFC 9728), then
   the authorization server metadata (RFC 8414, or OpenID Connect discovery). The resource in the metadata must name
   the MCP URL. The authorization server must support PKCE `S256`.
+  - Its authorization, token and registration endpoints must be https. An environment that allows http accepts
+    plain-http endpoints only if it is not `prod`.
   - Its issuer is **pinned** at the first discovery. If the server later names another authorization server, sign-in
     stops (409) until an admin accepts the change. Accepting re-registers and drops every existing grant.
 - **Registration**, in this order with `registration: auto`:
@@ -226,18 +228,38 @@ The audit log and traces record the catalog code. Agents get the contract code a
 The upstream's annotations (`readOnlyHint`, `destructiveHint`, …) are hints from a server Neurouter does not
 control. `annotationTrust` decides what they count for:
 
-- **`verify`** (default): a tool is read-only only when the server says so **and** its name and description contain
-  no write verb. A tool without annotations is a write. Disagreements get the lint finding `risk_disagrees`.
+- **`verify`** (default): a tool is read-only only when the server says so **and** neither its name nor the first
+  sentence of its description names a write. When in doubt, it's a write:
+  - a destructive verb anywhere makes it a write (`get_and_delete_issue`, "Fetches an issue and then removes it");
+  - a write verb after a joining word is a second action (`get_and_update_issue`, "Lists issues and sends a summary");
+  - a write verb right after a leading read verb is its object and stays a read (`get_order`, "List messages").
+
+  A tool without annotations is a write. Disagreements get the lint finding `risk_disagrees`.
 - **`trust`**: the annotations are taken as they are. Only admins can choose it (audited `server.annotation_trust`).
 - **`ignore`**: every tool is a destructive write.
+
+**Servers that publish no annotations.** Their tools are destructive writes (the MCP defaults), so every call needs a
+confirmation, until an overlay marks the read tools read-only. The selector is `mcp:<upstream tool name>` and the
+fields are `risk.readOnly` and `risk.destructive` (setting `readOnly` also sets `write` to its opposite):
+
+```yaml
+overlay: 1
+tools:
+  "mcp:read_wiki_structure":
+    risk: { readOnly: true, destructive: false }
+```
 
 ### Sync
 
 Neurouter takes a new snapshot every 6 hours by default (the job checks every 10 minutes), on **Sync now** (once a
 minute per server), and soon after a call finds an unknown tool or a header mismatch (at most every 5 minutes).
-For a per-user credential, a sync that nobody started (scheduled or call-triggered) lists the tools with the
-credential of the member who last ran **Sync now** successfully, while they are still a member; until someone has,
-the upstream card shows the sync error. Each snapshot is a spec revision with its hash, so builds, pins, overlays
+For per-user upstreams (each member signs in), a sync that nobody started (scheduled or call-triggered) uses the
+sign-in of the member who last ran **Sync now**, while they are still a member. Until someone has, the upstream card
+shows the sync error. The snapshot taken when the server is imported (console, API or `neurouter.yaml`) counts as
+its first sync.
+
+**Changes made only on the server are seen at the next sync.** Until then, calls reach the tools as the server now
+runs them, judged by the last snapshot. **Sync now** and `sync.interval` (default `6h`) are the controls. Each snapshot is a spec revision with its hash, so builds, pins, overlays
 and diffs work as for any spec. Changes are classified:
 
 | Class | Examples | dev / qa (following the latest build) | prod |
@@ -275,8 +297,8 @@ with `has`). See [policies.md](policies.md#entity-reference).
   search index. Replace the text with an overlay, or accept it.
 - **Tokens and sessions** are sealed with the organization's key. One user's token or session is never used for
   another user, for the shared account, or in another organization.
-- **Rug pulls.** Snapshots are immutable and builds are pinned. A server can still change what a tool does without
-  changing its list; no gateway can detect that. The read-only default, policies, write switches and approvals
+- **Rug pulls.** Snapshots are immutable and builds are pinned. A changed tool list is seen at the next sync (see
+  [Sync](#sync)). A server can still change what a tool does without changing its list; no gateway can detect that. The read-only default, policies, write switches and approvals
   limit the damage.
 
 ## Deviations and limits
