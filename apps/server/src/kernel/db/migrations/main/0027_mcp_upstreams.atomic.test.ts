@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { Kysely, sql } from 'kysely';
+import { sql, type Kysely } from 'kysely';
 import { Migrator } from 'kysely/migration';
 import { createDatabases, type Databases } from '../../index.js';
 import { StaticMigrationProvider } from '../../migrator.js';
