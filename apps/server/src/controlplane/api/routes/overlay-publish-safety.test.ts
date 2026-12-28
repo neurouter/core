@@ -126,3 +126,44 @@ describe('overlay publish safety', () => {
     expect(Number(res.at(-1)!.headers['retry-after'])).toBeGreaterThan(0);
   });
 });
+
+describe('undoing the first overlay publish', () => {
+  let t: TestContext;
+  afterAll(async () => t?.close());
+
+  it('reverts to "no overlay" (toRev 0): the spec names are back', async () => {
+    t = await createTestContext();
+    const id = (await importPetstore(t)).id;
+    const d0 = await t.json(t.admin, { url: `/api/servers/${id}/overlay/draft` }, 200);
+    const d = await t.json(t.admin, { method: 'PATCH', url: `/api/servers/${id}/overlay/draft`, payload: { yaml: 'overlay: 1\ntools:\n  "operationId:getPetById":\n    name: fetch_pet\n' }, headers: { 'if-match': d0.etag } }, 200);
+    const pub = await t.json(t.admin, { method: 'POST', url: `/api/servers/${id}/overlay/publish`, payload: { message: 'first', expectedRev: 0 }, headers: { 'if-match': d.etag } }, 200);
+    expect(pub.revision).toMatchObject({ rev: 1, basedOnRev: null });
+    const undo = await t.json(t.admin, { method: 'POST', url: `/api/servers/${id}/overlay/revert`, payload: { toRev: 0, expectedRev: 1 } }, 200);
+    expect(undo.revision).toMatchObject({ rev: 2, source: 'revert' });
+    const names = (await t.json(t.admin, { url: `/api/servers/${id}/tools?limit=100` }, 200)).items.map((x: { name: string }) => x.name);
+    expect(names).toContain('get_pet_by_id');
+    expect(names).not.toContain('fetch_pet');
+  });
+});
+
+describe('the audit log records changes, not the editor checking a draft', () => {
+  let t: TestContext;
+  afterAll(async () => t?.close());
+
+  it('validate, preview, impact, search preview and draft saves add no audit rows; the publish does', async () => {
+    t = await createTestContext();
+    const id = (await importPetstore(t)).id;
+    const yaml = 'overlay: 1\ntools:\n  "operationId:getPetById":\n    name: fetch_pet\n';
+    await t.json(t.admin, { method: 'POST', url: '/api/overlays/validate', payload: { serverId: id, yaml } }, 200);
+    await t.json(t.admin, { method: 'POST', url: `/api/servers/${id}/overlay/preview`, payload: { toolName: 'get_pet_by_id' } }, 200);
+    await t.json(t.admin, { method: 'POST', url: `/api/servers/${id}/overlay/impact`, payload: {} }, 200);
+    await t.json(t.admin, { method: 'POST', url: `/api/servers/${id}/overlay/search-preview`, payload: { queries: ['find a pet'] } }, 200);
+    const d0 = await t.json(t.admin, { url: `/api/servers/${id}/overlay/draft` }, 200);
+    const d = await t.json(t.admin, { method: 'PATCH', url: `/api/servers/${id}/overlay/draft`, payload: { yaml }, headers: { 'if-match': d0.etag } }, 200);
+    await t.json(t.admin, { method: 'POST', url: `/api/servers/${id}/overlay/publish`, payload: { message: 'm', expectedRev: 0 }, headers: { 'if-match': d.etag } }, 200);
+    await t.s.services.auditStore.flush();
+    const actions = (await t.s.services.dbs.audit.db.selectFrom('audit_log').select('action').where('action', 'like', 'overlay%').execute()).map((r) => r.action ?? '');
+    expect(actions.filter((a) => ['overlays.validate', 'overlays.preview', 'overlays.impact', 'overlays.searchPreview', 'overlays.updateDraft'].includes(a))).toEqual([]);
+    expect(actions).toEqual(expect.arrayContaining(['overlays.publish', 'overlay.publish']));
+  });
+});

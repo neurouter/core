@@ -43,7 +43,8 @@ The **Preview** tab shows the tool as agents will see it after the draft is publ
 counts, a shaped sample response, and the search effect. For the search effect, type up to five things an agent might
 ask for. The preview shows where this tool ranks for each query before and after the draft, and the top five results
 after. It uses the same search agents use, on a temporary build of the draft, with embeddings when the embedding
-model is ready (it says "keyword only" when it is not).
+model is ready (it says "keyword only" when it is not). Each organization can run 30 search previews a minute; past
+that the API answers `429 rate_limited` with `Retry-After`.
 
 After a publish, the tool page follows the tool to its new build, even when the publish renamed it. A link to
 `/servers/<server>/tools/by-key/<key>` always opens the tool's current version (`key` is the tool's stable key, which
@@ -72,7 +73,7 @@ before you confirm:
   needs a tick: write confirmation, dry runs and "writes off" stop applying to that tool there.
 
 After the publish, the dialog shows the result, a link to run evals on the new build, and **Undo**, which reverts to
-the revision before.
+the revision before. Undoing the first publish goes back to no overlay (`toRev: 0`).
 
 ### Renames
 
@@ -99,6 +100,13 @@ references** (`fixReferences: true` in the API). Then the publish also:
   are validated against the new build before anything is published;
 - updates overlay profiles in the draft itself.
 
+The reference updates and the publish succeed or fail together: if the publish fails after some references were
+updated, those updates are undone.
+
+An organization-level shorthand rule matches tools by name on every server. If another server already has a tool with
+the new name, adding it to the rule would deny that tool too, so the reference is not updated for you: change the
+rule or pick another name.
+
 Policies and environments managed by `neurouter.yaml` cannot be updated from the console: change them in the file
 first. A Cedar rule in an environment that stays on its build (prod without auto-promote) is not changed; that
 environment's promotion is held back by the policy check until the rule names the new tool.
@@ -107,7 +115,8 @@ environment's promotion is held back by the policy check until the rule names th
 
 A publish carries the revision its draft was based on. If another publish happened in between (a revert, a published
 suggestion, a config sync), the publish is refused with `409 overlay_conflict`, and the console asks you to review
-the newer revision first. Nothing is overwritten silently.
+the newer revision first. Nothing is overwritten silently. This also holds when two publishes based on the same
+revision arrive at the same moment, on one replica or several: one wins, the other gets `409 overlay_conflict`.
 
 ### Revert and suggestions keep the draft
 
@@ -148,7 +157,7 @@ A published change is live on every replica within about two seconds:
 | `GET/PATCH/DELETE /api/servers/:id/overlay/draft` | The shared draft (`If-Match` with its ETag to save); `managedBy` and `fileDrift` for file-managed servers |
 | `POST /api/servers/:id/overlay/impact` | What publishing the draft (plus unsaved `ops`) would change: renames and their references, risk changes, environments, acknowledgements needed |
 | `POST /api/servers/:id/overlay/publish` | Publish the draft. Body: `message`, `expectedRev`, `acknowledge`, `fixReferences`, `pinTo` |
-| `POST /api/servers/:id/overlay/revert` | Publish an older revision. Body: `toRev`, `expectedRev`, `keepDraft` |
+| `POST /api/servers/:id/overlay/revert` | Publish an older revision. Body: `toRev` (`0`: no overlay), `expectedRev`, `keepDraft` |
 | `POST /api/servers/:id/overlay/search-preview` | Search ranks before and after the draft for up to five queries |
 | `GET /api/servers/:id/overlay/selectors` | The server's selectors (editor completion) |
 | `GET /api/servers/:id/overlay/versions` | Revisions, with the environments that run each one |
@@ -168,4 +177,5 @@ renames (`key`, `from`, `to`), the risk changes, the acknowledgements, the fixed
 - `overlay.file_sync`, `overlay.file_takeover`: config sync;
 - `overlay.draft_discard`: a discarded draft.
 
-Saving the draft is not audited.
+Saving the draft is not audited, and neither are validation, previews, impact checks or search previews: none of them
+changes what agents see.

@@ -52,6 +52,13 @@
   (`422 overlay_ack_required`, `acknowledge: ["risk_write_off:<key>"]`).
 - **Concurrent publishes are refused:** publish and revert take `expectedRev`; a publish based on an older revision
   answers `409 overlay_conflict`. A publish without `expectedRev` from a saved draft checks the draft's base revision.
+  Two publishes based on the same revision at the same moment, also on different replicas, give one winner and one
+  `409 overlay_conflict`.
+- Reference updates (`fixReferences`) are undone when the publish fails. An organization shorthand rule is not updated
+  for a rename to a name another server's tool already has (the rule would deny that tool too).
+- Revert takes `toRev: 0` (no overlay), so the first publish can be undone too.
+- Search previews are limited to 30 a minute per organization (`429 rate_limited`).
+- Overlay validation, previews, impact checks, search previews and draft saves are not written to the audit log.
 - API: `POST /api/servers/:id/overlay/impact`, `POST /api/servers/:id/overlay/search-preview`,
   `GET /api/servers/:id/overlay/selectors`, `GET /api/servers/:id/tools/by-key`; `ToolDetail.formerNames`;
   `OverlayRevisionRow.environments`; `OverlayDraft.managedBy` and `fileDrift`; publish results list every
