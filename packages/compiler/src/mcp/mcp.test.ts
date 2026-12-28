@@ -187,10 +187,41 @@ describe('risk (annotation trust)', () => {
     expect(ok.risk).toMatchObject({ readOnly: true, write: false, destructive: false });
   });
 
+  it('verify: a second action anywhere in the name or the first sentence makes it a write, even after a read verb', () => {
+    const ro = { readOnlyHint: true };
+    const w = (name: string, desc: string) => mcpRisk(name, desc, ro, 'verify').risk.write;
+    // a destructive verb anywhere
+    expect(w('get_and_delete_issue', 'Get an issue.')).toBe(true);
+    expect(w('fetch_issue_then_remove', 'Fetch an issue.')).toBe(true);
+    expect(w('getAndPurgeCache', 'Get the cache.')).toBe(true);
+    expect(w('get_issue', 'Fetches an issue and then removes it from the queue.')).toBe(true);
+    expect(w('read_inbox', 'Reads the inbox. Archives every message it returns.')).toBe(false); // only the first sentence states the effect
+    // a write verb after a joining word (a second action)
+    expect(w('get_and_update_issue', 'Get an issue.')).toBe(true);
+    expect(w('list_issues', 'Lists issues and sends a summary email.')).toBe(true);
+    // a write verb used as a noun after a read verb stays a read
+    expect(w('get_order', 'Get an order.')).toBe(false);
+    expect(w('list_messages', 'List messages in a channel.')).toBe(false);
+    expect(w('search_comments', 'Search comments by label.')).toBe(false);
+    // ambiguous ("labels" may be a second verb): when in doubt, a write
+    expect(w('search_comments', 'Search comments and labels.')).toBe(true);
+    // the note names the verb
+    expect(mcpRisk('get_and_delete_issue', 'Get an issue.', ro, 'verify').note).toContain("'delete'");
+    expect(mcpRisk('get_and_delete_issue', 'Get an issue.', ro, 'verify').risk.destructive).toBe(true);
+  });
+
   it('trust believes the hints; ignore never does', () => {
     expect(mcpRisk('delete_issue', 'Delete an issue.', { readOnlyHint: true }, 'trust').risk.write).toBe(false);
     expect(mcpRisk('get_issue', 'Get an issue.', { readOnlyHint: true }, 'ignore').risk.write).toBe(true);
     expect(mcpRisk('drop', 'Drops it.', { readOnlyHint: false, destructiveHint: true }, 'trust').risk.destructive).toBe(true);
+  });
+
+  it('an overlay marks a read tool of a server without annotations read-only (docs/mcp-upstreams.md)', async () => {
+    const bytes = canonicalSnapshot({ source: SRC, serverInfo: { name: 'Example', version: '1.2.3' }, tools: [tool('read_wiki_structure'), tool('ask_question')] });
+    const overlay = ['overlay: 1', 'tools:', '  "mcp:read_wiki_structure":', '    risk: { readOnly: true, destructive: false }'].join('\n');
+    const r = await compile({ spec: { bytes }, overlay, namespace: 'ex' });
+    expect(byUpstream(r.tools, 'read_wiki_structure').risk).toMatchObject({ readOnly: true, write: false, destructive: false });
+    expect(byUpstream(r.tools, 'ask_question').risk.write).toBe(true);
   });
 
   it('a build carries the risk the trust setting gives', async () => {

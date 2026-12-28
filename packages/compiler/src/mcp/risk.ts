@@ -1,7 +1,7 @@
 /**
  * Risk of an MCP upstream tool (docs/mcp-upstreams.md, "How tools are classified"). Annotations come from a server
  * Neurouter does not control. Under the default `verify`, a tool is read-only only when the server says so AND
- * neither its name nor the first sentence of its description has a write or destructive verb. Missing annotations
+ * neither its name nor the first sentence of its description has a write or destructive verb (see `writeVerbIn`). Missing annotations
  * mean a write (the MCP defaults: `readOnlyHint: false`, `destructiveHint: true`, `openWorldHint: true`).
  */
 import type { ToolRisk } from '@neurouter/shared';
@@ -48,21 +48,30 @@ export function firstSentenceOf(description: string): string {
   return (m ? m[1]! : t).slice(0, 300);
 }
 
+/** Words that join a second action to the first (`get_and_delete`, "fetches and then removes"). */
+const JOINERS = new Set(['and', 'then', 'or', 'also', 'plus', 'after', 'before', 'afterwards']);
+
 /**
- * A write or destructive verb in the tool's name (any word) or the first words of its description's first sentence
- * (a verb leads it: "Send a message", "This tool deletes …"), or null.
+ * A write or destructive verb in the tool's name (any word) or its description's first sentence, or null. When in
+ * doubt, a tool writes:
+ * - a destructive verb counts anywhere (`get_and_delete_issue`, "fetches an issue and removes it");
+ * - a write verb counts anywhere in a text not led by a read verb ("This tool sends …"), and in a read-led text when
+ *   it follows a joining word, which makes it a second action (`get_and_update_issue`, "lists issues and sends …");
+ * - otherwise a write verb after a read verb is its object (`get_order`, "List messages") and the text reads.
  */
 export function writeVerbIn(name: string, description: string, set: Set<string> = VERBS): string | null {
   const scan = (ws: string[]): string | null => {
-    // a text led by a read verb reads: the words after it are its object (`get_order_messages`)
-    if (ws[0] && verbOf(ws[0], READ_VERBS)) return null;
-    for (const w of ws) {
-      const v = verbOf(w, set);
-      if (v) return v;
+    const readLed = ws[0] !== undefined && verbOf(ws[0], READ_VERBS) !== null;
+    for (let i = 0; i < ws.length; i++) {
+      const v = verbOf(ws[i]!, set);
+      if (!v) continue;
+      if (!readLed || DESTRUCTIVE.has(v)) return v;
+      // a read-led text: a write verb is a second action only after a joining word (`and`, `and then`)
+      if (JOINERS.has(ws[i - 1] ?? '') || JOINERS.has(ws[i - 2] ?? '')) return v;
     }
     return null;
   };
-  return scan(words(name)) ?? scan(words(firstSentenceOf(description)).slice(0, 6));
+  return scan(words(name)) ?? scan(words(firstSentenceOf(description)));
 }
 
 export interface McpRisk {
