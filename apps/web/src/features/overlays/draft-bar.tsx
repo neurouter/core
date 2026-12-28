@@ -31,41 +31,44 @@ export function OverlayDraftBar({ serverId, onPublished }: { serverId: string; o
       {managed ? <ExportDraftDialog serverId={serverId} open={dialog === 'export'} onClose={() => setDialog(null)} /> : null}
     </>
   );
-  // the publish dialog stays mounted after the draft empties so it can show the outcome and Undo
-  if (!n) return dialogs;
+  // the publish dialog stays mounted after the draft empties so it can show the outcome and Undo: it keeps its place in
+  // the tree with or without the bar (moving it under another parent remounted it and lost the outcome)
+  if (!n) return <>{null}{dialogs}</>;
   const next = (draft.data?.basedOnRev ?? 0) + 1;
   const pins = envs.data?.items.filter((e) => e.kind !== 'prod' && !e.isMock).map((e) => e.slug) ?? ['dev', 'qa'];
   const prod = envs.data?.items.some((e) => e.kind === 'prod');
   return (
-    <div role="region" aria-label="Unpublished overlay changes" ref={bottomBarRef} data-bottom-bar className="sticky bottom-0 z-[5] -mx-4 mt-auto flex flex-wrap items-center gap-3 border-t border-brand-border bg-brand-muted px-4 py-3 md:-mx-8 md:px-8">
-      <span className="flex flex-col">
-        <span className="font-semibold" aria-live="polite">
-          {plural(n, 'unpublished change')}
+    <>
+      <div role="region" aria-label="Unpublished overlay changes" ref={bottomBarRef} data-bottom-bar className="sticky bottom-0 z-[5] -mx-4 mt-auto flex flex-wrap items-center gap-3 border-t border-brand-border bg-brand-muted px-4 py-3 md:-mx-8 md:px-8">
+        <span className="flex flex-col">
+          <span className="font-semibold" aria-live="polite">
+            {plural(n, 'unpublished change')}
+          </span>
+          <DraftEditedBy draft={draft.data} />
         </span>
-        <DraftEditedBy draft={draft.data} />
-      </span>
-      <span className="flex-1 text-[13px] text-muted-foreground">
-        {managed
-          ? `Overlay managed by ${draft.data?.managedBy?.path ?? 'neurouter.yaml'}${draft.data?.managedBy?.overlayPath ? ` → ${draft.data.managedBy.overlayPath}` : ''}${draft.data?.managedBy?.line ? ` (line ${draft.data.managedBy.line})` : ''}. Changes here are drafts; commit them to publish.`
-          : `Publishing creates overlay v${next} and pins it to ${pins.join(' and ') || 'the non-prod environments'}.${prod ? ` Prod stays on v${draft.data?.basedOnRev ?? '–'} until you promote it.` : ''}`}
-      </span>
-      <GatedButton cap="overlays:write" variant="outline" size="lg" className="bg-card" disabled={discard.isPending} onClick={() => discard.mutate(undefined, { onSuccess: () => notifySuccess('Draft discarded') })}>
-        Discard
-      </GatedButton>
-      {managed ? (
-        <GatedButton cap="overlays:write" demoOp="overlays.updateDraft" size="lg" onClick={() => setDialog('export')}>
-          Export draft
+        <span className="flex-1 text-[13px] text-muted-foreground">
+          {managed
+            ? `Overlay managed by ${draft.data?.managedBy?.path ?? 'neurouter.yaml'}${draft.data?.managedBy?.overlayPath ? ` → ${draft.data.managedBy.overlayPath}` : ''}${draft.data?.managedBy?.line ? ` (line ${draft.data.managedBy.line})` : ''}. Changes here are drafts; commit them to publish.`
+            : `Publishing creates overlay v${next} and pins it to ${pins.join(' and ') || 'the non-prod environments'}.${prod ? ` Prod stays on v${draft.data?.basedOnRev ?? '–'} until you promote it.` : ''}`}
+        </span>
+        <GatedButton cap="overlays:write" variant="outline" size="lg" className="bg-card" disabled={discard.isPending} onClick={() => discard.mutate(undefined, { onSuccess: () => notifySuccess('Draft discarded') })}>
+          Discard
         </GatedButton>
-      ) : onPublished ? (
-        <GatedButton cap="overlays:write" demoOp="overlays.updateDraft" size="lg" onClick={() => setDialog('publish')}>
-          Review &amp; publish
-        </GatedButton>
-      ) : (
-        <GatedButton cap="overlays:write" demoOp="overlays.updateDraft" size="lg" render={<Link to="/servers/$serverId/overlay" params={{ serverId }} search={{ publish: 1 }} />} nativeButton={false}>
-          Review &amp; publish
-        </GatedButton>
-      )}
+        {managed ? (
+          <GatedButton cap="overlays:write" demoOp="overlays.updateDraft" size="lg" onClick={() => setDialog('export')}>
+            Export draft
+          </GatedButton>
+        ) : onPublished ? (
+          <GatedButton cap="overlays:write" demoOp="overlays.updateDraft" size="lg" onClick={() => setDialog('publish')}>
+            Review &amp; publish
+          </GatedButton>
+        ) : (
+          <GatedButton cap="overlays:write" demoOp="overlays.updateDraft" size="lg" render={<Link to="/servers/$serverId/overlay" params={{ serverId }} search={{ publish: 1 }} />} nativeButton={false}>
+            Review &amp; publish
+          </GatedButton>
+        )}
+      </div>
       {dialogs}
-    </div>
+    </>
   );
 }

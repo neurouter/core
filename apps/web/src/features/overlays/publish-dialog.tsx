@@ -145,13 +145,13 @@ export function PublishDialog({ serverId, open, onClose, changes, tools, onPubli
     void qc.invalidateQueries({ queryKey: ['overlay', serverId] });
   };
   const undo = (r: OverlayPublishResult) => {
-    const to = r.revision.basedOnRev;
-    if (!to) return;
+    // the first publish is undone by publishing "no overlay" (revision 0)
+    const to = r.revision.basedOnRev ?? 0;
     revert.mutate(
       { toRev: to, expectedRev: r.revision.rev, message: `Undo v${r.revision.rev}` },
       {
         onSuccess: (u) => {
-          notifySuccess(`Published v${u.revision.rev}: back to v${to}`);
+          notifySuccess(to ? `Published v${u.revision.rev}: back to v${to}` : `Published v${u.revision.rev}: no overlay, as before v${r.revision.rev}`);
           onPublished?.(u);
           close();
         },
@@ -197,11 +197,9 @@ export function PublishDialog({ serverId, open, onClose, changes, tools, onPubli
               </Link>
             </div>
             <DialogFooter>
-              {result.revision.basedOnRev ? (
-                <GatedButton cap="overlays:write" variant="outline" disabled={revert.isPending} onClick={() => undo(result)}>
-                  <Undo2Icon /> Undo
-                </GatedButton>
-              ) : null}
+              <GatedButton cap="overlays:write" variant="outline" disabled={revert.isPending} onClick={() => undo(result)}>
+                <Undo2Icon /> Undo
+              </GatedButton>
               <Button onClick={close}>Done</Button>
             </DialogFooter>
           </>

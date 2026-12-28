@@ -105,7 +105,8 @@ export const OverlayPublishResult = z.object({
 export type OverlayPublishResult = z.infer<typeof OverlayPublishResult>;
 
 export const OverlayRevert = z.object({
-  toRev: z.number().int().min(1),
+  /** The revision to publish again; 0: no overlay at all (undoes the first publish). */
+  toRev: z.number().int().min(0),
   message: z.string().min(1).max(500).optional(),
   /** The published revision the revert is based on (409 `overlay_conflict` when another publish came first). */
   expectedRev: z.number().int().min(0).nullable().optional(),

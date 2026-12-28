@@ -1032,7 +1032,8 @@ export function contractFixtures(db: MockDb, opts: { demo?: boolean; me?: Me } =
       if (!s) return notFound('Server');
       if (managedByOf(s)) return problem(409, 'config_managed', 'Managed by neurouter.yaml', 'This overlay is managed by neurouter.yaml: revert the file instead.');
       const b = await body<{ toRev: number; message?: string; expectedRev?: number | null }>(ctx);
-      const target = s.versions.find((v) => v.rev === b.toRev);
+      // revision 0: no overlay (undoes the first publish)
+      const target = b.toRev === 0 ? { yaml: '' } : s.versions.find((v) => v.rev === b.toRev);
       if (!target) return notFound('Overlay version');
       const current = s.versions[0]?.rev ?? 0;
       if (b.expectedRev !== undefined && b.expectedRev !== null && b.expectedRev !== current) return problem(409, 'overlay_conflict', 'Overlay changed', `Overlay v${current} was published after v${b.expectedRev}.`);

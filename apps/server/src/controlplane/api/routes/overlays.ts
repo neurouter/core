@@ -294,7 +294,7 @@ export async function overlayRoutes(app: FastifyInstance, c: ApiContext): Promis
     const yaml = await yamlAt(s, req.body.toRev);
     return publisher.publish(s, {
       yaml,
-      message: req.body.message ?? `Revert to v${req.body.toRev}`,
+      message: req.body.message ?? (req.body.toRev === 0 ? 'Remove the overlay' : `Revert to v${req.body.toRev}`),
       source: 'revert',
       actorUserId: u.id,
       ...(req.body.expectedRev !== undefined ? { expectedRev: req.body.expectedRev } : {}),

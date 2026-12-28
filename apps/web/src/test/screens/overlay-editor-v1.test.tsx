@@ -77,6 +77,18 @@ describe('publish dialog', () => {
     expect(within(dialog).getByRole('link', { name: 'Run the eval suite on dev' })).toBeInTheDocument();
   });
 
+  it('offers Undo after the first publish too, which goes back to no overlay', async () => {
+    const db = createDb({ speed: 0 });
+    db.servers[0]!.versions = [];
+    const { user } = await renderRoute('/servers/srv_acme_orders/overlay?publish=1', { db });
+    const dialog = await screen.findByRole('dialog');
+    await user.type(within(dialog).getByLabelText('Change note'), 'First');
+    await user.click(await within(dialog).findByRole('button', { name: 'Publish v1' }));
+    expect(await within(dialog).findByText('Published overlay v1')).toBeInTheDocument();
+    await user.click(within(dialog).getByRole('button', { name: 'Undo' }));
+    await waitFor(() => expect(db.servers[0]!.versions[0]).toMatchObject({ rev: 2, source: 'revert', message: 'Undo v1' }));
+  });
+
   it('blocks a rename that a write allowlist still names until "Also update these references" is checked', async () => {
     const db = createDb({ speed: 0 });
     const s = db.servers[0]!;
@@ -126,6 +138,10 @@ describe('tool page follows its tool to the new build', () => {
     await user.click(within(dialog).getByRole('button', { name: 'Publish v5' }));
     await waitFor(() => expect(router.state.location.pathname).toBe('/servers/srv_acme_orders/tools/srv_acme_orders__customersSearch_v5'));
     expect(keyOf(seed)).toBe('operationId:customersSearch');
+    // the dialog shows the outcome and Undo, not an empty publish form (the draft is empty now)
+    const after = await screen.findByRole('dialog');
+    expect(await within(after).findByText('Published overlay v5')).toBeInTheDocument();
+    expect(within(after).getByRole('button', { name: 'Undo' })).toBeInTheDocument();
   });
 
   it('resolves /tools/by-key/<key> to the tool row', async () => {
