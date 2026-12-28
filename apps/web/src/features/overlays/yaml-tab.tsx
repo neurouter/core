@@ -76,8 +76,8 @@ export function ProblemsList({ diagnostics, onJump }: { diagnostics: readonly Di
             <button type="button" onClick={() => onJump(d.line ?? 1)} className="flex w-full items-start gap-1.5 rounded px-1 py-0.5 text-left hover:bg-muted">
               <Icon aria-hidden="true" className={cn('mt-0.5 size-3.5 shrink-0', d.severity === 'error' ? 'text-destructive' : d.severity === 'warning' ? 'text-warning' : 'text-muted-foreground')} />
               <span className="w-14 shrink-0 text-muted-foreground tabular-nums">{d.line ? `line ${d.line}` : '—'}</span>
-              <span className="min-w-0 flex-1">{d.message}</span>
-              <span className="font-mono text-[11.5px] text-muted-foreground">{d.code}</span>
+              <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">{d.message}</span>
+              <span className="shrink-0 font-mono text-[11.5px] text-muted-foreground">{d.code}</span>
             </button>
           </li>
         );

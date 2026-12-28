@@ -81,6 +81,10 @@ export function yamlCompletions(doc: string, pos: number, schema: Record<string,
   const root = schema as Schema;
   if (ctx.atKey) {
     if (ctx.path.length === 1 && ctx.path[0] === 'tools') {
+      // an opening quote already typed: the options replace what follows it and close it (the editor filters on the
+      // text after `from`, which must not include the quote)
+      const q = /^["']/.exec(ctx.prefix)?.[0];
+      if (q) return { from: ctx.from + 1, options: selectors.map((s) => ({ label: s.selector, type: 'variable' as const, detail: s.detail, apply: `${s.selector}${q}:` })) };
       return {
         from: ctx.from,
         options: selectors.map((s) => ({ label: s.selector, type: 'variable' as const, detail: s.detail, apply: `${/^[A-Za-z_][\w:.-]*$/.test(s.selector) ? s.selector : JSON.stringify(s.selector)}:` })),

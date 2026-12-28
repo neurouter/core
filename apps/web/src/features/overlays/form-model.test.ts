@@ -133,6 +133,18 @@ describe('YAML completion', () => {
     expect(r.options.map((o) => o.apply)).toEqual(['operationId:listPets:', '"GET /pets/{id}":']);
   });
 
+  it('completes a selector whose opening quote is already typed (the replace range starts after it)', () => {
+    const doc = 'overlay: 1\ntools:\n  "GE';
+    const r = yamlCompletions(doc, doc.length, schema, selectors)!;
+    // CodeMirror filters options by the text between `from` and the cursor: "GE", not '"GE'
+    expect(doc.slice(r.from)).toBe('GE');
+    expect(r.options.map((o) => o.apply)).toEqual(['operationId:listPets":', 'GET /pets/{id}":']);
+    const single = "overlay: 1\ntools:\n  'op";
+    const s = yamlCompletions(single, single.length, schema, selectors)!;
+    expect(single.slice(s.from)).toBe('op');
+    expect(s.options[0]!.apply).toBe("operationId:listPets':");
+  });
+
   it('completes entry keys and boolean values from the schema', () => {
     const keys = 'tools:\n  "operationId:listPets":\n    ';
     expect(yamlCompletions(keys, keys.length, schema, selectors)!.options.map((o) => o.label)).toEqual(['name', 'hidden', 'risk']);
