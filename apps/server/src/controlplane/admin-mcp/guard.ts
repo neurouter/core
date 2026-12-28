@@ -23,6 +23,15 @@ export const VIRTUAL_TOOL_KEYS: Readonly<Record<string, readonly string[]>> = {
   rotate_api_key: ['keys.create'],
 };
 
+/**
+ * Reads a generated tool's call makes before its own endpoint: saving or publishing an overlay draft first reads the
+ * draft's ETag for `If-Match` (invoker.ts), since agent tools carry no header arguments.
+ */
+export const TOOL_PRE_READS: Readonly<Record<string, readonly string[]>> = {
+  edit_overlay_draft: ['overlays.getDraft'],
+  publish_overlay: ['overlays.getDraft'],
+};
+
 /** Console endpoints the hand-written tools call. */
 export const ADMIN_HELPER_KEYS: ReadonlySet<string> = new Set(Object.values(VIRTUAL_TOOL_KEYS).flat());
 
@@ -60,6 +69,7 @@ export function internalAllowed(key: string, host: Record<string, Classification
 export function toolMayReach(toolName: string, key: string, host: Record<string, Classification> = {}): boolean {
   const virtual = VIRTUAL_TOOL_KEYS[toolName];
   if (virtual) return virtual.includes(key);
+  if (TOOL_PRE_READS[toolName]?.includes(key)) return true;
   const c = host[key] ?? CLASSIFICATION[key];
   return isExposed(c) && c.tool === toolName;
 }

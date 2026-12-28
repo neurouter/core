@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### Fixed
+
+- **Admin MCP: `edit_overlay_draft` and `publish_overlay` work.** Both answered 412 ("If-Match with the draft ETag is
+  required"), because agent tools can't send headers. The Admin MCP now uses the current draft's ETag when the call
+  brings none: patch ops apply to the draft as it is now, and a publish is still guarded by `expectedRev`.
+- **Search no longer marks tools as possibly blocked by a rule whose condition reads only known context.** Cedar's
+  partial evaluation left `context.<field>` unresolved whenever the context also held unknown values, so, for
+  example, every Admin MCP write tool showed "needs the admin:write scope" to agents that have it. Policy marks now
+  settle such conditions; anything that still depends on the arguments, the task or the time stays marked.
+- docs/admin-mcp.md: creating an API key needs an approval only for `tools:write` or `code:run` on production.
+
 ### Breaking
 
 - **Cedar is the only policy engine.** The legacy YAML evaluator and shadow mode are removed. YAML shorthand rules
