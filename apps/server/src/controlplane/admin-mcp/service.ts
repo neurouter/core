@@ -203,7 +203,8 @@ export class AdminMcpService {
         title: 'Neurouter Admin',
         api_version: this.d.version,
         operation_count: input.keys.length,
-        summary: 'Generated from the console API contract',
+        // a change summary (JSON), like every other revision; the system spec has no previous revision to compare with
+        summary: toJsonColumn({}),
         created_by: null,
         created_at: this.d.clock.now(),
       })
