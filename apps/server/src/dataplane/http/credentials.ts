@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { STATIC_HEADER_SECRET_RE } from '@neurouter/shared';
 import type { UpstreamAuthDescriptor } from '../../kernel/runtime-config.js';
 import { upstreamConnectUrl } from '../../kernel/connect-url.js';
@@ -86,6 +87,14 @@ export class ClientCredentialsCache {
  * Upstream credential injection per environment (§13.5). Secrets never leave this module except as
  * request headers/query to the upstream; they are not logged, audited or returned.
  */
+/**
+ * The owner of a forwarded inbound token: its user, else the token itself (hashed). Upstream MCP sessions are keyed
+ * by owner, so two callers' tokens never share one.
+ */
+function inboundOwner(ctx: CredentialContext): string {
+  return ctx.userId ? `user:${ctx.userId}` : `inbound:${createHash('sha256').update(ctx.inbound?.bearer ?? '').digest('hex').slice(0, 32)}`;
+}
+
 export class CredentialResolver {
   constructor(
     private readonly secrets: SecretResolver,
@@ -139,7 +148,7 @@ export class CredentialResolver {
         // a token the client already holds for the upstream: only an external-issuer token whose audience names it
         if (auth.forwardInboundToken && ctx.inbound) {
           const audience = auth.upstreamAudience ?? ctx.resource;
-          if (audience && ctx.inbound.audiences.includes(audience)) return { ok: true, headers: { authorization: `Bearer ${ctx.inbound.bearer}` }, query: {}, required: true, owner: ctx.userId ? `user:${ctx.userId}` : 'inbound' };
+          if (audience && ctx.inbound.audiences.includes(audience)) return { ok: true, headers: { authorization: `Bearer ${ctx.inbound.bearer}` }, query: {}, required: true, owner: inboundOwner(ctx) };
         }
         if (auth.mode === 'shared') {
           const token = this.opts.mcpTokens ? await this.opts.mcpTokens(ctx.tenantId, ctx.environmentId, { kind: 'shared' }) : null;
@@ -152,18 +161,18 @@ export class CredentialResolver {
       case 'oauth_passthrough': {
         // external-AS mode: forward the inbound token only when its audience includes the upstream (§13.4)
         if (auth.forwardInboundToken && ctx.inbound) {
-          if (auth.upstreamAudience && ctx.inbound.audiences.includes(auth.upstreamAudience)) return { ok: true, headers: { authorization: `Bearer ${ctx.inbound.bearer}` }, query: {}, required: true };
+          if (auth.upstreamAudience && ctx.inbound.audiences.includes(auth.upstreamAudience)) return { ok: true, headers: { authorization: `Bearer ${ctx.inbound.bearer}` }, query: {}, required: true, owner: inboundOwner(ctx) };
           return { ok: false, code: 'upstream_auth_required', connectUrl: `${ctx.publicUrl}/oauth/upstream/${ctx.environmentId}/connect` };
         }
         const token = ctx.userId && this.opts.upstreamTokens ? await this.opts.upstreamTokens(ctx.tenantId, ctx.environmentId, ctx.userId) : null;
         if (!token) return { ok: false, code: 'upstream_auth_required', connectUrl: `${ctx.publicUrl}/oauth/upstream/${ctx.environmentId}/connect` };
-        return { ok: true, headers: { authorization: `Bearer ${token}` }, query: {}, required: true };
+        return { ok: true, headers: { authorization: `Bearer ${token}` }, query: {}, required: true, owner: `user:${ctx.userId}` };
       }
       case 'login_exchange': {
         // per-user sign-in through the API's login call; an API key acts as its owner (ctx.userId)
         const token = ctx.userId && this.opts.upstreamTokens ? await this.opts.upstreamTokens(ctx.tenantId, ctx.environmentId, ctx.userId) : null;
         if (!token) return { ok: false, code: 'upstream_auth_required', connectUrl: upstreamConnectUrl(ctx.publicUrl, ctx.environmentId, auth) };
-        return { ok: true, headers: { [(auth.login?.headerName ?? 'authorization').toLowerCase()]: `${auth.login?.prefix ?? 'Bearer '}${token}` }, query: {}, required: true };
+        return { ok: true, headers: { [(auth.login?.headerName ?? 'authorization').toLowerCase()]: `${auth.login?.prefix ?? 'Bearer '}${token}` }, query: {}, required: true, owner: `user:${ctx.userId}` };
       }
     }
   }

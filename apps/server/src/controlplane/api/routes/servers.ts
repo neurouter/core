@@ -643,7 +643,7 @@ export async function serverRoutes(app: FastifyInstance, c: ApiContext): Promise
     }
     let connected = false;
     if (source.signedInPreviewId) {
-      const token = await m.oauth.previewToken(tenantId, source.signedInPreviewId);
+      const token = await m.oauth.previewToken(tenantId, source.signedInPreviewId, u.id);
       if (token) {
         headers.authorization = `Bearer ${token}`;
         connected = true;

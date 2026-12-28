@@ -140,6 +140,48 @@ describe('MCP upstream calls (credential → invoker → mapped result)', () => 
     expect((none as any).message).toContain('/oauth/upstream/e1/connect');
   });
 
+  it.each([
+    ['oauth_passthrough (broker)', { type: 'oauth_passthrough', authorizationUrl: 'https://as.example.test/a', tokenUrl: 'https://as.example.test/t', clientId: 'c' }],
+    ['login_exchange', { type: 'login_exchange', login: { url: 'https://api.example.test/login' } }],
+  ] as const)('per-user %s on an MCP upstream: legacy sessions never cross users', async (_n, auth) => {
+    use(legacyServer('2025-11-25'));
+    creds = new CredentialResolver(async () => null, { upstreamTokens: async (_t, _e, u) => `tok-${u}` });
+    expect((await run({ auth: auth as unknown as UpstreamAuthDescriptor, userId: 'u1' })).kind).toBe('ok');
+    expect((await run({ auth: auth as unknown as UpstreamAuthDescriptor, userId: 'u2' })).kind).toBe('ok');
+    const calls = upstream.seen.filter((s) => (s.body as any)?.method === 'tools/call');
+    expect(calls).toHaveLength(2);
+    // the same conversation key, two users: two upstream sessions
+    expect(calls[0]!.headers['mcp-session-id']).not.toBe(calls[1]!.headers['mcp-session-id']);
+  });
+
+  it('forwarded inbound tokens without a user id: one session per token, never shared', async () => {
+    use(legacyServer('2025-11-25'));
+    const auth: UpstreamAuthDescriptor = { type: 'mcp_oauth', forwardInboundToken: true };
+    await run({ auth, userId: null, inbound: { bearer: 'jwt-a', audiences: [URL_] } });
+    await run({ auth, userId: null, inbound: { bearer: 'jwt-b', audiences: [URL_] } });
+    const calls = upstream.seen.filter((s) => (s.body as any)?.method === 'tools/call');
+    expect(calls.map((c) => c.headers.authorization)).toEqual(['Bearer jwt-a', 'Bearer jwt-b']);
+    expect(calls[0]!.headers['mcp-session-id']).not.toBe(calls[1]!.headers['mcp-session-id']);
+  });
+
+  it('a legacy session is not carried over to another endpoint URL', async () => {
+    const a = legacyServer('2025-11-25');
+    const b = legacyServer('2025-11-25');
+    // one fetch routing two hosts
+    const both: FakeServer['fetch'] = (input, init) => (new URL(String(input instanceof Request ? input.url : input)).host === 'mcp2.example.test' ? b.fetch(input, init) : a.fetch(input, init));
+    use({ ...a, fetch: both });
+    const auth: UpstreamAuthDescriptor = { type: 'mcp_oauth' };
+    // both users hold sessions on the first server
+    expect((await run({ auth, userId: 'u1' })).kind).toBe('ok');
+    expect((await run({ auth, userId: 'u2' })).kind).toBe('ok');
+    // the environment moves to another server: u1's call probes it, u2's call follows the cached probe
+    expect((await run({ auth, userId: 'u1', url: 'https://mcp2.example.test/mcp' })).kind).toBe('ok');
+    expect((await run({ auth, userId: 'u2', url: 'https://mcp2.example.test/mcp' })).kind).toBe('ok');
+    const oldIds = new Set(a.seen.map((s) => s.headers['mcp-session-id']).filter(Boolean));
+    expect(oldIds.size).toBeGreaterThan(0);
+    expect(b.seen.filter((s) => oldIds.has(s.headers['mcp-session-id']))).toHaveLength(0);
+  });
+
   it('shared mcp_oauth: the shared token for everyone; missing → credential_missing', async () => {
     use(sdkServer({ legacy: 'reject' }));
     const auth: UpstreamAuthDescriptor = { type: 'mcp_oauth', mode: 'shared' };

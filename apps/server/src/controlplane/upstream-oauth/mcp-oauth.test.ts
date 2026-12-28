@@ -239,6 +239,9 @@ describe('mcp_oauth: Neurouter as an OAuth client of an MCP server', () => {
     expect(as.tokens.get(shared!)?.user).toBe('admin');
     // the admin's own per-user lookup does not return the shared token
     expect(await svc.token(T, 'e1', { kind: 'user', userId: 'admin' })).toBeNull();
+    // revoking the admin's own per-user grant leaves the shared account alone
+    await svc.revoke(T, 'e1', 'admin', 'admin');
+    expect(await svc.token(T, 'e1', { kind: 'shared' })).toBe(shared);
     await svc.sharedDisconnect(T, 'e1', 'admin');
     expect(await svc.token(T, 'e1', { kind: 'shared' })).toBeNull();
   });
@@ -270,6 +273,63 @@ describe('mcp_oauth: Neurouter as an OAuth client of an MCP server', () => {
     await setup();
     as.tokens.set('foreign', { user: 'u1', scope: 'read', resource: 'https://other.example.test/mcp' });
     await expect(call('foreign', 'get_issue', { number: 1 })).rejects.toMatchObject({ detail: { status: 401 } });
+  });
+
+  it('DCR sends application_type "web" (MCP 2026-07-28: clients MUST specify it)', async () => {
+    await setup({ cimd: false });
+    await signIn('u1');
+    expect(as.registrations[0]).toMatchObject({ application_type: 'web' });
+  });
+
+  it('a token is only sent to the resource it was issued for: a changed endpoint URL needs a new sign-in', async () => {
+    await setup();
+    await signIn('u1');
+    expect(await svc.token(T, 'e1', { kind: 'user', userId: 'u1' })).toBeTruthy();
+    // an operator points the environment at another MCP server (same authorization server or not)
+    await dbs.main.db.updateTable('environments').set({ base_url: 'https://elsewhere.example.test/mcp' }).where('id', '=', 'e1').execute();
+    expect(await svc.token(T, 'e1', { kind: 'user', userId: 'u1' })).toBeNull();
+    expect(await svc.connected(T, 'e1', 'u1')).toBe(false);
+  });
+
+  it('a cached discovery for another endpoint URL is not reused', async () => {
+    await setup();
+    await svc.discovered(T, 'e1');
+    await dbs.main.db.updateTable('environments').set({ base_url: 'https://elsewhere.example.test/mcp' }).where('id', '=', 'e1').execute();
+    // the fake serves no metadata for the other host: a fresh discovery is attempted (and fails) instead of the cache
+    await expect(svc.discovered(T, 'e1')).rejects.toThrow(/discovery/i);
+  });
+
+  it('the import sign-in keeps no client secret in clear text in its state row', async () => {
+    await setup({ cimd: false, dcrSecret: true });
+    await dbs.main.db.insertInto('spec_previews').values({ id: 'pv1', tenant_id: T, status: 'needs_authorization', created_by: 'u1', created_at: clock.now(), expires_at: clock.now() + 3_600_000 } as never).execute().catch(() => undefined);
+    const r = await svc.importAuthorizeUrl(T, 'pv1', { id: 'u1' }, MCP_URL, false, '/servers/new');
+    expect(r?.authorizeUrl).toBeTruthy();
+    const row = await dbs.main.db.selectFrom('upstream_mcp_states').selectAll().executeTakeFirstOrThrow();
+    expect(String(row.client)).not.toContain('dcr-secret');
+  });
+
+  it('the import sign-in token is only read for the user who signed in', async () => {
+    await setup();
+    await dbs.main.db.insertInto('spec_previews').values({ id: 'pv2', tenant_id: T, server_id: null, status: 'failed', content: null, source_url: MCP_URL, source_kind: 'mcp', state: '{}', created_by: 'u1', created_at: clock.now(), expires_at: clock.now() + 3_600_000 } as never).execute();
+    const r = await svc.importAuthorizeUrl(T, 'pv2', { id: 'u1' }, MCP_URL, false, '/servers/new');
+    const redirect = await svc.callback(as.approve(r!.authorizeUrl, 'u1'), { id: 'u1' });
+    expect(redirect).toContain('connected=1');
+    expect(await svc.previewToken(T, 'pv2', 'u1')).toBeTruthy();
+    // another member who learns the preview id gets nothing
+    expect(await svc.previewToken(T, 'pv2', 'u2')).toBeNull();
+  });
+
+  it('token and registration requests to the authorization server carry a deadline', async () => {
+    await setup({ cimd: false });
+    const signals: Array<AbortSignal | undefined> = [];
+    const inner = as.fetch;
+    as.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      if (init?.method === 'POST' && /\/(token|register)$/.test(new URL(String(input)).pathname)) signals.push(init.signal ?? undefined);
+      return inner(input, init);
+    }) as typeof as.fetch;
+    await signIn('u1');
+    expect(signals.length).toBeGreaterThanOrEqual(2);
+    expect(signals.every((s) => s instanceof AbortSignal)).toBe(true);
   });
 
   it('the client metadata document and registration preference order', () => {

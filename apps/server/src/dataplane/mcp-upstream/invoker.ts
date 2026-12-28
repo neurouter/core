@@ -8,7 +8,7 @@ import { headerParamHeaders, type HeaderParam } from '@neurouter/compiler';
 import type { McpBinding } from '@neurouter/shared';
 import type { FetchLike } from '../../kernel/lib/net/safe-fetch.js';
 import { callTool, endSession, eraMismatch, legacyInitialize, McpWireError, probe, type LegacySession, type McpConnection, type McpEndpoint, type McpEraInfo, type McpStreamEvent, type ToolCallResult } from '../../kernel/mcp-upstream/client.js';
-import type { McpSessionStore, SessionKey } from '../../kernel/mcp-upstream/sessions.js';
+import { conversationKeyOf, type McpSessionStore, type SessionKey } from '../../kernel/mcp-upstream/sessions.js';
 import type { UpstreamStateStore } from '../../kernel/mcp-upstream/state.js';
 import { CircuitBreaker } from '../http/circuit-breaker.js';
 import { Gate } from '../http/upstream-backoff.js';
@@ -164,7 +164,8 @@ export class McpInvoker {
       const result = await callTool(ep, conn, i.binding.toolName, i.args, paramHeaders);
       return { ok: true, result, era: info.era, protocolVersion: info.protocolVersion };
     }
-    const key: SessionKey = { tenantId: i.tenantId, environmentId: i.environmentId, ownerKey: i.owner, conversationKey: i.conversation };
+    // a session belongs to the server it was opened on: an environment moved to another URL starts new ones
+    const key: SessionKey = { tenantId: i.tenantId, environmentId: i.environmentId, ownerKey: i.owner, conversationKey: conversationKeyOf(`${i.url}\n${i.conversation}`) };
     let event: 'created' | 'reused' | 'reinitialized' = 'reused';
     // a session the probe just opened was started without this call's conversation in mind, but with its
     // credential: it becomes this conversation's session

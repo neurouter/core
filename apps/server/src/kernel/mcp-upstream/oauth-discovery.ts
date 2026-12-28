@@ -103,10 +103,50 @@ export function resourceCovers(resource: string, endpoint: string): boolean {
 
 /* ------------------------------------------------------------------ fetching */
 
+/** Metadata, registration and token responses are small: a body past this is refused unread. */
+export const OAUTH_MAX_BODY_BYTES = 1024 * 1024;
+/** Deadline of one request to a protected resource or an authorization server. */
+export const OAUTH_TIMEOUT_MS = 15_000;
+
+/**
+ * Reads a JSON body of at most `max` bytes (the rest is never buffered); null when it is larger, not JSON, or the
+ * stream fails.
+ */
+export async function readJsonLimited(res: Response, max = OAUTH_MAX_BODY_BYTES): Promise<unknown> {
+  if (!res.body) return null;
+  const len = Number(res.headers.get('content-length') ?? NaN);
+  if (Number.isFinite(len) && len > max) {
+    await res.body.cancel().catch(() => {});
+    return null;
+  }
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let n = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      n += value.byteLength;
+      if (n > max) {
+        await reader.cancel().catch(() => {});
+        return null;
+      }
+      chunks.push(value);
+    }
+  } catch {
+    return null;
+  }
+  try {
+    return JSON.parse(Buffer.concat(chunks).toString('utf8')) as unknown;
+  } catch {
+    return null;
+  }
+}
+
 async function getJson(fetch: FetchLike, url: string, headers: Record<string, string> = {}): Promise<{ status: number; json: Json | null }> {
   let res: Response;
   try {
-    res = await fetch(url, { method: 'GET', headers: { accept: 'application/json', ...headers }, redirect: 'manual', signal: AbortSignal.timeout(10_000) });
+    res = await fetch(url, { method: 'GET', headers: { accept: 'application/json', ...headers }, redirect: 'manual', signal: AbortSignal.timeout(OAUTH_TIMEOUT_MS) });
   } catch (e) {
     throw new OAuthDiscoveryError(`could not fetch ${url}: ${(e as Error).message}`, 'fetch_failed');
   }
@@ -114,14 +154,8 @@ async function getJson(fetch: FetchLike, url: string, headers: Record<string, st
     await res.body?.cancel().catch(() => {});
     return { status: res.status, json: null };
   }
-  const text = await res.text().catch(() => '');
-  if (text.length > 1024 * 1024) return { status: 200, json: null };
-  try {
-    const v = JSON.parse(text) as unknown;
-    return { status: 200, json: isObj(v) ? v : null };
-  } catch {
-    return { status: 200, json: null };
-  }
+  const v = await readJsonLimited(res);
+  return { status: 200, json: isObj(v) ? v : null };
 }
 
 export interface ProtectedResourceMetadata {

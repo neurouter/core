@@ -119,8 +119,8 @@ next call (`-32022` or a fallback status) and probed again; the call is retried 
 
 ### Sessions (2025 versions)
 
-- A session is kept per **user (or shared credential) and conversation** (Neurouter task or session), in the
-  database, so any replica can use it.
+- A session is kept per **user (or shared credential), endpoint URL and conversation** (Neurouter task or
+  session), in the database, so any replica can use it. A forwarded token without a user gets sessions of its own.
 - The session id is sealed with the organization's key. Its associated data binds it to the environment, the
   credential owner and the conversation, so a row copied elsewhere can't be opened.
 - Idle sessions end after 30 minutes. Neurouter sends a best-effort `DELETE` (without a credential) when a session
@@ -131,6 +131,9 @@ next call (`-32022` or a fallback status) and probed again; the call is retried 
 ### Timeouts, progress and cancelling
 
 - Each call has the environment's upstream timeout. Progress notifications extend it, up to 10 minutes.
+- When a 2025-11-25 server closes a response stream before the response (SSE polling), Neurouter resumes it with a
+  `GET` that carries `Last-Event-ID`, after the server's `retry` delay (at most 30 seconds, 10 reconnects, within
+  the call's timeout). The request is never sent again. 2026-07-28 streams are not resumed, as that version asks.
 - When an agent cancels, Neurouter closes the response stream (2026-07-28) or sends `notifications/cancelled`
   (2025 versions).
 - Responses are capped at the environment's `maxResponseBytes`, 4 MiB per event and 10,000 events per stream.
@@ -164,13 +167,14 @@ describes:
   1. a pre-registered client (`clientId`, `clientSecret`) when one is set;
   2. a client ID metadata document, when the authorization server supports them. Neurouter publishes one per
      deployment at `/oauth/client-metadata.json`; this needs an https `PUBLIC_URL`;
-  3. dynamic client registration (RFC 7591), as a public client.
+  3. dynamic client registration (RFC 7591), as a public `web` client (`application_type: web`).
 
   If none applies, the error names the redirect URI to register: `<PUBLIC_URL>/oauth/upstream/callback`.
 - **Sign-in**: the authorization code grant with PKCE `S256` and the `resource` parameter. The callback checks
   `state` (single use, bound to the user, 10 minutes) and the `iss` parameter (RFC 9207: compared when present;
   refused when the server advertises it but leaves it out).
-- **Tokens** are sealed per user and environment, refreshed before they expire (with `resource`) and after the
+- **Tokens** are sealed per user and environment and are sent only to the resource they were issued for: when an
+  environment's URL moves to another server, its users sign in again (and discovery runs again). They are refreshed before they expire (with `resource`) and after the
   upstream refuses one (401). A refresh refused with `invalid_grant` marks the grant failed, and the user signs in
   again.
 - **Step-up**: a `403` with `insufficient_scope` gives the agent a link that asks the user for the extra scopes
@@ -230,7 +234,10 @@ control. `annotationTrust` decides what they count for:
 ### Sync
 
 Neurouter takes a new snapshot every 6 hours by default (the job checks every 10 minutes), on **Sync now** (once a
-minute per server), and soon after a call finds an unknown tool or a header mismatch (at most every 5 minutes). Each snapshot is a spec revision with its hash, so builds, pins, overlays
+minute per server), and soon after a call finds an unknown tool or a header mismatch (at most every 5 minutes).
+For a per-user credential, a sync that nobody started (scheduled or call-triggered) lists the tools with the
+credential of the member who last ran **Sync now** successfully, while they are still a member; until someone has,
+the upstream card shows the sync error. Each snapshot is a spec revision with its hash, so builds, pins, overlays
 and diffs work as for any spec. Changes are classified:
 
 | Class | Examples | dev / qa (following the latest build) | prod |

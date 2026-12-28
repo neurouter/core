@@ -28,6 +28,8 @@ export interface FakeAuthOptions {
   /** access token lifetime (s) */
   expiresIn?: number;
   scopesSupported?: string[];
+  /** DCR answers with a client_secret (a confidential registration) */
+  dcrSecret?: boolean;
 }
 
 interface Grant {
@@ -103,7 +105,7 @@ export function fakeAuthServer(o: FakeAuthOptions = {}): FakeAuth {
       if (at === `${opts.issuer}/register` && req.method === 'POST') {
         const body = (await req.json()) as Record<string, unknown>;
         self.registrations.push(body);
-        return json(201, { ...body, client_id: `dcr-${self.registrations.length}`, client_id_issued_at: 1 });
+        return json(201, { ...body, client_id: `dcr-${self.registrations.length}`, client_id_issued_at: 1, ...(opts.dcrSecret ? { client_secret: 'dcr-secret' } : {}) });
       }
       if (at === `${opts.issuer}/token` && req.method === 'POST') {
         const params = Object.fromEntries(new URLSearchParams(await req.text()));

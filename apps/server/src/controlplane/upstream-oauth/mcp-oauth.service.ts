@@ -23,7 +23,7 @@ import type { UpstreamAuthDescriptor } from '../../kernel/runtime-config.js';
 import { pack, unpack } from '../../kernel/secrets/envelope.js';
 import type { EnvelopeService } from '../../kernel/secrets/envelope.service.js';
 import { McpWireError, probe } from '../../kernel/mcp-upstream/client.js';
-import { canonicalResource, checkAuthorizationResponseIssuer, discover, OAuthDiscoveryError, scopeUnion, type AuthorizationServerMetadata, type DiscoveryResult } from '../../kernel/mcp-upstream/oauth-discovery.js';
+import { canonicalResource, checkAuthorizationResponseIssuer, discover, OAUTH_TIMEOUT_MS, OAuthDiscoveryError, readJsonLimited, resourceCovers, scopeUnion, type AuthorizationServerMetadata, type DiscoveryResult } from '../../kernel/mcp-upstream/oauth-discovery.js';
 import type { McpSessionStore } from '../../kernel/mcp-upstream/sessions.js';
 import { s256 } from '../oauth/pkce.js';
 
@@ -169,7 +169,8 @@ export class McpOAuthService {
     const e = await this.env(tenantId, environmentId);
     const now = this.d.clock.now();
     const row = await this.d.db.selectFrom('upstream_auth_servers').selectAll().where('tenant_id', '=', tenantId).where('environment_id', '=', environmentId).executeTakeFirst();
-    if (!opts.force && row && row.status === 'ok' && Number(row.expires_at) > now && row.issuer && row.as_metadata) {
+    // a cached discovery is for the endpoint it was made for: a changed environment URL discovers again
+    if (!opts.force && row && row.status === 'ok' && Number(row.expires_at) > now && row.issuer && row.as_metadata && resourceCovers(row.resource, e.base_url)) {
       return { resource: row.resource, issuer: row.issuer, as: parseJsonColumn<AuthorizationServerMetadata>(row.as_metadata)!, scopes: (row.challenge_scopes ?? '').split(' ').filter(Boolean) };
     }
     const pinned = row?.pinned ? (row.issuer ?? undefined) : e.auth.type === 'mcp_oauth' ? e.auth.issuer : undefined;
@@ -308,9 +309,12 @@ export class McpOAuthService {
   /** Dynamic client registration (RFC 7591): a public client using PKCE. */
   private async register(endpoint: string, allowHttp: boolean): Promise<ClientReg & { rat?: string; metadata?: unknown }> {
     const meta = clientMetadataDocument(this.d.publicUrl, this.d.version);
-    const { client_id: _ignored, ...body } = meta;
-    const res = await this.d.fetch(allowHttp)(endpoint, { method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json' }, body: JSON.stringify(body) });
-    const json = (await res.json().catch(() => ({}))) as { client_id?: unknown; client_secret?: unknown; registration_access_token?: unknown; error?: unknown; error_description?: unknown };
+    const { client_id: _ignored, ...rest } = meta;
+    // MCP 2026-07-28: a DCR request MUST name its application_type; Neurouter is a web application
+    const body = { ...rest, application_type: 'web' };
+    const res = await this.d.fetch(allowHttp)(endpoint, { method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json' }, body: JSON.stringify(body), signal: AbortSignal.timeout(OAUTH_TIMEOUT_MS) });
+    const parsed = await readJsonLimited(res);
+    const json = (parsed && typeof parsed === 'object' ? parsed : {}) as { client_id?: unknown; client_secret?: unknown; registration_access_token?: unknown; error?: unknown; error_description?: unknown };
     if (!res.ok || typeof json.client_id !== 'string' || !json.client_id) {
       const why = typeof json.error === 'string' ? `${json.error}${typeof json.error_description === 'string' ? `: ${json.error_description.slice(0, 200)}` : ''}` : `HTTP ${res.status}`;
       throw AppError.conflict(`Dynamic client registration at the authorization server failed (${why}).`);
@@ -323,6 +327,11 @@ export class McpOAuthService {
   private async sealState(tenantId: string, hashHex: string, verifier: string): Promise<Buffer> {
     const sealed = await this.d.envelope.seal(tenantId, Buffer.from(verifier), stateAad(hashHex));
     return Buffer.concat([Buffer.from(sealed.dekId.padEnd(36).slice(0, 36)), pack(sealed)]);
+  }
+
+  private async openState(tenantId: string, hashHex: string, blob: Buffer): Promise<string> {
+    const dekId = blob.subarray(0, 36).toString().trim();
+    return (await this.d.envelope.open(tenantId, { dekId, ...unpack(blob.subarray(36)) }, stateAad(hashHex))).toString('utf8');
   }
 
   private authorizeUrlOf(disc: Discovered, client: ClientReg, state: string, verifier: string, scopes: string[]): string {
@@ -404,7 +413,8 @@ export class McpOAuthService {
         issuer: r.issuer,
         resource: r.resource,
         scopes: r.scopes.join(' '),
-        client: toJsonColumn({ clientId: client.clientId, method: client.method, ...(client.secret ? { secret: client.secret } : {}), as: r.as, allowHttp }),
+        // a DCR client secret is sealed like the code verifier (never clear text at rest)
+        client: toJsonColumn({ clientId: client.clientId, method: client.method, ...(client.secret ? { secretEnc: (await this.sealState(tenantId, `${hash.toString('hex')}:client-secret`, client.secret)).toString('base64') } : {}), as: r.as, allowHttp }),
         code_verifier_enc: await this.sealState(tenantId, hash.toString('hex'), verifier),
         redirect_after: isSafeReturnTo(returnTo) && !returnTo.startsWith('/api/') ? returnTo : '/servers/new',
         expires_at: this.d.clock.now() + MCP_STATE_TTL_MS,
@@ -440,11 +450,11 @@ export class McpOAuthService {
     if (!viewer || viewer.id !== row.user_id) return fail(back, 'session_mismatch', row.environment_id);
     if (Number(row.expires_at) <= this.d.clock.now()) return fail(back, 'expired', row.environment_id);
     if (!(await this.d.isMember(row.tenant_id, viewer.id))) return fail(back, 'session_mismatch', row.environment_id);
-    const client = parseJsonColumn<{ clientId: string; method: RegistrationMethod; secret?: string; as?: AuthorizationServerMetadata; allowHttp?: boolean }>(row.client)!;
+    const client = parseJsonColumn<{ clientId: string; method: RegistrationMethod; secretEnc?: string; as?: AuthorizationServerMetadata; allowHttp?: boolean }>(row.client)!;
     try {
       let as: AuthorizationServerMetadata;
       let allowHttp: boolean;
-      let secret: string | null = client.secret ?? null;
+      let secret: string | null = client.secretEnc ? await this.openState(row.tenant_id, `${hash.toString('hex')}:client-secret`, Buffer.from(client.secretEnc, 'base64')) : null;
       let e: EnvRow | null = null;
       if (row.environment_id) {
         e = this.mcpEnv(await this.env(row.tenant_id, row.environment_id));
@@ -462,11 +472,10 @@ export class McpOAuthService {
       if (iss !== 'ok') return fail(back, iss === 'missing' ? 'iss_missing' : 'iss_mismatch', row.environment_id);
       if (q.error) return fail(back, /^[a-z_]{1,64}$/.test(q.error) ? q.error : 'upstream_error', row.environment_id);
       if (!q.code) return fail(back, 'invalid_request', row.environment_id);
-      const dekId = row.code_verifier_enc.subarray(0, 36).toString().trim();
-      const verifier = (await this.d.envelope.open(row.tenant_id, { dekId, ...unpack(row.code_verifier_enc.subarray(36)) }, stateAad(hash.toString('hex')))).toString();
+      const verifier = await this.openState(row.tenant_id, hash.toString('hex'), row.code_verifier_enc);
       const t = await this.tokenRequest(as, { clientId: client.clientId, secret }, allowHttp, { grant_type: 'authorization_code', code: q.code, redirect_uri: this.callbackUrl, code_verifier: verifier, resource: row.resource });
       if (row.purpose === 'import') {
-        await this.sealPreview(row.tenant_id, row.preview_id!, t.access_token);
+        await this.sealPreview(row.tenant_id, row.preview_id!, row.user_id, t.access_token);
         const u = new URL(back, 'http://x');
         u.searchParams.set('preview', row.preview_id!);
         u.searchParams.set('connected', '1');
@@ -499,8 +508,9 @@ export class McpOAuthService {
       body.set('client_id', client.clientId);
       if (client.secret) body.set('client_secret', client.secret);
     }
-    const res = await this.d.fetch(allowHttp)(as.token_endpoint, { method: 'POST', headers, body: body.toString() });
-    const json = (await res.json().catch(() => ({}))) as Partial<TokenResponse> & { error?: string };
+    const res = await this.d.fetch(allowHttp)(as.token_endpoint, { method: 'POST', headers, body: body.toString(), signal: AbortSignal.timeout(OAUTH_TIMEOUT_MS) });
+    const parsed = await readJsonLimited(res);
+    const json = (parsed && typeof parsed === 'object' ? parsed : {}) as Partial<TokenResponse> & { error?: string };
     if (!res.ok || typeof json.access_token !== 'string' || !json.access_token) throw Object.assign(new Error(`token endpoint answered ${res.status}${json.error ? ` (${json.error})` : res.ok ? ' without an access token' : ''}`), { oauthError: json.error ?? null });
     return json as TokenResponse;
   }
@@ -545,9 +555,25 @@ export class McpOAuthService {
    * The data plane's `McpTokenSource`: one owner's token (a user's own, or the shared one), refreshed first when it
    * is about to expire. A user's token is only ever read for that user.
    */
+  /** The environment's current MCP endpoint URL. */
+  private async endpointOf(tenantId: string, environmentId: string): Promise<string | null> {
+    const e = await this.d.db.selectFrom('environments').select('base_url').where('tenant_id', '=', tenantId).where('id', '=', environmentId).executeTakeFirst();
+    return e?.base_url ?? null;
+  }
+
+  /**
+   * A token is used only with the resource it was issued for (RFC 8707; MCP: a client MUST NOT send a token to a
+   * server it was not issued for). An environment pointed at another endpoint needs a new sign-in.
+   */
+  private static boundTo(row: { resource: string | null }, endpoint: string | null): boolean {
+    if (!row.resource) return true;
+    return endpoint !== null && resourceCovers(row.resource, endpoint);
+  }
+
   token = async (tenantId: string, environmentId: string, owner: McpTokenOwner): Promise<string | null> => {
     let row = await this.tokenRow(tenantId, environmentId, owner);
     if (!row || row.status !== 'active') return null;
+    if (!McpOAuthService.boundTo(row, await this.endpointOf(tenantId, environmentId))) return null;
     if (row.expires_at !== null && Number(row.expires_at) - this.d.clock.now() <= REFRESH_SKEW_MS) {
       const r = await this.refresh(tenantId, environmentId, owner).catch((err: unknown) => {
         this.d.log.warn({ err, environmentId }, 'upstream MCP token refresh failed');
@@ -648,7 +674,8 @@ export class McpOAuthService {
   /** Signs a member out of the upstream: their grant and their legacy sessions. */
   async revoke(tenantId: string, environmentId: string, userId: string, actorUserId: string): Promise<void> {
     await this.env(tenantId, environmentId);
-    await this.d.db.deleteFrom('upstream_tokens').where('tenant_id', '=', tenantId).where('environment_id', '=', environmentId).where('user_id', '=', userId).execute();
+    // the user's own grant only: a shared account they connected is ended with sharedDisconnect
+    await this.d.db.deleteFrom('upstream_tokens').where('tenant_id', '=', tenantId).where('environment_id', '=', environmentId).where('user_id', '=', userId).where('owner_kind', '=', 'user').execute();
     await this.d.sessions?.deleteOwner(tenantId, environmentId, `user:${userId}`);
     this.d.audit.admin({ tenantId, actorUserId, action: 'upstream_oauth.revoke', targetType: 'environment', targetId: environmentId, after: { userId } });
   }
@@ -663,20 +690,21 @@ export class McpOAuthService {
   async connected(tenantId: string, environmentId: string, userId: string): Promise<boolean> {
     const row = await this.tokenRow(tenantId, environmentId, { kind: 'user', userId });
     if (!row || row.status !== 'active') return false;
+    if (!McpOAuthService.boundTo(row, await this.endpointOf(tenantId, environmentId))) return false;
     return row.expires_at === null || Number(row.expires_at) > this.d.clock.now() || row.refresh_ciphertext !== null;
   }
 
   /* ------------------------------------------------------------------ import previews */
 
-  private async sealPreview(tenantId: string, previewId: string, accessToken: string): Promise<void> {
+  private async sealPreview(tenantId: string, previewId: string, userId: string, accessToken: string): Promise<void> {
     const sealed = await this.d.envelope.seal(tenantId, Buffer.from(accessToken), previewAad(previewId));
     const blob = Buffer.concat([Buffer.from(sealed.dekId.padEnd(36).slice(0, 36)), pack(sealed)]);
-    await this.d.db.updateTable('spec_previews').set({ connection: blob }).where('tenant_id', '=', tenantId).where('id', '=', previewId).execute();
+    await this.d.db.updateTable('spec_previews').set({ connection: blob }).where('tenant_id', '=', tenantId).where('id', '=', previewId).where('created_by', '=', userId).execute();
   }
 
-  /** The import sign-in's token of a preview (null when none). */
-  async previewToken(tenantId: string, previewId: string): Promise<string | null> {
-    const row = await this.d.db.selectFrom('spec_previews').select('connection').where('tenant_id', '=', tenantId).where('id', '=', previewId).executeTakeFirst();
+  /** The import sign-in's token of a preview (null when none): only for the member who signed in. */
+  async previewToken(tenantId: string, previewId: string, userId: string): Promise<string | null> {
+    const row = await this.d.db.selectFrom('spec_previews').select('connection').where('tenant_id', '=', tenantId).where('id', '=', previewId).where('created_by', '=', userId).executeTakeFirst();
     const b = row?.connection;
     if (!b) return null;
     try {
