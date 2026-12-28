@@ -79,6 +79,21 @@ export function argOf(args: Record<string, unknown>, name: string): unknown {
   return body && typeof body === 'object' ? (body as Record<string, unknown>)[name] : undefined;
 }
 
+/**
+ * Fields of an environment that decide its policies or where its credential goes. Changing one is security-relevant in
+ * every environment: a policy publish, or a stored secret sent to another host (the agent could read it there).
+ */
+export const ENV_SECURITY_FIELDS = ['policies', 'baseUrl', 'allowedHosts', 'allowHttp', 'auth', 'headers'] as const;
+
+/** Whether a value names a deployment variable (`env:NAME`): shared by every environment, so never sent where an agent chooses without approval. */
+export function usesEnvRef(v: unknown, depth = 0): boolean {
+  if (depth > 8) return true;
+  if (typeof v === 'string') return v.trim().toLowerCase().startsWith('env:');
+  if (Array.isArray(v)) return v.some((x) => usesEnvRef(x, depth + 1));
+  if (v && typeof v === 'object') return Object.values(v as Record<string, unknown>).some((x) => usesEnvRef(x, depth + 1));
+  return false;
+}
+
 const R = (tool: string, description: string, extra: Partial<ExposedEndpoint> = {}): ExposedEndpoint => ({ expose: true, tool, class: 'R', scope: 'read', description, ...extra });
 const W = (tool: string, description: string, extra: Partial<ExposedEndpoint> = {}): ExposedEndpoint => ({ expose: true, tool, class: 'W', scope: 'write', description, ...extra });
 const D = (tool: string, description: string, extra: Partial<ExposedEndpoint> = {}): ExposedEndpoint => ({ expose: true, tool, class: 'D', scope: 'write', description, ...extra, tags: ['risk:destructive', ...(extra.tags ?? [])] });
@@ -112,7 +127,7 @@ export const CLASSIFICATION: Record<string, Classification> = {
 
   // ---- servers
   'servers.list': R('list_servers', 'List the API servers of the organization with their environments and readiness. Start here to find a server id or slug.', { pinned: true }),
-  'servers.create': W('create_server', 'Create a server from a spec preview (previewId from preview_spec) or from a spec source, with its environments. Environment auth takes secret references only (secret:NAME); set values with request_secret. A prod environment needs your approval.', { tags: ['risk:prod-capable', 'risk:open-world'], target: { kind: 'newServer' } }),
+  'servers.create': W('create_server', 'Create a server from a spec preview (previewId from preview_spec) or from a spec source, with its environments. Environment auth takes secret references only (secret:NAME); set values with request_secret. A prod environment needs your approval.', { tags: ['risk:prod-capable', 'risk:open-world'], target: { kind: 'newServer' }, security: (a) => usesEnvRef(argOf(a, 'environments')) }),
   'servers.rebuild': W('rebuild_server', 'Compile the current spec and published overlay again (after a Neurouter upgrade). Returns a jobId; wait with get_job.', { target: { kind: 'server', arg: 'id' } }),
   'servers.get': R('get_server', 'Get one server: spec, build, exposure, ops tools, environments.', { pinned: true }),
   'servers.update': W('update_server', 'Change a server: exposure, ops tools, public report, status. Disabling a server that has prod environments needs your approval.', { tags: ['risk:prod-capable'], target: { kind: 'server', arg: 'id' }, gated: (a) => argOf(a, 'status') === 'disabled' }),
@@ -123,7 +138,7 @@ export const CLASSIFICATION: Record<string, Classification> = {
 
   // ---- specs, builds
   'specs.list': R('list_spec_revisions', 'List the imported spec revisions of a server, newest first.'),
-  'specs.reimport': W('reimport_spec', 'Import the spec of a server again (from its URL, or pasted content). Returns a jobId; wait with get_job. The result lists added, changed and removed operations.', { tags: ['risk:open-world'], target: { kind: 'server', arg: 'id' } }),
+  'specs.reimport': W('reimport_spec', 'Import the spec of a server again (from its URL, or pasted content). Returns a jobId; wait with get_job. The result lists added, changed and removed operations. Needs your approval when a prod environment follows the server automatically (the new tools would reach it).', { tags: ['risk:open-world', 'risk:prod-capable'], target: { kind: 'promote', arg: 'id' } }),
   'specs.get': R('get_spec_revision', 'Get one spec revision with its change summary.'),
   'specs.download': R('get_spec_content', 'Get the original spec text of a revision (large specs are cut at 256 KiB).'),
   'specs.diff': R('diff_spec', 'Compare two spec revisions operation by operation.'),
@@ -157,9 +172,9 @@ export const CLASSIFICATION: Record<string, Classification> = {
 
   // ---- environments
   'environments.list': R('list_environments', 'List the environments of a server (dev, qa, prod and the built-in mock) with their write switches and auth (references only).', { pinned: true }),
-  'environments.create': W('create_environment', 'Create an environment of a server (read-only by default). Auth takes secret references only (secret:NAME); set values with request_secret. A prod environment needs your approval.', { tags: ['risk:prod-capable'], target: { kind: 'newEnv' } }),
+  'environments.create': W('create_environment', 'Create an environment of a server (read-only by default). Auth takes secret references only (secret:NAME); set values with request_secret. A prod environment needs your approval, and so does a deployment variable reference (env:NAME).', { tags: ['risk:prod-capable'], target: { kind: 'newEnv' }, security: (a) => usesEnvRef([argOf(a, 'auth'), argOf(a, 'headers')]) }),
   'environments.get': R('get_environment', 'Get one environment: base URL, auth (references only), writes, limits, discovery, policies state.'),
-  'environments.update': W('update_environment', 'Change an environment: base URL, auth (references only), headers, limits, discovery. Changing a prod environment needs your approval.', { tags: ['risk:prod-capable'], target: { kind: 'env', arg: 'id' } }),
+  'environments.update': W('update_environment', 'Change an environment: base URL, auth (references only), headers, limits, discovery. Changing a prod environment needs your approval, and so does, in any environment, changing its policies or where it sends its credential (base URL, allowed hosts, plain HTTP, auth, headers).', { tags: ['risk:prod-capable'], target: { kind: 'env', arg: 'id' }, security: (a) => ENV_SECURITY_FIELDS.some((k) => argOf(a, k) !== undefined) }),
   'environments.delete': D('delete_environment', 'Delete an environment with its keys and grants. Pass confirm = the environment slug. Always needs a human approval.', { target: { kind: 'env', arg: 'id' } }),
   'environments.setWrites': W('set_environment_writes', 'Turn writes on or off for a whole environment. Turning writes on in prod needs your approval; turning them off never does.', { tags: ['risk:prod-capable'], target: { kind: 'env', arg: 'id' }, gated: (a) => truthy(argOf(a, 'enabled')) }),
   'environments.setToolWrite': W('set_tool_write', 'Allow or stop one write tool in one environment. Allowing it in prod needs your approval; stopping it never does.', { tags: ['risk:prod-capable'], target: { kind: 'env', arg: 'id' }, gated: (a) => truthy(argOf(a, 'enabled')) }),
