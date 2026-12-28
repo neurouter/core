@@ -61,6 +61,22 @@ export class McpSyncService {
     },
   ) {}
 
+  /**
+   * Records a snapshot taken outside a sync (console import, neurouter.yaml) as the server's first sync: the probe
+   * on the source environment, the sync time and the tool hash on every environment.
+   */
+  async recordSnapshot(tenantId: string, serverId: string, snap: TakenSnapshot, url: string): Promise<void> {
+    const { cfg } = await this.server(tenantId, serverId);
+    const envs = await this.envs(tenantId, serverId);
+    const src = this.sourceEnv(envs, cfg);
+    const now = this.d.clock.now();
+    for (const e of envs) {
+      const patch: Record<string, unknown> = { lastSyncAt: now, lastSyncError: null, toolsHash: snap.hash };
+      if (e.id === src?.id) patch.probe = { ...snap.info, probedAt: now, url };
+      await this.d.state.patch(tenantId, e.id, patch);
+    }
+  }
+
   /** The stored sync identity of an environment, while that user is still a member of the tenant. */
   private async syncIdentity(tenantId: string, environmentId: string): Promise<string | null> {
     const id = (await this.d.state.get(tenantId, environmentId)).syncUserId ?? null;

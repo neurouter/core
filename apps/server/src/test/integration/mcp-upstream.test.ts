@@ -68,6 +68,9 @@ describe('MCP upstream, end to end', () => {
     const view = await api('GET', `/api/servers/${serverId}/upstream`);
     expect(view.status).toBe(200);
     expect(view.json.config).toMatchObject({ url: UPSTREAM, transport: 'auto', annotationTrust: 'verify', sync: { interval: '6h', accept: 'additive' } });
+    // the import's snapshot counts as the first sync: the card shows the protocol and the sync time
+    expect(view.json.probe).toMatchObject({ era: 'legacy', protocolVersion: '2025-11-25' });
+    expect(view.json.lastSyncAt).not.toBeNull();
     // the snapshot's session was ended
     expect(upstream.sessions!.size).toBe(0);
   });
@@ -220,6 +223,9 @@ describe('MCP upstream, end to end', () => {
     expect(srv.kind).toBe('mcp');
     const view = await api('GET', `/api/servers/${srv.id}/upstream`);
     expect(view.json.config).toMatchObject({ url: UPSTREAM, annotationTrust: 'ignore', sync: { interval: '1h', accept: 'none' } });
+    // the snapshot taken while applying the file is recorded like a sync
+    expect(view.json.probe).toMatchObject({ era: 'legacy', protocolVersion: '2025-11-25' });
+    expect(view.json.lastSyncAt).not.toBeNull();
     const envs = await s.services.servers.environments(srv.id);
     expect(JSON.parse(envs.find((e) => e.slug === 'team')!.auth as string)).toMatchObject({ type: 'mcp_oauth', mode: 'shared' });
     // with annotations ignored, every tool is a write

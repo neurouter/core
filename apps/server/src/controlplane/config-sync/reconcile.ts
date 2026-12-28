@@ -120,7 +120,8 @@ export interface ConfigSyncDeps {
   /** The tenant neurouter.yaml applies to (instance configuration: the deployment's default tenant). */
   tenant: () => Promise<string | null>;
   /** MCP upstreams (NEUROUTER_MCP_UPSTREAMS=on): a tool snapshot of an MCP server, taken without a credential. */
-  mcpSnapshot?: (url: string, transport: 'auto' | 'streamable_http' | 'sse', allowHttp: boolean) => Promise<{ bytes: Uint8Array }>;
+  /** an MCP server's tool snapshot; `record` stores it as the server's first sync (probe, sync time) */
+  mcpSnapshot?: (url: string, transport: 'auto' | 'streamable_http' | 'sse', allowHttp: boolean) => Promise<{ bytes: Uint8Array; record?: (tenantId: string, serverId: string) => Promise<void> }>;
 }
 
 /**
@@ -188,7 +189,7 @@ export class ConfigSync {
     const cfg = parsed.config;
     const base = dirname(path);
     // resolve specs and overlays first (I/O), so a failure changes nothing
-    const resolved: Array<{ s: YamlServer; index: number; bytes: Uint8Array | null; sourceUrl: string | null; overlay: string | null }> = [];
+    const resolved: Array<{ s: YamlServer; index: number; bytes: Uint8Array | null; sourceUrl: string | null; overlay: string | null; record?: (tenantId: string, serverId: string) => Promise<void> }> = [];
     const tenantForMcp = cfg.servers.some((s) => s.mcp) && !opts.dryRun ? await this.d.tenant() : null;
     for (const [index, s] of cfg.servers.entries()) {
       const line = parsed.lines.get(`servers.${index}`) ?? 1;
@@ -203,8 +204,8 @@ export class ConfigSync {
           const overlay = s.overlay ? await readFile(isAbsolute(s.overlay) ? s.overlay : resolve(base, s.overlay), 'utf8') : null;
           const exists = tenantForMcp ? await this.d.servers.bySlug(tenantForMcp, s.slug) : null;
           const allowHttp = s.environments.some((e) => e.baseUrl === s.mcp!.url && e.allowHttp === true);
-          const bytes = exists && exists.kind === 'mcp' ? null : (await this.d.mcpSnapshot(s.mcp.url, s.mcp.transport, allowHttp)).bytes;
-          resolved.push({ s, index, bytes, sourceUrl: s.mcp.url, overlay });
+          const snap = exists && exists.kind === 'mcp' ? null : await this.d.mcpSnapshot(s.mcp.url, s.mcp.transport, allowHttp);
+          resolved.push({ s, index, bytes: snap?.bytes ?? null, sourceUrl: s.mcp.url, overlay, ...(snap?.record ? { record: snap.record } : {}) });
         } catch (err) {
           out.diagnostics.push({ severity: 'error', code: 'spec_fetch_failed', message: `servers.${index} (${s.slug}): listing the MCP server's tools failed: ${(err as Error).message}`, line, col: 1, pointer: path });
         }
@@ -312,6 +313,7 @@ export class ConfigSync {
       out.environments.created += env.created;
       out.environments.updated += env.updated;
       out.environments.removed += env.removed;
+      await r.record?.(tenantId, server.id).catch(() => undefined);
     }
     // file-managed servers missing from the file → removed_from_config
     const managed = await this.d.db.selectFrom('servers').select(['id', 'slug']).where('tenant_id', '=', tenantId).where('managed_by', '=', 'file').where('status', '!=', 'removed_from_config').execute();

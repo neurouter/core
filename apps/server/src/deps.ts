@@ -524,7 +524,10 @@ export function createServices(input: ServiceInputs) {
   const fetchSpec = createSpecFetcher(outboundFetch);
   const introspectGraphql = createGraphqlIntrospector(outboundFetch);
   const snapshotter = mcpSync;
-  const configSync = new ConfigSync({ db, clock, coord, servers, settings, audit, fetchSpec, policies: policySets, tenant: async () => (await tenancy.defaultTenant())?.id ?? null, ...(snapshotter ? { mcpSnapshot: (url: string, transport: 'auto' | 'streamable_http' | 'sse', allowHttp: boolean) => snapshotter.snapshotUrl(url, {}, transport, allowHttp) } : {}) });
+  const configSync = new ConfigSync({ db, clock, coord, servers, settings, audit, fetchSpec, policies: policySets, tenant: async () => (await tenancy.defaultTenant())?.id ?? null, ...(snapshotter ? { mcpSnapshot: async (url: string, transport: 'auto' | 'streamable_http' | 'sse', allowHttp: boolean) => {
+        const snap = await snapshotter.snapshotUrl(url, {}, transport, allowHttp);
+        return { bytes: snap.bytes, record: (t: string, serverId: string) => snapshotter.recordSnapshot(t, serverId, snap, url) };
+      } } : {}) });
   const apiKeys = new ApiKeysService(db, clock, config.hashPepper, audit, coord);
   const users = new UsersService(db, clock, audit, config, async () => (await tenancy.defaultTenant())?.id ?? null, !tenancy.multi);
   const invites = new InvitesService({ db, clock, audit, users, tenancy, pepper: config.hashPepper, publicUrl: config.publicUrl });

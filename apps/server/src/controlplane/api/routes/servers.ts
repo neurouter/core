@@ -346,6 +346,7 @@ export async function serverRoutes(app: FastifyInstance, c: ApiContext): Promise
       });
       const envs = body.environments?.some((e) => e.slug !== 'mock') ? body.environments : [{ slug: 'dev', name: 'Dev', kind: 'dev' as const, baseUrl: cfg.url, auth: { type: 'none' as const } }];
       await createEnvironments(req, server.id, envs);
+      await m.sync.recordSnapshot(tenantOf(req), server.id, snap, cfg.url);
       const jobId = await c.jobs.start(tenantOf(req), 'server_import', { serverId: server.id }, u.id, async () => ({ serverId: server.id, buildId: build.build.id, status: build.build.status }));
       return { server: await v.serverDetail(await c.servers.get(tenantOf(req), server.id)), jobId };
     }
