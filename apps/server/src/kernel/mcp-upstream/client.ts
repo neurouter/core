@@ -238,6 +238,31 @@ interface PostOptions {
   deadline: Deadline;
   /** reply to server requests on the stream (legacy) */
   reply?: (msg: Json) => Promise<void>;
+  /**
+   * legacy streamable HTTP: a response stream closed before the response is resumed with GET + `Last-Event-ID`
+   * (2025-11-25 "Resumability and Redelivery"); these are the session headers of that GET
+   */
+  resume?: { headers: Record<string, string> };
+}
+
+/** Reconnects of one response stream (each needs an event id from the server). */
+const MAX_RESUMES = 10;
+/** Longest `retry` delay honoured before a reconnect (the call's deadline still applies). */
+const MAX_RETRY_DELAY_MS = 30_000;
+
+function sleep(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) return reject(signal.reason as Error);
+    const t = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(t);
+      reject(signal.reason as Error);
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
 }
 
 async function post(ep: McpEndpoint, message: unknown, o: PostOptions): Promise<Exchange> {
@@ -292,21 +317,40 @@ async function post(ep: McpEndpoint, message: unknown, o: PostOptions): Promise<
 }
 
 async function responseFromStream(ep: McpEndpoint, stream: ReadableStream<Uint8Array>, o: PostOptions): Promise<Json | undefined> {
-  for await (const ev of readSse(stream, { ...SSE_LIMITS, maxTotalBytes: ep.maxBytes })) {
-    const msg = handleEvent(ep, ev, o);
-    if (msg === 'continue') continue;
-    if (isObj(msg) && 'method' in msg && 'id' in msg) {
-      // a server request on the stream (legacy): answer it, then keep reading
-      const method = String(msg.method);
-      const answer = answerFor(method);
-      ep.onEvent?.({ type: 'server_request', method, answered: 'error' in answer ? 'error' : 'declined' });
-      await o.reply?.({ jsonrpc: '2.0', id: msg.id, ...answer }).catch(() => {});
-      continue;
+  let current = stream;
+  let lastId: string | undefined;
+  let retryMs = 0;
+  const budget = { left: ep.maxBytes };
+  const onMeta = (m: { id?: string; retry?: number }) => {
+    if (m.id !== undefined) lastId = m.id;
+    if (m.retry !== undefined) retryMs = m.retry;
+  };
+  for (let resumes = 0; ; resumes++) {
+    for await (const ev of readSse(current, { ...SSE_LIMITS, budget, onMeta })) {
+      const msg = handleEvent(ep, ev, o);
+      if (msg === 'continue') continue;
+      if (isObj(msg) && 'method' in msg && 'id' in msg) {
+        // a server request on the stream (legacy): answer it, then keep reading
+        const method = String(msg.method);
+        const answer = answerFor(method);
+        ep.onEvent?.({ type: 'server_request', method, answered: 'error' in answer ? 'error' : 'declined' });
+        await o.reply?.({ jsonrpc: '2.0', id: msg.id, ...answer }).catch(() => {});
+        continue;
+      }
+      if (isObj(msg)) return msg;
     }
-    if (isObj(msg)) return msg;
+    if (o.id === undefined) return undefined;
+    // the connection closed before the response: a legacy server that sent an event id lets the client resume
+    // (2025-11-25); the request already reached it, so it is never sent again
+    if (!o.resume || lastId === undefined || resumes >= MAX_RESUMES) throw new McpWireError('the upstream closed the stream before answering', 'transport', { sent: true });
+    await sleep(Math.min(retryMs, MAX_RETRY_DELAY_MS), o.deadline.controller.signal);
+    const { res } = await fetchSameOrigin(ep, ep.url, { method: 'GET', headers: { ...ep.headers, ...o.resume.headers, accept: 'text/event-stream', 'last-event-id': lastId }, signal: o.deadline.controller.signal });
+    if (!res.ok || !/text\/event-stream/i.test(res.headers.get('content-type') ?? '') || !res.body) {
+      await res.body?.cancel().catch(() => {});
+      throw new McpWireError(`the upstream closed the stream before answering and could not resume it (HTTP ${res.status})`, 'transport', { sent: true, status: res.status });
+    }
+    current = res.body;
   }
-  if (o.id !== undefined) throw new McpWireError('the upstream closed the stream before answering', 'transport', { sent: true });
-  return undefined;
 }
 
 /** One SSE event: our response, a server request, or `continue` (notifications, other ids, keep-alives). */
@@ -523,7 +567,7 @@ async function legacyRequest(ep: McpEndpoint, session: LegacySession, method: st
   };
   deadline.controller.signal.addEventListener('abort', onAbort, { once: true });
   try {
-    return await post(ep, { jsonrpc: '2.0', id, method, params: { ...params, _meta: { ...(isObj(params._meta) ? params._meta : {}), progressToken: id } } }, { id, deadline, headers, reply });
+    return await post(ep, { jsonrpc: '2.0', id, method, params: { ...params, _meta: { ...(isObj(params._meta) ? params._meta : {}), progressToken: id } } }, { id, deadline, headers, reply, resume: { headers: legacyHeaders(session) } });
   } finally {
     deadline.controller.signal.removeEventListener('abort', onAbort);
   }

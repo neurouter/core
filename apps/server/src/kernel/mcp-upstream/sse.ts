@@ -13,7 +13,17 @@ export const SSE_LIMITS = { maxEventBytes: 4 * 1024 * 1024, maxEvents: 10_000 } 
 
 export class SseLimitError extends Error {}
 
-export async function* readSse(body: ReadableStream<Uint8Array>, limits: { maxEventBytes: number; maxEvents: number; maxTotalBytes?: number } = SSE_LIMITS): AsyncGenerator<SseEvent> {
+export interface SseReadOptions {
+  maxEventBytes: number;
+  maxEvents: number;
+  maxTotalBytes?: number;
+  /** bytes left across several streams (resumed streams share one budget); decremented as bytes arrive */
+  budget?: { left: number };
+  /** every `id` and `retry` field as it is read, dispatched or not (resumption needs the last event id) */
+  onMeta?: (m: { id?: string; retry?: number }) => void;
+}
+
+export async function* readSse(body: ReadableStream<Uint8Array>, limits: SseReadOptions = SSE_LIMITS): AsyncGenerator<SseEvent> {
   const reader = body.getReader();
   const decoder = new TextDecoder('utf-8');
   let buf = '';
@@ -31,6 +41,7 @@ export async function* readSse(body: ReadableStream<Uint8Array>, limits: { maxEv
       if (value) {
         total += value.byteLength;
         if (limits.maxTotalBytes !== undefined && total > limits.maxTotalBytes) throw new SseLimitError(`the stream is larger than ${limits.maxTotalBytes} bytes`);
+        if (limits.budget && (limits.budget.left -= value.byteLength) < 0) throw new SseLimitError('the streams are larger than the response limit');
         buf += decoder.decode(value, { stream: !done });
       } else if (done) buf += decoder.decode();
       if (first && buf.length) {
@@ -62,8 +73,13 @@ export async function* readSse(body: ReadableStream<Uint8Array>, limits: { maxEv
           if (dataBytes > limits.maxEventBytes) throw new SseLimitError(`an event is larger than ${limits.maxEventBytes} bytes`);
           data.push(v);
         } else if (field === 'event') event = v;
-        else if (field === 'id' && !v.includes('\0')) id = v;
-        else if (field === 'retry' && /^\d+$/.test(v)) retry = Number(v);
+        else if (field === 'id' && !v.includes('\0')) {
+          id = v;
+          limits.onMeta?.({ id });
+        } else if (field === 'retry' && /^\d+$/.test(v)) {
+          retry = Number(v);
+          limits.onMeta?.({ retry });
+        }
       }
       if (buf.length > limits.maxEventBytes) throw new SseLimitError(`a line is longer than ${limits.maxEventBytes} bytes`);
       if (done) break;
