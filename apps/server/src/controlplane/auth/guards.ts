@@ -8,7 +8,7 @@ import { AppError } from '../../kernel/lib/errors.js';
 import { loadConsoleUser, type ConsoleUser } from '../../kernel/principal.js';
 import type { SessionService, WebSession } from './sessions.js';
 import type { TenantContext, TenantResolver } from '../../kernel/tenancy/types.js';
-import { hasPath, hiddenPaths, internalAllowed, mentions, SESSION_SYSTEM_WRITE_KEYS, systemRefs, type AdminGuardDeps } from '../admin-mcp/guard.js';
+import { hasPath, hiddenPaths, internalAllowed, mentions, SESSION_SYSTEM_WRITE_KEYS, systemRefs, toolMayReach, type AdminGuardDeps } from '../admin-mcp/guard.js';
 import { ADMIN_CALL_HEADER, INTERNAL_HEADER } from '../../kernel/admin-mcp/upstream.js';
 
 export interface WebAuth {
@@ -117,10 +117,14 @@ export function installWebAuth(app: FastifyInstance, deps: { db: Kysely<MainDB>;
     const admin = deps.admin;
     app.addHook('preHandler', async (req) => {
       const key = (req.routeOptions.config as { key?: string } | undefined)?.key;
-      if (!key) return;
       const call = req.adminCall;
+      // an admin call reaches registry endpoints only (fail closed for any route without a key)
+      if (!key) {
+        if (call) throw new AppError('forbidden', 'This endpoint is not available to agents', { extensions: { reason: 'admin_mcp_forbidden' } });
+        return;
+      }
       if (call) {
-        if (!internalAllowed(key, admin.host)) throw new AppError('forbidden', 'This endpoint is not available to agents', { extensions: { reason: 'admin_mcp_forbidden' } });
+        if (!internalAllowed(key, admin.host) || !toolMayReach(call.toolName, key, admin.host)) throw new AppError('forbidden', 'This endpoint is not available to agents', { extensions: { reason: 'admin_mcp_forbidden' } });
         for (const p of hiddenPaths(key, admin.host)) if (hasPath(req.body, p)) throw AppError.validation(`${p} takes a secret value, which agents never send; use request_secret and the console page`, [{ path: p.split('.'), message: 'Not accepted from agents', code: 'secret_not_accepted' }]);
       }
       const tenantId = req.tenantCtx?.tenant.id;

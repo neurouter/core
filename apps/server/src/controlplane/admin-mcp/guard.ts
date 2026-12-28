@@ -16,8 +16,15 @@ import type { AdminSystem } from './service.js';
  * except its own policy set (the organization's admin layer) and kill switches.
  */
 
-/** Console endpoints the hand-written tools call (whoami, get_job, rotate_api_key). */
-export const ADMIN_HELPER_KEYS: ReadonlySet<string> = new Set(['me.get', 'me.entitlements', 'jobs.get', 'keys.create']);
+/** Console endpoints each hand-written tool calls (whoami, get_job, rotate_api_key). */
+export const VIRTUAL_TOOL_KEYS: Readonly<Record<string, readonly string[]>> = {
+  whoami: ['me.get', 'me.entitlements'],
+  get_job: ['jobs.get'],
+  rotate_api_key: ['keys.create'],
+};
+
+/** Console endpoints the hand-written tools call. */
+export const ADMIN_HELPER_KEYS: ReadonlySet<string> = new Set(Object.values(VIRTUAL_TOOL_KEYS).flat());
 
 /** Writes a console session may still make on the system server or environment. */
 export const SESSION_SYSTEM_WRITE_KEYS: ReadonlySet<string> = new Set([
@@ -42,6 +49,19 @@ declare module 'fastify' {
 export function internalAllowed(key: string, host: Record<string, Classification> = {}): boolean {
   if (ADMIN_HELPER_KEYS.has(key)) return true;
   return isExposed(host[key] ?? CLASSIFICATION[key]);
+}
+
+/**
+ * Whether an admin call made for `toolName` may reach the endpoint `key`: only the tool's own endpoint (or, for a
+ * hand-written tool, the endpoints it composes). A request that lands anywhere else (a path argument that changed the
+ * route, a future collision between two paths) is refused, so a tool's scope, risk tags and approval rule always
+ * describe the endpoint that actually runs.
+ */
+export function toolMayReach(toolName: string, key: string, host: Record<string, Classification> = {}): boolean {
+  const virtual = VIRTUAL_TOOL_KEYS[toolName];
+  if (virtual) return virtual.includes(key);
+  const c = host[key] ?? CLASSIFICATION[key];
+  return isExposed(c) && c.tool === toolName;
 }
 
 export function hiddenPaths(key: string, host: Record<string, Classification> = {}): string[] {

@@ -136,3 +136,13 @@ describe('operation servers (P1-15)', () => {
     expect(buildHttpRequest(t(server), {}, env('https://api.example.com/api', ['api.example.com', 'air.example.com']), 'test').url.host).toBe('air.example.com');
   });
 });
+
+describe('path parameters', () => {
+  it('"." and ".." are refused: percent-encoded they are still dot segments that move the request to another path', () => {
+    const t = tools.find((x) => (x.binding as HttpBinding).pathTemplate === '/v1/customers/{customer}')!;
+    expect(new URL('https://api.stripe.com/v1/customers/%2E').pathname).toBe('/v1/customers/');
+    for (const customer of ['.', '..']) expect(() => buildHttpRequest(t, { customer }, ENV, 'test')).toThrow(/must be an identifier/);
+    // dots inside an identifier are fine
+    expect(new URL(buildHttpRequest(t, { customer: 'cus.1..2' }, ENV, 'test').url).pathname).toBe('/v1/customers/cus%2E1%2E%2E2');
+  });
+});

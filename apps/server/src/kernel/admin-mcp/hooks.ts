@@ -48,17 +48,34 @@ export function sortedScopes(s: readonly AdminOAuthScope[]): AdminOAuthScope[] {
   return [...new Set(s)].sort();
 }
 
+/** A uuid's 32 hex digits (lowercase), or null for anything else. */
+function uuidHex(s: string): string | null {
+  return /^[0-9a-f]{8}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{12}$/i.test(s) ? s.replace(/-/g, '').toLowerCase() : null;
+}
+
 /**
  * Whether any string in the values names the system server or environment (by id, or `_admin`): the Admin MCP never
- * reads or changes its own configuration. Too large to scan counts as a mention (fail closed).
+ * reads or changes its own configuration. Ids are compared the way the databases read them: Postgres `uuid` columns
+ * accept upper case, braces, and hyphens anywhere between groups of four digits, so every spelling of a system id
+ * counts (as does its 32 hex digits inside a longer string, e.g. Cedar text). Too large to scan counts as a mention
+ * (fail closed).
  */
 export function mentionsSystem(refs: ReadonlySet<string>, ...values: unknown[]): boolean {
   let budget = 20_000;
+  const lower = [...refs].map((r) => r.toLowerCase());
+  const hexes = [...refs].map(uuidHex).filter((h): h is string => h !== null);
   const walk = (v: unknown): boolean => {
     if (--budget < 0) return true;
-    if (typeof v === 'string') return refs.has(v) || v.startsWith('_admin/') || [...refs].some((r) => r.length > 8 && v.includes(r));
+    if (typeof v === 'string') {
+      const s = v.trim().toLowerCase();
+      if (lower.includes(s) || s.startsWith('_admin/') || lower.some((r) => r.length > 8 && s.includes(r))) return true;
+      if (!hexes.length || s.length < 32) return false;
+      const digits = s.replace(/[^0-9a-f]/g, '');
+      return hexes.some((h) => digits.includes(h));
+    }
     if (Array.isArray(v)) return v.some(walk);
-    if (v && typeof v === 'object') return Object.values(v as Record<string, unknown>).some(walk);
+    // property names too (records keyed by id)
+    if (v && typeof v === 'object') return Object.entries(v as Record<string, unknown>).some(([k, x]) => walk(k) || walk(x));
     return false;
   };
   return values.some(walk);

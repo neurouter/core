@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { CLASSIFICATION, isExposed } from '../../kernel/admin-mcp/classification.js';
 import { mentionsSystem } from '../../kernel/admin-mcp/hooks.js';
-import { ADMIN_HELPER_KEYS, hasPath, hiddenPaths, internalAllowed, systemRefs } from './guard.js';
+import { ADMIN_HELPER_KEYS, hasPath, hiddenPaths, internalAllowed, systemRefs, toolMayReach } from './guard.js';
 import { scrubSecrets } from './invoker.js';
 
 const SYS_IDS = { serverId: '01a2b9c1-0000-7000-8000-00000000aaaa', environmentId: '01a2b9c1-0000-7000-8000-00000000bbbb' };
@@ -35,6 +35,35 @@ describe('Admin MCP guard helpers', () => {
     expect(mentionsSystem(refs, { id: '01a2b9c1-0000-7000-8000-00000000cccc' })).toBe(false);
     const huge = Array.from({ length: 30_000 }, (_, i) => ({ i }));
     expect(mentionsSystem(refs, huge)).toBe(true);
+  });
+
+  it('every spelling of a system id that Postgres reads as the same uuid is a mention', () => {
+    const refs = systemRefs(SYS);
+    const id = SYS_IDS.environmentId;
+    const hex = id.replace(/-/g, '');
+    for (const v of [id.toUpperCase(), `{${id}}`, `{${id.toUpperCase()}}`, hex, hex.toUpperCase(), hex.match(/.{4}/g)!.join('-'), ` ${id} `, `Environment::"${id.toUpperCase()}"`]) expect(mentionsSystem(refs, { id: v }), v).toBe(true);
+    // as a record key, and the slug in any case
+    expect(mentionsSystem(refs, { tools: { [id]: true } })).toBe(true);
+    expect(mentionsSystem(refs, { target: '_ADMIN/admin/whoami' })).toBe(true);
+    expect(mentionsSystem(refs, { server: '_Admin' })).toBe(true);
+    expect(mentionsSystem(refs, { id: '01a2b9c1-0000-7000-8000-00000000cccc'.toUpperCase() })).toBe(false);
+  });
+
+  it('an admin call reaches only the endpoint of the tool it was made for', () => {
+    for (const [key, c] of Object.entries(CLASSIFICATION)) {
+      if (!isExposed(c)) continue;
+      expect(toolMayReach(c.tool, key), key).toBe(true);
+      // and no other exposed endpoint
+      const other = Object.entries(CLASSIFICATION).find(([k, o]) => k !== key && isExposed(o))![0];
+      expect(toolMayReach(c.tool, other), `${c.tool} → ${other}`).toBe(false);
+    }
+    expect(toolMayReach('rotate_api_key', 'keys.create')).toBe(true);
+    expect(toolMayReach('whoami', 'me.get')).toBe(true);
+    expect(toolMayReach('get_job', 'jobs.get')).toBe(true);
+    // the helpers only for the tool that composes them
+    expect(toolMayReach('list_tasks', 'keys.create')).toBe(false);
+    expect(toolMayReach('get_connect_info', 'servers.get')).toBe(false);
+    expect(toolMayReach('list_eval_run_tasks', 'tasks.list')).toBe(false);
   });
 });
 
