@@ -197,6 +197,16 @@ export function applyWhere(body: unknown, view: unknown, where: Where): WhereRes
   };
 }
 
+/**
+ * `response.strict`: the `where` fields that some item has only outside the overlay's `include` (`limited`: the items
+ * with include applied; `whole`: without it). Those are refused, so a filter cannot read what the tool may not return.
+ */
+export function whereOutsideInclude(limited: unknown, whole: unknown, where: Where): string[] {
+  const inside = itemsOf(limited) ?? [];
+  const all = itemsOf(whole) ?? [];
+  return Object.keys(where).filter((p) => !inside.some((it) => valuesAt(it, p).length > 0) && all.some((it) => valuesAt(it, p).length > 0));
+}
+
 /** `page.filter` for a filtered list. */
 export function pageFilter(r: Pick<WhereResult, 'matched' | 'scanned' | 'unknown'>, moreUpstream: boolean): PageFilter {
   return { matched: r.matched, scanned: r.scanned, more_upstream: moreUpstream, ...(r.unknown.length ? { unknown_fields: r.unknown } : {}) };

@@ -29,7 +29,8 @@ and it is saved as you type. Nothing reaches agents until someone publishes the 
 ### The tool page
 
 Open a tool and choose **Overlay**. The form edits this tool's entry: name, title, description, hidden, pinned,
-deprecated, tags, risk flags, arguments (rename, hide, defaults, descriptions), examples and response shaping. Each
+deprecated, tags, risk flags, arguments (rename, hide, defaults, descriptions), examples, response shaping (see
+[Response shaping](#response-shaping)) and, on GraphQL tools, the selection. Each
 field shows whether the draft changes it, and a reset button puts back the spec's value.
 
 - **Name:** must be snake_case, unique among the server's tools, and not one of Neurouter's own tool names
@@ -58,6 +59,65 @@ underlined and listed with their line. Saving needs the draft not to have change
 else saved in between, the editor shows both versions and you keep yours or take theirs.
 
 When someone else edits the draft while you have it open, the page shows who and when.
+
+## Response shaping
+
+`response` decides what agents receive from a tool:
+
+```yaml
+tools:
+  "operationId:listPeople":
+    response:
+      include: [id, name, address.city]   # the fields agents get
+      strict: true                        # ... and the most they can ask for
+      exclude: [personalId]               # never returned
+      redact: [notes]                     # value replaced with {"$redacted": "overlay"}
+      flatten: { "[].address.city": city }  # moved up under a new name
+      maxItems: 50
+      maxBytes: 65536
+```
+
+Paths are dot paths on the response (`address.city`). `[]` means every item of a list (`[].id`, `items[].id`), and a
+plain key that meets a list applies to each item in `include`, `exclude` and `redact` (`flatten` needs the `[]`):
+on a tool that returns a list of people, `personalId` and `[].personalId` are the same path, and `data.personalId`
+reaches into the items of a `data` list. No indexes, filters or wildcards. Shaping runs include, exclude, flatten,
+the item cap, redact, then the byte cap.
+
+**Include is the default view.** Without `strict`, an agent that passes `fields` can ask for fields outside `include`
+(they are still subject to `exclude` and `redact`), `where` can filter on them, and eval reference calls see whole
+objects.
+
+**Strict makes include a ceiling.** With `strict: true` and a non-empty `include`:
+
+- `fields` outside `include` are not returned; the hint says so, for example
+  `fields: personalId not available: the overlay limits this tool to id, name.` (lists: "this tool's items");
+  when none of the fields is inside, the include fields are returned.
+- `where` on a field outside `include` is refused with `invalid_args`:
+  `where: personalId is outside the fields the overlay allows for list_people (id, name, address.city); nothing was returned.`
+- Scripts get values with `include` applied (as they always did), and their `fields` hint names the limit.
+- Eval reference calls (ground truth) keep `include`.
+- On GraphQL tools, the document built for `fields` selects only what is inside `include` (page info and counts
+  stay); when nothing is inside, the tool's own document is sent and the response is shaped as usual.
+- `tools/list` describes `fields` as "Only these are available" instead of "Default".
+
+`strict` without `include` limits nothing; validation warns about it.
+
+**GraphQL never fetches excluded fields for `fields`.** When an agent's `fields` narrow a GraphQL query, `exclude`d and
+`redact`ed paths are left out of the document, with or without `strict`. The response is still shaped after the
+call, so the overlay applies twice. `graphql.selection` replaces a GraphQL tool's default selection set.
+
+**Path warnings.** Validation and publish warn (they never fail) when a path can match nothing in the tool's response
+schema: a typo, or a list path under the wrong prefix. The warning suggests a path when it finds one, for example
+`response.exclude "personalId" matches nothing in the response of list_people; did you mean "data[].personalId"?`,
+or names the fields there. Tools without a response schema, and free-form objects, are not checked. For a selector
+that matches several tools (`"*"`, `tag:`), a path warns only when it matches none of them.
+
+In the console, the tool page's **Response** section edits all of this: field quick picks, include / exclude /
+redact path lists, the strict switch (off until there is an include), flatten pairs, the item and byte caps, and the
+GraphQL selection for GraphQL tools. The path warnings of the draft show under it. Through the
+[Admin MCP](admin-mcp.md), `edit_overlay_draft` sets the same with patch ops, for example
+`{"op": "set", "selector": "operationId:listPeople", "field": "response", "value": {"include": ["id", "name"], "strict": true}}`
+(a `set` replaces the whole `response`), or `"field": "graphql", "value": {"selection": "{ id name }"}`.
 
 ## Publishing
 

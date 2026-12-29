@@ -78,6 +78,22 @@ describe('shapeResponse', () => {
     expect((out.properties as any).items.items.properties).toEqual({ number: { type: 'integer' }, author: { type: 'string' } });
   });
 
+  it('exclude on a list: a plain key applies to each item, in values and in the output schema', () => {
+    const r = shapeResponse([{ id: 1, personalId: 'a' }, { id: 2, personalId: 'b' }], { exclude: ['personalId'], redact: ['id'] });
+    expect(r.value).toEqual([{ id: REDACTED_VALUE }, { id: REDACTED_VALUE }]);
+    const person = { type: 'object', required: ['id', 'personalId'], properties: { id: { type: 'integer' }, personalId: { type: 'string' }, tags: { type: 'array', items: { type: 'object', properties: { name: { type: 'string' }, secret: { type: 'string' } } } } } };
+    const schema = { type: 'object', 'x-neurouter-wrapped': 'items', properties: { items: { type: 'array', items: person } } };
+    const out = shapeOutputSchema(schema, { exclude: ['personalId', 'tags.secret'] })!;
+    const item = (out.properties as any).items.items;
+    expect(Object.keys(item.properties)).toEqual(['id', 'tags']);
+    expect(item.required).toEqual(['id']);
+    expect(Object.keys(item.properties.tags.items.properties)).toEqual(['name']);
+    // through a $ref'd item schema: the shared definition stays intact
+    const viaRef = { type: 'object', 'x-neurouter-wrapped': 'items', properties: { items: { type: 'array', items: { $ref: '#/$defs/Person' } } }, $defs: { Person: person, Team: { type: 'object', properties: { lead: { $ref: '#/$defs/Person' } } } } };
+    const out2 = shapeOutputSchema(viaRef, { exclude: ['personalId'] })!;
+    expect(Object.keys((out2.properties as any).items.items.properties)).toEqual(['id', 'tags']);
+  });
+
   it('limits: false (calls inside run_script) returns whole shaped values: no maxBytes, no maxItems', () => {
     const big = { id: 1, body: 'x'.repeat(5000), secret: 's' };
     const r0 = shapeResponse(big, { maxBytes: 256, exclude: ['secret'] }, { limits: false, maxBytes: 300 });

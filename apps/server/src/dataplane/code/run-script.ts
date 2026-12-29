@@ -32,7 +32,7 @@ import { writePlan, type ConfirmTokens } from '../pipeline/confirm-token.js';
 import { CursorError, isNeurouterCursor, type CursorCodec, type CursorPayload } from '../paging/cursor.js';
 import { exampleArgs } from '../envelope/relations.js';
 import { boundArgs, itemsOf, pagingPlan, splitArgs, type PagingPlan } from '../paging/plan.js';
-import { fieldsHint, projectChecked } from '../paging/fit.js';
+import { fieldsHint, limitCheck, projectChecked } from '../paging/fit.js';
 import { wrapScript } from './wrap.js';
 import type { ApprovalsService } from '../../kernel/approvals/service.js';
 import type { Keyring } from '../../kernel/secrets/keyring.js';
@@ -714,7 +714,7 @@ export class ScriptRunner {
     }
     const value = innerValue(ctx, out, args);
     // fields that match nothing return the default value with a hint, as in tool mode (P3-01: it used to be a silent {})
-    const data = sa.fields && out.decision !== 'dry_run' ? scriptFields(value, sa.fields, plan.list, name, lists) : value;
+    const data = sa.fields && out.decision !== 'dry_run' ? scriptFields(value, sa.fields, plan.list, name, lists, t) : value;
     const page = out.draft.page ?? null;
     // a direct call that set its page size chose to read one page; one that did not gets the note
     const sized = Boolean((plan.size && args[plan.size.arg] !== undefined) || (plan.names.limit && args[plan.names.limit] !== undefined));
@@ -1003,7 +1003,7 @@ export class ScriptRunner {
             return { ok: false, error: { code: out.error?.code ?? 'tool_error', message: out.error?.message ?? 'tool call failed', ...(out.error?.errorId ? { errorId: out.error.errorId } : {}) } };
           }
           const value = v2 ? innerValue(ctx, out, argsIn) : pendingValue(ctx, out, out.value ?? null);
-          return { ok: true, value: sa.fields && out.decision !== 'dry_run' ? scriptFields(value, sa.fields, plan.list, fn, lists) : value };
+          return { ok: true, value: sa.fields && out.decision !== 'dry_run' ? scriptFields(value, sa.fields, plan.list, fn, lists, t) : value };
         });
     };
 
@@ -1266,9 +1266,10 @@ function planOf(data: unknown): unknown {
 
 /** Contract 2: what a tool function returns in a script; inner dry-run writes return `{plan}` (as `dry_run: true` does in tool mode). */
 /** A script call's `fields`: the projection, or the default value with a note on the run's hint when nothing matched. */
-function scriptFields(value: unknown, fields: string[], list: boolean, fn: string, lists?: ListReads): unknown {
+function scriptFields(value: unknown, fields: string[], list: boolean, fn: string, lists: ListReads | undefined, tool: ToolDef): unknown {
+  // the value is shaped with the overlay include (scripts always get it); with `response.strict` the hint says so
   const r = projectChecked(value, fields, list);
-  if (r.check) lists?.note(`${fn}: ${fieldsHint(r.check)}`);
+  if (r.check) lists?.note(`${fn}: ${fieldsHint(limitCheck(r.check, tool, list))}`);
   return r.value;
 }
 

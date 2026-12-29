@@ -10,6 +10,7 @@ import { uniquify } from '../naming.js';
 import { clone, isObj } from '../util.js';
 import { cleanDescription } from '../openapi/compile-openapi.js';
 import { errorRuleProblem } from '../error-body.js';
+import { lintResponseEntry } from './path-lint.js';
 
 export interface ApplyResult {
   tools: ToolDef[];
@@ -265,16 +266,20 @@ export function applyOverlay(baseTools: ToolDef[], overlay: Overlay | null, opts
   const entries = Object.entries(overlay.tools ?? {});
   const ordered = [0, 1, 2].flatMap((cls) => entries.filter(([sel]) => selectorClass(sel) === cls));
   const orphaned: string[] = [];
+  const selected: Array<[string, NonNullable<OverlayToolEntry['response']>, ToolDef[]]> = [];
   for (const [sel, entry] of ordered) {
-    let hit = 0;
+    const hits: ToolDef[] = [];
     tools.forEach((t, i) => {
       if (matchesSelector(t, sel, originalTags[i])) {
         applyEntry(t, sel, entry, ctx);
-        hit++;
+        hits.push(t);
       }
     });
-    if (hit === 0 && sel !== '*') orphaned.push(sel);
+    if (hits.length === 0 && sel !== '*') orphaned.push(sel);
+    if (entry.response && hits.length) selected.push([sel, entry.response, hits]);
   }
+  // response paths that can match nothing the tools return, and strict without include: warnings
+  for (const [sel, r, hits] of selected) diagnostics.push(...lintResponseEntry(sel, r, hits, ctx.lineOf));
   for (const t of tools) remapSpecExamples(t);
   for (const [name, c] of Object.entries(overlay.composites ?? {})) tools.push(compositeTool(name, c, opts.namespace));
 

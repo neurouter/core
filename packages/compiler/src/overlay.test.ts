@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { CompositeBinding, HttpBinding } from '@neurouter/shared';
 import { parseOverlay } from './overlay/parse.js';
-import { compileText, NOTES_SPEC } from './test/fixtures.js';
+import { compileText, NOTES_SPEC, spec31 } from './test/fixtures.js';
 
 const tool = (r: Awaited<ReturnType<typeof compileText>>, name: string) => {
   const t = r.tools.find((x) => x.name === name);
@@ -156,6 +156,62 @@ profiles:
   it('replaces a GraphQL selection', async () => {
     const r = await compileText('type Query { "Get a user." user(id: ID!): User }\ntype User { id: ID! name: String! email: String }', `overlay: 1\ntools:\n  "graphql:Query.user": { graphql: { selection: "{ id name }" } }\n`);
     expect((r.tools[0]!.binding as { document: string }).document).toBe('query user($id: ID!) {\n  user(id: $id) { id name }\n}');
+  });
+});
+
+describe('response path lint (warnings at validate/publish)', () => {
+  const lints = (r: Awaited<ReturnType<typeof compileText>>) => r.diagnostics.filter((d) => d.code === 'overlay_response_path' || d.code === 'overlay_response_strict');
+
+  it('warns for a path that matches nothing in the response, with a suggestion; never fails the build', async () => {
+    const r = await compileText(NOTES_SPEC, `overlay: 1\ntools:\n  "operationId:listNotes":\n    response: { include: ["[].id", "titel"], exclude: ["body"], redact: ["[].state.x"], flatten: { "nope.x": "y" } }\n  "operationId:getNote":\n    response: { exclude: ["[].body"] }\n`);
+    expect(r.ok).toBe(true);
+    const d = lints(r);
+    expect(d.every((x) => x.severity === 'warning')).toBe(true);
+    expect(d.map((x) => x.message)).toEqual([
+      'operationId:listNotes: response.include "titel" matches nothing in the response of list_notes; fields there: id, title, body, state, updated_at',
+      'operationId:listNotes: response.redact "[].state.x" matches nothing in the response of list_notes; the response has no such field',
+      'operationId:listNotes: response.flatten "nope.x" matches nothing in the response of list_notes; the response has no such field',
+      'operationId:getNote: response.exclude "[].body" matches nothing in the response of get_note; did you mean "body"?',
+    ]);
+    expect(d[0]).toMatchObject({ overlayPath: 'tools["operationId:listNotes"].response.include', line: 3 });
+  });
+
+  it('a plain key on a list tool matches per item; a wrapper list is suggested; no schema, no warning', async () => {
+    const wrapped = spec31({ '/people': { get: { operationId: 'listPeople', responses: { '200': { description: 'ok', content: { 'application/json': { schema: { type: 'object', properties: { data: { type: 'array', items: { type: 'object', properties: { id: { type: 'integer' }, personalId: { type: 'string' } } } }, total: { type: 'integer' } } } } } } } } }, '/free': { get: { operationId: 'getFree', responses: { '200': { description: 'ok' } } } } });
+    const r = await compileText(wrapped, `overlay: 1\ntools:\n  "operationId:listPeople":\n    response: { exclude: ["personalId", "data.personalId", "data[].personalId"] }\n  "operationId:getFree":\n    response: { exclude: ["anything"] }\n`);
+    expect(lints(r).map((x) => x.message)).toEqual(['operationId:listPeople: response.exclude "personalId" matches nothing in the response of list_people; did you mean "data[].personalId"?']);
+    // flatten has no per-item rule: a plain key on a list warns and suggests the [] form
+    const fl = await compileText(NOTES_SPEC, `overlay: 1\ntools:\n  "operationId:listNotes":\n    response: { flatten: { "title": "name", "[].body": "text" } }\n`);
+    expect(lints(fl).map((x) => x.message)).toEqual(['operationId:listNotes: response.flatten "title" matches nothing in the response of list_notes; did you mean "[].title"?']);
+    const flat = await compileText(NOTES_SPEC, `overlay: 1\ntools:\n  "operationId:listNotes":\n    response: { exclude: ["body"], include: ["id", "title", "[].state"] }\n`);
+    expect(lints(flat)).toEqual([]);
+    expect(tool(flat, 'list_notes').outputSchema).toMatchObject({ properties: { items: { items: { properties: { id: {}, title: {}, state: {} } } } } });
+    expect(Object.keys((tool(flat, 'list_notes').outputSchema as any).properties.items.items.properties).sort()).toEqual(['id', 'state', 'title']);
+  });
+
+  it('a broad selector warns only when a path matches none of its tools', async () => {
+    const r = await compileText(NOTES_SPEC, `overlay: 1\ntools:\n  "tag:notes":\n    response: { exclude: ["body", "bogus"] }\n`);
+    expect(lints(r).map((x) => x.message)).toEqual([expect.stringMatching(/^tag:notes: response.exclude "bogus" matches nothing in the responses of the \d+ tools it selects; fields there: id, title/)]);
+  });
+
+  it('strict: reaches the tool shaping; without include it warns (and limits nothing)', async () => {
+    const r = await compileText(NOTES_SPEC, `overlay: 1\ntools:\n  "operationId:listNotes":\n    response: { include: [id, title], strict: true }\n  "operationId:getNote":\n    response: { strict: true }\n`);
+    expect(tool(r, 'list_notes').shaping).toEqual({ include: ['id', 'title'], strict: true });
+    expect(lints(r).map((x) => x.message)).toEqual(['operationId:getNote: response.strict has no effect without response.include (strict makes include the most a call can return)']);
+    // include from another selector counts
+    const both = await compileText(NOTES_SPEC, `overlay: 1\ntools:\n  "*":\n    response: { strict: true }\n  "operationId:getNote":\n    response: { include: [id] }\n`);
+    expect(lints(both)).toEqual([]);
+  });
+
+  it('`graphql` is a patch-op field (the selection of a GraphQL tool)', async () => {
+    const { applyOverlayPatch, diffOverlays } = await import('./overlay/patch.js');
+    const y = applyOverlayPatch('overlay: 1\n', [{ op: 'set', selector: 'graphql:Query.user', field: 'graphql', value: { selection: '{ id name }' } }]);
+    expect(y.changes).toEqual([expect.objectContaining({ field: 'graphql', change: 'added' })]);
+    expect(diffOverlays('overlay: 1\n', y.yaml)).toEqual([expect.objectContaining({ target: 'graphql:Query.user', field: 'graphql', change: 'added' })]);
+    const r = await compileText('type Query { "Get a user." user(id: ID!): User }\ntype User { id: ID! name: String! email: String }', y.yaml);
+    expect((r.tools[0]!.binding as { document: string }).document).toContain('user(id: $id) { id name }');
+    const back = applyOverlayPatch(y.yaml, [{ op: 'unset', selector: 'graphql:Query.user', field: 'graphql' }]);
+    expect(back.yaml).not.toContain('selection');
   });
 });
 

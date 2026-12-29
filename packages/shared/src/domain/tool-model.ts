@@ -135,6 +135,8 @@ export interface ResponseShaping {
   maxItems?: number;
   maxBytes?: number;
   redact?: string[];
+  /** `include` is a ceiling (overlay `response.strict`): `fields`, `where`, scripts and GraphQL documents stay inside it. */
+  strict?: boolean;
 }
 
 export interface ToolExample {

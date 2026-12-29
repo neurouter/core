@@ -164,6 +164,40 @@ describe('fields narrow the selection set sent upstream (P1-09)', () => {
     expect(r.document).toMatch(/station\(code: \$code\) \{\s+name\s+\}/);
     expect(documentForFields(schema, binding('station'), 'station', ['nope'])).toBeNull();
   });
+
+  it('never selects excluded or redacted paths (overlay limits); a selection left empty keeps the default document', () => {
+    const r = documentForFields(schema, binding('stations'), 'stations', ['code', 'name', 'location', 'rows.time', 'rows.train'], { omit: ['name', '[].location.lat', 'rows[].train'] })!;
+    expect(validate(schema, parse(r.document))).toEqual([]);
+    expect(r.document).toMatch(/code\s+location \{\s+lon\s+\}\s+rows \{\s+time\s+\}/);
+    expect(r.document).not.toMatch(/\bname\b|\blat\b|\btrain\b/);
+    // an object whose fields are all omitted is dropped (a selection set cannot be empty)
+    const o = documentForFields(schema, binding('stations'), 'stations', ['code', 'location'], { omit: ['location.lat', 'location.lon'] })!;
+    expect(o.document).not.toContain('location');
+    expect(validate(schema, parse(o.document))).toEqual([]);
+    // on a connection: the paths are the result's own (edges[].node.name); page info stays
+    const u = documentForFields(schema, binding('users'), 'users', ['id', 'name'], { omit: ['edges[].node.name'] })!;
+    expect(u.document).toMatch(/edges \{\s+node \{\s+id\s+\}\s+\}/);
+    expect(u.document).toContain('pageInfo');
+    expect(documentForFields(schema, binding('stations'), 'stations', ['name'], { omit: ['name'] })).toBeNull();
+    expect(documentForFields(schema, binding('users'), 'users', ['name'], { omit: ['edges.node.name'] })).toBeNull();
+  });
+
+  it('strict: the rows select only fields inside include (counts and page info stay); nothing inside keeps the default document', () => {
+    const r = documentForFields(schema, binding('stations'), 'stations', ['code', 'name', 'location', 'rows.time'], { within: ['[].code', 'location.lat', 'rows'] })!;
+    expect(validate(schema, parse(r.document))).toEqual([]);
+    expect(r.document).toMatch(/code\s+location \{\s+lat\s+\}\s+rows \{\s+time\s+\}/);
+    expect(r.document).not.toMatch(/\bname\b|\blon\b/);
+    expect(documentForFields(schema, binding('stations'), 'stations', ['name'], { within: ['code'] })).toBeNull();
+    const u = documentForFields(schema, binding('users'), 'users', ['id', 'name'], { within: ['edges[].node.id'] })!;
+    expect(u.document).toMatch(/edges \{\s+node \{\s+id\s+\}\s+\}/);
+    expect(u.document).toMatch(/pageInfo \{\s+hasNextPage\s+endCursor\s+\}/);
+    expect(u.document).toContain('totalCount');
+    // include on the wrapper only (no rows): no row may be selected
+    expect(documentForFields(schema, binding('users'), 'users', ['id'], { within: ['totalCount'] })).toBeNull();
+    const page = documentForFields(schema, binding('station_page'), 'station_page', ['name', 'code'], { within: ['items[].code', 'totalCount'], omit: ['totalCount'] })!;
+    expect(page.document).toMatch(/items \{\s+code\s+\}/);
+    expect(page.document).not.toContain('totalCount');
+  });
 });
 
 describe('input schemas: nested filter types past depth 2 are open (P1-20)', () => {

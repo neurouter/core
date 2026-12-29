@@ -179,6 +179,24 @@ export interface FieldsCheck {
   missing: string[];
   /** top-level keys of the first item (or the object), for the hint */
   available: string[];
+  /** `response.strict`: the overlay limits the tool to these fields (`include`, per item on lists), so missing ones may exist outside it */
+  limitedTo?: string[];
+}
+
+/** The overlay `include` when it is a ceiling (`response.strict` with a non-empty include), else null. */
+export function strictInclude(tool: Pick<ToolDef, 'shaping'>): string[] | null {
+  return tool.shaping?.strict && tool.shaping.include?.length ? tool.shaping.include : null;
+}
+
+/** `include` as an agent names fields: per item on lists (`data[].id` → `id`). */
+export function includeAsFields(include: string[], list: boolean): string[] {
+  return list ? include.map((p) => p.replace(/^[^.[\]]*\[\]\.?/, '')).filter(Boolean) : include;
+}
+
+/** A `fields` check that names the overlay ceiling when the tool is strict and some fields were not there. */
+export function limitCheck<T extends FieldsCheck>(c: T, tool: Pick<ToolDef, 'shaping'>, list: boolean): T {
+  const inc = strictInclude(tool);
+  return inc && c.missing.length ? { ...c, limitedTo: includeAsFields(inc, list) } : c;
 }
 
 /**
@@ -221,8 +239,13 @@ export function projectChecked(value: unknown, fields: string[], list: boolean):
  */
 export function fieldsHint(n: FieldsCheck & { fellBack: boolean }): string {
   const names = n.missing.slice(0, 4).join(', ');
+  if (n.limitedTo) return `fields: ${names} not available: the overlay limits this tool to ${limitedList(n.limitedTo)}${n.fellBack ? '; showing those' : ''}.`;
   const avail = n.available.length ? ` Fields: ${n.available.slice(0, 8).join(', ')}.` : '';
   return n.fellBack ? `fields: none of ${names} exists; showing the default fields.${avail}` : `fields: ${names} not found.${avail}`;
+}
+
+function limitedList(fields: string[]): string {
+  return `${fields.slice(0, 8).join(', ')}${fields.length > 8 ? ', …' : ''}`;
 }
 
 /* ------------------------------------------------------------------------------------------- marks */
@@ -260,7 +283,8 @@ export function listMarks(i: ListMarksInput): { truncated: Truncated | null; hin
   if (i.fields?.missing.length) {
     const names = i.fields.missing.slice(0, 4).join(', ');
     const avail = i.fields.available.slice(0, 8).join(', ');
-    hints.push(i.fields.fellBack ? `fields: no item has ${names}; showing the default fields. Item fields: ${avail}.` : `fields: no item has ${names}. Item fields: ${avail}.`);
+    if (i.fields.limitedTo) hints.push(`fields: ${names} not available: the overlay limits this tool's items to ${limitedList(i.fields.limitedTo)}${i.fields.fellBack ? '; showing those' : ''}.`);
+    else hints.push(i.fields.fellBack ? `fields: no item has ${names}; showing the default fields. Item fields: ${avail}.` : `fields: no item has ${names}. Item fields: ${avail}.`);
   }
   const cursorCall = (): Call => ({ tool: tool.name, args: i.page.next_cursor && plan.names.cursor ? { ...base, [plan.names.cursor]: i.page.next_cursor } : base });
   let truncated: Truncated | null = null;

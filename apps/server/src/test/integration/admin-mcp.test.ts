@@ -13,6 +13,7 @@ import { consoleOn, PETSTORE, type TestContext, type TestUser } from '../fakes/a
 import { bootServer } from '../fakes/server.js';
 import { adminClient, call } from '../fakes/admin-mcp.js';
 import { rawMcp } from '../fakes/golden.js';
+import { assertEnvelope } from '../fakes/envelope-assert.js';
 
 /** Approves a pending approval as a person in the console (the plan hash they saw). */
 async function approve(t: TestContext, who: TestUser, id: string): Promise<void> {
@@ -170,6 +171,30 @@ describe('Admin MCP end to end', () => {
     }
     expect(pub.r.isError, pub.text).toBeFalsy();
     expect(pub.text).toContain('describe get pet (agent)');
+  });
+
+  it('sets response limits through edit_overlay_draft (a strict include) and they hold on tool calls', async () => {
+    const ops = [{ op: 'set', selector: 'operationId:findPetsByStatus', field: 'response', value: { include: ['id', 'name'], exclude: ['photoUrls'], strict: true, maxItems: 50 } }];
+    const edited = await call(agent, 'edit_overlay_draft', { id: serverId, body: { ops } });
+    expect(edited.r.isError, edited.text).toBeFalsy();
+    const draft = await t.json(t.admin, { url: `/api/servers/${serverId}/overlay/draft` }, 200);
+    expect(draft.yaml).toContain('strict: true');
+    const args = { id: serverId, message: 'limit pet fields (agent)' };
+    let pub = await call(agent, 'publish_overlay', args);
+    if (pub.e.error?.code === 'approval_pending') {
+      await approve(t, t.admin, pub.e.data.approval.approval_id);
+      pub = await call(agent, 'publish_overlay', args);
+    }
+    expect(pub.r.isError, pub.text).toBeFalsy();
+    await s.services.jobs.idle();
+    const mcp = rawMcp(`${s.url}/mcp/pets/dev`, issuedToken, { headers: { 'x-neurouter-contract': '2' } });
+    await mcp.initialize();
+    const env = assertEnvelope((await mcp.call('find_pets_by_status', { status: 'available', fields: ['id', 'status'] })).result, 'find_pets_by_status');
+    expect(env.ok, JSON.stringify(env.error)).toBe(true);
+    const items = (Array.isArray(env.data) ? env.data : (Object.values(env.data).find(Array.isArray) as Array<Record<string, unknown>>));
+    expect(items.length).toBeGreaterThan(0);
+    for (const it of items) expect(Object.keys(it)).toEqual(['id']);
+    expect(env.hint).toContain("fields: status not available: the overlay limits this tool's items to id, name.");
   });
 
   it('records every change with the agent identity and never a secret value', async () => {

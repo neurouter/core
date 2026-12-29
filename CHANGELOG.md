@@ -4,6 +4,9 @@
 
 ### Fixed
 
+- **Overlay `exclude` and `redact` apply a plain key to each item of a list**, as `include` already did:
+  `exclude: [personalId]` on a tool that returns a list removes the field from every item (it used to do nothing
+  without `[].personalId`), in responses and in the output schema. This can only remove more data, never less.
 - **Admin MCP: `edit_overlay_draft` and `publish_overlay` work.** Both answered 412 ("If-Match with the draft ETag is
   required"), because agent tools can't send headers. The Admin MCP now uses the current draft's ETag when the call
   brings none: patch ops apply to the draft as it is now, and a publish is still guarded by `expectedRev`.
@@ -41,6 +44,19 @@
 
 ### Added
 
+- **Response limits for overlays** ([docs/overlays.md](docs/overlays.md#response-shaping)):
+  - `response.strict: true` makes `include` the most a call returns, not only the default view: `fields` outside it
+    are reported as not available, `where` on a field outside it is refused (`invalid_args`), scripts and eval
+    reference calls keep it, and GraphQL `fields` documents stay inside it. Off by default; without `include` it does
+    nothing and validation warns.
+  - GraphQL: a document built for `fields` never selects `exclude`d or `redact`ed paths (the response is still
+    shaped after the call).
+  - Validate and publish warn (never fail) when an `include`, `exclude`, `redact` or `flatten` path can match nothing
+    in the tool's response schema, with a suggestion (for example `data[].personalId`).
+  - `graphql` (the selection of a GraphQL tool) is a patch-op field, so the console and the Admin MCP
+    (`edit_overlay_draft`) can set it.
+  - The tool page's **Response** section edits include, exclude and redact paths, strict, flatten, the item and byte
+    caps and the GraphQL selection, and shows the path warnings.
 - **Overlay editor in the console** ([docs/overlays.md](docs/overlays.md)):
   - the tool page's **Overlay** tab edits every overlay field of the tool (name, description, hidden, risk, arguments,
     examples, response shaping), with "changed" marks and reset to the spec value; the tool list filters tools the
