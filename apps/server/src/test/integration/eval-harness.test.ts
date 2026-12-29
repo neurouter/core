@@ -106,6 +106,27 @@ describe('eval harness (calibration, redaction, run cap)', () => {
     expect(tools.shaping?.include).toEqual(['[].id', '[].name']);
   }, 120_000);
 
+  it('a strict include (response.strict) holds for ground truth too: it is a ceiling, not the default view', async () => {
+    const { readFileSync } = await import('node:fs');
+    const { resolve } = await import('node:path');
+    const spec = readFileSync(resolve(import.meta.dirname, '../../../../../examples/petstore/openapi.yaml'));
+    const overlay = 'overlay: 1\ntools:\n  "operationId:findPetsByStatus":\n    response:\n      include: ["[].id", "[].name"]\n      strict: true\n';
+    const created = await s.services.servers.create({ tenantId: DEFAULT_TENANT_ID, slug: 'pets-strict', name: 'pets', spec: { bytes: spec, sourceUrl: null }, specSource: { path: 'petstore' }, createdBy: null, overlay: { yaml: overlay, source: 'file', message: 'strict' }, exposure: { contract: 2 } });
+    expect(created.build.build.status).toBe('ok');
+    const srvId = created.server.id;
+    const env = (await s.services.servers.environments(srvId)).find((e) => e.slug === 'mock')!;
+    const listed = task({ key: 'listed', prompt: 'List available pets', referenceCalls: [{ tool: 'find_pets_by_status', arguments: { status: 'available' }, required: ['status'] }], assertions: [{ type: 'called', tool: 'find_pets_by_status' }] });
+    const runner = await s.services.evals.referenceRunner(DEFAULT_TENANT_ID, srvId, 2, env.id);
+    try {
+      const gt = await runner.groundTruth(runner.resolve([listed])[0]!);
+      const items = gt.refs[0]!.data as Array<Record<string, unknown>>;
+      expect(items.length).toBeGreaterThan(0);
+      for (const it of items) expect(Object.keys(it).sort()).toEqual(['id', 'name']);
+    } finally {
+      await runner.close();
+    }
+  }, 120_000);
+
   it('seed state: the reference and every attempt run on the data the task assumes; a seed that cannot be applied is rejected', async () => {
     const ev = s.services.evals;
     const srv = (await s.services.servers.bySlug(DEFAULT_TENANT_ID, 'petstore'))!;

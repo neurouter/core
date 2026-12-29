@@ -1,7 +1,7 @@
 import type { ToolDef } from '@neurouter/shared';
 import { describe, expect, it } from 'vitest';
 import { joinHints } from '../envelope/hint.js';
-import { checkFields, fitList, idKey, jsonBytes, LIST_BUDGET_FLOOR, LIST_BUDGET_MAX, LIST_ITEMS_CEILING, listMarks, scalarKeys, sizeMaximum } from './fit.js';
+import { checkFields, fitList, idKey, includeAsFields, insideFields, jsonBytes, LIST_BUDGET_FLOOR, LIST_BUDGET_MAX, LIST_ITEMS_CEILING, listMarks, scalarKeys, sizeMaximum } from './fit.js';
 import { pagingPlan } from './plan.js';
 
 const item = (i: number, nested = 0, text = 0) => ({ id: `it_${i}`, n: i, ...(nested ? { meta: { blob: 'x'.repeat(nested) } } : {}), ...(text ? { text: 't'.repeat(text) } : {}) });
@@ -183,5 +183,28 @@ describe('fields on lists', () => {
     expect(joinHints(['a.', undefined, 'b.'], 200)).toBe('a. b.');
     expect(joinHints(['x'.repeat(190), 'b'.repeat(20)], 200)).toBe('x'.repeat(190));
     expect(joinHints([], 200)).toBeUndefined();
+  });
+});
+
+describe('includeAsFields / insideFields (response.strict)', () => {
+  const t = (flatten?: Record<string, string>) => ({ shaping: { include: [], ...(flatten ? { flatten } : {}) } });
+  it('names include per item: root lists, wrapper lists (plain key or []), whole items; wrapper fields are left out', () => {
+    expect(includeAsFields(t(), ['[].id', 'name', 'address.city'], true, null)).toEqual(['id', 'name', 'address.city']);
+    expect(includeAsFields(t(), ['data[].id', 'data.name', 'total'], true, 'data')).toEqual(['id', 'name']);
+    expect(includeAsFields(t(), ['data'], true, 'data')).toEqual(['']);
+    expect(includeAsFields(t(), ['user.login', 'tags[].name'], false)).toEqual(['user.login', 'tags.name']);
+  });
+  it('shows flattened names', () => {
+    expect(includeAsFields(t({ '[].user.login': 'author' }), ['[].id', '[].user.login'], true, null)).toEqual(['id', 'author']);
+    expect(includeAsFields(t({ 'data[].user.login': 'author' }), ['data.user'], true, 'data')).toEqual(['user', 'author']);
+  });
+  it('a where path is inside when an allowed field covers it (or it covers one); nothing else', () => {
+    expect(insideFields('address.city', ['id', 'address.city'])).toBe(true);
+    expect(insideFields('address', ['address.city'])).toBe(true);
+    expect(insideFields('address.city', ['address'])).toBe(true);
+    expect(insideFields('lines[0].sku', ['lines.sku'])).toBe(true);
+    expect(insideFields('personalId', ['id', 'name'])).toBe(false);
+    expect(insideFields('identity', ['id'])).toBe(false);
+    expect(insideFields('anything', [''])).toBe(true);
   });
 });

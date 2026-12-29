@@ -4,6 +4,19 @@
 
 ### Fixed
 
+- **Overlay `exclude` and `redact` apply a plain key to each item of a list**, as `include` already did:
+  `exclude: [personalId]` on a tool that returns a list removes the field from every item (it used to do nothing
+  without `[].personalId`), in responses and in the output schema. This change can only remove more data.
+- **`include` on a list that mixes `[].x` and plain `y` paths keeps both** (the plain ones were dropped). This
+  returns more fields than before for such overlays: the ones the overlay always named.
+- **`exclude` and `redact` add up across the selectors that match a tool.** A tool-specific `exclude` used to replace
+  the `"*"` or `tag:` one, so `"*": {exclude: [body]}` plus a tool's own `exclude` returned `body` again. `include`,
+  `flatten` and the limits still take the most specific value.
+- **`redact` also runs before `flatten`**, so a value that flatten moves stays redacted; a redact path may name a field
+  as the response has it or as flatten renames it.
+- **A response that cannot be shaped is withheld** (an `internal_error`), instead of being returned raw past the
+  overlay.
+- **GraphQL tools never select `exclude`d or `redact`ed paths**, also in their default document (no `fields`).
 - **Admin MCP: `edit_overlay_draft` and `publish_overlay` work.** Both answered 412 ("If-Match with the draft ETag is
   required"), because agent tools can't send headers. The Admin MCP now uses the current draft's ETag when the call
   brings none: patch ops apply to the draft as it is now, and a publish is still guarded by `expectedRev`.
@@ -41,6 +54,21 @@
 
 ### Added
 
+- **Response limits for overlays** ([docs/overlays.md](docs/overlays.md#response-shaping)):
+  - `response.strict: true` makes `include` the most a call returns, not only the default view: `fields` outside it
+    are reported as not available, `where` on a field outside it is refused (`invalid_args`, decided from the overlay
+    before the API is called), scripts and eval
+    reference calls keep it, and GraphQL `fields` documents stay inside it. Off by default; without `include` it does
+    nothing and validation warns.
+  - GraphQL: a document built for `fields` never selects `exclude`d or `redact`ed paths (the response is still
+    shaped after the call).
+  - Validate and publish warn (never fail) when an `include`, `exclude`, `redact` or `flatten` path is not in the
+    tool's response schema (GraphQL tools: the result's type in the API schema), with a suggestion (for example
+    `data[].personalId`).
+  - `graphql` (the selection of a GraphQL tool) is a patch-op field, so the console and the Admin MCP
+    (`edit_overlay_draft`) can set it.
+  - The tool page's **Response** section edits include, exclude and redact paths, strict, flatten, the item and byte
+    caps and the GraphQL selection, and shows the path warnings.
 - **Overlay editor in the console** ([docs/overlays.md](docs/overlays.md)):
   - the tool page's **Overlay** tab edits every overlay field of the tool (name, description, hidden, risk, arguments,
     examples, response shaping), with "changed" marks and reset to the spec value; the tool list filters tools the

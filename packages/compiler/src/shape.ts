@@ -1,5 +1,6 @@
 /**
- * Response shaping (backend spec §9.9): include/exclude → flatten → maxItems → redact → maxBytes.
+ * Response shaping (backend spec §9.9): include/exclude → flatten → maxItems → redact → maxBytes (redact also runs
+ * before flatten, so a value flatten moves stays redacted).
  * Pure; the data plane stores `full` behind a result handle when `truncated` is set.
  */
 import type { ResponseShaping } from '@neurouter/shared';
@@ -55,7 +56,11 @@ export function shapeResponse(input: unknown, shaping: ResponseShaping | undefin
   const s = shaping ?? {};
   if (s.include?.length) v = includePaths(v, s.include);
   for (const p of s.exclude ?? []) deleteAt(v, parsePath(p));
-  for (const [p, target] of Object.entries(s.flatten ?? {})) flattenAt(v, p, target);
+  // redact runs before and after flatten: a path may name a field as the response has it or as flatten renames it,
+  // and a redacted value that flatten moves stays redacted (it can only replace more values)
+  const flatten = Object.entries(s.flatten ?? {});
+  if (flatten.length) for (const p of s.redact ?? []) replaceAt(v, parsePath(p), { ...REDACTED_VALUE });
+  for (const [p, target] of flatten) flattenAt(v, p, target);
   for (const p of s.redact ?? []) replaceAt(v, parsePath(p), { ...REDACTED_VALUE });
   const full = v;
   const totalBytes = jsonBytes(full);
@@ -240,9 +245,11 @@ function inlineRef(s: Schema, defs: Schema): Schema {
   return s;
 }
 
-function childSchema(s: Schema | undefined, seg: Seg, defs: Schema): Schema | undefined {
+/** `perItem`: a plain key on an array schema reads its items' property (exclude, as on values). */
+function childSchema(s: Schema | undefined, seg: Seg, defs: Schema, perItem = false): Schema | undefined {
   if (!isObj(s)) return undefined;
   inlineRef(s, defs);
+  if (perItem) s = itemsHolder(s, seg, defs);
   let child: unknown;
   if (seg.kind === 'each') child = s.items;
   else child = isObj(s.properties) ? (s.properties as Record<string, Schema>)[seg.key] : undefined;
@@ -256,7 +263,8 @@ function projectSchema(s: Schema, paths: Seg[][], defs: Schema): Schema {
   const each = paths.filter((p) => p[0]!.kind === 'each').map((p) => p.slice(1));
   const keys = new Map<string, Seg[][]>();
   for (const p of paths) if (p[0]!.kind === 'key') keys.set((p[0] as { key: string }).key, [...(keys.get((p[0] as { key: string }).key) ?? []), p.slice(1)]);
-  if (each.length && isObj(s.items)) return { ...s, items: projectSchema(s.items as Schema, each, defs) };
+  // a list: `[]` paths and plain keys (per item) both read its items
+  if (each.length && isObj(s.items)) return { ...s, items: projectSchema(s.items as Schema, [...each, ...paths.filter((p) => p[0]!.kind === 'key')], defs) };
   if (keys.size && isObj(s.properties)) {
     const props: Record<string, Schema> = {};
     for (const [k, sub] of keys) {
@@ -273,11 +281,19 @@ function projectSchema(s: Schema, paths: Seg[][], defs: Schema): Schema {
   return s;
 }
 
+/** The schema a key segment reads: the items of an array schema (nested lists too) when the key meets a list. */
+function itemsHolder(s: Schema, seg: Seg, defs: Schema): Schema {
+  let cur = s;
+  for (let i = 0; i < 8 && seg.kind === 'key' && isObj(cur.items) && !(isObj(cur.properties) && seg.key in (cur.properties as object)); i++) cur = inlineRef(cur.items as Schema, defs);
+  return cur;
+}
+
 function removeSchemaPath(s: Schema, segs: Seg[], defs: Schema): void {
   let cur: Schema | undefined = s;
-  for (let i = 0; i < segs.length - 1; i++) cur = childSchema(cur, segs[i]!, defs);
+  for (let i = 0; i < segs.length - 1; i++) cur = childSchema(cur, segs[i]!, defs, true);
   const last = segs[segs.length - 1];
   if (cur) inlineRef(cur, defs);
+  if (cur && last) cur = itemsHolder(cur, last, defs);
   if (cur && last?.kind === 'key' && isObj(cur.properties)) {
     delete (cur.properties as Record<string, unknown>)[last.key];
     if (Array.isArray(cur.required)) cur.required = (cur.required as string[]).filter((r) => r !== last.key);

@@ -179,6 +179,63 @@ export interface FieldsCheck {
   missing: string[];
   /** top-level keys of the first item (or the object), for the hint */
   available: string[];
+  /** `response.strict`: the overlay limits the tool to these fields (`include`, per item on lists), so missing ones may exist outside it */
+  limitedTo?: string[];
+}
+
+/** The overlay `include` when it is a ceiling (`response.strict` with a non-empty include), else null. */
+export function strictInclude(tool: Pick<ToolDef, 'shaping'>): string[] | null {
+  return tool.shaping?.strict && tool.shaping.include?.length ? tool.shaping.include : null;
+}
+
+/**
+ * An overlay path as an agent names fields (dot keys, lists transparent): per item on lists. The list is the root
+ * (`[].id` and `id` → `id`) or the wrapper's list `listKey` (`data[].id` and `data.id` → `id`; `data` → `''`, the whole
+ * item). Null for a path outside the items (a wrapper field such as `total`).
+ */
+function itemPath(path: string, list: boolean, listKey: string | null): string | null {
+  let segs: PathSeg[];
+  try {
+    segs = parsePath(path);
+  } catch {
+    return null;
+  }
+  if (list) {
+    if (listKey === null) {
+      if (segs[0]?.kind === 'each') segs = segs.slice(1);
+    } else {
+      const head = segs[0];
+      if (head?.kind !== 'key' || head.key !== listKey) return null;
+      segs = segs.slice(1);
+      if (segs[0]?.kind === 'each') segs = segs.slice(1);
+    }
+  }
+  return segs.flatMap((x) => (x.kind === 'key' ? [x.key] : [])).join('.');
+}
+
+/**
+ * `include` as an agent names the fields it allows: per item on lists, with flatten applied (a flattened source shows
+ * as its new name; a source inside an included path adds its new name). `''` stands for the whole item.
+ */
+export function includeAsFields(tool: Pick<ToolDef, 'shaping'>, include: string[], list: boolean, listKey: string | null = null): string[] {
+  const inc = include.map((p) => itemPath(p, list, listKey)).filter((p): p is string => p !== null);
+  const flat = Object.entries(tool.shaping?.flatten ?? {}).map(([src, target]) => ({ src: itemPath(src, list, listKey), target }));
+  const out = new Set<string>();
+  for (const p of inc) out.add(flat.find((f) => f.src === p)?.target ?? p);
+  for (const f of flat) if (f.src !== null && inc.some((p) => p === '' || f.src!.startsWith(`${p}.`))) out.add(f.target);
+  return [...out];
+}
+
+/** Whether a `where` path (per item, dots; `[n]` ignored) is inside the allowed fields (`includeAsFields`). */
+export function insideFields(path: string, allowed: string[]): boolean {
+  const w = path.replace(/\[\d*\]/g, '').split('.').filter(Boolean).join('.');
+  return allowed.some((a) => a === '' || w === a || w.startsWith(`${a}.`) || a.startsWith(`${w}.`));
+}
+
+/** A `fields` check that names the overlay ceiling when the tool is strict and some fields were not there. */
+export function limitCheck<T extends FieldsCheck>(c: T, tool: Pick<ToolDef, 'shaping'>, list: boolean, listKey: string | null = null): T {
+  const inc = strictInclude(tool);
+  return inc && c.missing.length ? { ...c, limitedTo: includeAsFields(tool, inc, list, listKey).filter(Boolean) } : c;
 }
 
 /**
@@ -221,8 +278,13 @@ export function projectChecked(value: unknown, fields: string[], list: boolean):
  */
 export function fieldsHint(n: FieldsCheck & { fellBack: boolean }): string {
   const names = n.missing.slice(0, 4).join(', ');
+  if (n.limitedTo) return `fields: ${names} not available: the overlay limits this tool to ${limitedList(n.limitedTo)}${n.fellBack ? '; showing those' : ''}.`;
   const avail = n.available.length ? ` Fields: ${n.available.slice(0, 8).join(', ')}.` : '';
   return n.fellBack ? `fields: none of ${names} exists; showing the default fields.${avail}` : `fields: ${names} not found.${avail}`;
+}
+
+function limitedList(fields: string[]): string {
+  return `${fields.slice(0, 8).join(', ')}${fields.length > 8 ? ', …' : ''}`;
 }
 
 /* ------------------------------------------------------------------------------------------- marks */
@@ -260,7 +322,8 @@ export function listMarks(i: ListMarksInput): { truncated: Truncated | null; hin
   if (i.fields?.missing.length) {
     const names = i.fields.missing.slice(0, 4).join(', ');
     const avail = i.fields.available.slice(0, 8).join(', ');
-    hints.push(i.fields.fellBack ? `fields: no item has ${names}; showing the default fields. Item fields: ${avail}.` : `fields: no item has ${names}. Item fields: ${avail}.`);
+    if (i.fields.limitedTo) hints.push(`fields: ${names} not available: the overlay limits this tool's items to ${limitedList(i.fields.limitedTo)}${i.fields.fellBack ? '; showing those' : ''}.`);
+    else hints.push(i.fields.fellBack ? `fields: no item has ${names}; showing the default fields. Item fields: ${avail}.` : `fields: no item has ${names}. Item fields: ${avail}.`);
   }
   const cursorCall = (): Call => ({ tool: tool.name, args: i.page.next_cursor && plan.names.cursor ? { ...base, [plan.names.cursor]: i.page.next_cursor } : base });
   let truncated: Truncated | null = null;

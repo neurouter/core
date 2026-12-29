@@ -10,7 +10,7 @@ import {
   SPEC_MAX_BYTES, type SpecPreview, SpecPreviewUpdate, staticHeaderProblem, type UpstreamAuthIn, type UpstreamAuthOut,
 } from '@neurouter/shared';
 import {
-  DAY, HOUR, MIN, auditRows, buildRow, createDb, riskOf, draftChanges, effectiveEntry, entryYaml, generateTask, keyOf, matrixFrom, overlayYaml, parseToolId, readinessFor, serverDetail, serverRow, shapingPreview,
+  DAY, HOUR, MIN, auditRows, buildRow, createDb, riskOf, draftChanges, effectiveEntry, entryYaml, generateTask, keyOf, matrixFrom, overlayYaml, parseToolId, readinessFor, responseLint, serverDetail, serverRow, shapingPreview,
   taskDetail, taskResults, tickRun, tokens, toolDetail, toolId, toolName, toolRow, toolVisible, visibleCount, type Entry, type MockDb, type RunState, type ServerState, type SuggestionState,
 } from './db';
 import { policyFixtures } from './policies';
@@ -132,7 +132,8 @@ export function applyOps(s: ServerState, ops: OverlayPatchOp[]): Response | null
       if (clash) return problem(422, 'overlay_invalid', 'Invalid overlay', `${name} is already used by another tool.`, { errors: [{ path: ['name'], message: `${name} is already used by another tool`, code: 'name_collision' }] });
       d.name = name;
     } else if (op.field === 'response') {
-      d.response = { ...(d.response ?? {}), ...(op.value as object) };
+      // a `set` replaces the whole field, as the server's patch does
+      d.response = { ...(op.value as object) };
     } else {
       (d as Record<string, unknown>)[op.field] = op.value;
     }
@@ -229,7 +230,7 @@ export function draftOf(s: ServerState): OverlayDraft {
     changeCount: changes.length,
     changes,
     etag: `W/"${s.seed.id}-${s.draftRev}"`,
-    validation: { ok: true, diagnostics: [] },
+    validation: { ok: true, diagnostics: responseLint(s) },
     preview: { toolCount: s.tools.length, visibleCount: visibleCount(s, true), lintScore: 76 },
     fileManaged: !!managedByOf(s),
     managedBy: managedByOf(s),

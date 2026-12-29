@@ -23,6 +23,7 @@ import { codeModeAvailable, runScriptEntry, toolExample } from '../code/run-scri
 import { describeTool } from '@neurouter/compiler';
 import type { TypedSchemaIssues } from '../envelope/render.js';
 import { ADVERTISED_ENVELOPE_SCHEMA, typedEnvelopeSchema } from '../envelope/schema.js';
+import { includeAsFields } from '../paging/fit.js';
 import { pagingPlan, v2InputSchema } from '../paging/plan.js';
 import { listFiltersOn, WHERE_EXAMPLE } from '../paging/where.js';
 import { apiLabel } from './label.js';
@@ -212,7 +213,7 @@ export function agentDescription(ctx: RunContext, t: ToolDef): string {
   const d = describeTool(t, ctx.bundle.build.tools, {
     example: toolExample(t),
     paging: plan.list && plan.names.cursor ? { cursor: plan.names.cursor, limit: plan.names.limit, limitMax } : null,
-    fields: t.kind === 'composite' ? null : { name: plan.names.fields, ...(include?.length ? { defaults: include.map((p) => p.replace(/^[^.[\]]*\[\]\.?/, '')).filter(Boolean) } : {}) },
+    fields: t.kind === 'composite' ? null : { name: plan.names.fields, ...(include?.length ? { defaults: includeAsFields(t, include, plan.list, plan.listKey).filter(Boolean) } : {}) },
     dryRun: plan.names.dryRun,
     confirm: tokens ? plan.names.confirm : null,
   });
@@ -224,10 +225,10 @@ export function agentDescription(ctx: RunContext, t: ToolDef): string {
 /** The input schema an agent sees in contract 2: the API tool's schema plus `cursor`/`limit`/`fields` (D6). */
 export function agentInputSchema(t: ToolDef, opts: { where?: boolean } = {}): Record<string, unknown> {
   if (t.kind === 'composite') return t.inputSchema;
-  // the overlay `include` is the default set; on lists it is shown per item (`data[].id` → `id`)
+  // the overlay `include` is the default set; on lists it is shown per item (`data[].id` → `id`), flattened names as such
   const include = t.shaping?.include;
-  const list = pagingPlan(t).list;
-  return v2InputSchema(t, include && list ? include.map((p) => p.replace(/^[^.[\]]*\[\]\.?/, '')).filter(Boolean) : include, opts);
+  const plan = pagingPlan(t);
+  return v2InputSchema(t, include?.length ? includeAsFields(t, include, plan.list, plan.listKey).filter(Boolean) : include, opts);
 }
 
 export function opsEntry(op: OpsOp): McpToolEntry {

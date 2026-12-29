@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { OverlayChange, ToolDetail } from '@/contract';
-import { argRows, changedSelectorsPatch, couplingNote, diagnosticRange, draftBadges, effectiveRisk, firstSentence, hideBlockedReason, inheritedRules, nameProblem, nextRisk, parseDefault, pruneArgs, riskState, yamlBlock } from './form-model';
+import { argRows, changedSelectorsPatch, couplingNote, diagnosticRange, draftBadges, effectiveRisk, firstSentence, hideBlockedReason, inheritedRules, nameProblem, nextRisk, parseDefault, pruneArgs, includesField, pruneResponse, responseDiagnostics, responseFieldsOf, responsePathProblem, riskState, yamlBlock } from './form-model';
 import { yamlCompletions, yamlContextAt } from './yaml-complete';
 
 const spec: ToolDetail['risk'] = { readOnly: true, write: false, destructive: false, idempotent: true, openWorld: true };
@@ -150,5 +150,44 @@ describe('YAML completion', () => {
     expect(yamlCompletions(keys, keys.length, schema, selectors)!.options.map((o) => o.label)).toEqual(['name', 'hidden', 'risk']);
     const value = 'tools:\n  "operationId:listPets":\n    hidden: ';
     expect(yamlCompletions(value, value.length, schema, selectors)!.options.map((o) => o.label)).toEqual(['true', 'false']);
+  });
+});
+
+describe('response helpers', () => {
+  it('checks path syntax like the compiler', () => {
+    for (const ok of ['id', 'address.city', '[].id', 'items[].id', 'a[].b[].c', 'tags[]']) expect(responsePathProblem(ok), ok).toBeNull();
+    for (const bad of ['', 'a..b', '.a', 'a.', 'a[0]', 'a[]b', 'a b']) expect(responsePathProblem(bad), bad).not.toBeNull();
+  });
+
+  it('prunes empty lists and maps, and strict without include', () => {
+    expect(pruneResponse({ include: [], exclude: ['x'], flatten: {} })).toEqual({ exclude: ['x'] });
+    // strict stays without this entry's include (it may come from "*" or a tag rule)
+    expect(pruneResponse({ strict: true })).toEqual({ strict: true });
+    expect(pruneResponse({ include: ['id'], strict: false })).toEqual({ include: ['id'] });
+    expect(pruneResponse({ include: ['id'], strict: true, maxItems: undefined })).toEqual({ include: ['id'], strict: true });
+  });
+
+  it('reads per-item fields of a list, also through the MCP wrapper', () => {
+    const item = { type: 'object', properties: { id: { type: 'string' }, tags: { type: 'array' } } };
+    expect(responseFieldsOf({ outputSchema: { type: 'array', items: item } })).toEqual({ list: true, fields: [{ path: 'id', type: 'string' }, { path: 'tags', type: 'array' }] });
+    expect(responseFieldsOf({ outputSchema: { type: 'object', 'x-neurouter-wrapped': 'items', properties: { items: { type: 'array', items: item } } } }).list).toBe(true);
+    expect(responseFieldsOf({ outputSchema: item })).toMatchObject({ list: false });
+    expect(responseFieldsOf({ outputSchema: null })).toEqual({ list: false, fields: [] });
+  });
+
+  it('recognises [].id-style includes on lists', () => {
+    expect(includesField(['[].id'], 'id', true)).toBe(true);
+    expect(includesField(['id'], 'id', true)).toBe(true);
+    expect(includesField(['[].id'], 'id', false)).toBe(false);
+    expect(includesField(['name'], 'id', true)).toBe(false);
+  });
+
+  it("keeps only this tool's response diagnostics", () => {
+    const d = [
+      { severity: 'warning' as const, code: 'overlay_response_path', message: 'a', overlayPath: 'tools["operationId:x"].response.exclude' },
+      { severity: 'warning' as const, code: 'overlay_response_path', message: 'b', overlayPath: 'tools["operationId:y"].response.exclude' },
+      { severity: 'warning' as const, code: 'overlay_orphaned', message: 'c', overlayPath: 'tools["operationId:x"]' },
+    ];
+    expect(responseDiagnostics(d, 'operationId:x').map((x) => x.message)).toEqual(['a']);
   });
 });

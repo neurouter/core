@@ -54,6 +54,8 @@ export const OverlayResponse = z
     maxItems: z.number().int().min(1).max(10_000),
     maxBytes: z.number().int().min(256).max(16 * 1024 * 1024),
     redact: z.array(z.string()),
+    /** `include` is a ceiling, not only the default view: `fields`, `where`, scripts and GraphQL documents stay inside it. */
+    strict: z.boolean(),
     error: z.union([z.literal(false), OverlayErrorRule]),
   })
   .partial()
@@ -121,7 +123,7 @@ export const Overlay = z
   .strict();
 export type Overlay = z.infer<typeof Overlay>;
 
-export const OVERLAY_TOOL_FIELDS = ['name', 'title', 'description', 'hidden', 'pinned', 'deprecated', 'tags', 'risk', 'args', 'response', 'examples', 'readBack'] as const;
+export const OVERLAY_TOOL_FIELDS = ['name', 'title', 'description', 'hidden', 'pinned', 'deprecated', 'tags', 'risk', 'args', 'response', 'examples', 'readBack', 'graphql'] as const;
 export const OverlayToolField = z.enum(OVERLAY_TOOL_FIELDS);
 export type OverlayToolField = z.infer<typeof OverlayToolField>;
 

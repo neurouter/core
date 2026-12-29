@@ -119,6 +119,58 @@ export function withKey<T>(m: Record<string, T> | undefined, k: string, v: T | u
   return out;
 }
 
+/* ------------------------------------------------------------------ response */
+
+export type OverlayResponseValue = NonNullable<OverlayToolEntry['response']>;
+
+/**
+ * What is wrong with a response path (null: fine). Mirrors the compiler's path syntax: `a.b`, `a[]` (every item),
+ * `[].x`, `a[].b[].c`; no filters, no wildcards, no indexes.
+ */
+export function responsePathProblem(p: string): string | null {
+  const t = p.trim();
+  if (!t) return 'Enter a path';
+  if (!/^(\[\]|[^.[\]\s]+)(\[\]|\.[^.[\]\s]+)*$/.test(t)) return 'Use dot paths like address.city, [] for every item (items[].id); no indexes or wildcards';
+  return null;
+}
+
+/** The overlay's `response` after one change: empty lists and maps dropped (undefined: unset the field). */
+export function pruneResponse(r: OverlayResponseValue): OverlayResponseValue | undefined {
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(r)) {
+    if (v === undefined || (Array.isArray(v) && !v.length) || (k === 'flatten' && v && typeof v === 'object' && !Object.keys(v).length)) continue;
+    out[k] = v;
+  }
+  // strict is kept without this entry's include: the include may come from a broader selector ("*", tag:)
+  if (out.strict === false) delete out.strict;
+  return Object.keys(out).length ? (out as OverlayResponseValue) : undefined;
+}
+
+/**
+ * The response's top-level fields (per item on lists), from the output schema: an array, or the MCP wrapper of one
+ * (`{items: [...]}`, `x-neurouter-wrapped`), reads its items. A plain key on a list applies to each item.
+ */
+export function responseFieldsOf(t: Pick<ToolDetail, 'outputSchema'>): { list: boolean; fields: { path: string; type: string }[] } {
+  type S = { type?: string; items?: S; properties?: Record<string, S>; 'x-neurouter-wrapped'?: string };
+  let s = t.outputSchema as S | null;
+  const w = s?.['x-neurouter-wrapped'];
+  if (s && typeof w === 'string' && s.properties?.[w]) s = s.properties[w]!;
+  const list = s?.type === 'array';
+  const props = list ? s?.items?.properties : s?.properties;
+  return { list, fields: Object.entries(props ?? {}).map(([path, v]) => ({ path, type: v.type ?? 'object' })) };
+}
+
+/** Whether a field is in `include`, as `id` or (lists) `[].id`. */
+export function includesField(include: readonly string[], path: string, list: boolean): boolean {
+  return include.includes(path) || (list && include.includes(`[].${path}`));
+}
+
+/** Draft warnings about this tool's response (path lint, strict without include), by the selector's overlay path. */
+export function responseDiagnostics(diagnostics: readonly Diagnostic[], key: string): Diagnostic[] {
+  const prefix = `tools["${key}"].response`;
+  return diagnostics.filter((d) => d.overlayPath?.startsWith(prefix));
+}
+
 /* ------------------------------------------------------------------ names */
 
 export const isReservedName = (n: string) => (META_TOOL_NAMES as readonly string[]).includes(n) || n.startsWith(OPS_PREFIX);

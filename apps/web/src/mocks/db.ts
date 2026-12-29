@@ -4,7 +4,7 @@
  * mutations in memory (a reload starts over).
  */
 import {
-  DEFAULT_LIMITS, readinessBand, type AdminMcpView, type ApiKeyRow, type KeyRevealView, type SecretRequestView, type AuditRow, type BuildRow, type CallDetail, type EnvironmentDetail, type EvalRunRow, type IssueRow, type MatrixCell,
+  DEFAULT_LIMITS, readinessBand, type AdminMcpView, type Diagnostic, type ApiKeyRow, type KeyRevealView, type SecretRequestView, type AuditRow, type BuildRow, type CallDetail, type EnvironmentDetail, type EvalRunRow, type IssueRow, type MatrixCell,
   type NeedGroupRow, type NeedRow, type OverlayChange, type OverlayRevisionRow, type OverlayToolEntry, type PolicyStep, type ReadinessComponent, type ReadinessSummary, type ScriptRunDetail,
   type ServerDetail, type ServerRow, type SpecPreview, type SpecRevisionRow, type SuggestionRow, type TaskDetail, type TaskResultRow, type TaskRow, type TimelineItem, type ToolDetail, type ToolRow,
 } from '@neurouter/shared';
@@ -157,6 +157,29 @@ function mergeEntry(a: Entry | undefined, b: Entry | undefined): Entry {
   const out: Entry = { ...(a ?? {}), ...(b ?? {}) };
   if (a?.response || b?.response) out.response = { ...(a?.response ?? {}), ...(b?.response ?? {}) };
   if (a?.risk || b?.risk) out.risk = { ...(a?.risk ?? {}), ...(b?.risk ?? {}) };
+  return out;
+}
+
+/**
+ * The draft's response path warnings (the compiler's `overlay_response_path`, approximated): a path whose first key
+ * is not a field of the tool (per item on lists), and `strict` without `include`.
+ */
+export function responseLint(s: ServerState): Diagnostic[] {
+  const out: Diagnostic[] = [];
+  for (const t of s.tools) {
+    const key = keyOf(t);
+    const r = effectiveEntry(s, key, true).response;
+    if (!r) continue;
+    const names = new Set(fieldsFor(t).map(([f]) => f));
+    const sel = `tools["${key}"].response`;
+    for (const [kind, paths] of [['include', r.include ?? []], ['exclude', r.exclude ?? []], ['redact', r.redact ?? []], ['flatten', Object.keys(r.flatten ?? {})]] as const) {
+      for (const p of paths) {
+        const first = p.replace(/^\[\]\.?/, '').split(/[.[]/)[0] ?? '';
+        if (first && !names.has(first)) out.push({ severity: 'warning', code: 'overlay_response_path', message: `${key}: response.${kind} "${p}" matches nothing in the response of ${t.name}; fields there: ${[...names].slice(0, 8).join(', ')}`, overlayPath: `${sel}.${kind}` });
+      }
+    }
+    if (r.strict && !r.include?.length) out.push({ severity: 'warning', code: 'overlay_response_strict', message: `${key}: response.strict has no effect without response.include (strict makes include the most a call can return)`, overlayPath: `${sel}.strict` });
+  }
   return out;
 }
 

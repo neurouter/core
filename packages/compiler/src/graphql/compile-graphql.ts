@@ -27,6 +27,7 @@ import {
   type GraphQLOutputType,
   type GraphQLSchema,
 } from 'graphql';
+import { Kind, parse as parseGraphql, type SelectionNode, type SelectionSetNode } from 'graphql';
 import { isCredentialOperation, type Diagnostic, type GraphqlBinding, type JsonSchema, type ToolDef } from '@neurouter/shared';
 import { toToolName, uniquify, destructiveVerb } from '../naming.js';
 import { OMITTED_KEY } from '../openapi/schema.js';
@@ -733,7 +734,7 @@ function addPath(tree: FieldTree, t: GraphQLNamedType, segments: string[]): bool
  * selected. Null when no path names a field (the caller
  * keeps the default document); `unknown` lists the paths that name none.
  */
-export function documentForFields(schema: GraphQLSchema, binding: GraphqlBinding, opName: string, fields: readonly string[]): { document: string; unknown: string[] } | null {
+export function documentForFields(schema: GraphQLSchema, binding: GraphqlBinding, opName: string, fields: readonly string[], limits: DocumentLimits = {}): { document: string; unknown: string[] } | null {
   const root = binding.operationType === 'query' ? schema.getQueryType() : schema.getMutationType();
   const field = root?.getFields()[binding.resultPath[0] ?? ''];
   if (!field) return null;
@@ -742,6 +743,7 @@ export function documentForFields(schema: GraphQLSchema, binding: GraphqlBinding
   const top: FieldTree = {};
   let itemType: GraphQLNamedType = named;
   let items: FieldTree = top;
+  let itemsAt: string[] = [];
   const resultIsList = isListType(isNonNullType(field.type) ? field.type.ofType : field.type);
   if (!resultIsList && isListWrapper(named)) {
     const wrapper = named as GraphQLObjectType;
@@ -755,14 +757,17 @@ export function documentForFields(schema: GraphQLSchema, binding: GraphqlBinding
       const edge = getNamedType(wrapper.getFields().edges!.type) as GraphQLObjectType;
       if (connectionList(wrapper) === 'nodes') {
         items = top.nodes = {};
+        itemsAt = ['nodes'];
         itemType = getNamedType(edge.getFields().node!.type);
       } else {
         items = top.edges = {};
+        itemsAt = ['edges'];
         itemType = edge;
       }
     } else {
       const list = Object.values(wrapper.getFields()).find((f) => isObjectList(f.type))!;
       items = top[list.name] = {};
+      itemsAt = [list.name];
       itemType = getNamedType(list.type);
     }
   }
@@ -784,5 +789,146 @@ export function documentForFields(schema: GraphQLSchema, binding: GraphqlBinding
     else unknown.push(path);
   }
   if (!added) return null;
+  // the overlay's limits: never select excluded/redacted paths; with `response.strict`, the rows stay inside `include`
+  if (limits.within?.length) {
+    let allowed: KeyNode | undefined = keyTree(limits.within);
+    for (const k of itemsAt) {
+      if (!allowed || allowed.leaf) break;
+      allowed = allowed.kids.get(k);
+    }
+    if (!allowed) return null;
+    if (!allowed.leaf) {
+      const kept = intersectTree(items, allowed);
+      for (const k of Object.keys(items)) delete items[k];
+      Object.assign(items, kept);
+    }
+  }
+  for (const p of limits.omit ?? []) {
+    const keys = overlayKeys(p);
+    if (keys) removeKeys(top, keys);
+  }
+  let rows: FieldTree | undefined = top;
+  for (const k of itemsAt) rows = rows?.[k];
+  if (!rows || Object.keys(rows).length === 0 || Object.keys(top).length === 0) return null;
   return { document: buildDocument(binding.operationType, opName, field, printTree(top, '  ')), unknown };
+}
+
+/** What a `documentForFields` document may select, as overlay response paths on the tool's result (`nodes[].name`, `name`). */
+export interface DocumentLimits {
+  /** paths never selected (`exclude`, `redact`) */
+  omit?: readonly string[];
+  /** with `response.strict`: the rows select only these (`include`) */
+  within?: readonly string[];
+}
+
+interface KeyNode {
+  leaf: boolean;
+  kids: Map<string, KeyNode>;
+}
+
+/** An overlay path as selection keys (lists are transparent in a selection set: `nodes[].name` → nodes, name). */
+function overlayKeys(path: string): string[] | null {
+  const keys = path.replace(/\[\]/g, '.').split('.').filter(Boolean);
+  return keys.length && keys.every((k) => /^[_A-Za-z][_0-9A-Za-z]*$/.test(k)) ? keys : null;
+}
+
+function keyTree(paths: readonly string[]): KeyNode {
+  const root: KeyNode = { leaf: false, kids: new Map() };
+  for (const p of paths) {
+    const keys = overlayKeys(p);
+    if (!keys) continue;
+    let cur = root;
+    for (const k of keys) {
+      let n = cur.kids.get(k);
+      if (!n) cur.kids.set(k, (n = { leaf: false, kids: new Map() }));
+      cur = n;
+    }
+    cur.leaf = true;
+  }
+  return root;
+}
+
+/** The part of a selection inside the allowed paths (an object selection that keeps nothing is dropped). */
+function intersectTree(tree: FieldTree, allowed: KeyNode): FieldTree {
+  const out: FieldTree = {};
+  for (const [k, sub] of Object.entries(tree)) {
+    const a = allowed.kids.get(k);
+    if (!a) continue;
+    if (a.leaf) out[k] = sub;
+    else if (Object.keys(sub).length) {
+      const kept = intersectTree(sub, a);
+      if (Object.keys(kept).length) out[k] = kept;
+    }
+  }
+  return out;
+}
+
+/** Removes a selection path; object selections left empty are removed too (a selection set cannot be empty). */
+function removeKeys(tree: FieldTree, keys: string[]): void {
+  const trail: Array<[FieldTree, string]> = [];
+  let cur: FieldTree | undefined = tree;
+  for (const k of keys.slice(0, -1)) {
+    if (!cur?.[k]) return;
+    trail.push([cur, k]);
+    cur = cur[k];
+  }
+  const last = keys[keys.length - 1]!;
+  if (!cur || !(last in cur)) return;
+  delete cur[last];
+  for (let i = trail.length - 1; i >= 0; i--) {
+    const [parent, k] = trail[i]!;
+    if (Object.keys(parent[k]!).length) break;
+    delete parent[k];
+  }
+}
+
+/**
+ * A tool's document without the overlay's `exclude`/`redact` paths (response paths on the result, lists transparent:
+ * `nodes[].personalId`), so the API never sends them, also when an agent asks for no `fields`. Object selections left
+ * empty are dropped; a document that would select nothing, or does not parse, is returned as it is (the response is
+ * shaped after the call either way).
+ */
+export function pruneDocument(document: string, omit: readonly string[]): string {
+  const paths = omit.map(overlayKeys).filter((k): k is string[] => k !== null);
+  if (!paths.length) return document;
+  try {
+    const ast = parseGraphql(document);
+    let changed = false;
+    const prune = (set: SelectionSetNode, ps: string[][]): SelectionSetNode | null => {
+      const out: SelectionNode[] = [];
+      for (const sel of set.selections) {
+        if (sel.kind === Kind.FIELD) {
+          const name = sel.alias?.value ?? sel.name.value;
+          const mine = ps.filter((p) => p[0] === name);
+          if (mine.some((p) => p.length === 1)) {
+            changed = true;
+            continue;
+          }
+          if (mine.length && sel.selectionSet) {
+            const sub = prune(sel.selectionSet, mine.map((p) => p.slice(1)));
+            if (!sub) changed = true;
+            else out.push(sub === sel.selectionSet ? sel : { ...sel, selectionSet: sub });
+          } else out.push(sel);
+        } else if (sel.kind === Kind.INLINE_FRAGMENT) {
+          const sub = prune(sel.selectionSet, ps);
+          if (sub) out.push(sub === sel.selectionSet ? sel : { ...sel, selectionSet: sub });
+        } else out.push(sel);
+      }
+      if (!out.length) return null;
+      return out.length === set.selections.length && out.every((x, i) => x === set.selections[i]) ? set : { ...set, selections: out };
+    };
+    const definitions = ast.definitions.map((d) => {
+      if (d.kind !== Kind.OPERATION_DEFINITION) return d;
+      const root = d.selectionSet.selections.map((sel) => {
+        if (sel.kind !== Kind.FIELD || !sel.selectionSet) return sel;
+        const sub = prune(sel.selectionSet, paths);
+        return sub && sub !== sel.selectionSet ? { ...sel, selectionSet: sub } : sub ? sel : null;
+      });
+      if (root.some((x) => x === null)) throw new Error('nothing left');
+      return { ...d, selectionSet: { ...d.selectionSet, selections: root as SelectionNode[] } };
+    });
+    return changed ? print({ ...ast, definitions }) : document;
+  } catch {
+    return document;
+  }
 }

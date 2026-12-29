@@ -62,7 +62,10 @@ export function getAll(value: unknown, segs: PathSeg[]): unknown[] {
   return cur;
 }
 
-/** Visits each parent container + key addressed by the path (for in-place edits). */
+/**
+ * Visits each parent container + key addressed by the path (for in-place edits). A plain key that meets a list
+ * applies to each item (`personalId` on a list of people), the same rule `include` follows.
+ */
 function visitParents(value: unknown, segs: PathSeg[], fn: (parent: Record<string, unknown> | unknown[], key: string | number) => void): void {
   if (segs.length === 0) return;
   const walk = (v: unknown, i: number) => {
@@ -77,6 +80,8 @@ function visitParents(value: unknown, segs: PathSeg[], fn: (parent: Record<strin
     } else if (isObj(v) && s.key in v) {
       if (last) fn(v, s.key);
       else walk(v[s.key], i + 1);
+    } else if (Array.isArray(v)) {
+      for (const item of v) walk(item, i);
     }
   };
   walk(value, 0);
@@ -130,14 +135,25 @@ export function buildIncludeTree(paths: PathSeg[][]): IncludeNode {
 /** Keeps only the included paths. Values whose shape does not match the path are kept unchanged. */
 export function project(value: unknown, tree: IncludeNode): unknown {
   if (tree.leaf) return value;
-  if (tree.each && Array.isArray(value)) return value.map((v) => project(v, tree.each!));
+  // a list: `[]` paths and plain keys (per item) both read its items
+  if (Array.isArray(value) && (tree.each || tree.keys.size > 0)) {
+    const item = !tree.each ? tree : tree.keys.size > 0 ? mergeNodes(tree.each, { leaf: false, keys: tree.keys }) : tree.each;
+    return value.map((v) => project(v, item));
+  }
   if (tree.keys.size > 0 && isObj(value)) {
     const out: Record<string, unknown> = {};
     for (const [k, child] of tree.keys) if (k in value) out[k] = project(value[k], child);
     return out;
   }
-  if (tree.keys.size > 0 && Array.isArray(value) && !tree.each) return value.map((v) => project(v, tree));
   return value;
+}
+
+function mergeNodes(a: IncludeNode, b: IncludeNode): IncludeNode {
+  const out: IncludeNode = { leaf: a.leaf || b.leaf, keys: new Map(a.keys) };
+  const each = a.each && b.each ? mergeNodes(a.each, b.each) : (a.each ?? b.each);
+  if (each) out.each = each;
+  for (const [k, n] of b.keys) out.keys.set(k, out.keys.has(k) ? mergeNodes(out.keys.get(k)!, n) : n);
+  return out;
 }
 
 export function includePaths(value: unknown, paths: string[]): unknown {

@@ -160,7 +160,9 @@ export function v2InputSchema(t: ToolDef, defaultFields?: string[], opts: { wher
     const s = propsOf(t)[plan.size.arg] ?? {};
     props[plan.names.limit] = { ...pick(s, ['type', 'minimum', 'maximum', 'default']), type: s.type ?? 'integer', description: 'Items per page.' };
   }
-  const def = defaultFields?.length ? ` Default: ${defaultFields.slice(0, 8).join(', ')}${defaultFields.length > 8 ? ', …' : ''}.` : '';
+  const shown = defaultFields?.length ? `${defaultFields.slice(0, 8).join(', ')}${defaultFields.length > 8 ? ', …' : ''}` : '';
+  // `response.strict`: the overlay include is the most the tool returns, not only the default
+  const def = shown ? (t.shaping?.strict ? ` Only these are available: ${shown}.` : ` Default: ${shown}.`) : '';
   props[plan.names.fields] = { type: 'array', items: { type: 'string' }, maxItems: 50, description: `Return only these fields (dot paths${plan.list ? ', per item' : ''}, e.g. ["id","customer.name"]).${def}` };
   if (plan.names.where && opts.where) props[plan.names.where] = whereSchema();
   if (plan.names.dryRun) props[plan.names.dryRun] = { type: 'boolean', description: 'true: return the plan (target, effect, reversible) without changing anything.' };

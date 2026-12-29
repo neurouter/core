@@ -47,7 +47,7 @@ import { clippedView, isListTool, listView, untrustedPaths, type ListPaging } fr
 import { CursorError, isNeurouterCursor, type CursorBinding, type CursorCodec, type CursorPayload } from '../paging/cursor.js';
 import { projectFields } from '../paging/fields.js';
 import { joinHints } from '../envelope/hint.js';
-import { checkFields, fieldsHint, fitList, listMarks, sizeMaximum, type FieldsCheck, type ListFit } from '../paging/fit.js';
+import { checkFields, fieldsHint, fitList, includeAsFields, insideFields, limitCheck, listMarks, sizeMaximum, strictInclude, type FieldsCheck, type ListFit } from '../paging/fit.js';
 import { applyWhere, listFiltersOn, pageFilter, whereHint, type Where, type WhereResult } from '../paging/where.js';
 import { BUDGET } from '../envelope/types.js';
 import { applyPosition, boundArgs, itemsOf, nextSignals, pagingPlan, splitArgs, type NextSignals, type PagingPlan } from '../paging/plan.js';
@@ -519,6 +519,21 @@ export class Pipeline {
       step('arguments', 'fail', own.issues.map((i) => i.path).join(', '));
       const bad = new Set(own.issues.map((i) => i.path.slice(1)));
       return fail('allowed', 'invalid_args', 'invalid_args', `Invalid arguments for ${tool.name}: ${own.issues.map((i) => `${i.path.slice(1)} ${i.message}`).join('; ')}`, { errors: own.issues.map((i) => i.message).join('; ') }, { spec: { issues: own.issues, next: [{ tool: tool.name, args: Object.fromEntries(Object.entries(rawArgs).filter(([k]) => !bad.has(k))) }] } });
+    }
+    // `response.strict`: `where` may filter only on fields inside the overlay's include. Decided from the overlay alone,
+    // before the API is called, so the answer never depends on the data (no side channel on hidden fields)
+    const ceiling = strictInclude(tool);
+    if (ceiling && own?.where && plan) {
+      const allowed = includeAsFields(tool, ceiling, plan.list, plan.listKey);
+      const outside = Object.keys(own.where).filter((w) => !insideFields(w, allowed));
+      if (outside.length) {
+        const shown = allowed.filter(Boolean);
+        const why = `${outside.join(', ')} ${outside.length > 1 ? 'are' : 'is'} outside the fields the overlay allows for ${tool.name} (${shown.slice(0, 8).join(', ')}${shown.length > 8 ? ', …' : ''})`;
+        step('arguments', 'fail', 'where outside include');
+        const whereArg = plan.names.where ?? 'where';
+        const { [whereArg]: _w, ...withoutWhere } = rawArgs;
+        return fail('allowed', 'invalid_args', 'invalid_args', `where: ${why}; ${tool.name} was not called.`, { errors: `where: ${why}` }, { spec: { text: `where: ${why}. Filter on those fields only; nothing was called.`, issues: [{ path: `/${whereArg}`, keyword: 'strict', params: { fields: outside }, message: why }], next: [{ tool: tool.name, args: withoutWhere }] } });
+      }
     }
     let position: CursorPayload | null = opts.position ?? null;
     if (own?.cursor !== undefined && plan) {
@@ -1098,7 +1113,7 @@ export class Pipeline {
       for (const p of tool.binding.resultPath) v = v && typeof v === 'object' ? (v as Record<string, unknown>)[p] : undefined;
       body = v ?? null;
     }
-    let value: unknown = body;
+    let value: unknown;
     let text: string;
     let shaped: ReturnType<typeof shapeResponse> | undefined;
     let listFit: ListFitNotes | null = null;
@@ -1110,19 +1125,21 @@ export class Pipeline {
       // and run_script's result-size limit bounds what it returns. Tool-mode results keep both limits.
       // Contract 2 `fields` replaces the overlay `include` (the default set) and is applied after shaping, on the
       // agent-visible names; a projection gets the whole 64 KB tool-mode budget.
-      // eval reference calls (ground truth) get full objects: the overlay's default projection is the agent's default, not the truth (B7)
-      const shaping = ctx.fullObjects && tool.shaping?.include ? { ...tool.shaping, include: undefined } : tool.shaping;
+      // eval reference calls (ground truth) get full objects: the overlay's default projection is the agent's default, not the truth (B7);
+      // a strict include (`response.strict`) is a ceiling, not a default: it holds for them too
+      const strict = strictInclude(tool) !== null;
+      const shaping = ctx.fullObjects && tool.shaping?.include && !strict ? { ...tool.shaping, include: undefined } : tool.shaping;
       if (own && plan?.list) {
         // contract 2, tool mode: lists are fitted without silent cuts (the agent's limit, 64 KB or the overlay maxBytes with a 24 KB floor, nested values before items)
         // with `where` and no limit, the matched items are what the agent asked for: the raised page size is its limit
         const agentLimit = agentLimitOf(plan, rawArgs) ?? whereLimit;
-        const r = this.shapeList(body, shaping, own.fields, agentLimit, own.where);
+        const r = this.shapeList(body, shaping, own.fields, agentLimit, own.where, strict);
         shaped = r.shaped;
-        listFit = r.fit ? { fit: r.fit, full: r.full, fields: r.fields, filter: r.filter, agentLimit, shaping: { ...(shaping?.maxItems !== undefined ? { maxItems: shaping.maxItems } : {}), ...(shaping?.maxBytes !== undefined ? { maxBytes: shaping.maxBytes } : {}) } } : null;
+        listFit = r.fit ? { fit: r.fit, full: r.full, fields: r.fields && limitCheck(r.fields, tool, true, plan.listKey), filter: r.filter, agentLimit, shaping: { ...(shaping?.maxItems !== undefined ? { maxItems: shaping.maxItems } : {}), ...(shaping?.maxBytes !== undefined ? { maxBytes: shaping.maxBytes } : {}) } } : null;
       } else if (own?.fields) {
-        const r = this.shapeFields(body, tool, own.fields, false, shaping);
+        const r = this.shapeFields(body, tool, own.fields, false, shaping, strict);
         shaped = r;
-        fieldsNote = r.check;
+        fieldsNote = r.check && limitCheck(r.check, tool, false);
       } else shaped = shapeResponse(body, shaping, ctx.via === 'script' ? { limits: false } : { maxBytes: 64 * 1024 });
       value = shaped.value;
       if (shaped.truncated) {
@@ -1133,8 +1150,10 @@ export class Pipeline {
       }
       step('response', 'pass', shaped.truncated ? 'truncated' : undefined);
     } catch (err) {
-      this.d.log.warn({ err, tool: tool.name }, 'response shaping failed; returning the raw result');
-      step('response', 'skip', 'shaping failed');
+      // fail closed: the raw result may hold what the overlay excludes, redacts or keeps out (strict)
+      this.d.log.warn({ err, tool: tool.name }, 'response shaping failed; the result is withheld');
+      step('response', 'fail', 'shaping failed');
+      return fail(decision, 'tool_error', 'internal_error', `Neurouter could not shape the result of ${tool.name} (an internal error, not the API); the result is withheld.`, { detail: 'response shaping failed' }, { audit: upstreamMeta });
     }
     text = compactJson(value);
     if (shaped?.truncated) {
@@ -1195,12 +1214,13 @@ export class Pipeline {
   }
 
   /**
-   * Shaping with a `fields` projection: shaped without `include` or limits, projected, then cut to the limits. `check`:
-   * paths that match nothing are named; when none matches, the default shaping is returned instead of `{}`.
+   * Shaping with a `fields` projection: shaped without `include` (with it when `strict`: include is a ceiling) or limits,
+   * projected, then cut to the limits. `check`: paths that match nothing are named; when none matches, the default
+   * shaping is returned instead of `{}`.
    */
-  private shapeFields(body: unknown, tool: ToolDef, fields: string[], list: boolean, shaping: ToolDef['shaping'] = tool.shaping): ReturnType<typeof shapeResponse> & { check: (FieldsCheck & { fellBack: boolean }) | null } {
-    const { include: _i, maxItems, maxBytes, ...rest } = shaping ?? {};
-    const base = shapeResponse(body, rest, { limits: false });
+  private shapeFields(body: unknown, tool: ToolDef, fields: string[], list: boolean, shaping: ToolDef['shaping'] = tool.shaping, strict = false): ReturnType<typeof shapeResponse> & { check: (FieldsCheck & { fellBack: boolean }) | null } {
+    const { include, maxItems, maxBytes, ...rest } = shaping ?? {};
+    const base = shapeResponse(body, strict ? { ...rest, include } : rest, { limits: false });
     const c = checkFields(fields, base.value, list);
     if (c.missing.length && c.missing.length === c.fields.length) return { ...shapeResponse(body, shaping, { maxBytes: 64 * 1024 }), check: { ...c, fellBack: true } };
     const projected = projectFields(base.value, c.fields, list);
@@ -1212,14 +1232,15 @@ export class Pipeline {
    * agent's limit over the overlay maxItems (up to the ceiling), a byte budget of 64 KB (or the overlay maxBytes, raised
    * to at least 24 KB), large nested values left out before items. `shaped.truncated` is set only when items were cut (the stored rest pages on).
    * `where` filters first, on the items as the agent sees them (shaping without the default projection), so the counts
-   * are of whole items and a field the response does not show by default can still be filtered on.
+   * are of whole items and a field the response does not show by default can still be filtered on. `strict`
+   * (`response.strict`): `include` is a ceiling, so `where` and `fields` read the items with it applied.
    */
-  private shapeList(body: unknown, shaping: ToolDef['shaping'], fields: string[] | undefined, agentLimit: number | undefined, where?: Where): { shaped: ReturnType<typeof shapeResponse>; fit: ListFit | null; full: unknown; fields: (FieldsCheck & { fellBack: boolean }) | null; filter: WhereResult | null } {
+  private shapeList(body: unknown, shaping: ToolDef['shaping'], fields: string[] | undefined, agentLimit: number | undefined, where?: Where, strict = false): { shaped: ReturnType<typeof shapeResponse>; fit: ListFit | null; full: unknown; fields: (FieldsCheck & { fellBack: boolean }) | null; filter: WhereResult | null } {
     const { maxItems, maxBytes, ...rest } = shaping ?? {};
     let filter: WhereResult | null = null;
     if (where) {
       const { include: _w, ...view } = rest;
-      filter = applyWhere(body, shapeResponse(body, view, { limits: false }).value, where);
+      filter = applyWhere(body, shapeResponse(body, strict ? rest : view, { limits: false }).value, where);
       if (filter) body = filter.body;
     }
     let full: unknown;
@@ -1227,7 +1248,7 @@ export class Pipeline {
     let check: (FieldsCheck & { fellBack: boolean }) | null = null;
     if (fields?.length) {
       const { include: _i, ...noInclude } = rest;
-      const base = shapeResponse(body, noInclude, { limits: false }).value;
+      const base = shapeResponse(body, strict ? rest : noInclude, { limits: false }).value;
       const c = checkFields(fields, base, true);
       if (c.missing.length && c.missing.length === c.fields.length) {
         // no item has any of the fields: the default fields, and say so (not a list of empty objects)

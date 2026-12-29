@@ -1,14 +1,17 @@
-import { useState, type ReactNode } from 'react';
-import { ChevronRightIcon, RotateCcwIcon, XIcon } from 'lucide-react';
-import type { OverlayPatchOp, OverlayToolEntry, OverlayToolField, ToolDetail } from '@/contract';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useQueryClient } from '@tanstack/react-query';
+import { ChevronRightIcon, PlusIcon, RotateCcwIcon, TriangleAlertIcon, XIcon } from 'lucide-react';
+import type { Diagnostic, OverlayPatchOp, OverlayToolEntry, OverlayToolField, ToolDetail } from '@/contract';
 import { Pill } from '@/components/status/status';
 import { Checkbox } from '@/components/ui/checkbox';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Switch } from '@/components/ui/switch';
+import { Textarea } from '@/components/ui/textarea';
+import { toolQuery, type PatchInput } from '@/features/tools/queries';
 import { useDebouncedSave, useServerState } from '@/hooks/use-debounced-save';
 import { cn } from '@/lib/utils';
-import { RISK_FIELDS, RISK_LABEL, argRows, couplingNote, effectiveRisk, hideBlockedReason, nextRisk, parseDefault, pruneArgs, riskState, withKey, type ArgRow, type RiskField, type TriState } from './form-model';
+import { RISK_FIELDS, RISK_LABEL, argRows, couplingNote, effectiveRisk, hideBlockedReason, includesField, nextRisk, parseDefault, pruneArgs, pruneResponse, responseDiagnostics, responseFieldsOf, responsePathProblem, riskState, withKey, type ArgRow, type OverlayResponseValue, type RiskField, type TriState } from './form-model';
 
 type Send = (ops: OverlayPatchOp[]) => void;
 interface SectionProps {
@@ -321,6 +324,336 @@ export function TagsEditor({ tool, entry, send, disabled }: SectionProps) {
   );
 }
 
+/* ------------------------------------------------------------------ response */
+
+/**
+ * The overlay's `response` (what agents receive) and, on GraphQL tools, the selection: field quick picks, include /
+ * exclude / redact path lists, strict, flatten, item and byte caps. Every change sends the whole `response` value
+ * (a `set`; an empty one is an `unset`). `diagnostics`: the draft's validation, for the path warnings.
+ */
+export function ResponseEditor({ tool, entry, send, edit, disabled, diagnostics = [], inherited = [] }: SectionProps & { edit?: (input: PatchInput) => Promise<unknown>; diagnostics?: readonly Diagnostic[]; inherited?: readonly string[] }) {
+  const r = useSerializedResponse(tool, entry, send, edit);
+  const view = r.view;
+  const { list, fields } = responseFieldsOf(tool);
+  const include = view.include ?? [];
+  const redact = view.redact ?? [];
+  const warnings = responseDiagnostics(diagnostics, tool.key);
+  const strictLocked = include.length === 0 && !view.strict && inherited.length === 0;
+  const strictHelp =
+    include.length > 0
+      ? 'Agents cannot ask for fields outside include: not with fields, where or scripts, and GraphQL queries stay inside it.'
+      : inherited.length
+        ? `This entry has no include of its own: strict uses the include of ${inherited.join(', ')} when that rule sets one, and limits nothing otherwise.`
+        : view.strict
+          ? 'This entry has no include: strict limits nothing until there is one (here or in a broader rule).'
+          : 'Add include paths first: strict limits calls to them.';
+  return (
+    <Section
+      id="response-title"
+      title="Response"
+      hint={`What agents receive. Paths are dot paths${list ? '; on this list a plain key applies to each item (id = [].id)' : ''}. Include keeps only the listed fields, exclude removes fields, redact replaces values.`}
+    >
+      <div className="flex items-center gap-2">
+        <span className="flex-1 text-[13px] font-medium">Fields{list ? ' (per item)' : ''}</span>
+        <OverrideMark changed={entry.response !== undefined} label="response" disabled={disabled} onReset={() => r.reset()} />
+      </div>
+      {fields.length ? (
+        <ul className="flex flex-col gap-1 font-mono text-[13px]" aria-label="Response fields">
+          {fields.map((f) => {
+            const on = include.length === 0 || includesField(include, f.path, list);
+            const secret = includesField(redact, f.path, list);
+            return (
+              <li key={f.path} className="flex items-center gap-2 py-0.5">
+                <Checkbox
+                  checked={on}
+                  disabled={disabled}
+                  aria-label={`Keep ${f.path}`}
+                  onCheckedChange={(v) =>
+                    r.update((cur) => {
+                      const inc = cur.include ?? [];
+                      const base = inc.length ? inc : fields.map((x) => x.path);
+                      return { ...cur, include: v ? (includesField(base, f.path, list) ? base : [...base, f.path]) : base.filter((x) => x !== f.path && x !== `[].${f.path}`) };
+                    })
+                  }
+                />
+                <span className="flex-1">{f.path}</span>
+                <span className="font-sans text-xs text-muted-foreground">{f.type}</span>
+                <button
+                  type="button"
+                  disabled={disabled}
+                  aria-pressed={secret}
+                  aria-label={`Mark ${f.path} secret`}
+                  onClick={() =>
+                    r.update((cur) => {
+                      const red = cur.redact ?? [];
+                      return { ...cur, redact: includesField(red, f.path, list) ? red.filter((x) => x !== f.path && x !== `[].${f.path}`) : [...red, f.path] };
+                    })
+                  }
+                  className={cn('rounded-full px-2 py-px font-sans text-[11.5px]', secret ? 'bg-destructive-muted text-destructive' : 'border text-muted-foreground')}
+                >
+                  secret
+                </button>
+              </li>
+            );
+          })}
+        </ul>
+      ) : (
+        <span className="text-[13px] text-muted-foreground">The spec does not describe the response fields; add paths below.</span>
+      )}
+      <PathList id="resp-include" label="Include" hint="Only these fields reach the agent (its default view)." paths={include} disabled={disabled} onAdd={(p) => r.update((cur) => ({ ...cur, include: [...new Set([...(cur.include ?? []), p])] }))} onRemove={(p) => r.update((cur) => ({ ...cur, include: (cur.include ?? []).filter((x) => x !== p) }))} />
+      <div className="flex flex-col gap-0.5">
+        <label className="inline-flex items-center gap-2 text-[13.5px]">
+          <Switch checked={!!view.strict} disabled={disabled || strictLocked} aria-describedby="resp-strict-help" onCheckedChange={(v) => r.update((cur) => ({ ...cur, strict: v }))} /> Strict: include is the most a call returns
+        </label>
+        <span id="resp-strict-help" className="text-[12.5px] text-muted-foreground">
+          {strictHelp}
+        </span>
+      </div>
+      <PathList id="resp-exclude" label="Exclude" hint="Removed from every response, also when an agent asks for them." paths={view.exclude ?? []} disabled={disabled} onAdd={(p) => r.update((cur) => ({ ...cur, exclude: [...new Set([...(cur.exclude ?? []), p])] }))} onRemove={(p) => r.update((cur) => ({ ...cur, exclude: (cur.exclude ?? []).filter((x) => x !== p) }))} />
+      <PathList id="resp-redact" label="Redact" hint="Values replaced with a redaction marker (also when flatten moves them)." paths={redact} disabled={disabled} onAdd={(p) => r.update((cur) => ({ ...cur, redact: [...new Set([...(cur.redact ?? []), p])] }))} onRemove={(p) => r.update((cur) => ({ ...cur, redact: (cur.redact ?? []).filter((x) => x !== p) }))} />
+      <FlattenEditor
+        flatten={view.flatten ?? {}}
+        disabled={disabled}
+        onAdd={(path, name) => r.update((cur) => ({ ...cur, flatten: { ...(cur.flatten ?? {}), [path]: name } }))}
+        onRemove={(path) => r.update((cur) => ({ ...cur, flatten: Object.fromEntries(Object.entries(cur.flatten ?? {}).filter(([k]) => k !== path)) }))}
+      />
+      <LimitsEditor r={view} list={list} disabled={disabled} update={r.update} />
+      {tool.binding.type === 'graphql' ? <GraphqlSelectionField tool={tool} entry={entry} send={send} disabled={disabled} /> : null}
+      {warnings.length ? (
+        <ul aria-label="Response warnings" className="flex flex-col gap-1">
+          {warnings.map((d, i) => (
+            <li key={i} className="flex items-start gap-1.5 rounded-lg border border-warning/40 bg-warning-muted px-2.5 py-1.5 text-[12.5px]">
+              <TriangleAlertIcon aria-hidden="true" className="mt-0.5 size-3.5 shrink-0" />
+              <span>{d.message}</span>
+            </li>
+          ))}
+        </ul>
+      ) : null}
+    </Section>
+  );
+}
+
+type ResponseUpdate = (fn: (cur: OverlayResponseValue) => OverlayResponseValue) => void;
+
+/**
+ * Edits of the whole `response` field, one at a time: each edit is a change (`fn`) applied to the value the previous
+ * edit saved, not to the props at click time, so quick edits (two redacts, a debounced cap) don't overwrite each
+ * other. After a draft conflict the change is applied again to the draft as it is now. The view shows the edits at
+ * once and follows the server again when nothing is pending.
+ */
+function useSerializedResponse(tool: ToolDetail, entry: OverlayToolEntry, send: Send, edit?: (input: PatchInput) => Promise<unknown>): { view: OverlayResponseValue; update: ResponseUpdate; reset: () => void } {
+  const server: OverlayResponseValue = entry.response ?? {};
+  const serverKey = JSON.stringify(server);
+  const qc = useQueryClient();
+  const [view, setView] = useState(server);
+  const confirmed = useRef(server);
+  const pending = useRef(0);
+  const chain = useRef<Promise<void>>(Promise.resolve());
+  useEffect(() => {
+    if (pending.current) return;
+    confirmed.current = JSON.parse(serverKey) as OverlayResponseValue;
+    setView(confirmed.current);
+  }, [serverKey]);
+  const opFor = (next: OverlayResponseValue): OverlayPatchOp => {
+    const p = pruneResponse(next);
+    return p ? setOp(tool, 'response', p) : unsetOp(tool, 'response');
+  };
+  const run = (fn: (cur: OverlayResponseValue) => OverlayResponseValue) => async () => {
+    let next = fn(confirmed.current);
+    if (!edit) {
+      send([opFor(next)]);
+      confirmed.current = next;
+      return;
+    }
+    await edit(async (fresh) => {
+      if (fresh) {
+        const t = await qc.fetchQuery({ ...toolQuery(tool.id), staleTime: 0 });
+        next = fn(t.overlayEntry?.response ?? {});
+      }
+      return [opFor(next)];
+    });
+    confirmed.current = next;
+  };
+  const enqueue = (job: () => Promise<void>) => {
+    pending.current++;
+    chain.current = chain.current
+      .then(job)
+      .catch(() => undefined)
+      .finally(() => {
+        pending.current--;
+        if (!pending.current) setView(confirmed.current);
+      });
+  };
+  return {
+    view,
+    update: (fn) => {
+      setView((v) => fn(v));
+      enqueue(run(fn));
+    },
+    reset: () => {
+      setView({});
+      enqueue(async () => {
+        if (edit) await edit([unsetOp(tool, 'response')]);
+        else send([unsetOp(tool, 'response')]);
+        confirmed.current = {};
+      });
+    },
+  };
+}
+
+/** An editable list of response paths: chips with remove buttons and an input that adds on Enter. */
+function PathList({ id, label, hint, paths, disabled, onAdd, onRemove }: { id: string; label: string; hint: string; paths: string[]; disabled: boolean; onAdd: (p: string) => void; onRemove: (p: string) => void }) {
+  const [text, setText] = useState('');
+  const [error, setError] = useState<string | null>(null);
+  const add = () => {
+    const p = text.trim();
+    const problem = responsePathProblem(p);
+    setError(problem);
+    if (problem) return;
+    onAdd(p);
+    setText('');
+  };
+  return (
+    <div className="flex flex-col gap-1">
+      <span id={`${id}-label`} className="text-[13px] font-medium">
+        {label}
+      </span>
+      <div className="flex flex-wrap items-center gap-1.5" role="group" aria-labelledby={`${id}-label`}>
+        {paths.map((p) => (
+          <Pill key={p} tone="brand">
+            <span className="font-mono">{p}</span>
+            <button type="button" disabled={disabled} aria-label={`Remove ${p} from ${label.toLowerCase()}`} onClick={() => onRemove(p)}>
+              <XIcon aria-hidden="true" className="size-3" />
+            </button>
+          </Pill>
+        ))}
+        <Input
+          aria-label={`Add a path to ${label.toLowerCase()}`}
+          aria-invalid={error ? true : undefined}
+          aria-describedby={`${id}-help`}
+          value={text}
+          disabled={disabled}
+          placeholder="+ path"
+          onChange={(e) => setText(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key !== 'Enter' || !text.trim()) return;
+            e.preventDefault();
+            add();
+          }}
+          className="h-7 w-40 font-mono text-[12.5px]"
+        />
+      </div>
+      <span id={`${id}-help`} role={error ? 'alert' : undefined} className={cn('text-[12px]', error ? 'text-destructive' : 'text-muted-foreground')}>
+        {error ?? hint}
+      </span>
+    </div>
+  );
+}
+
+/** `flatten`: a nested value moved up under a new name (`user.login` → `author`). */
+function FlattenEditor({ flatten, disabled, onAdd, onRemove }: { flatten: Record<string, string>; disabled: boolean; onAdd: (path: string, name: string) => void; onRemove: (path: string) => void }) {
+  const [path, setPath] = useState('');
+  const [name, setName] = useState('');
+  const [error, setError] = useState<string | null>(null);
+  const add = () => {
+    const problem = responsePathProblem(path) ?? (/^[A-Za-z_][A-Za-z0-9_]*$/.test(name.trim()) ? null : 'Name the new field (letters, digits, _)');
+    setError(problem);
+    if (problem) return;
+    onAdd(path.trim(), name.trim());
+    setPath('');
+    setName('');
+  };
+  return (
+    <div className="flex flex-col gap-1">
+      <span id="resp-flatten-label" className="text-[13px] font-medium">
+        Flatten
+      </span>
+      <ul aria-labelledby="resp-flatten-label" className="flex flex-col gap-1">
+        {Object.entries(flatten).map(([p, n]) => (
+          <li key={p} className="flex items-center gap-1.5 font-mono text-[12.5px]">
+            <span>{p}</span>
+            <span aria-hidden="true" className="text-muted-foreground">→</span>
+            <span className="sr-only">becomes</span>
+            <span>{n}</span>
+            <button type="button" disabled={disabled} aria-label={`Remove flatten ${p}`} onClick={() => onRemove(p)} className="text-muted-foreground hover:text-destructive disabled:opacity-50">
+              <XIcon aria-hidden="true" className="size-3" />
+            </button>
+          </li>
+        ))}
+      </ul>
+      <div className="flex flex-wrap items-center gap-1.5">
+        <Input aria-label="Flatten path" value={path} disabled={disabled} placeholder="user.login" onChange={(e) => setPath(e.target.value)} className="h-7 w-36 font-mono text-[12.5px]" />
+        <span aria-hidden="true" className="text-muted-foreground">→</span>
+        <Input aria-label="Flatten to field" value={name} disabled={disabled} placeholder="author" onChange={(e) => setName(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); add(); } }} className="h-7 w-28 font-mono text-[12.5px]" />
+        <button type="button" disabled={disabled || !path.trim()} onClick={add} className="inline-flex h-7 items-center gap-1 rounded-lg border border-dashed border-brand-border px-2 text-[12.5px] text-primary disabled:opacity-50">
+          <PlusIcon aria-hidden="true" className="size-3.5" /> Add
+        </button>
+      </div>
+      <span role={error ? 'alert' : undefined} className={cn('text-[12px]', error ? 'text-destructive' : 'text-muted-foreground')}>
+        {error ?? 'Moves a nested value up under a new name and drops the original.'}
+      </span>
+    </div>
+  );
+}
+
+function LimitsEditor({ r, list, disabled, update }: { r: OverlayResponseValue; list: boolean; disabled: boolean; update: ResponseUpdate }) {
+  const items = r.maxItems ? String(r.maxItems) : '';
+  const bytes = r.maxBytes ? String(r.maxBytes) : '';
+  const [maxItems, setMaxItems] = useServerState(items);
+  const [maxBytes, setMaxBytes] = useServerState(bytes);
+  useDebouncedSave(maxItems, items, 600, (v) => {
+    const n = Number(v);
+    if (!v) update((cur) => ({ ...cur, maxItems: undefined }));
+    else if (Number.isInteger(n) && n >= 1 && n <= 10_000) update((cur) => ({ ...cur, maxItems: n }));
+  });
+  useDebouncedSave(maxBytes, bytes, 600, (v) => {
+    const n = Number(v);
+    if (!v) update((cur) => ({ ...cur, maxBytes: undefined }));
+    else if (Number.isInteger(n) && n >= 256 && n <= 16 * 1024 * 1024) update((cur) => ({ ...cur, maxBytes: n }));
+  });
+  const bytesBad = maxBytes !== '' && (Number(maxBytes) < 256 || Number(maxBytes) > 16 * 1024 * 1024);
+  return (
+    <div className="flex flex-col gap-1 border-t pt-2.5">
+      <div className="flex flex-wrap items-center gap-4 text-[13.5px]">
+        {list ? (
+          <label className="inline-flex items-center gap-2">
+            Max list items
+            <Input aria-label="Max list items" inputMode="numeric" value={maxItems} disabled={disabled} onChange={(e) => setMaxItems(e.target.value.replace(/\D/g, ''))} className="h-7 w-16" placeholder="none" />
+          </label>
+        ) : null}
+        <label className="inline-flex items-center gap-2">
+          Max bytes
+          <Input aria-label="Max response bytes" inputMode="numeric" value={maxBytes} disabled={disabled} aria-invalid={bytesBad ? true : undefined} onChange={(e) => setMaxBytes(e.target.value.replace(/\D/g, ''))} className="h-7 w-24" placeholder="default" />
+        </label>
+      </div>
+      <span role={bytesBad ? 'alert' : undefined} className={cn('text-[12.5px]', bytesBad ? 'text-destructive' : 'text-muted-foreground')}>
+        {bytesBad ? 'Max bytes is between 256 and 16777216.' : `${list ? 'Items beyond the cap go behind a page handle (read_result). ' : ''}Larger responses are cut to the byte cap; the rest stays readable with read_result.`}
+      </span>
+    </div>
+  );
+}
+
+/** GraphQL tools: the selection set the tool sends (`graphql.selection`), replacing the compiler's default. */
+function GraphqlSelectionField({ tool, entry, send, disabled }: SectionProps) {
+  const server = entry.graphql?.selection ?? '';
+  const [selection, setSelection] = useServerState(server);
+  useDebouncedSave(selection, server, 800, (v) => send([v.trim() ? setOp(tool, 'graphql', { selection: v }) : unsetOp(tool, 'graphql')]));
+  return (
+    <div className="flex flex-col gap-1 border-t pt-2.5">
+      <div className="flex items-center gap-2">
+        <Label htmlFor="ov-gql-selection" className="flex-1">
+          GraphQL selection
+        </Label>
+        <OverrideMark changed={entry.graphql !== undefined} label="GraphQL selection" disabled={disabled} onReset={() => { setSelection(''); send([unsetOp(tool, 'graphql')]); }} />
+      </div>
+      <Textarea id="ov-gql-selection" rows={4} value={selection} disabled={disabled} placeholder="{ id name }" onChange={(e) => setSelection(e.target.value)} aria-describedby="ov-gql-selection-help" className="font-mono text-[12.5px]" />
+      <span id="ov-gql-selection-help" className="text-[12.5px] text-muted-foreground">
+        The fields the query selects by default. Calls with fields still ask for just those, never for excluded or redacted paths.
+      </span>
+    </div>
+  );
+}
+
 /* ------------------------------------------------------------------ advanced */
 
 export function AdvancedEditor({ tool, entry, send, disabled }: SectionProps) {
@@ -343,7 +676,7 @@ export function AdvancedEditor({ tool, entry, send, disabled }: SectionProps) {
               <span className="text-[12.5px] text-muted-foreground">The read tool that names this write's target: dry-run plans and confirmations show it, and a write answers before and after.</span>
             </div>
           ) : null}
-          <span className="text-[12.5px] text-muted-foreground">Idempotency header, GraphQL selection and mock order: edit them in the YAML editor.</span>
+          <span className="text-[12.5px] text-muted-foreground">Idempotency header and mock order: edit them in the YAML editor. Response limits and the GraphQL selection are in the Response section.</span>
         </div>
       ) : null}
     </div>

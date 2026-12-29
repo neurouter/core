@@ -26,6 +26,31 @@ describe('JSONPath subset', () => {
     expect(arr).toEqual([]);
   });
 
+  it('exclude/redact: a plain key that meets a list applies to each item, as include does', () => {
+    const people = () => [{ id: 1, personalId: 'a', address: { city: 'x', street: 's' } }, { id: 2, personalId: 'b', address: { city: 'y', street: 't' } }];
+    const d = people();
+    deleteAt(d, parsePath('personalId'));
+    expect(d).toEqual([{ id: 1, address: { city: 'x', street: 's' } }, { id: 2, address: { city: 'y', street: 't' } }]);
+    const e = people();
+    deleteAt(e, parsePath('address.street'));
+    expect(e.map((p) => p.address)).toEqual([{ city: 'x' }, { city: 'y' }]);
+    const r = people();
+    replaceAt(r, parsePath('personalId'), '***');
+    expect(r.map((p) => p.personalId)).toEqual(['***', '***']);
+    // under a wrapper key, and through a nested list
+    const w = { data: people(), total: 2 };
+    deleteAt(w, parsePath('data.personalId'));
+    expect(w.data.every((p) => !('personalId' in p))).toBe(true);
+    const n = data();
+    deleteAt(n, parsePath('items.labels.c'));
+    expect(n.items[0]!.labels).toEqual([{ name: 'x' }]);
+    // the explicit form still works, and a key no item has changes nothing
+    const x = people();
+    deleteAt(x, parsePath('[].personalId'));
+    deleteAt(x, parsePath('nope'));
+    expect(x).toEqual(d);
+  });
+
   it('projects includes (root arrays, nested arrays, missing keys)', () => {
     expect(includePaths(data(), ['items[].id', 'items[].labels[].name'])).toEqual({ items: [{ id: 1, labels: [{ name: 'x' }] }, { id: 2, labels: [] }] });
     expect(includePaths([{ a: 1, b: 2 }], ['[].a'])).toEqual([{ a: 1 }]);

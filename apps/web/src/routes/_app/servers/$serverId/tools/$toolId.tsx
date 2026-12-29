@@ -15,7 +15,6 @@ import { Segmented } from '@/components/filters/segmented';
 import { PageHeader } from '@/components/layout/page-header';
 import { OutcomeBadge, Pill, WriteBadge } from '@/components/status/status';
 import { Button } from '@/components/ui/button';
-import { Checkbox } from '@/components/ui/checkbox';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Skeleton } from '@/components/ui/skeleton';
@@ -26,9 +25,9 @@ import { inboxByToolQuery } from '@/features/inbox/queries';
 import { OverlayDraftBar } from '@/features/overlays/draft-bar';
 import { EditedElsewhereBanner, ManagedByBanner, useDraftWatch } from '@/features/overlays/draft-status';
 import { firstSentence, inheritedRules, nameProblem, yamlBlock } from '@/features/overlays/form-model';
-import { AdvancedEditor, ArgsEditor, DeprecatedField, OverrideMark, RiskEditor, TagsEditor, TitleField } from '@/features/overlays/tool-form';
+import { AdvancedEditor, ArgsEditor, DeprecatedField, OverrideMark, ResponseEditor, RiskEditor, TagsEditor, TitleField } from '@/features/overlays/tool-form';
 import { tasksQuery } from '@/features/tasks/queries';
-import { draftQuery, overlayDiffQuery, overlayImpactQuery, overlayPreviewQuery, searchPreviewQuery, toolByKeyQuery, toolQuery, toolUsageQuery, toolsQuery, usePatchDraft } from '@/features/tools/queries';
+import { draftQuery, overlayDiffQuery, overlayImpactQuery, overlayPreviewQuery, searchPreviewQuery, toolByKeyQuery, toolQuery, toolUsageQuery, toolsQuery, usePatchDraft, type PatchInput } from '@/features/tools/queries';
 import { useDebouncedSave, useServerState } from '@/hooks/use-debounced-save';
 import { ApiError } from '@/lib/api-client';
 import { formatDuration, formatNumber, formatPercent, formatRelative } from '@/lib/format';
@@ -62,13 +61,6 @@ export function descriptionHints(description: string, name: string, siblings: st
   if (name.startsWith('search_') && !/\bby\b/.test(d)) out.push('Doesn’t say which fields are searched');
   if (/amount|price|total/i.test(d) && !/cent|minor unit|currency/i.test(d)) out.push('Missing units (cents or currency)');
   return out;
-}
-
-/** Response fields for the shaping tree, from the output schema (object or array of objects). */
-export function responseFields(t: Pick<ToolDetail, 'outputSchema'>): { path: string; type: string }[] {
-  const s = t.outputSchema as { type?: string; items?: { properties?: Record<string, { type?: string }> }; properties?: Record<string, { type?: string }> } | null;
-  const props = s?.type === 'array' ? s.items?.properties : s?.properties;
-  return Object.entries(props ?? {}).map(([path, v]) => ({ path, type: v.type ?? 'object' }));
 }
 
 /**
@@ -124,6 +116,12 @@ function ToolPage() {
     if (ops.length) patch.mutate(ops, { onError: (e) => notifyError(e, 'Could not save the change') });
   };
   const inherited = inheritedRules(t, watch.draft.data?.yaml);
+  // edits that carry a whole field and must not overwrite each other (the Response section): awaited, rebuilt on conflict
+  const edit = (input: PatchInput) =>
+    patch.mutateAsync(input).catch((e: unknown) => {
+      notifyError(e, 'Could not save the change');
+      throw e;
+    });
   return (
     <div className="flex flex-1 flex-col gap-4">
       <PageHeader
@@ -173,7 +171,7 @@ function ToolPage() {
       <div role="tabpanel" id={`panel-${tab}`} aria-labelledby={`tab-${tab}`} className="flex flex-col gap-4">
         {tab === 'definition' ? <DefinitionTab tool={t} /> : null}
         {/* keyed by build row and definition: a publish or a revert remounts the form from the server's values */}
-        {tab === 'overlay' ? <OverlayTab key={`${t.id}:${t.defHash}`} serverId={serverId} tool={t} entry={entry} send={send} disabled={gate.disabled} saving={patch.isPending} saveError={patch.error} /> : null}
+        {tab === 'overlay' ? <OverlayTab key={`${t.id}:${t.defHash}`} serverId={serverId} tool={t} entry={entry} send={send} edit={edit} inherited={inherited} disabled={gate.disabled} saving={patch.isPending} saveError={patch.error} /> : null}
         {tab === 'preview' ? <PreviewTab serverId={serverId} tool={t} /> : null}
         {tab === 'usage' ? <UsageTab serverId={serverId} tool={t} /> : null}
       </div>
@@ -210,7 +208,7 @@ function DefinitionTab({ tool }: { tool: ToolDetail }) {
 
 /* ================================================================== overlay editor */
 
-function OverlayTab({ serverId, tool, entry, send, disabled, saving, saveError }: { serverId: string; tool: ToolDetail; entry: OverlayToolEntry; send: (ops: OverlayPatchOp[]) => void; disabled: boolean; saving: boolean; saveError: unknown }) {
+function OverlayTab({ serverId, tool, entry, send, edit, inherited, disabled, saving, saveError }: { serverId: string; tool: ToolDetail; entry: OverlayToolEntry; send: (ops: OverlayPatchOp[]) => void; edit: (input: PatchInput) => Promise<unknown>; inherited: string[]; disabled: boolean; saving: boolean; saveError: unknown }) {
   const siblings = useQuery(toolsQuery(serverId, {}));
   const names = siblings.data?.items.map((x) => x.name) ?? [];
   const others = names.filter((n) => n !== tool.name && n !== entry.name);
@@ -305,7 +303,7 @@ function OverlayTab({ serverId, tool, entry, send, disabled, saving, saveError }
       <div className="flex min-w-0 flex-col gap-4">
         <RiskEditor {...props} />
         <ArgsEditor {...props} />
-        <ResponseShapingEditor serverId={serverId} tool={tool} entry={entry} send={send} disabled={disabled} />
+        <ResponseShapingEditor serverId={serverId} tool={tool} entry={entry} send={send} edit={edit} inherited={inherited} disabled={disabled} />
       </div>
     </div>
   );
@@ -369,64 +367,14 @@ function ExamplesEditor({ tool, entry, send, disabled }: { tool: ToolDetail; ent
   );
 }
 
-function ResponseShapingEditor({ serverId, tool, entry, send, disabled }: { serverId: string; tool: ToolDetail; entry: OverlayToolEntry; send: (ops: OverlayPatchOp[]) => void; disabled: boolean }) {
-  const fields = responseFields(tool);
-  const r = entry.response ?? {};
-  const include = r.include ?? fields.map((f) => f.path);
-  const redact = new Set(r.redact ?? []);
-  const isList = (tool.outputSchema as { type?: string } | null)?.type === 'array';
-  const [maxItems, setMaxItems] = useServerState(r.maxItems ? String(r.maxItems) : '');
-  useDebouncedSave(maxItems, r.maxItems ? String(r.maxItems) : '', 600, (v) => {
-    const n = Number(v);
-    send(v && Number.isInteger(n) && n >= 1 ? [{ op: 'set', selector: tool.key, field: 'response', value: { ...r, maxItems: n } }] : []);
-  });
-  const setResponse = (next: Partial<NonNullable<OverlayToolEntry['response']>>) => send([{ op: 'set', selector: tool.key, field: 'response', value: { ...r, ...next } }]);
+function ResponseShapingEditor({ serverId, tool, entry, send, edit, inherited, disabled }: { serverId: string; tool: ToolDetail; entry: OverlayToolEntry; send: (ops: OverlayPatchOp[]) => void; edit: (input: PatchInput) => Promise<unknown>; inherited: string[]; disabled: boolean }) {
   const preview = useQuery(overlayPreviewQuery(serverId, tool.name));
+  const draft = useQuery(draftQuery(serverId));
   const tk = preview.data?.tokens;
   const pct = tk && tk.sampleBefore ? Math.round((1 - tk.sampleAfter / tk.sampleBefore) * 100) : 0;
   return (
     <>
-      <section aria-labelledby="shape-title" className="flex flex-col gap-2.5 rounded-xl border bg-card p-4">
-        <h2 id="shape-title" className="text-base font-semibold">
-          Response shaping
-        </h2>
-        <span className="text-[12.5px] text-muted-foreground">Fields agents receive. Unchecked fields are removed before the response reaches the model; secret fields are redacted.</span>
-        {fields.length ? (
-          <ul className="flex flex-col gap-1 font-mono text-[13px]" aria-label="Response fields">
-            {fields.map((f) => {
-              const on = include.includes(f.path);
-              return (
-                <li key={f.path} className="flex items-center gap-2 py-1">
-                  <Checkbox checked={on} disabled={disabled} aria-label={`Keep ${f.path}`} onCheckedChange={(v) => setResponse({ include: v ? [...include, f.path] : include.filter((x) => x !== f.path) })} />
-                  <span className="flex-1">{f.path}</span>
-                  <span className="font-sans text-xs text-muted-foreground">{f.type}</span>
-                  <button
-                    type="button"
-                    disabled={disabled}
-                    aria-pressed={redact.has(f.path)}
-                    aria-label={`Mark ${f.path} secret`}
-                    onClick={() => setResponse({ redact: redact.has(f.path) ? [...redact].filter((x) => x !== f.path) : [...redact, f.path] })}
-                    className={cn('rounded-full px-2 py-px font-sans text-[11.5px]', redact.has(f.path) ? 'bg-destructive-muted text-destructive' : 'border text-muted-foreground')}
-                  >
-                    secret
-                  </button>
-                </li>
-              );
-            })}
-          </ul>
-        ) : (
-          <span className="text-[13px] text-muted-foreground">The spec does not describe the response fields.</span>
-        )}
-        {isList ? (
-          <div className="flex flex-wrap items-center gap-4 border-t pt-2.5 text-[13.5px]">
-            <label className="inline-flex items-center gap-2">
-              Max list items
-              <Input aria-label="Max list items" inputMode="numeric" value={maxItems} disabled={disabled} onChange={(e) => setMaxItems(e.target.value.replace(/\D/g, ''))} className="h-7 w-16" placeholder="none" />
-            </label>
-            <span className="text-[12.5px] text-muted-foreground">Items beyond the cap go behind a page handle (read_result).</span>
-          </div>
-        ) : null}
-      </section>
+      <ResponseEditor tool={tool} entry={entry} send={send} edit={edit} inherited={inherited} disabled={disabled} diagnostics={draft.data?.validation.diagnostics ?? []} />
       <section aria-labelledby="prev-title" className="flex flex-col gap-2.5 rounded-xl border bg-card p-4">
         <div className="flex items-center gap-2">
           <h2 id="prev-title" className="flex-1 text-base font-semibold">
