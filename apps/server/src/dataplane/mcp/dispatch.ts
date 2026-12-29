@@ -384,7 +384,8 @@ export class Dispatcher {
    * Composite tools (§8.4): the overlay script runs through code mode with the composite's arguments
    * bound as globals; every inner call goes through the pipeline under the caller's policy. The composite's own call
    * is checked first (S1): its tool kill switch and the policies on its name, tags and arguments (pipeline steps 1–6;
-   * a refusal is audited as a call of the composite).
+   * a refusal is audited as a call of the composite). The tools its overlay `calls` lists are functions of its run even
+   * when hidden or outside the key's profile (docs/overlays.md, "Composites"); nowhere else.
    */
   private async composite(ctx: RunContext, name: string, args: Record<string, unknown>, confirmer: Confirmer | null, signal?: AbortSignal): Promise<Routed | null> {
     const t = resolveVisibleTool(ctx, name);
@@ -401,7 +402,9 @@ export class Dispatcher {
     if (!own.ok) return { kind: 'reply', result: own.result, draft: own.draft, tool: t };
     const inputs = check.value ?? applyArgTransforms(t, args);
     for (const [k, v] of Object.entries((t.inputSchema.properties ?? {}) as Record<string, { default?: unknown }>)) if (inputs[k] === undefined && v?.default !== undefined) inputs[k] = v.default;
-    const r = await this.d.scripts.run({ ...ctx, mode: 'code' }, { code: t.binding.script, mode: 'execute', inputs, ...(confirm ? { confirm } : {}) }, confirmer, signal, { allowWithoutScope: true, callAs: { name: t.name, args } });
+    // the run sees the tools the overlay's `calls` lists (even hidden ones) and starts with the overlay `lib`
+    const composite = { name: t.name, calls: t.binding.calls ?? [], ...(t.binding.lib ? { lib: t.binding.lib } : {}) };
+    const r = await this.d.scripts.run({ ...ctx, mode: 'code', composite }, { code: t.binding.script, mode: 'execute', inputs, ...(confirm ? { confirm } : {}) }, confirmer, signal, { allowWithoutScope: true, callAs: { name: t.name, args } });
     if (r.inputRequired) return { kind: 'input_required', result: r.inputRequired };
     return { kind: 'reply', result: r.result, draft: r.draft, tool: t };
   }

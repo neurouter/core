@@ -220,11 +220,17 @@ function compactJson(v: unknown): string {
   return `${Buffer.from(s).subarray(0, PREVIEW_TEXT_BYTES - 40).toString('utf8')}… (truncated preview)`;
 }
 
-/** Finds a visible tool the principal may see (profile filter); hidden/out-of-profile = unknown (§18.3). */
+/**
+ * Finds a visible tool the principal may see (profile filter); hidden/out-of-profile = unknown (§18.3). Inside a
+ * composite's script run, the tools its overlay `calls` lists are visible too: the composite itself passed the
+ * profile filter, and a profile that admits it admits what it calls (docs/overlays.md, "Composites").
+ */
 export function resolveVisibleTool(ctx: RunContext, name: string, byPyName = false): ToolDef | null {
   const tools = ctx.bundle.build.tools;
   const t = byPyName ? tools.find((x) => x.pyName === name) : tools.find((x) => x.name === name);
-  if (!t || t.hidden) return null;
+  if (!t) return null;
+  if (t.kind !== 'composite' && ctx.composite?.calls.includes(t.name)) return t;
+  if (t.hidden) return null;
   if (ctx.principal.type === 'api_key' && ctx.principal.profile) {
     const allowed = ctx.bundle.build.profiles[ctx.principal.profile];
     if (allowed && !allowed.includes(t.name)) return null;

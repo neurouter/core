@@ -21,6 +21,88 @@ tools:
 A selector names the tools an entry applies to: `operationId:<id>`, `"METHOD /path"`, `graphql:<Type>.<field>`,
 `tag:<tag>`, or `"*"` for every tool. Several entries can match one tool; more specific selectors win.
 
+## Composite tools
+
+A composite is one tool backed by a short Python script that calls the server's other tools. Agents see it like any
+other tool; its script runs in code mode with the composite's arguments as variables, and every call it makes goes
+through the same checks as an agent's own call.
+
+```yaml
+overlay: 1
+tools:
+  operationId:getCustomer:
+    hidden: true            # agents can't see or call it
+lib: |
+  def customer_label(c):
+      return c["name"] + " <" + c["email"] + ">"
+composites:
+  order_customer:
+    description: Show who placed an order and when, in the shop's time zone.
+    inputSchema: { type: object, properties: { order_id: { type: string } }, required: [order_id] }
+    calls: [get_order, get_customer]
+    script: |
+      o = shop.get_order(order_id=order_id)
+      c = shop.get_customer(customer_id=o["customerId"])
+      return {"customer": customer_label(c), "placed": ops.to_local(o["createdAt"], "Europe/Berlin")}
+```
+
+Fields: `description` and `script` (required), `title`, `inputSchema` (JSON Schema of the arguments), `write` (the
+composite changes data; default `false`), `tags`, `pinned` and `calls`. Tools are functions of the server's namespace
+(the slug, `-` as `_`), called with keyword arguments.
+
+### Calling hidden tools: `calls`
+
+`calls` lists the tools the script calls, by tool name. A tool listed there may be hidden: inside that composite's
+script it is a function like any other. Everywhere else a hidden tool stays unknown: tools/list, search, `call_tool`,
+`run_script`, other composites and direct calls answer as for a tool that does not exist, and a failed composite does
+not offer it as a next call.
+
+- **Optional for visible tools.** A visible tool the principal may call works from a composite whether or not `calls`
+  lists it. `calls` is needed only for hidden tools (and for tools outside a key's profile, below).
+- **Profiles.** A key with a profile sees only the profile's tools. When the profile includes the composite, the tools
+  the composite's `calls` lists are callable from that composite, even when the profile leaves them out.
+- **Checks still apply.** Each inner call is checked as the agent's own call would be: the `tools:read` /
+  `tools:write` scopes, the environment's writes switch and write allow-list, kill switches, policies (a policy on the
+  hidden tool still refuses it), approvals, rate limits and audit. Each inner call is audited as a tool call of the
+  script run, and the run's `script_run` audit row records `composite` (and `lib_hash` when there is a lib).
+- **Publish checks.** Each name in `calls` must be a tool of the server and not a composite: an unknown name, the
+  composite itself or another composite is an error. A write tool listed on a composite without `write: true` is an
+  error too, so a composite that agents see as read-only can't write through a hidden tool. Warnings: the script calls
+  a tool its `calls` leaves out (when `calls` is set), calls a hidden tool that `calls` does not list, or calls a
+  function the server does not have.
+
+### Shared code: `lib`
+
+`lib` is Python put before every composite script, for helper functions and constants several composites use. It
+runs in the same scope as the script, so its functions can call tools, `ops` helpers and the script's variables. It
+follows the script rules (no imports, classes, `global`; at most 16 KiB and 400 lines, the same limits as a script,
+each counted on its own) and must not `return` at the top level. Publish refuses a lib that breaks the rules. When a
+composite fails, an error in the lib says `lib line N`; an error in the script keeps the script's line numbers. A lib
+function that calls a hidden tool works only in composites whose `calls` lists that tool.
+
+### Time zones in scripts
+
+Scripts have no `datetime` or `zoneinfo`; these helpers convert times with the gateway's IANA time zone data (real
+DST rules). They work in `run_script` and in composites, in both agent contracts, and do not count as tool calls.
+
+| Helper | Returns |
+|---|---|
+| `ops.to_local(iso, tz)` | The instant as local time in `tz`, ISO-8601 with the offset in effect then: `ops.to_local("2026-03-29T01:30:00Z", "Europe/Berlin")` → `"2026-03-29T03:30:00+02:00"`. `iso` needs `Z` or an offset; without one it is read as UTC. |
+| `ops.from_local(local, tz)` | A wall-clock time in `tz` as a UTC instant: `ops.from_local("2026-07-01T12:00:00", "America/New_York")` → `"2026-07-01T16:00:00Z"`. A time that happens twice (clocks going back) is the earlier one; a time that is skipped (clocks going forward) moves forward by the gap. |
+| `ops.now_in(tz="UTC")` | The run's start time (the same fixed clock as `ops.now()`) as local time in `tz`. |
+
+`tz` is an IANA name such as `Europe/Berlin`, `America/New_York` or `UTC`; an unknown name raises `ValueError` with
+that advice. `iso` / `local` may be a list, which converts each item in one call (up to 1,000). Arguments can be
+positional or keywords (`iso=`, `local=`, `tz=`).
+
+### Editing composites
+
+The overlay page's **Composites** tab lists the draft's composites and adds, edits and removes them: title,
+description, input schema, write flag, tags, pinned, the script, and a `calls` picker that lists the server's tools,
+hidden ones marked "hidden". The **Shared code (lib)** editor on the same tab sets `lib`. These edits are patch ops
+on the draft like the tool page's: `set_composite` (name and the whole composite), `remove_composite`, `set_lib`
+(`value`) and `unset_lib`. The Admin MCP's `edit_overlay_draft` takes the same ops.
+
 ## Editing in the console
 
 Every server has one shared draft. Edits from the tool page, the YAML editor and eval suggestions all go into it,

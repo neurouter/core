@@ -5,7 +5,7 @@
  */
 import {
   DEFAULT_LIMITS, readinessBand, type AdminMcpView, type Diagnostic, type ApiKeyRow, type KeyRevealView, type SecretRequestView, type AuditRow, type BuildRow, type CallDetail, type EnvironmentDetail, type EvalRunRow, type IssueRow, type MatrixCell,
-  type NeedGroupRow, type NeedRow, type OverlayChange, type OverlayRevisionRow, type OverlayToolEntry, type PolicyStep, type ReadinessComponent, type ReadinessSummary, type ScriptRunDetail,
+  type NeedGroupRow, type NeedRow, type OverlayChange, type OverlayComposite, type OverlayRevisionRow, type OverlayToolEntry, type PolicyStep, type ReadinessComponent, type ReadinessSummary, type ScriptRunDetail,
   type ServerDetail, type ServerRow, type SpecPreview, type SpecRevisionRow, type SuggestionRow, type TaskDetail, type TaskResultRow, type TaskRow, type TimelineItem, type ToolDetail, type ToolRow,
 } from '@neurouter/shared';
 import {
@@ -70,6 +70,10 @@ export interface ServerState {
   draftRev: number;
   /** Whole-YAML draft saved from the Edit YAML tab (the mock does not parse it back into entries). */
   draftYaml?: string | null;
+  /** Composite tools: published ones, and the draft's differences (null: removed in the draft). */
+  composites?: { published: Record<string, OverlayComposite>; draft: Record<string, OverlayComposite | null> };
+  /** Shared composite code (`lib`): published, and the draft's value when it differs (null: cleared in the draft). */
+  lib?: { published?: string; draft?: string | null };
   versions: (OverlayRevisionRow & { yaml: string })[];
   specs: SpecRevisionRow[];
   envs: EnvironmentDetail[];
@@ -227,12 +231,49 @@ export function entryYaml(key: string, e: Entry): string[] {
   return body.length ? [`  ${JSON.stringify(key)}:`, ...body] : [];
 }
 
+/** The composites of the published overlay, or of the draft (published + the draft's differences). */
+export function effectiveComposites(s: ServerState, withDraft: boolean): Record<string, OverlayComposite> {
+  const out: Record<string, OverlayComposite> = { ...(s.composites?.published ?? {}) };
+  if (withDraft) for (const [name, c] of Object.entries(s.composites?.draft ?? {})) if (c) out[name] = c; else delete out[name];
+  return out;
+}
+
+export function effectiveLib(s: ServerState, withDraft: boolean): string | undefined {
+  if (withDraft && s.lib && s.lib.draft !== undefined) return s.lib.draft ?? undefined;
+  return s.lib?.published;
+}
+
+/** A YAML literal block (`|-`, `|`) at `indent` spaces, or a JSON string where a block cannot hold the text. */
+function blockScalar(text: string, indent: number): string {
+  const pad = ' '.repeat(indent);
+  const body = text.replace(/\n$/, '');
+  if (!body || /^\s/.test(body) || /\n\n?$/.test(body) || body.includes('\r')) return JSON.stringify(text);
+  return `${text.endsWith('\n') ? '|' : '|-'}\n${body.split('\n').map((l) => (l ? pad + l : '')).join('\n')}`;
+}
+
+export function compositeYaml(name: string, c: OverlayComposite): string[] {
+  const out = [`  ${name}:`];
+  if (c.title !== undefined) out.push(`    title: ${yamlScalar(c.title)}`);
+  out.push(`    description: ${yamlScalar(c.description)}`);
+  out.push(`    inputSchema: ${JSON.stringify(c.inputSchema ?? { type: 'object', properties: {} })}`);
+  out.push(`    write: ${!!c.write}`);
+  if (c.tags?.length) out.push(`    tags: ${JSON.stringify(c.tags)}`);
+  if (c.pinned !== undefined) out.push(`    pinned: ${c.pinned}`);
+  if (c.calls?.length) out.push(`    calls: ${JSON.stringify(c.calls)}`);
+  out.push(`    script: ${blockScalar(c.script, 6)}`);
+  return out;
+}
+
 export function overlayYaml(s: ServerState, withDraft: boolean): string {
   const lines = ['overlay: 1', `info: { title: ${yamlScalar(s.name)} }`, 'tools:'];
   const keys = [...new Set([...Object.keys(s.published), ...(withDraft ? Object.keys(s.draft) : [])])];
   const order = new Map(s.tools.map((t, i) => [keyOf(t), i]));
   keys.sort((a, b) => (order.get(a) ?? 0) - (order.get(b) ?? 0));
   for (const k of keys) lines.push(...entryYaml(k, effectiveEntry(s, k, withDraft)));
+  const composites = Object.entries(effectiveComposites(s, withDraft));
+  if (composites.length) lines.push('composites:', ...composites.flatMap(([name, c]) => compositeYaml(name, c)));
+  const lib = effectiveLib(s, withDraft);
+  if (lib !== undefined) lines.push(`lib: ${blockScalar(lib, 2)}`);
   return lines.join('\n') + '\n';
 }
 
@@ -256,6 +297,17 @@ export function draftChanges(s: ServerState): OverlayChange[] {
       if (JSON.stringify(d[field]) === JSON.stringify(base)) continue;
       out.push({ kind: 'tool', target: key, field, change: base === undefined ? 'added' : 'changed', before: base, after: d[field] });
     }
+  }
+  for (const [name, c] of Object.entries(s.composites?.draft ?? {})) {
+    const before = s.composites?.published[name];
+    if (c === null) {
+      if (before) out.push({ kind: 'composite', target: name, field: null, change: 'removed', before });
+    } else if (JSON.stringify(c) !== JSON.stringify(before)) out.push({ kind: 'composite', target: name, field: null, change: before ? 'changed' : 'added', before, after: c });
+  }
+  if (s.lib && s.lib.draft !== undefined && (s.lib.draft ?? undefined) !== s.lib.published) {
+    const before = s.lib.published;
+    const after = s.lib.draft ?? undefined;
+    out.push({ kind: 'lib', target: 'lib', field: null, change: before === undefined ? 'added' : after === undefined ? 'removed' : 'changed', before, after });
   }
   return out;
 }

@@ -2,6 +2,20 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { LocalExecutor, type RunRequest } from '@neurouter/executor';
 import { iterGeneratorsInNext, wrapScript } from './wrap.js';
 
+describe('wrapScript with a prefix (a composite\'s overlay lib)', () => {
+  it('puts the prefix first inside the function; return analysis and line numbers use the script', () => {
+    const w = wrapScript('n = double(2)\nn + 1', { prefix: 'def double(x):\n    return x * 2\n\n' });
+    expect(w.code).toBe('def __neurouter_main__():\n    def double(x):\n        return x * 2\n    n = double(2)\n    return n + 1\n__neurouter_main__()\n');
+    expect(w).toMatchObject({ prefixLines: 2, returnInjected: true, lineOffset: 1 });
+    expect(wrapScript('return 1').prefixLines).toBe(0);
+  });
+
+  it('keeps multi-line strings of the prefix unchanged', () => {
+    const w = wrapScript('return T', { prefix: 'T = """a\n  b"""' });
+    expect(w.code).toContain('    T = """a\n  b"""\n    return T');
+  });
+});
+
 describe('wrapScript', () => {
   it('wraps the body in a function and keeps explicit returns', () => {
     const w = wrapScript('x = 1\nreturn x + 1');

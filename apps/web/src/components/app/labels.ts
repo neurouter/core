@@ -40,6 +40,8 @@ const list = (v: unknown) => (Array.isArray(v) ? v.length : 0);
  */
 export function describeChange(c: OverlayChange): string {
   const f = c.field ?? '';
+  if (c.kind === 'lib') return c.change === 'added' ? 'Shared code (lib) added' : c.change === 'removed' ? 'Shared code (lib) cleared' : 'Shared code (lib) changed';
+  if (c.kind === 'composite') return `Composite ${c.target} ${c.change}`;
   if (c.kind !== 'tool') return `${c.kind} ${c.target} ${c.change}`;
   switch (f) {
     case 'name':

@@ -6,11 +6,11 @@
 import { HttpResponse } from 'msw';
 import { ENV_TEST_DRAFT_BASE_URL } from '@/lib/env-test';
 import {
-  INVITE_TTL_MS, LLM_PROVIDER_KINDS, Me, type AdminKeyRow, type AdminMcpView, type Capability, type EndpointDef, type InviteRole, type MemberPatch, PROBLEM_CONTENT_TYPE, PROVIDER_ENV_KEYS, PROVIDER_LABELS, PROVIDER_MODELS, capabilitiesFor, providerForModel, problemType, readinessBand, type Badges, type EnvironmentDetail, type EvalRunRow, type OverlayDraft, type OverlayImpact, type OverlayPatchOp, type ReadinessComponent,
+  INVITE_TTL_MS, LLM_PROVIDER_KINDS, Me, type AdminKeyRow, type AdminMcpView, type Capability, type EndpointDef, type InviteRole, type MemberPatch, PROBLEM_CONTENT_TYPE, PROVIDER_ENV_KEYS, PROVIDER_LABELS, PROVIDER_MODELS, capabilitiesFor, providerForModel, problemType, readinessBand, type Badges, type EnvironmentDetail, type EvalRunRow, OverlayComposite, type OverlayDraft, type OverlayImpact, type OverlayPatchOp, type ReadinessComponent,
   SPEC_MAX_BYTES, type SpecPreview, SpecPreviewUpdate, staticHeaderProblem, type UpstreamAuthIn, type UpstreamAuthOut,
 } from '@neurouter/shared';
 import {
-  DAY, HOUR, MIN, auditRows, buildRow, createDb, riskOf, draftChanges, effectiveEntry, entryYaml, generateTask, keyOf, matrixFrom, overlayYaml, parseToolId, readinessFor, responseLint, serverDetail, serverRow, shapingPreview,
+  DAY, HOUR, MIN, auditRows, buildRow, createDb, riskOf, draftChanges, effectiveComposites, effectiveEntry, effectiveLib, entryYaml, generateTask, keyOf, matrixFrom, overlayYaml, parseToolId, readinessFor, responseLint, serverDetail, serverRow, shapingPreview,
   taskDetail, taskResults, tickRun, tokens, toolDetail, toolId, toolName, toolRow, toolVisible, visibleCount, type Entry, type MockDb, type RunState, type ServerState, type SuggestionState,
 } from './db';
 import { policyFixtures } from './policies';
@@ -116,8 +116,41 @@ function toolBySelector(s: ServerState, selector: string): ToolSeed | undefined 
   return s.tools.find((t) => keyOf(t) === selector || `${t.method} ${t.path}` === selector || t.orig === selector);
 }
 
+/** Composite and lib ops (`set_composite`, `remove_composite`, `set_lib`, `unset_lib`); the draft keeps differences only. */
+function applyCompositeOp(s: ServerState, op: OverlayPatchOp): Response | null {
+  const comps = { published: s.composites?.published ?? {}, draft: { ...(s.composites?.draft ?? {}) } };
+  const lib = { ...(s.lib ?? {}) };
+  if (op.op === 'set_composite') {
+    const parsed = OverlayComposite.safeParse(op.value);
+    if (!/^[a-z][a-z0-9_]{0,63}$/.test(op.name) || !parsed.success) return problem(422, 'validation_failed', 'Validation failed', 'The composite is not valid.', { errors: parsed.success ? [{ path: ['name'], message: 'Use snake_case', code: 'invalid_string' }] : parsed.error.issues.map((i) => ({ path: i.path.map(String), message: i.message, code: i.code })) });
+    const names = new Set(s.tools.map((t) => toolName(s, t, true)));
+    if (names.has(op.name)) return problem(422, 'overlay_invalid', 'Invalid overlay', `${op.name} is already a tool name.`, { diagnostics: [{ severity: 'error', code: 'name_collision', message: `composites.${op.name}: ${op.name} is already a tool name` }] });
+    const unknown = (parsed.data.calls ?? []).filter((n) => !names.has(n));
+    if (unknown.length) return problem(422, 'overlay_invalid', 'Invalid overlay', `composites.${op.name}.calls names unknown tools: ${unknown.join(', ')}`, { diagnostics: unknown.map((n) => ({ severity: 'error', code: 'unknown_tool', message: `composites.${op.name}.calls: no tool named ${n}` })) });
+    if (JSON.stringify(parsed.data) === JSON.stringify(comps.published[op.name])) delete comps.draft[op.name];
+    else comps.draft[op.name] = parsed.data;
+  } else if (op.op === 'remove_composite') {
+    if (comps.published[op.name]) comps.draft[op.name] = null;
+    else delete comps.draft[op.name];
+  } else if (op.op === 'set_lib') {
+    if (op.value === lib.published) delete lib.draft;
+    else lib.draft = op.value;
+  } else if (op.op === 'unset_lib') {
+    if (lib.published !== undefined) lib.draft = null;
+    else delete lib.draft;
+  }
+  s.composites = comps;
+  s.lib = lib;
+  return null;
+}
+
 export function applyOps(s: ServerState, ops: OverlayPatchOp[]): Response | null {
   for (const op of ops) {
+    if (op.op === 'set_composite' || op.op === 'remove_composite' || op.op === 'set_lib' || op.op === 'unset_lib') {
+      const err = applyCompositeOp(s, op);
+      if (err) return err;
+      continue;
+    }
     if (op.op !== 'set' && op.op !== 'unset') continue;
     const seed = toolBySelector(s, op.selector);
     if (!seed) return problem(422, 'overlay_invalid', 'Invalid overlay', `No tool matches selector ${op.selector}`, { diagnostics: [{ severity: 'error', code: 'unknown_selector', message: `No tool matches ${op.selector}` }] });
@@ -264,6 +297,8 @@ function publish(s: ServerState, message: string, pinTo?: string[], source: 'con
   s.draftYaml = null;
   for (const [k, d] of Object.entries(s.draft)) s.published[k] = { ...(s.published[k] ?? {}), ...d, ...(d.response || s.published[k]?.response ? { response: { ...(s.published[k]?.response ?? {}), ...(d.response ?? {}) } } : {}) };
   s.draft = {};
+  if (s.composites) s.composites = { published: effectiveComposites(s, true), draft: {} };
+  if (s.lib) s.lib = { published: effectiveLib(s, true) };
   s.draftRev++;
   const rev = (s.versions[0]?.rev ?? 0) + 1;
   const pins = pinTo ?? s.envs.filter((e) => e.kind !== 'prod').map((e) => e.id);
@@ -987,6 +1022,8 @@ export function contractFixtures(db: MockDb, opts: { demo?: boolean; me?: Me } =
       if (!s) return notFound('Server');
       s.draft = {};
       s.draftYaml = null;
+      if (s.composites) s.composites = { ...s.composites, draft: {} };
+      if (s.lib) s.lib = { published: s.lib.published };
       s.draftRev++;
       return null;
     },
@@ -1041,10 +1078,16 @@ export function contractFixtures(db: MockDb, opts: { demo?: boolean; me?: Me } =
       if (b.expectedRev !== undefined && b.expectedRev !== null && b.expectedRev !== current) return problem(409, 'overlay_conflict', 'Overlay changed', `Overlay v${current} was published after v${b.expectedRev}.`);
       // the mock keeps the draft's entries (kept and rebased) and publishes the old revision's YAML
       const kept = s.draft;
+      const keptComposites = s.composites?.draft;
+      const keptLib = s.lib?.draft;
       s.draft = {};
+      if (s.composites) s.composites = { ...s.composites, draft: {} };
+      if (s.lib) s.lib = { published: s.lib.published };
       s.draftYaml = target.yaml || null;
       const r = publish(s, b.message ?? `Revert to v${b.toRev}`, undefined, 'revert');
       s.draft = kept;
+      if (s.composites && keptComposites) s.composites = { ...s.composites, draft: keptComposites };
+      if (s.lib && keptLib !== undefined) s.lib = { ...s.lib, draft: keptLib };
       return { ...r, draft: Object.keys(kept).length ? { kept: true, basedOnRev: r.revision.rev } : null };
     },
     'overlays.download': (ctx) => {

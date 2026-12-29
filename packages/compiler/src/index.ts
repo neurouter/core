@@ -14,7 +14,7 @@ export { reservedToolName } from './overlay/apply.js';
 export { parsePath, formatPath, getAll, deleteAt, replaceAt, includePaths, flattenAt, validatePaths, PathSyntaxError, type PathSeg } from './overlay/paths.js';
 export { listSlot, schemaListKey, toolListKey, namesOneObject, PAGE_META_KEY, IDENTITY_KEY, RESULT_FACET_KEY, type ListSlot } from './list-shape.js';
 export { shapeResponse, shapeOutputSchema, wrapStructured, clipToFit, fitJsonChars, cutJsonText, REDACTED_VALUE, type ShapeResult, type ShapeOptions, type TruncationInfo } from './shape.js';
-export { generateStubs, generateOpsStub, pySignatureFor, pyArgMap, pyNameMap, pascalCase, MAX_TYPED_DICTS, type StubOptions, type PyArgOptions } from './stubs.js';
+export { generateStubs, generateOpsStub, SCRIPT_TIME_HELPERS, SCRIPT_TIME_LINE, pySignatureFor, pyArgMap, pyNameMap, pascalCase, MAX_TYPED_DICTS, type StubOptions, type PyArgOptions } from './stubs.js';
 export { scriptApi, scriptPrelude, scriptCommonTypeStubs, generateOpsStubV2, scriptErrorType, scriptErrorClass, pyCallText, pyValue, firstSentence, docstringV2, NR_HOST_STUBS, SCRIPT_ERROR_CLASSES, type ScriptApi, type ScriptApiOptions } from './script-api.js';
 export { lint, LINT_WEIGHTS, type LintOptions } from './lint.js';
 export { diffSpecs, type SpecChangeSummary, type OpRef } from './diff.js';
@@ -66,3 +66,6 @@ export function resetNamespace(store: MockStore, namespace: string, seed?: numbe
   store.resetNamespace(namespace, seed);
 }
 export { checkExamples, describeTool, synthesizeExample, exampleProblems, leadSentences, relatedTools, hasMoreWithoutCursor, proseEnums, enumInProse, firstSentenceProblem, destructiveProblem, type CheckedExample, type DescribeOptions } from './describe.js';
+export { LineIndex, tokenize, type Token, type TokenType, type TokenizeError, type TokenizeResult } from './script/tokenize.js';
+export { ALLOWED_BUILTINS, MAX_NESTING, MAX_SCRIPT_BYTES, MAX_SCRIPT_LINES, validateScript, type ScriptViolation, type ValidateOptions, type ValidationResult } from './script/validate.js';
+export { scriptToolRefs } from './script/composite.js';

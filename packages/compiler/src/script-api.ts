@@ -14,7 +14,7 @@
 import { scriptBuiltinsLine, type JsonSchema, type ToolDef } from '@neurouter/shared';
 import { leadSentences } from './describe.js';
 import { pyIdent } from './naming.js';
-import { functionParts, paramList, pyNameMap, pyType, returnSchema, TypeRegistry, MAX_TYPED_DICTS, type FunctionParts } from './stubs.js';
+import { functionParts, paramList, pyNameMap, pyType, returnSchema, SCRIPT_TIME_HELPERS, TypeRegistry, MAX_TYPED_DICTS, type FunctionParts } from './stubs.js';
 import { isObj, type Obj } from './util.js';
 import { COMPILER_VERSION } from './version.js';
 
@@ -46,6 +46,8 @@ const ERROR_BASES = [...new Set(SCRIPT_ERROR_CLASSES.map((c) => c.base))];
 export interface ScriptApiOptions {
   buildHash?: string;
   maxTypedDicts?: number;
+  /** Keep hidden tools (a composite's run: the caller passes exactly the tools the run may call, its `calls` included). */
+  includeHidden?: boolean;
   /** list tools page (`.page()` / `.pages()`); default: the return schema is an array or wraps one */
   isList?: (t: ToolDef) => boolean;
   /** a copy-ready example call (schema argument names), shown in the docstring */
@@ -256,7 +258,7 @@ export interface ScriptApi {
 export function scriptApi(tools: ToolDef[], ns: string, opts: ScriptApiOptions = {}): ScriptApi {
   const reg = new TypeRegistry(opts.maxTypedDicts ?? MAX_TYPED_DICTS);
   const isList = opts.isList ?? defaultIsList;
-  const shown = tools.filter((t) => !t.hidden && t.kind !== 'composite');
+  const shown = tools.filter((t) => (opts.includeHidden || !t.hidden) && t.kind !== 'composite');
   const parts = shown.map((t) => ({ t, p: withExtraParams(functionParts(t, reg, { snake: true }), opts.extraParams?.(t) ?? []), list: isList(t) }));
   // item types for `.pages()` (registered before the module text is rendered)
   const itemType = new Map<string, string>();
@@ -348,6 +350,7 @@ export function scriptCommonTypeStubs(forwardedOps: readonly string[], report: b
     '    def parallel(self, calls: list[tuple[str, dict[str, Any]]]) -> list[dict[str, Any]]: ...',
     '    def now(self) -> str: ...',
     '    def days_since(self, iso: str) -> float: ...',
+    ...SCRIPT_TIME_HELPERS.map((h) => `    def ${h.name}(self, ${h.params}) -> Any: ...`),
     '    def error(self, e: BaseException) -> dict[str, Any]: ...',
     '    def pages(self, fn: str, args: dict[str, Any] | None = None, max_items: int = 500) -> list[Any]: ...',
     ...(report ? [`    def report(self, kind: Literal["done", "blocked", "unmet_need", "tool_problem", "decision"], text: str, *, attempted: list[str] | None = None, tool: str | None = None, error_id: str | None = None, reason: str | None = None) -> dict[str, Any]: ...`] : []),
@@ -386,6 +389,7 @@ export function generateOpsStubV2(forwardedOps: readonly string[], report: boole
     'def now() -> str:',
     '    """The run start time as an ISO-8601 UTC string (fixed for the whole run)."""',
     '',
+    ...SCRIPT_TIME_HELPERS.flatMap((h) => [`def ${h.name}(${h.params}) -> Any:`, `    """${h.doc}"""`, '']),
   ];
   if (report)
     lines.push(
@@ -500,6 +504,7 @@ export function scriptPrelude(namespaces: Array<{ ns: string; functions: string[
     '    def parallel(self, calls):\n        return _nr_m_ops.parallel(calls)',
     '    def now(self):\n        return _nr_m_ops.now()',
     '    def days_since(self, iso):\n        return _nr_m_ops.days_since(iso)',
+    ...SCRIPT_TIME_HELPERS.map((h) => `    def ${h.name}(self, ${h.call}):\n        return _nr_m_ops.${h.name}(${h.kw})`),
     '    def error(self, e):\n        m = str(e)\n        if m in _nr_errors:\n            return _nr_errors[m]\n        return {"code": "script_error", "message": m, "retry": "after_fix", "next": []}',
     // a run binds the functions its script names; a name built at run time gets its function here (the gateway checks it)
     '    def pages(self, fn, args=None, max_items=500):\n        f = _nr_fns.get(fn)\n        if f is None and isinstance(fn, str) and "." in fn:\n            f = _nr_fn(fn)\n        if f is None:\n            raise AttributeError("unknown_tool: ops.pages has no function " + str(fn) + "; pass fn=\\"<ns>.<list function>\\".")\n        return f.pages(args, max_items)',

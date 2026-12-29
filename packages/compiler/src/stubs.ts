@@ -13,6 +13,8 @@ const MAX_TD_DEPTH = 4;
 export interface StubOptions {
   buildHash?: string;
   maxTypedDicts?: number;
+  /** Keep hidden tools (a composite's run: the caller passes exactly the tools the run may call, its `calls` included). */
+  includeHidden?: boolean;
 }
 
 /** @internal shared with the contract-2 script API (`script-api.ts`) */
@@ -274,10 +276,10 @@ export function pySignatureFor(tool: ToolDef): string {
   return renderFunction(tool, new TypeRegistry(MAX_TYPED_DICTS)).signature;
 }
 
-/** One namespace's `.pyi`, from the tools given (hidden tools are skipped). */
+/** One namespace's `.pyi`, from the tools given (hidden tools are skipped unless `includeHidden`). */
 export function generateStubs(tools: ToolDef[], namespace: string, opts: StubOptions = {}): string {
   const reg = new TypeRegistry(opts.maxTypedDicts ?? MAX_TYPED_DICTS);
-  const fns = tools.filter((t) => !t.hidden).map((t) => renderFunction(t, reg).text);
+  const fns = tools.filter((t) => opts.includeHidden || !t.hidden).map((t) => renderFunction(t, reg).text);
   const header = `# ${namespace}.pyi  (generated; Neurouter compiler ${COMPILER_VERSION}${opts.buildHash ? `; build ${opts.buildHash.slice(0, 12)}` : ''})\n# ${scriptBuiltinsLine()}\n# Inside run_script, tool results are whole values (no maxItems/maxBytes truncation); keep what you return small.\nfrom typing import Any, Literal, NotRequired, TypedDict\n`;
   return [header, ...reg.classes, ...fns].join('\n');
 }
@@ -299,7 +301,20 @@ const OPS_FUNCTIONS: Record<string, OpsFn> = {
   whoami: { name: 'whoami', sig: 'def whoami() -> dict[str, Any]', doc: 'Describe the current principal, environment, scopes and limits.' },
 };
 
-/** The `ops` namespace stub: enabled ops tools + `parallel`, `days_since`, `now`. */
+/**
+ * Time zone helpers every script has (`ops.<name>`), answered by the gateway with IANA zone data (real DST rules):
+ * scripts have no datetime/zoneinfo. A list as the first argument converts each item in one call.
+ */
+export const SCRIPT_TIME_HELPERS = [
+  { name: 'to_local', params: 'iso: str | list[str], tz: str', call: 'iso, tz', kw: 'iso=iso, tz=tz', doc: 'An ISO-8601 instant (Z or an offset; none = UTC) as local time in an IANA zone, with its offset: to_local("2026-03-29T01:30:00Z", "Europe/Berlin") == "2026-03-29T03:30:00+02:00".' },
+  { name: 'from_local', params: 'local: str | list[str], tz: str', call: 'local, tz', kw: 'local=local, tz=tz', doc: 'A wall-clock time in an IANA zone as a UTC instant ("...Z"); a repeated hour is the earlier one, a skipped time moves forward by the gap.' },
+  { name: 'now_in', params: 'tz: str = "UTC"', call: 'tz="UTC"', kw: 'tz=tz', doc: 'The run start time (fixed for the run, as now()) as local time in an IANA zone, with its offset.' },
+] as const;
+
+/** One line for docs and descriptions: the time helpers. */
+export const SCRIPT_TIME_LINE = 'Time zones: ops.to_local(iso, tz), ops.from_local(local, tz), ops.now_in(tz) (IANA names such as "Europe/Berlin"; real DST).';
+
+/** The `ops` namespace stub: enabled ops tools + `parallel`, `days_since`, `now` and the time helpers. */
 export function generateOpsStub(enabledOpsTools: readonly string[]): string {
   const lines = [`# ops.pyi  (generated; Neurouter compiler ${COMPILER_VERSION})`, 'from typing import Any, Literal', ''];
   lines.push(
@@ -315,6 +330,7 @@ export function generateOpsStub(enabledOpsTools: readonly string[]): string {
     '    """The run start time as an ISO-8601 UTC string (fixed for the whole run)."""',
     '',
   );
+  for (const h of SCRIPT_TIME_HELPERS) lines.push(`def ${h.name}(${h.params}) -> Any:`, `    """${h.doc}"""`, '');
   for (const t of enabledOpsTools) {
     const f = OPS_FUNCTIONS[t];
     if (!f) continue;
