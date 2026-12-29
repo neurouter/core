@@ -41,6 +41,8 @@ export interface PolicyMeta {
   source: 'builtin' | 'shorthand' | 'cedar';
   /** An approval policy (`@approval` on a forbid): a call it matches needs an approval, not a refusal. */
   approval?: ApprovalSpec;
+  /** `@approval_when` of an approval policy: when it applies, in plain words (tool search marks). */
+  approvalWhen?: string;
 }
 
 /** What the request must carry for this set; the runtime builds only these parts (the engine runs without a schema). */

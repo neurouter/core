@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { approvalSpecOf, parseApprover, parseIsoDuration, strongestAssurance } from './approval.js';
+import { approvalSpecOf, approvalWhenOf, parseApprover, parseIsoDuration, strongestAssurance } from './approval.js';
 
 describe('approval annotations', () => {
   it('defaults: quorum 1, 30 minutes, human assurance, no self-approval', () => {
@@ -21,8 +21,18 @@ describe('approval annotations', () => {
     [{ approval: 'group:f', ttl: 'P2D' }, 'forbid', /24 hour/],
     [{ approval: 'group:f', assurance: 'strong' }, 'forbid', /assurance/],
     [{ approval: 'group:f', self_approve: 'yes' }, 'forbid', /self_approve/],
+    [{ approval: 'group:f', approval_when: '' }, 'forbid', /@approval_when must be one line/],
+    [{ approval: 'group:f', approval_when: 'a\nb' }, 'forbid', /@approval_when must be one line/],
+    [{ approval: 'group:f', approval_when: 'x'.repeat(161) }, 'forbid', /@approval_when must be one line/],
+    [{ approval_when: 'only for refunds' }, 'forbid', /@approval_when needs @approval/],
   ] as const)('refuses %j on a %s', (ann, effect, re) => {
     expect(() => approvalSpecOf(ann, effect, 'env:x')).toThrow(re);
+  });
+  it('@approval_when: when the approval applies, in plain words (trimmed); absent: undefined', () => {
+    expect(approvalWhenOf({ approval: 'role:admin', approval_when: ' only for refunds over 100 ' }, 'env:x')).toBe('only for refunds over 100');
+    expect(approvalWhenOf({ approval: 'role:admin' }, 'env:x')).toBeUndefined();
+    // it does not change the approval itself
+    expect(approvalSpecOf({ approval: 'role:admin', approval_when: 'only for refunds' }, 'forbid', 'env:x')).toEqual({ approver: 'role:admin', quorum: 1, ttlMs: 30 * 60_000, assurance: 'human', selfApprove: false });
   });
   it('approvers, durations, strongest assurance', () => {
     expect(parseApprover('group:ops team')).toEqual({ kind: 'group', group: 'ops team' });

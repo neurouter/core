@@ -48,6 +48,13 @@ describe('Admin MCP end to end', () => {
     token = k.token;
     agent = await adminClient(s, token);
   }, 180_000);
+  /** The search hit for `name` (search_tools, JSON). */
+  async function searchHit(query: string, name: string): Promise<{ name: string; policy?: { status: string; reason: string; conditional?: boolean; when?: string } }> {
+    const found = await call(agent, 'search_tools', { query });
+    const hit = (found.b.tools as Array<{ name: string; policy?: { status: string; reason: string; conditional?: boolean; when?: string } }>).find((x) => x.name === name);
+    expect(hit, found.text).toBeTruthy();
+    return hit!;
+  }
   afterAll(async () => {
     await agent?.close().catch(() => {});
     await s?.close();
@@ -76,6 +83,13 @@ describe('Admin MCP end to end', () => {
     serverId = srv.id;
     devEnvId = (await s.services.servers.environments(srv.id)).find((e) => e.slug === 'dev')!.id;
 
+    // no prod environment in the organization: publishing can't change production, so search doesn't ask for an
+    // approval; a destructive tool always does
+    const publish = await searchHit('publish overlay', 'publish_overlay');
+    expect(publish.policy, JSON.stringify(publish)).toBeUndefined();
+    const del = await searchHit('delete server', 'delete_server');
+    expect(del.policy, JSON.stringify(del)).toEqual({ status: 'approval', reason: "This change can't be undone. Confirm it in Neurouter." });
+
     const args = { id: serverId, slug: 'prod', kind: 'prod', baseUrl: 'mock:' };
     const pending = await call(agent, 'create_environment', args);
     expect(pending.e.error?.code, pending.text).toBe('approval_pending');
@@ -85,6 +99,15 @@ describe('Admin MCP end to end', () => {
     const done = await call(agent, 'create_environment', args);
     expect(done.r.isError, done.text).toBeFalsy();
     expect((await s.services.servers.environments(serverId)).map((e) => e.slug)).toContain('prod');
+  });
+
+  it('with a prod environment, search says when publishing needs an approval', async () => {
+    const publish = await searchHit('publish overlay', 'publish_overlay');
+    expect(publish.policy, JSON.stringify(publish)).toEqual({ status: 'approval', reason: 'This change affects production. Confirm it in Neurouter.', conditional: true, when: 'only when it changes production (a prod environment, or a server a prod environment follows)' });
+    // still an approval every time for a destructive tool
+    const del = await searchHit('delete server', 'delete_server');
+    expect(del.policy).toMatchObject({ status: 'approval', reason: "This change can't be undone. Confirm it in Neurouter." });
+    expect(del.policy!.conditional).toBeUndefined();
   });
 
   it('creates an API key whose token reaches only the reveal page, once', async () => {
@@ -161,8 +184,25 @@ describe('Admin MCP end to end', () => {
     // a draft exists now: the console API wants its ETag, which the agent can't send
     const second = await call(agent, 'edit_overlay_draft', op('Look up one pet by its id.'));
     expect(second.r.isError, second.text).toBeFalsy();
+    // the answer is a summary: the changes and validation, not the YAML
+    expect(second.b.yaml, second.text).toBeUndefined();
+    expect(second.b).toMatchObject({ changeCount: 1, etag: expect.any(String), validation: { ok: true }, preview: { toolCount: expect.any(Number) } });
+    expect(second.b.changes).toEqual([expect.objectContaining({ kind: 'tool', target: 'operationId:getPetById', field: 'description', change: 'added' })]);
     const draft = await t.json(t.admin, { url: `/api/servers/${serverId}/overlay/draft` }, 200);
     expect(draft.yaml).toContain('Look up one pet by its id.');
+    // fields: ["yaml"] still returns it; fields that match nothing name the fields there are, without the YAML
+    const withYaml = await call(agent, 'edit_overlay_draft', { ...op('Look up one pet by its id.'), fields: ['yaml'] });
+    expect(withYaml.b.yaml, withYaml.text).toContain('Look up one pet by its id.');
+    const none = await call(agent, 'edit_overlay_draft', { ...op('Look up one pet by its id.'), fields: ['nope'] });
+    expect(none.b.yaml, none.text).toBeUndefined();
+    expect(none.e.hint, none.text).toMatch(/^fields: none of nope exists; showing the default fields. Fields: yaml, /);
+    // one entry of the draft, by selector, by the tool's own name, and one the draft doesn't set
+    const entry = await call(agent, 'get_overlay_draft', { id: serverId, selector: 'operationId:getPetById' });
+    expect(entry.b, entry.text).toEqual({ entry: { selector: 'operationId:getPetById', kind: 'tool', value: { description: 'Look up one pet by its id.' } }, etag: expect.any(String), changeCount: 1, basedOnRev: null });
+    const missing = await call(agent, 'get_overlay_draft', { id: serverId, selector: 'operationId:nope' });
+    expect(missing.b.entry, missing.text).toEqual({ selector: 'operationId:nope', kind: null, value: null });
+    const whole = await call(agent, 'get_overlay_draft', { id: serverId });
+    expect(whole.b.yaml, whole.text).toContain('Look up one pet by its id.');
     const args = { id: serverId, message: 'describe get pet (agent)' };
     let pub = await call(agent, 'publish_overlay', args);
     if (pub.e.error?.code === 'approval_pending') {
@@ -171,6 +211,7 @@ describe('Admin MCP end to end', () => {
     }
     expect(pub.r.isError, pub.text).toBeFalsy();
     expect(pub.text).toContain('describe get pet (agent)');
+    expect(pub.b.yaml).toBeUndefined();
   });
 
   it('sets response limits through edit_overlay_draft (a strict include) and they hold on tool calls', async () => {

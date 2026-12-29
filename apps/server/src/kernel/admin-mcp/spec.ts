@@ -177,12 +177,14 @@ export function adminBuildInput(opts: { host?: readonly HostAdminEndpoint[]; ver
     }
     describeParams(op, key);
     op.description = c.description;
+    if (c.object) op['x-neurouter-list'] = false;
     tools[`operationId:${key}`] = {
       name: c.tool,
       description: c.description,
       tags: toolTags(c),
       risk: riskOf(c, method),
       ...(c.pinned ? { pinned: true } : {}),
+      ...(c.response ? { response: c.response } : {}),
     };
     const area = key.split('.')[0]!;
     if (c.class === 'R') for (const p of Object.values(profiles)) p.add(c.tool);

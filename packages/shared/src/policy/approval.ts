@@ -59,7 +59,7 @@ export function parseIsoDuration(s: string): number | null {
  * no `@approval`. Throws on an invalid value: a set with one does not load (fail closed, like a parse error).
  */
 export function approvalSpecOf(annotations: Record<string, string | null | undefined>, effect: 'permit' | 'forbid', id: string): ApprovalSpec | null {
-  const keys = ['approval', 'quorum', 'ttl', 'assurance', 'self_approve'];
+  const keys = ['approval', 'quorum', 'ttl', 'assurance', 'self_approve', 'approval_when'];
   const raw = annotations.approval;
   if (raw === undefined) {
     const stray = keys.filter((k) => annotations[k] !== undefined);
@@ -79,7 +79,24 @@ export function approvalSpecOf(annotations: Record<string, string | null | undef
   if (!(APPROVAL_ASSURANCES as readonly string[]).includes(a)) throw new Error(`${id}: @assurance("${a}") must be "client", "human" or "step_up"`);
   const sa = annotations.self_approve ?? 'false';
   if (sa !== 'true' && sa !== 'false') throw new Error(`${id}: @self_approve("${sa}") must be "true" or "false"`);
+  approvalWhenOf(annotations, id);
   return { approver, quorum: Number(q), ttlMs, assurance: a as ApprovalAssurance, selfApprove: sa === 'true' };
+}
+
+/** Longest `@approval_when` text (it is shown after "May need approval " in tool search). */
+export const APPROVAL_WHEN_MAX_CHARS = 160;
+
+/**
+ * `@approval_when("...")`: when an approval policy applies, in plain words, for the tool search mark of a call whose
+ * approval depends on what the call does (e.g. "only when it changes production"). Read on approval policies only
+ * (`approvalSpecOf` refuses it elsewhere). Undefined when absent; throws on an empty, multi-line or too long text.
+ */
+export function approvalWhenOf(annotations: Record<string, string | null | undefined>, id: string): string | undefined {
+  const w = annotations.approval_when;
+  if (w === undefined) return undefined;
+  const t = (w ?? '').trim();
+  if (!t || /[\r\n]/.test(t) || t.length > APPROVAL_WHEN_MAX_CHARS) throw new Error(`${id}: @approval_when must be one line of 1 to ${APPROVAL_WHEN_MAX_CHARS} characters`);
+  return t;
 }
 
 const ASSURANCE_RANK: Record<ApprovalAssurance, number> = { client: 0, human: 1, step_up: 2 };

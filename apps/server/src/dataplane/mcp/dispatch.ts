@@ -9,7 +9,7 @@ import { resolveVisibleTool } from '../pipeline/pipeline.js';
 import { applyArgTransforms } from '../http/request-builder.js';
 import type { Confirmer, McpToolResult, Pipeline } from '../pipeline/pipeline.js';
 import { nameCoverage, stemWords, type ToolSearchService } from '../search/search.service.js';
-import type { PolicyMarkStatus } from '../pipeline/policy-marks.js';
+import { APPROVAL_WHEN_DEFAULT, type PolicyMarkStatus } from '../pipeline/policy-marks.js';
 import { scriptApiFor, toolExample, type ScriptRunner } from '../code/run-script.js';
 import { firstSentence, pyCallText } from '@neurouter/compiler';
 import { opFor, opsDefinition, reportEnabled, type OpsOp, type OpsTools } from '../ops/ops.js';
@@ -75,7 +75,8 @@ export interface SearchItem {
   /** the API tool behind the hit (absent for ops tools) */
   tool?: ToolDef;
   /** Policies deny this tool for the caller (`forbidden`) or some of its calls (`restricted`); absent: no policy applies. */
-  policy?: { status: PolicyMarkStatus; reason: string };
+  /** A policy mark; `conditional` approvals only apply to some calls (`when` says which). */
+  policy?: { status: PolicyMarkStatus; reason: string; conditional?: true; when?: string };
 }
 
 /**
@@ -100,7 +101,9 @@ export function demoteForbidden<T extends Pick<SearchItem, 'name' | 'score' | 'p
 
 /** The one-line note a search hit carries for a policy mark (text renderings and docstrings). */
 export function policyNote(p: NonNullable<SearchItem['policy']>): string {
-  return p.status === 'forbidden' ? `Blocked by policy for you: ${p.reason}` : p.status === 'approval' ? `Some calls need an approval (the call returns an approval link): ${p.reason}` : p.reason;
+  if (p.status === 'forbidden') return `Blocked by policy for you: ${p.reason}`;
+  if (p.status !== 'approval') return p.reason;
+  return p.conditional ? `May need approval ${p.when ?? APPROVAL_WHEN_DEFAULT} (the call then returns an approval link): ${p.reason}` : `Needs approval (the call returns an approval link): ${p.reason}`;
 }
 
 /**
@@ -631,11 +634,11 @@ export class Dispatcher {
     }
     // policy marks: forbidden and restricted tools stay listed, marked; a forbidden one drops below usable tools that
     // match about as well, so the agent sees the alternative first
-    const marks = this.d.pipeline.policyMarks(ctx, items.map((h) => h.tool!));
+    const marks = await this.d.pipeline.searchMarks(ctx, items.map((h) => h.tool!));
     if (marks.size) {
       for (const h of items) {
         const m = marks.get(h.name);
-        if (m) h.policy = { status: m.status, reason: m.reason.length > POLICY_REASON_CHARS ? `${m.reason.slice(0, POLICY_REASON_CHARS - 1)}…` : m.reason };
+        if (m) h.policy = { status: m.status, reason: m.reason.length > POLICY_REASON_CHARS ? `${m.reason.slice(0, POLICY_REASON_CHARS - 1)}…` : m.reason, ...(m.conditional ? { conditional: true as const, when: m.when ?? APPROVAL_WHEN_DEFAULT } : {}) };
       }
       items = demoteForbidden(items, query);
     }

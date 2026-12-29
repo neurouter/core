@@ -1,13 +1,13 @@
 import { createRequire } from 'node:module';
 import { createHash } from 'node:crypto';
 import type * as CedarWasm from '@cedar-policy/cedar-wasm/nodejs';
-import { approvalSpecOf, compileShorthand, cedarString, NR_DEFAULT_DENY, NR_GROUPS_UNKNOWN, NR_NO_RAW_URLS, NR_POLICY_ERROR, type ApprovalRequirement, type CompiledPolicySet, type PolicyMeta, type ShorthandPolicy } from '@neurouter/shared/policy';
+import { approvalSpecOf, approvalWhenOf, compileShorthand, cedarString, NR_DEFAULT_DENY, NR_GROUPS_UNKNOWN, NR_NO_RAW_URLS, NR_POLICY_ERROR, type ApprovalRequirement, type CompiledPolicySet, type PolicyMeta, type ShorthandPolicy } from '@neurouter/shared/policy';
 import type { Metrics } from '../../kernel/observability/metrics.js';
 import type { PolicySpec } from '../../kernel/runtime-config.js';
 import type { ToolDef } from '@neurouter/shared';
 import { buildRequest, buildScriptRequest, groupsUnknownReason, type BuiltRequest, type PolicyCallContext, type PolicyInput, type ScriptPolicyInput } from './cedar-request.js';
 import { assignments, groupHolder, groupIndexOf, groupsUnknownMessage, MAX_ENUMERATED_GROUPS, relevantGroups, withGroups, type GroupIndex } from './groups-unknown.js';
-import { cedarMark, principalKey, shorthandMark, type PolicyMark, type PolicyMarksCache } from './policy-marks.js';
+import { cedarMark, principalKey, shorthandMark, type MarkTarget, type PolicyMark, type PolicyMarksCache } from './policy-marks.js';
 
 /**
  * Policy evaluation at pipeline step 6, by the Cedar engine. YAML shorthand rules compile to Cedar; built-ins and the
@@ -133,7 +133,8 @@ export function withNativeCedar(set: CompiledPolicySet, text: string, cedar: Ced
     if (id in policies) id = `${id}#${i + 1}`;
     policies[id] = p;
     const approval = approvalSpecOf(ann, json.json.effect, id);
-    meta[id] = { name: id, message: ann.message ?? (approval ? `The "${id}" policy needs an approval.` : `Blocked by the "${id}" policy.`), order: order++, effect: json.json.effect, source: 'cedar', ...(approval ? { approval } : {}) };
+    const approvalWhen = approval ? approvalWhenOf(ann, id) : undefined;
+    meta[id] = { name: id, message: ann.message ?? (approval ? `The "${id}" policy needs an approval.` : `Blocked by the "${id}" policy.`), order: order++, effect: json.json.effect, source: 'cedar', ...(approval ? { approval } : {}), ...(approvalWhen ? { approvalWhen } : {}) };
     collectArgRefs(json.json, argRefs);
     if (refersToGroups(json.json)) groups = true;
   });
@@ -483,6 +484,11 @@ export interface MarksInput {
   buildHash: string;
   /** Native Cedar policies (tests; P3 authoring). */
   native?: EngineSet;
+  /**
+   * Admin MCP, before a call: what is known of each tool's `context.target` (policy-marks.ts `MarkTarget`), and a key
+   * for what it depends on (cached marks are per key). Absent: the target is unknown as a whole.
+   */
+  target?: { of: (tool: ToolDef) => MarkTarget | null; key: string };
 }
 
 const rulesIds = new WeakMap<readonly PolicySpec[], number>();
@@ -512,13 +518,15 @@ export function policyMarks(ev: PolicyEvaluator, cache: PolicyMarksCache, input:
   const { ctx, rules, tools, buildHash } = input;
   const native = input.native ?? ev.nativeSet(ctx.environment.id, rules);
   if (!rules.length && !native) return out;
-  const key = `${ctx.environment.id}|${native ? native.hash : rulesId(rules)}|${buildHash}|${native ? `cedar|${principalKey(native, ctx)}` : 'yaml'}`;
+  // the Admin MCP's target: resolved (during a call) or what is known before one
+  const admin = ctx.admin ? `|${[...ctx.admin.scopes].sort().join(',')}|${ctx.admin.target ? JSON.stringify(ctx.admin.target) : `?${input.target?.key ?? ''}`}` : '';
+  const key = `${ctx.environment.id}|${native ? native.hash : rulesId(rules)}|${buildHash}|${native ? `cedar|${principalKey(native, ctx)}` : 'yaml'}${admin}`;
   const known = cache.get(key);
   for (const t of tools) {
     let m = known.get(t.name);
     if (m === undefined) {
       try {
-        m = native ? cedarMark(engine.host.cedar, native, ctx, t) : shorthandMark(rules, t);
+        m = native ? cedarMark(engine.host.cedar, native, ctx, t, input.target?.of(t)) : shorthandMark(rules, t);
       } catch {
         m = null;
       }

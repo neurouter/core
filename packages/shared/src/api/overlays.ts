@@ -37,6 +37,14 @@ export type OverlayPreviewCounts = z.infer<typeof OverlayPreviewCounts>;
 export const OverlayManagedBy = z.object({ kind: z.literal('file'), path: z.string(), line: z.number().int().nullable(), overlayPath: z.string().nullable() });
 export type OverlayManagedBy = z.infer<typeof OverlayManagedBy>;
 
+/** One entry of the draft: where it is (`tools` key or composite name) and its value; `kind: null` when the draft has none. */
+export const OverlayDraftEntry = z.object({
+  selector: z.string(),
+  kind: z.enum(['tool', 'composite']).nullable(),
+  value: z.unknown().nullable(),
+});
+export type OverlayDraftEntry = z.infer<typeof OverlayDraftEntry>;
+
 /** The server's overlay draft. Empty draft = the published YAML (`changeCount: 0`). `etag` is also the `ETag` header. */
 export const OverlayDraft = z.object({
   yaml: z.string(),
@@ -57,8 +65,19 @@ export const OverlayDraft = z.object({
   fileDrift: z.object({ publishedRev: z.number().int().nullable() }).nullable().default(null),
   updatedAt: IsoDateTime.nullable(),
   updatedBy: Ref.nullable(),
+  /** With `?selector=`: that entry of the draft, parsed (`OverlayDraftEntry`). */
+  entry: OverlayDraftEntry.optional(),
 });
 export type OverlayDraft = z.infer<typeof OverlayDraft>;
+
+/**
+ * `GET /api/servers/:id/overlay/draft?selector=`: one entry of the draft. `selector` is a key of the overlay's `tools:`
+ * (`operationId:getPet`, `GET /pets/{id}`, …), a composite name, or the name a `tools:` entry gives its tool.
+ */
+export const OverlayDraftQuery = z.object({
+  selector: z.string().trim().min(1).max(500).optional().describe('Only this entry of the draft: a tools: key (operationId:getPetById, GET /pets/{id}), a composite name, or a tool name the draft sets.'),
+});
+export type OverlayDraftQuery = z.infer<typeof OverlayDraftQuery>;
 
 /** Structured ops (comment-preserving AST edits) or a full YAML replacement. Requires `If-Match: <etag>`. */
 export const OverlayDraftPatch = z.union([z.object({ ops: z.array(OverlayPatchOp).min(1).max(200) }), z.object({ yaml: z.string().max(2 * 1024 * 1024) })]);
@@ -227,7 +246,7 @@ const ServerIdParams = z.object({ id: Id });
 export const overlayEndpoints = {
   getDraft: endpoint({
     method: 'GET', path: '/api/servers/:id/overlay/draft', kind: 'json', access: ['tools:read'],
-    summary: 'Overlay draft (ETag header = etag)', params: ServerIdParams, response: OverlayDraft,
+    summary: 'Overlay draft (ETag header = etag); ?selector= adds that tool or composite entry, parsed (entry)', params: ServerIdParams, query: OverlayDraftQuery, response: OverlayDraft,
   }),
   updateDraft: endpoint({
     method: 'PATCH', path: '/api/servers/:id/overlay/draft', kind: 'json', access: ['overlays:write'],

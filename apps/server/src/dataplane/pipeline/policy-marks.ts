@@ -1,5 +1,6 @@
 import type { ToolDef } from '@neurouter/shared';
 import { NR_NO_RAW_URLS, parseOutsideHours, type CompiledPolicySet } from '@neurouter/shared/policy';
+import type { DiscoveryTarget } from '../../kernel/admin-mcp/policies.js';
 import type { PolicySpec } from '../../kernel/runtime-config.js';
 import { buildRequest, groupsUnknownReason, principalEntities, principalUid, type EntityJson, type PolicyCallContext } from './cedar-request.js';
 import { assignments, groupHolder, groupIndexOf, relevantGroups, withGroups } from './groups-unknown.js';
@@ -11,7 +12,9 @@ import type { CedarHost } from './cedar.js';
  *
  * - `forbidden`: denied whatever the arguments (the reason is the policy's message);
  * - `restricted`: some calls are denied (by argument values, time of day or the task's earlier calls);
- * - `approval`: some calls need an approval (`@approval` policies; batch approvals in code mode).
+ * - `approval`: calls need an approval (`@approval` policies; batch approvals in code mode). `conditional`: only some
+ *   calls do (the policy's condition reads what is unknown before the call: arguments, the call's target, the time);
+ *   `when` says which, from the policy's `@approval_when` (else `APPROVAL_WHEN_DEFAULT`).
  *
  * The built-in `no-raw-urls` never marks a tool. Composite tools are marked like any tool (their own call is checked).
  */
@@ -19,7 +22,20 @@ export type PolicyMarkStatus = 'forbidden' | 'restricted' | 'approval';
 export interface PolicyMark {
   status: PolicyMarkStatus;
   reason: string;
+  /** `approval` only: whether only some calls need it. */
+  conditional?: true;
+  /** With `conditional`: which calls, in plain words ("only when it changes production …"). */
+  when?: string;
 }
+
+/** `when` of a conditional approval mark whose policy has no `@approval_when`. */
+export const APPROVAL_WHEN_DEFAULT = "depending on the call's arguments or context";
+
+/**
+ * The value `context.target` takes in a mark (Admin MCP): what is known about the call's target before its arguments
+ * are (null: unknown). The partial request holds a record with the known fields and the unknown ones as unknowns.
+ */
+export type MarkTarget = DiscoveryTarget;
 
 const isRegexValid = (re: string) => {
   try {
@@ -113,12 +129,23 @@ const unknown = (name: string) => ({ __extn: { fn: 'unknown', arg: name } });
 /** At most 2^3 partial evaluations (~2 ms each) per tool for a principal whose groups are unknown. */
 export const MAX_MARK_GROUPS = 3;
 
-/** What a mark or a pre-check evaluates: the request with the call-time values unknown. */
-function partialRequest(set: CompiledPolicySet, ctx: PolicyCallContext, tool: ToolDef) {
+/**
+ * What a mark or a pre-check evaluates: the request with the call-time values unknown. On the Admin MCP before the call
+ * (no resolved target), `context.target` is what `target` knows (unknown as a whole without it): the request would
+ * otherwise carry the call-time fallback (an unresolved target counts as prod), which marks every prod-capable tool.
+ */
+function partialRequest(set: CompiledPolicySet, ctx: PolicyCallContext, tool: ToolDef, target?: MarkTarget | null) {
   const built = buildRequest(set, { ctx, tool, args: {}, history: [], now: new Date(0) });
   const context: Record<string, unknown> = { ...built.request.context, derived: unknown('derived'), call: unknown('call'), task: unknown('task'), time: unknown('time') };
   if (set.needs.full) Object.assign(context, { args: unknown('args'), dry_run: unknown('dry_run') });
+  if (ctx.admin && !ctx.admin.target) context.target = target ? targetRecord(target) : unknown('target');
   return { request: built.request, context, entities: built.request.entities.filter((e) => e.uid.type !== 'Call') };
+}
+
+/** `context.target` for a partial request: known fields as values, unknown ones as unknowns. */
+function targetRecord(t: MarkTarget): Record<string, unknown> {
+  const v = (name: string, x: string | boolean | null) => (x === null ? unknown(`target.${name}`) : x);
+  return { scope: v('scope', t.scope), prod: v('prod', t.prod), gated: v('gated', t.gated), security: v('security', t.security), ...(t.envKind === null ? { env_kind: unknown('target.env_kind') } : {}) };
 }
 
 /**
@@ -207,6 +234,15 @@ function settlesOff(policy: unknown): boolean {
     return v !== null && typeof v.v === 'boolean' && v.v === (c.kind === 'unless');
   });
 }
+/** Whether a residual policy applies whatever is unknown: every condition settles for it. */
+function settlesOn(policy: unknown): boolean {
+  const conds = (policy as { conditions?: Array<{ kind: string; body: unknown }> } | undefined)?.conditions;
+  if (!Array.isArray(conds)) return false;
+  return conds.every((c) => {
+    const v = settleResidual(c.body);
+    return v !== null && typeof v.v === 'boolean' && v.v === (c.kind === 'when');
+  });
+}
 
 function markOf(cedar: Cedar, set: CompiledPolicySet, req: ReturnType<typeof partialRequest>, v: ReturnType<typeof variantsOf>[number]): PolicyMark | null | 'failed' {
   const r = cedar.isAuthorizedPartial({ principal: v.principal, action: req.request.action, resource: req.request.resource, context: req.context as never, entities: v.entities as never, policies: { staticPolicies: set.policies } });
@@ -223,8 +259,14 @@ function markOf(cedar: Cedar, set: CompiledPolicySet, req: ReturnType<typeof par
   const all = [...new Set([...res.mayBeDetermining, ...res.nontrivialResiduals, ...res.mustBeDetermining])].filter((id) => !settlesOff(residuals[id]));
   const maybe = byOrder(all, false);
   if (maybe.length) return { status: 'restricted', reason: restrictedReason(maybe.map(reason)) };
-  const approval = byOrder(all, true)[0];
-  return approval ? { status: 'approval', reason: reason(approval) } : null;
+  // an approval every call needs (its condition holds whatever the arguments) is said as such; else the first that
+  // may apply, with when it does
+  const approvals = byOrder(all, true);
+  if (!approvals.length) return null;
+  const always = approvals.find((id) => res.mustBeDetermining.includes(id) || settlesOn(residuals[id]));
+  if (always) return { status: 'approval', reason: reason(always) };
+  const first = approvals[0]!;
+  return { status: 'approval', reason: reason(first), conditional: true, when: set.meta[first]!.approvalWhen ?? APPROVAL_WHEN_DEFAULT };
 }
 
 /**
@@ -237,8 +279,8 @@ function markOf(cedar: Cedar, set: CompiledPolicySet, req: ReturnType<typeof par
  * call is then denied, by that policy or because its answer depends on the groups); marks that differ otherwise mean
  * some calls depend on the groups: restricted.
  */
-export function cedarMark(cedar: Cedar, set: CompiledPolicySet, ctx: PolicyCallContext, tool: ToolDef): PolicyMark | null {
-  const req = partialRequest(set, ctx, tool);
+export function cedarMark(cedar: Cedar, set: CompiledPolicySet, ctx: PolicyCallContext, tool: ToolDef, target?: MarkTarget | null): PolicyMark | null {
+  const req = partialRequest(set, ctx, tool, target);
   const marks: Array<PolicyMark | null> = [];
   for (const v of variantsOf(cedar, set, ctx, req)) {
     const m = markOf(cedar, set, req, v);
@@ -247,7 +289,7 @@ export function cedarMark(cedar: Cedar, set: CompiledPolicySet, ctx: PolicyCallC
   }
   const forbidden = marks.find((m) => m?.status === 'forbidden');
   if (forbidden) return forbidden;
-  const same = (a: PolicyMark | null, b: PolicyMark | null) => a?.status === b?.status && a?.reason === b?.reason;
+  const same = (a: PolicyMark | null, b: PolicyMark | null) => a?.status === b?.status && a?.reason === b?.reason && a?.when === b?.when;
   if (marks.every((m) => same(m, marks[0]!))) return marks[0]!;
   const some = marks.find((m) => m !== null)!;
   return { status: 'restricted', reason: some.status === 'restricted' ? some.reason : restrictedReason([some.reason]) };

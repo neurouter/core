@@ -17,6 +17,19 @@
 - **A response that cannot be shaped is withheld** (an `internal_error`), instead of being returned raw past the
   overlay.
 - **GraphQL tools never select `exclude`d or `redact`ed paths**, also in their default document (no `fields`).
+- **Search says when an approval applies only to some calls.** Tool search marked every tool an approval policy might
+  match with the same "Some calls need an approval". On an organization with only dev environments, Admin MCP search
+  showed `publish_overlay` as needing approval ("This change affects production"), but the call published right away.
+  Now a tool that every call needs an approval for says "Needs approval". A tool that needs one only with some
+  arguments or targets says "May need approval <when>", and the search hit has `conditional: true` and `when` (a
+  dry run's `preflight.approval` entries carry `when` too).
+
+  Admin MCP search treats a tool that changes an existing server or environment as not prod when the organization
+  has no prod environment, so `admin-prod` doesn't mark it. The call still checks its real target.
+- **Admin MCP: overlay draft answers no longer repeat the whole YAML.** `edit_overlay_draft` answers the changes,
+  change count, etag, validation and preview counts; `fields: ["yaml"]` returns the YAML. Fields that match nothing
+  now return that summary and list the fields there are, instead of the whole draft. `get_overlay_draft`'s description
+  no longer asks the agent to pass the etag.
 - **Admin MCP: `edit_overlay_draft` and `publish_overlay` work.** Both answered 412 ("If-Match with the draft ETag is
   required"), because agent tools can't send headers. The Admin MCP now uses the current draft's ETag when the call
   brings none: patch ops apply to the draft as it is now, and a publish is still guarded by `expectedRev`.
@@ -89,6 +102,13 @@
   write flag, tags, a `calls` picker that includes hidden tools) and edit the shared `lib`. Edits go through the
   draft like other overlay edits.
 
+- **`@approval_when("...")` on approval policies**: when the approval applies, in plain words. Tool search shows it
+  on tools that need an approval only for some calls ("May need approval only for refunds over 100 EUR"). The
+  built-in Admin MCP rules carry it ([docs/approvals.md](docs/approvals.md#how-tool-search-shows-approvals)).
+- **`get_overlay_draft` takes `selector`** (Admin MCP; console API `GET /api/servers/:id/overlay/draft?selector=`):
+  one `tools:` entry or composite of the draft, parsed, with the etag and change count, instead of the whole YAML.
+- **`x-neurouter-list: false` on an OpenAPI operation**: its answer is one object, never a page of its array (the
+  overlay draft's `changes` made the draft tools answer as a list of changes, so `fields` read each change).
 - **Overlay editor in the console** ([docs/overlays.md](docs/overlays.md)):
   - the tool page's **Overlay** tab edits every overlay field of the tool (name, description, hidden, risk, arguments,
     examples, response shaping), with "changed" marks and reset to the spec value; the tool list filters tools the
