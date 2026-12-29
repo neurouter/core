@@ -519,7 +519,7 @@ export function policyMarks(ev: PolicyEvaluator, cache: PolicyMarksCache, input:
   const native = input.native ?? ev.nativeSet(ctx.environment.id, rules);
   if (!rules.length && !native) return out;
   // the Admin MCP's target: resolved (during a call) or what is known before one
-  const admin = ctx.admin ? `|${ctx.admin.target ? JSON.stringify(ctx.admin.target) : `?${input.target?.key ?? ''}`}` : '';
+  const admin = ctx.admin ? `|${[...ctx.admin.scopes].sort().join(',')}|${ctx.admin.target ? JSON.stringify(ctx.admin.target) : `?${input.target?.key ?? ''}`}` : '';
   const key = `${ctx.environment.id}|${native ? native.hash : rulesId(rules)}|${buildHash}|${native ? `cedar|${principalKey(native, ctx)}` : 'yaml'}${admin}`;
   const known = cache.get(key);
   for (const t of tools) {

@@ -74,6 +74,7 @@ export function schemaListKey(schema: unknown): { key: string | null } | false |
   if (!isObj(schema)) return null;
   const defs = defsOf(schema);
   let s: Schema = derefSchema(schema, defs);
+  if (s['x-neurouter-list'] === false) return false;
   const wrapped = s['x-neurouter-wrapped'];
   if (typeof wrapped === 'string' && isObj(s.properties) && isObj((s.properties as Schema)[wrapped])) s = derefSchema((s.properties as Schema)[wrapped], defs);
   if (s['x-neurouter-list'] === false) return false;

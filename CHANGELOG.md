@@ -23,13 +23,13 @@
   Now a tool that every call needs an approval for says "Needs approval". A tool that needs one only with some
   arguments or targets says "May need approval <when>", and the search hit has `conditional: true` and `when` (a
   dry run's `preflight.approval` entries carry `when` too).
+
   Admin MCP search treats a tool that changes an existing server or environment as not prod when the organization
   has no prod environment, so `admin-prod` doesn't mark it. The call still checks its real target.
 - **Admin MCP: overlay draft answers no longer repeat the whole YAML.** `edit_overlay_draft` answers the changes,
   change count, etag, validation and preview counts; `fields: ["yaml"]` returns the YAML. Fields that match nothing
   now return that summary and list the fields there are, instead of the whole draft. `get_overlay_draft`'s description
   no longer asks the agent to pass the etag.
-
 - **Admin MCP: `edit_overlay_draft` and `publish_overlay` work.** Both answered 412 ("If-Match with the draft ETag is
   required"), because agent tools can't send headers. The Admin MCP now uses the current draft's ETag when the call
   brings none: patch ops apply to the draft as it is now, and a publish is still guarded by `expectedRev`.

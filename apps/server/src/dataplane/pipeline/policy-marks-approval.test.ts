@@ -70,6 +70,18 @@ describe('approval marks on the Admin MCP (built-in rules, target known before t
     const dev = callCtx({ admin: { scopes: ['admin:read', 'admin:write'], target: { scope: 'server', prod: false, gated: true, security: false } } });
     expect(cedarMark(engine.host.cedar, set, dev, publish)).toBeNull();
   });
+  it('API key tools keep the prod mark without a prod environment: the key may be an Admin MCP key (system environment, prod)', () => {
+    const rotate = { ...tool('rotate_api_key', { tags: ['area:keys', 'risk:prod-capable'], write: true }), key: 'operationId:admin.rotate_api_key' };
+    expect(cedarMark(engine.host.cedar, set, ctx, rotate, target(rotate, false))).toEqual(PROD);
+  });
+  it('marks are cached per admin scopes in effect', () => {
+    const ev = new PolicyEvaluator({ engine });
+    const cache = new PolicyMarksCache();
+    const of = { of: (t: typeof publish) => target(t, false), key: 'no-prod' };
+    expect(policyMarks(ev, cache, { ctx, rules: [], tools: [publish], buildHash: 'b', native: set, target: of }).get('publish_overlay')).toBeUndefined();
+    const readOnly = callCtx({ admin: { scopes: ['admin:read'] } });
+    expect(policyMarks(ev, cache, { ctx: readOnly, rules: [], tools: [publish], buildHash: 'b', native: set, target: of }).get('publish_overlay')?.reason).toContain('admin:write');
+  });
   it('marks are cached per what the target knows', () => {
     const ev = new PolicyEvaluator({ engine });
     const cache = new PolicyMarksCache();
@@ -85,6 +97,10 @@ describe('discoveryTarget', () => {
     expect(discoveryTarget(c('overlays.publish'), false)).toMatchObject({ prod: false, gated: true, security: false });
     expect(discoveryTarget(c('overlays.publish'), true)).toMatchObject({ prod: null });
     expect(discoveryTarget(c('environments.delete'), false)).toMatchObject({ prod: false, envKind: null });
+  });
+  it('API keys stay unknown (an Admin MCP key is on the system environment, kind prod)', () => {
+    expect(discoveryTarget(c('keys.revoke'), false)).toMatchObject({ prod: null });
+    expect(discoveryTarget(classOfToolKey('operationId:admin.rotate_api_key'), false)).toMatchObject({ prod: null });
   });
   it('new servers and environments stay unknown; org-wide is prod; no target is none', () => {
     expect(discoveryTarget(c('environments.create'), false)).toMatchObject({ prod: null });

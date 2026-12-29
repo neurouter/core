@@ -20,6 +20,10 @@ describe('the list rule: schema first', () => {
     const draft = obj({ yaml: { type: 'string' }, changeCount: { type: 'integer' }, changes: arr(), etag: { type: 'string' } });
     expect(schemaListKey(draft)).toEqual({ key: 'changes' });
     expect(schemaListKey({ ...draft, 'x-neurouter-list': false })).toBe(false);
+    // on a wrapped root (MCP output schemas): the flag is on the outer wrapper
+    const wrapped = { type: 'object', properties: { data: { type: 'array', items: { type: 'object' } } }, 'x-neurouter-wrapped': 'data' };
+    expect(schemaListKey(wrapped)).toEqual({ key: null });
+    expect(schemaListKey({ ...wrapped, 'x-neurouter-list': false })).toBe(false);
   });
 
   it('keeps the wrappers that worked: Stripe {object, data, has_more, url}, GitHub {total_count, incomplete_results, items}, root arrays', () => {

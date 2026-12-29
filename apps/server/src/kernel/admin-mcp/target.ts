@@ -131,9 +131,10 @@ function safe<T>(f: () => T, fallback: T): T {
 /**
  * `context.target` as tool search knows it (policy marks), before the arguments: what the call can't change without
  * them stays unknown. A tool without a `gated` or `security` rule has those fixed; one without a target changes no
- * environment; an organization-wide one counts as prod. A target found from an existing server, environment, key or
+ * environment; an organization-wide one counts as prod. A target found from an existing server, environment or
  * suggestion can't be prod when the organization has no prod environment (`orgHasProd` false), so the prod rule
- * marks nothing there; a new server or environment, or a policy set that may be the organization's, stays unknown.
+ * marks nothing there; an API key (it may be an Admin MCP key, on the system environment), a new server or
+ * environment, or a policy set that may be the organization's, stays unknown.
  * The call itself still resolves its target (unresolved counts as prod).
  */
 export function discoveryTarget(c: ExposedEndpoint | undefined, orgHasProd: boolean): DiscoveryTarget {
@@ -147,8 +148,10 @@ export function discoveryTarget(c: ExposedEndpoint | undefined, orgHasProd: bool
     case 'org':
       return { scope: 'org', prod: true, gated, security };
     case 'env':
-    case 'key':
       return { scope: null, prod: existing, gated, security, envKind: null };
+    case 'key':
+      // a key may be an Admin MCP key, bound to the system environment (kind prod), which `orgHasProd` leaves out
+      return { scope: null, prod: null, gated, security, envKind: null };
     case 'server':
     case 'promote':
     case 'suggestion':
