@@ -1,5 +1,6 @@
 /**
- * Response shaping (backend spec §9.9): include/exclude → flatten → maxItems → redact → maxBytes.
+ * Response shaping (backend spec §9.9): include/exclude → flatten → maxItems → redact → maxBytes (redact also runs
+ * before flatten, so a value flatten moves stays redacted).
  * Pure; the data plane stores `full` behind a result handle when `truncated` is set.
  */
 import type { ResponseShaping } from '@neurouter/shared';
@@ -55,7 +56,11 @@ export function shapeResponse(input: unknown, shaping: ResponseShaping | undefin
   const s = shaping ?? {};
   if (s.include?.length) v = includePaths(v, s.include);
   for (const p of s.exclude ?? []) deleteAt(v, parsePath(p));
-  for (const [p, target] of Object.entries(s.flatten ?? {})) flattenAt(v, p, target);
+  // redact runs before and after flatten: a path may name a field as the response has it or as flatten renames it,
+  // and a redacted value that flatten moves stays redacted (it can only replace more values)
+  const flatten = Object.entries(s.flatten ?? {});
+  if (flatten.length) for (const p of s.redact ?? []) replaceAt(v, parsePath(p), { ...REDACTED_VALUE });
+  for (const [p, target] of flatten) flattenAt(v, p, target);
   for (const p of s.redact ?? []) replaceAt(v, parsePath(p), { ...REDACTED_VALUE });
   const full = v;
   const totalBytes = jsonBytes(full);

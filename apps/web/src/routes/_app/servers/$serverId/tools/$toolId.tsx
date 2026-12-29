@@ -27,7 +27,7 @@ import { EditedElsewhereBanner, ManagedByBanner, useDraftWatch } from '@/feature
 import { firstSentence, inheritedRules, nameProblem, yamlBlock } from '@/features/overlays/form-model';
 import { AdvancedEditor, ArgsEditor, DeprecatedField, OverrideMark, ResponseEditor, RiskEditor, TagsEditor, TitleField } from '@/features/overlays/tool-form';
 import { tasksQuery } from '@/features/tasks/queries';
-import { draftQuery, overlayDiffQuery, overlayImpactQuery, overlayPreviewQuery, searchPreviewQuery, toolByKeyQuery, toolQuery, toolUsageQuery, toolsQuery, usePatchDraft } from '@/features/tools/queries';
+import { draftQuery, overlayDiffQuery, overlayImpactQuery, overlayPreviewQuery, searchPreviewQuery, toolByKeyQuery, toolQuery, toolUsageQuery, toolsQuery, usePatchDraft, type PatchInput } from '@/features/tools/queries';
 import { useDebouncedSave, useServerState } from '@/hooks/use-debounced-save';
 import { ApiError } from '@/lib/api-client';
 import { formatDuration, formatNumber, formatPercent, formatRelative } from '@/lib/format';
@@ -116,6 +116,12 @@ function ToolPage() {
     if (ops.length) patch.mutate(ops, { onError: (e) => notifyError(e, 'Could not save the change') });
   };
   const inherited = inheritedRules(t, watch.draft.data?.yaml);
+  // edits that carry a whole field and must not overwrite each other (the Response section): awaited, rebuilt on conflict
+  const edit = (input: PatchInput) =>
+    patch.mutateAsync(input).catch((e: unknown) => {
+      notifyError(e, 'Could not save the change');
+      throw e;
+    });
   return (
     <div className="flex flex-1 flex-col gap-4">
       <PageHeader
@@ -165,7 +171,7 @@ function ToolPage() {
       <div role="tabpanel" id={`panel-${tab}`} aria-labelledby={`tab-${tab}`} className="flex flex-col gap-4">
         {tab === 'definition' ? <DefinitionTab tool={t} /> : null}
         {/* keyed by build row and definition: a publish or a revert remounts the form from the server's values */}
-        {tab === 'overlay' ? <OverlayTab key={`${t.id}:${t.defHash}`} serverId={serverId} tool={t} entry={entry} send={send} disabled={gate.disabled} saving={patch.isPending} saveError={patch.error} /> : null}
+        {tab === 'overlay' ? <OverlayTab key={`${t.id}:${t.defHash}`} serverId={serverId} tool={t} entry={entry} send={send} edit={edit} inherited={inherited} disabled={gate.disabled} saving={patch.isPending} saveError={patch.error} /> : null}
         {tab === 'preview' ? <PreviewTab serverId={serverId} tool={t} /> : null}
         {tab === 'usage' ? <UsageTab serverId={serverId} tool={t} /> : null}
       </div>
@@ -202,7 +208,7 @@ function DefinitionTab({ tool }: { tool: ToolDetail }) {
 
 /* ================================================================== overlay editor */
 
-function OverlayTab({ serverId, tool, entry, send, disabled, saving, saveError }: { serverId: string; tool: ToolDetail; entry: OverlayToolEntry; send: (ops: OverlayPatchOp[]) => void; disabled: boolean; saving: boolean; saveError: unknown }) {
+function OverlayTab({ serverId, tool, entry, send, edit, inherited, disabled, saving, saveError }: { serverId: string; tool: ToolDetail; entry: OverlayToolEntry; send: (ops: OverlayPatchOp[]) => void; edit: (input: PatchInput) => Promise<unknown>; inherited: string[]; disabled: boolean; saving: boolean; saveError: unknown }) {
   const siblings = useQuery(toolsQuery(serverId, {}));
   const names = siblings.data?.items.map((x) => x.name) ?? [];
   const others = names.filter((n) => n !== tool.name && n !== entry.name);
@@ -297,7 +303,7 @@ function OverlayTab({ serverId, tool, entry, send, disabled, saving, saveError }
       <div className="flex min-w-0 flex-col gap-4">
         <RiskEditor {...props} />
         <ArgsEditor {...props} />
-        <ResponseShapingEditor serverId={serverId} tool={tool} entry={entry} send={send} disabled={disabled} />
+        <ResponseShapingEditor serverId={serverId} tool={tool} entry={entry} send={send} edit={edit} inherited={inherited} disabled={disabled} />
       </div>
     </div>
   );
@@ -361,14 +367,14 @@ function ExamplesEditor({ tool, entry, send, disabled }: { tool: ToolDetail; ent
   );
 }
 
-function ResponseShapingEditor({ serverId, tool, entry, send, disabled }: { serverId: string; tool: ToolDetail; entry: OverlayToolEntry; send: (ops: OverlayPatchOp[]) => void; disabled: boolean }) {
+function ResponseShapingEditor({ serverId, tool, entry, send, edit, inherited, disabled }: { serverId: string; tool: ToolDetail; entry: OverlayToolEntry; send: (ops: OverlayPatchOp[]) => void; edit: (input: PatchInput) => Promise<unknown>; inherited: string[]; disabled: boolean }) {
   const preview = useQuery(overlayPreviewQuery(serverId, tool.name));
   const draft = useQuery(draftQuery(serverId));
   const tk = preview.data?.tokens;
   const pct = tk && tk.sampleBefore ? Math.round((1 - tk.sampleAfter / tk.sampleBefore) * 100) : 0;
   return (
     <>
-      <ResponseEditor tool={tool} entry={entry} send={send} disabled={disabled} diagnostics={draft.data?.validation.diagnostics ?? []} />
+      <ResponseEditor tool={tool} entry={entry} send={send} edit={edit} inherited={inherited} disabled={disabled} diagnostics={draft.data?.validation.diagnostics ?? []} />
       <section aria-labelledby="prev-title" className="flex flex-col gap-2.5 rounded-xl border bg-card p-4">
         <div className="flex items-center gap-2">
           <h2 id="prev-title" className="flex-1 text-base font-semibold">

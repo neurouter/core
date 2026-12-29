@@ -1,6 +1,7 @@
 /** The tool form's Response section: path lists, strict, flatten, limits, the GraphQL selection and path warnings. */
-import { screen, waitFor, within } from '@testing-library/react';
+import { fireEvent, screen, waitFor, within } from '@testing-library/react';
 import { describe, expect, it } from 'vitest';
+import { createDb } from '@/mocks/db';
 import { renderRoute } from '@/test/render';
 
 const search = '/servers/srv_acme_orders/tools/srv_acme_orders__customersSearch';
@@ -34,6 +35,50 @@ describe('tool form: response', () => {
     expect(screen.getByText(/Agents cannot ask for fields outside include/)).toBeInTheDocument();
     // the field quick picks follow include
     expect(screen.getByRole('checkbox', { name: 'Keep id' })).toHaveAttribute('aria-checked', 'true');
+    expect(screen.getByRole('checkbox', { name: 'Keep email' })).toHaveAttribute('aria-checked', 'false');
+  });
+
+  it('keeps strict when the entry has no include of its own (it may come from a broader rule) and says so', async () => {
+    const db = createDb({ speed: 0 });
+    const lc = 'operationId:listCustomers';
+    db.servers[0]!.draft[lc] = { response: { strict: true } };
+    const { user } = await renderRoute('/servers/srv_acme_orders/tools/srv_acme_orders__listCustomers', { db });
+    const strict = await screen.findByRole('switch', { name: /Strict/ });
+    expect(strict).toHaveAttribute('aria-checked', 'true');
+    expect(strict).not.toHaveAttribute('aria-disabled');
+    expect(screen.getByText(/strict limits nothing until there is one/)).toBeInTheDocument();
+    // another edit keeps it
+    await user.type(screen.getByLabelText('Add a path to exclude'), 'audit{Enter}');
+    await waitFor(() => expect(db.servers[0]!.draft[lc]?.response).toEqual({ strict: true, exclude: ['audit'] }));
+  });
+
+  it('quick edits do not overwrite each other (each builds on the previous save)', async () => {
+    const { db } = await renderRoute('/servers/srv_acme_orders/tools/srv_acme_orders__listCustomers');
+    const lc = 'operationId:listCustomers';
+    // three clicks before any save answers
+    fireEvent.click(await screen.findByRole('button', { name: 'Mark email secret' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Mark phone secret' }));
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Keep audit' }));
+    await waitFor(() => expect(db.servers[0]!.draft[lc]?.response).toEqual({ redact: ['email', 'phone'], include: ['id', 'email', 'name', 'phone', 'addresses', 'internal_notes', 'segments'] }));
+  });
+
+  it('after a draft conflict the edit is applied again to the draft as it is now (not a stale whole value)', async () => {
+    const { user, db } = await renderRoute('/servers/srv_acme_orders/tools/srv_acme_orders__listCustomers');
+    const lc = 'operationId:listCustomers';
+    await screen.findByRole('button', { name: 'Mark email secret' });
+    // someone else saves meanwhile: our cached etag is stale
+    const srv = db.servers[0]!;
+    srv.draft[lc] = { response: { exclude: ['audit'] } };
+    srv.draftRev++;
+    await user.click(screen.getByRole('button', { name: 'Mark email secret' }));
+    await waitFor(() => expect(srv.draft[lc]?.response).toEqual({ exclude: ['audit'], redact: ['email'] }));
+  });
+
+  it('field quick picks recognise [].id-style includes', async () => {
+    const db = createDb({ speed: 0 });
+    db.servers[0]!.draft['operationId:listCustomers'] = { response: { include: ['[].id', '[].name'] } };
+    await renderRoute('/servers/srv_acme_orders/tools/srv_acme_orders__listCustomers', { db });
+    expect(await screen.findByRole('checkbox', { name: 'Keep id' })).toHaveAttribute('aria-checked', 'true');
     expect(screen.getByRole('checkbox', { name: 'Keep email' })).toHaveAttribute('aria-checked', 'false');
   });
 

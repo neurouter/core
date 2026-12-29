@@ -2,7 +2,7 @@ import { Ajv2020 } from 'ajv/dist/2020.js';
 import { buildSchema, execute, introspectionFromSchema, parse, validate } from 'graphql';
 import { describe, expect, it } from 'vitest';
 import type { GraphqlBinding, ToolDef } from '@neurouter/shared';
-import { compileGraphql, documentForFields, isListWrapper, loadGraphqlSchema } from './graphql/compile-graphql.js';
+import { compileGraphql, documentForFields, isListWrapper, loadGraphqlSchema, pruneDocument } from './graphql/compile-graphql.js';
 import { GRAPHQL_MOCK_LIST_TOTAL } from './mock/graphql.js';
 import { handleMockRequest } from './mock/handler.js';
 import { MockStore } from './mock/store.js';
@@ -180,6 +180,20 @@ describe('fields narrow the selection set sent upstream (P1-09)', () => {
     expect(u.document).toContain('pageInfo');
     expect(documentForFields(schema, binding('stations'), 'stations', ['name'], { omit: ['name'] })).toBeNull();
     expect(documentForFields(schema, binding('users'), 'users', ['name'], { omit: ['edges.node.name'] })).toBeNull();
+  });
+
+  it('pruneDocument: the default document without excluded/redacted paths (lists transparent); nothing left keeps it', () => {
+    const d = doc(byName(out.tools, 'stations'));
+    expect(d).toMatch(/\bname\b/);
+    const p = pruneDocument(d, ['name', '[].location.lat', 'location.lon']);
+    expect(validate(schema, parse(p))).toEqual([]);
+    expect(p).not.toMatch(/\bname\b|\blocation\b|\blat\b/);
+    expect(p).toMatch(/code/);
+    const u = pruneDocument(doc(byName(out.tools, 'users')), ['edges[].node.name']);
+    expect(u).toMatch(/node \{\s+id\s+\}/);
+    expect(validate(schema, parse(u))).toEqual([]);
+    expect(pruneDocument(d, ['nope'])).toBe(d);
+    expect(pruneDocument('not graphql {', ['x'])).toBe('not graphql {');
   });
 
   it('strict: the rows select only fields inside include (counts and page info stay); nothing inside keeps the default document', () => {

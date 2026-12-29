@@ -51,9 +51,11 @@ describe('response limits: per-item exclude, strict include, GraphQL pruning', (
   let hr: ReturnType<typeof rawMcp>;
   let directory: ReturnType<typeof rawMcp>;
   const queries: string[] = [];
+  let restCalls = 0;
 
   beforeAll(async () => {
     rest = createServer((req, res) => {
+      restCalls++;
       res.setHeader('content-type', 'application/json');
       const u = new URL(req.url ?? '/', 'http://x');
       if (u.pathname === '/api/people' || u.pathname === '/api/staff') return void res.end(JSON.stringify(PEOPLE));
@@ -181,6 +183,14 @@ tools:
     const fine = await call(hr, 'list_people', { where: { 'address.city': 'South' } });
     expect(fine.ok, JSON.stringify(fine.error)).toBe(true);
     expect(items(fine.data)).toEqual([{ id: 2, name: 'Bo', address: { city: 'South' } }]);
+    // decided from the overlay alone, before the API is called: a hidden field no item has is refused the same way
+    // (no side channel on whether items have a value there)
+    const before = restCalls;
+    const absent = await call(hr, 'list_people', { where: { nickname: 'x' } });
+    expect(absent.ok).toBe(false);
+    expect(absent.error.message).toContain('where: nickname is outside the fields the overlay allows for list_people');
+    expect(absent.error.message).toContain('nothing was called');
+    expect(restCalls).toBe(before);
     // not strict: where may still read fields outside include (unchanged)
     const open = await call(hr, 'list_staff', { where: { 'address.city': 'North' } });
     expect(open.ok, JSON.stringify(open.error)).toBe(true);
@@ -196,6 +206,14 @@ tools:
 
   it('GraphQL: fields never select excluded paths; strict keeps the document inside include', async () => {
     queries.length = 0;
+    // the default document (no fields) leaves excluded paths out too
+    const plain = await call(directory, 'staff', {});
+    expect(plain.ok, JSON.stringify(plain.error)).toBe(true);
+    expect(queries.at(-1)).toMatch(/staff \{[^}]*\bname\b/);
+    expect(queries.at(-1)).not.toContain('personalId');
+    const plainPeople = await call(directory, 'people', {});
+    expect(plainPeople.ok, JSON.stringify(plainPeople.error)).toBe(true);
+    expect(queries.at(-1)).not.toContain('street');
     const staff = await call(directory, 'staff', { fields: ['id', 'personalId'] });
     expect(staff.ok, JSON.stringify(staff.error)).toBe(true);
     expect(queries.at(-1)).toMatch(/staff \{\s+id\s+\}/);

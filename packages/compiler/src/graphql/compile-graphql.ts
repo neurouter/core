@@ -27,6 +27,7 @@ import {
   type GraphQLOutputType,
   type GraphQLSchema,
 } from 'graphql';
+import { Kind, parse as parseGraphql, type SelectionNode, type SelectionSetNode } from 'graphql';
 import { isCredentialOperation, type Diagnostic, type GraphqlBinding, type JsonSchema, type ToolDef } from '@neurouter/shared';
 import { toToolName, uniquify, destructiveVerb } from '../naming.js';
 import { OMITTED_KEY } from '../openapi/schema.js';
@@ -878,5 +879,56 @@ function removeKeys(tree: FieldTree, keys: string[]): void {
     const [parent, k] = trail[i]!;
     if (Object.keys(parent[k]!).length) break;
     delete parent[k];
+  }
+}
+
+/**
+ * A tool's document without the overlay's `exclude`/`redact` paths (response paths on the result, lists transparent:
+ * `nodes[].personalId`), so the API never sends them, also when an agent asks for no `fields`. Object selections left
+ * empty are dropped; a document that would select nothing, or does not parse, is returned as it is (the response is
+ * shaped after the call either way).
+ */
+export function pruneDocument(document: string, omit: readonly string[]): string {
+  const paths = omit.map(overlayKeys).filter((k): k is string[] => k !== null);
+  if (!paths.length) return document;
+  try {
+    const ast = parseGraphql(document);
+    let changed = false;
+    const prune = (set: SelectionSetNode, ps: string[][]): SelectionSetNode | null => {
+      const out: SelectionNode[] = [];
+      for (const sel of set.selections) {
+        if (sel.kind === Kind.FIELD) {
+          const name = sel.alias?.value ?? sel.name.value;
+          const mine = ps.filter((p) => p[0] === name);
+          if (mine.some((p) => p.length === 1)) {
+            changed = true;
+            continue;
+          }
+          if (mine.length && sel.selectionSet) {
+            const sub = prune(sel.selectionSet, mine.map((p) => p.slice(1)));
+            if (!sub) changed = true;
+            else out.push(sub === sel.selectionSet ? sel : { ...sel, selectionSet: sub });
+          } else out.push(sel);
+        } else if (sel.kind === Kind.INLINE_FRAGMENT) {
+          const sub = prune(sel.selectionSet, ps);
+          if (sub) out.push(sub === sel.selectionSet ? sel : { ...sel, selectionSet: sub });
+        } else out.push(sel);
+      }
+      if (!out.length) return null;
+      return out.length === set.selections.length && out.every((x, i) => x === set.selections[i]) ? set : { ...set, selections: out };
+    };
+    const definitions = ast.definitions.map((d) => {
+      if (d.kind !== Kind.OPERATION_DEFINITION) return d;
+      const root = d.selectionSet.selections.map((sel) => {
+        if (sel.kind !== Kind.FIELD || !sel.selectionSet) return sel;
+        const sub = prune(sel.selectionSet, paths);
+        return sub && sub !== sel.selectionSet ? { ...sel, selectionSet: sub } : sub ? sel : null;
+      });
+      if (root.some((x) => x === null)) throw new Error('nothing left');
+      return { ...d, selectionSet: { ...d.selectionSet, selections: root as SelectionNode[] } };
+    });
+    return changed ? print({ ...ast, definitions }) : document;
+  } catch {
+    return document;
   }
 }

@@ -94,6 +94,14 @@ describe('shapeResponse', () => {
     expect(Object.keys((out2.properties as any).items.items.properties)).toEqual(['id', 'tags']);
   });
 
+  it('redact runs before and after flatten: a value flatten moves stays redacted', () => {
+    const body = [{ id: 1, user: { login: 'a', token: 't1' } }];
+    const moved = shapeResponse(body, { flatten: { '[].user.token': 'token' }, redact: ['user.token'] });
+    expect(moved.value).toEqual([{ id: 1, user: { login: 'a' }, token: REDACTED_VALUE }]);
+    // naming the flattened field works too
+    expect(shapeResponse(body, { flatten: { '[].user.token': 'tok' }, redact: ['tok'] }).value).toEqual([{ id: 1, user: { login: 'a' }, tok: REDACTED_VALUE }]);
+  });
+
   it('limits: false (calls inside run_script) returns whole shaped values: no maxBytes, no maxItems', () => {
     const big = { id: 1, body: 'x'.repeat(5000), secret: 's' };
     const r0 = shapeResponse(big, { maxBytes: 256, exclude: ['secret'] }, { limits: false, maxBytes: 300 });

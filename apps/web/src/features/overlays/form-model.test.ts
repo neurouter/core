@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { OverlayChange, ToolDetail } from '@/contract';
-import { argRows, changedSelectorsPatch, couplingNote, diagnosticRange, draftBadges, effectiveRisk, firstSentence, hideBlockedReason, inheritedRules, nameProblem, nextRisk, parseDefault, pruneArgs, pruneResponse, responseDiagnostics, responseFieldsOf, responsePathProblem, riskState, yamlBlock } from './form-model';
+import { argRows, changedSelectorsPatch, couplingNote, diagnosticRange, draftBadges, effectiveRisk, firstSentence, hideBlockedReason, inheritedRules, nameProblem, nextRisk, parseDefault, pruneArgs, includesField, pruneResponse, responseDiagnostics, responseFieldsOf, responsePathProblem, riskState, yamlBlock } from './form-model';
 import { yamlCompletions, yamlContextAt } from './yaml-complete';
 
 const spec: ToolDetail['risk'] = { readOnly: true, write: false, destructive: false, idempotent: true, openWorld: true };
@@ -161,7 +161,8 @@ describe('response helpers', () => {
 
   it('prunes empty lists and maps, and strict without include', () => {
     expect(pruneResponse({ include: [], exclude: ['x'], flatten: {} })).toEqual({ exclude: ['x'] });
-    expect(pruneResponse({ strict: true })).toBeUndefined();
+    // strict stays without this entry's include (it may come from "*" or a tag rule)
+    expect(pruneResponse({ strict: true })).toEqual({ strict: true });
     expect(pruneResponse({ include: ['id'], strict: false })).toEqual({ include: ['id'] });
     expect(pruneResponse({ include: ['id'], strict: true, maxItems: undefined })).toEqual({ include: ['id'], strict: true });
   });
@@ -172,6 +173,13 @@ describe('response helpers', () => {
     expect(responseFieldsOf({ outputSchema: { type: 'object', 'x-neurouter-wrapped': 'items', properties: { items: { type: 'array', items: item } } } }).list).toBe(true);
     expect(responseFieldsOf({ outputSchema: item })).toMatchObject({ list: false });
     expect(responseFieldsOf({ outputSchema: null })).toEqual({ list: false, fields: [] });
+  });
+
+  it('recognises [].id-style includes on lists', () => {
+    expect(includesField(['[].id'], 'id', true)).toBe(true);
+    expect(includesField(['id'], 'id', true)).toBe(true);
+    expect(includesField(['[].id'], 'id', false)).toBe(false);
+    expect(includesField(['name'], 'id', true)).toBe(false);
   });
 
   it("keeps only this tool's response diagnostics", () => {

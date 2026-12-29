@@ -1,4 +1,5 @@
-import { useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useQueryClient } from '@tanstack/react-query';
 import { ChevronRightIcon, PlusIcon, RotateCcwIcon, TriangleAlertIcon, XIcon } from 'lucide-react';
 import type { Diagnostic, OverlayPatchOp, OverlayToolEntry, OverlayToolField, ToolDetail } from '@/contract';
 import { Pill } from '@/components/status/status';
@@ -7,9 +8,10 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Switch } from '@/components/ui/switch';
 import { Textarea } from '@/components/ui/textarea';
+import { toolQuery, type PatchInput } from '@/features/tools/queries';
 import { useDebouncedSave, useServerState } from '@/hooks/use-debounced-save';
 import { cn } from '@/lib/utils';
-import { RISK_FIELDS, RISK_LABEL, argRows, couplingNote, effectiveRisk, hideBlockedReason, nextRisk, parseDefault, pruneArgs, pruneResponse, responseDiagnostics, responseFieldsOf, responsePathProblem, riskState, withKey, type ArgRow, type OverlayResponseValue, type RiskField, type TriState } from './form-model';
+import { RISK_FIELDS, RISK_LABEL, argRows, couplingNote, effectiveRisk, hideBlockedReason, includesField, nextRisk, parseDefault, pruneArgs, pruneResponse, responseDiagnostics, responseFieldsOf, responsePathProblem, riskState, withKey, type ArgRow, type OverlayResponseValue, type RiskField, type TriState } from './form-model';
 
 type Send = (ops: OverlayPatchOp[]) => void;
 interface SectionProps {
@@ -329,16 +331,22 @@ export function TagsEditor({ tool, entry, send, disabled }: SectionProps) {
  * exclude / redact path lists, strict, flatten, item and byte caps. Every change sends the whole `response` value
  * (a `set`; an empty one is an `unset`). `diagnostics`: the draft's validation, for the path warnings.
  */
-export function ResponseEditor({ tool, entry, send, disabled, diagnostics = [] }: SectionProps & { diagnostics?: readonly Diagnostic[] }) {
-  const r: OverlayResponseValue = entry.response ?? {};
+export function ResponseEditor({ tool, entry, send, edit, disabled, diagnostics = [], inherited = [] }: SectionProps & { edit?: (input: PatchInput) => Promise<unknown>; diagnostics?: readonly Diagnostic[]; inherited?: readonly string[] }) {
+  const r = useSerializedResponse(tool, entry, send, edit);
+  const view = r.view;
   const { list, fields } = responseFieldsOf(tool);
-  const include = r.include ?? [];
-  const redact = r.redact ?? [];
-  const save = (next: OverlayResponseValue) => {
-    const p = pruneResponse(next);
-    send([p ? setOp(tool, 'response', p) : unsetOp(tool, 'response')]);
-  };
+  const include = view.include ?? [];
+  const redact = view.redact ?? [];
   const warnings = responseDiagnostics(diagnostics, tool.key);
+  const strictLocked = include.length === 0 && !view.strict && inherited.length === 0;
+  const strictHelp =
+    include.length > 0
+      ? 'Agents cannot ask for fields outside include: not with fields, where or scripts, and GraphQL queries stay inside it.'
+      : inherited.length
+        ? `This entry has no include of its own: strict uses the include of ${inherited.join(', ')} when that rule sets one, and limits nothing otherwise.`
+        : view.strict
+          ? 'This entry has no include: strict limits nothing until there is one (here or in a broader rule).'
+          : 'Add include paths first: strict limits calls to them.';
   return (
     <Section
       id="response-title"
@@ -347,23 +355,26 @@ export function ResponseEditor({ tool, entry, send, disabled, diagnostics = [] }
     >
       <div className="flex items-center gap-2">
         <span className="flex-1 text-[13px] font-medium">Fields{list ? ' (per item)' : ''}</span>
-        <OverrideMark changed={entry.response !== undefined} label="response" disabled={disabled} onReset={() => send([unsetOp(tool, 'response')])} />
+        <OverrideMark changed={entry.response !== undefined} label="response" disabled={disabled} onReset={() => r.reset()} />
       </div>
       {fields.length ? (
         <ul className="flex flex-col gap-1 font-mono text-[13px]" aria-label="Response fields">
           {fields.map((f) => {
-            const on = include.length === 0 || include.includes(f.path);
-            const secret = redact.includes(f.path);
+            const on = include.length === 0 || includesField(include, f.path, list);
+            const secret = includesField(redact, f.path, list);
             return (
               <li key={f.path} className="flex items-center gap-2 py-0.5">
                 <Checkbox
                   checked={on}
                   disabled={disabled}
                   aria-label={`Keep ${f.path}`}
-                  onCheckedChange={(v) => {
-                    const base = include.length ? include : fields.map((x) => x.path);
-                    save({ ...r, include: v ? [...new Set([...base, f.path])] : base.filter((x) => x !== f.path) });
-                  }}
+                  onCheckedChange={(v) =>
+                    r.update((cur) => {
+                      const inc = cur.include ?? [];
+                      const base = inc.length ? inc : fields.map((x) => x.path);
+                      return { ...cur, include: v ? (includesField(base, f.path, list) ? base : [...base, f.path]) : base.filter((x) => x !== f.path && x !== `[].${f.path}`) };
+                    })
+                  }
                 />
                 <span className="flex-1">{f.path}</span>
                 <span className="font-sans text-xs text-muted-foreground">{f.type}</span>
@@ -372,7 +383,12 @@ export function ResponseEditor({ tool, entry, send, disabled, diagnostics = [] }
                   disabled={disabled}
                   aria-pressed={secret}
                   aria-label={`Mark ${f.path} secret`}
-                  onClick={() => save({ ...r, redact: secret ? redact.filter((x) => x !== f.path) : [...redact, f.path] })}
+                  onClick={() =>
+                    r.update((cur) => {
+                      const red = cur.redact ?? [];
+                      return { ...cur, redact: includesField(red, f.path, list) ? red.filter((x) => x !== f.path && x !== `[].${f.path}`) : [...red, f.path] };
+                    })
+                  }
                   className={cn('rounded-full px-2 py-px font-sans text-[11.5px]', secret ? 'bg-destructive-muted text-destructive' : 'border text-muted-foreground')}
                 >
                   secret
@@ -384,19 +400,24 @@ export function ResponseEditor({ tool, entry, send, disabled, diagnostics = [] }
       ) : (
         <span className="text-[13px] text-muted-foreground">The spec does not describe the response fields; add paths below.</span>
       )}
-      <PathList id="resp-include" label="Include" hint="Only these fields reach the agent (its default view)." paths={include} disabled={disabled} onChange={(v) => save({ ...r, include: v })} />
+      <PathList id="resp-include" label="Include" hint="Only these fields reach the agent (its default view)." paths={include} disabled={disabled} onAdd={(p) => r.update((cur) => ({ ...cur, include: [...new Set([...(cur.include ?? []), p])] }))} onRemove={(p) => r.update((cur) => ({ ...cur, include: (cur.include ?? []).filter((x) => x !== p) }))} />
       <div className="flex flex-col gap-0.5">
         <label className="inline-flex items-center gap-2 text-[13.5px]">
-          <Switch checked={!!r.strict && include.length > 0} disabled={disabled || include.length === 0} aria-describedby="resp-strict-help" onCheckedChange={(v) => save({ ...r, strict: v })} /> Strict: include is the most a call returns
+          <Switch checked={!!view.strict} disabled={disabled || strictLocked} aria-describedby="resp-strict-help" onCheckedChange={(v) => r.update((cur) => ({ ...cur, strict: v }))} /> Strict: include is the most a call returns
         </label>
         <span id="resp-strict-help" className="text-[12.5px] text-muted-foreground">
-          {include.length === 0 ? 'Add include paths first: strict limits calls to them.' : 'Agents cannot ask for fields outside include: not with fields, where or scripts, and GraphQL queries stay inside it.'}
+          {strictHelp}
         </span>
       </div>
-      <PathList id="resp-exclude" label="Exclude" hint="Removed from every response, also when an agent asks for them." paths={r.exclude ?? []} disabled={disabled} onChange={(v) => save({ ...r, exclude: v })} />
-      <PathList id="resp-redact" label="Redact" hint="Values replaced with a redaction marker." paths={redact} disabled={disabled} onChange={(v) => save({ ...r, redact: v })} />
-      <FlattenEditor flatten={r.flatten ?? {}} disabled={disabled} onChange={(v) => save({ ...r, flatten: v })} />
-      <LimitsEditor r={r} list={list} disabled={disabled} save={save} />
+      <PathList id="resp-exclude" label="Exclude" hint="Removed from every response, also when an agent asks for them." paths={view.exclude ?? []} disabled={disabled} onAdd={(p) => r.update((cur) => ({ ...cur, exclude: [...new Set([...(cur.exclude ?? []), p])] }))} onRemove={(p) => r.update((cur) => ({ ...cur, exclude: (cur.exclude ?? []).filter((x) => x !== p) }))} />
+      <PathList id="resp-redact" label="Redact" hint="Values replaced with a redaction marker (also when flatten moves them)." paths={redact} disabled={disabled} onAdd={(p) => r.update((cur) => ({ ...cur, redact: [...new Set([...(cur.redact ?? []), p])] }))} onRemove={(p) => r.update((cur) => ({ ...cur, redact: (cur.redact ?? []).filter((x) => x !== p) }))} />
+      <FlattenEditor
+        flatten={view.flatten ?? {}}
+        disabled={disabled}
+        onAdd={(path, name) => r.update((cur) => ({ ...cur, flatten: { ...(cur.flatten ?? {}), [path]: name } }))}
+        onRemove={(path) => r.update((cur) => ({ ...cur, flatten: Object.fromEntries(Object.entries(cur.flatten ?? {}).filter(([k]) => k !== path)) }))}
+      />
+      <LimitsEditor r={view} list={list} disabled={disabled} update={r.update} />
       {tool.binding.type === 'graphql' ? <GraphqlSelectionField tool={tool} entry={entry} send={send} disabled={disabled} /> : null}
       {warnings.length ? (
         <ul aria-label="Response warnings" className="flex flex-col gap-1">
@@ -412,8 +433,76 @@ export function ResponseEditor({ tool, entry, send, disabled, diagnostics = [] }
   );
 }
 
+type ResponseUpdate = (fn: (cur: OverlayResponseValue) => OverlayResponseValue) => void;
+
+/**
+ * Edits of the whole `response` field, one at a time: each edit is a change (`fn`) applied to the value the previous
+ * edit saved, not to the props at click time, so quick edits (two redacts, a debounced cap) don't overwrite each
+ * other. After a draft conflict the change is applied again to the draft as it is now. The view shows the edits at
+ * once and follows the server again when nothing is pending.
+ */
+function useSerializedResponse(tool: ToolDetail, entry: OverlayToolEntry, send: Send, edit?: (input: PatchInput) => Promise<unknown>): { view: OverlayResponseValue; update: ResponseUpdate; reset: () => void } {
+  const server: OverlayResponseValue = entry.response ?? {};
+  const serverKey = JSON.stringify(server);
+  const qc = useQueryClient();
+  const [view, setView] = useState(server);
+  const confirmed = useRef(server);
+  const pending = useRef(0);
+  const chain = useRef<Promise<void>>(Promise.resolve());
+  useEffect(() => {
+    if (pending.current) return;
+    confirmed.current = JSON.parse(serverKey) as OverlayResponseValue;
+    setView(confirmed.current);
+  }, [serverKey]);
+  const opFor = (next: OverlayResponseValue): OverlayPatchOp => {
+    const p = pruneResponse(next);
+    return p ? setOp(tool, 'response', p) : unsetOp(tool, 'response');
+  };
+  const run = (fn: (cur: OverlayResponseValue) => OverlayResponseValue) => async () => {
+    let next = fn(confirmed.current);
+    if (!edit) {
+      send([opFor(next)]);
+      confirmed.current = next;
+      return;
+    }
+    await edit(async (fresh) => {
+      if (fresh) {
+        const t = await qc.fetchQuery({ ...toolQuery(tool.id), staleTime: 0 });
+        next = fn(t.overlayEntry?.response ?? {});
+      }
+      return [opFor(next)];
+    });
+    confirmed.current = next;
+  };
+  const enqueue = (job: () => Promise<void>) => {
+    pending.current++;
+    chain.current = chain.current
+      .then(job)
+      .catch(() => undefined)
+      .finally(() => {
+        pending.current--;
+        if (!pending.current) setView(confirmed.current);
+      });
+  };
+  return {
+    view,
+    update: (fn) => {
+      setView((v) => fn(v));
+      enqueue(run(fn));
+    },
+    reset: () => {
+      setView({});
+      enqueue(async () => {
+        if (edit) await edit([unsetOp(tool, 'response')]);
+        else send([unsetOp(tool, 'response')]);
+        confirmed.current = {};
+      });
+    },
+  };
+}
+
 /** An editable list of response paths: chips with remove buttons and an input that adds on Enter. */
-function PathList({ id, label, hint, paths, disabled, onChange }: { id: string; label: string; hint: string; paths: string[]; disabled: boolean; onChange: (v: string[]) => void }) {
+function PathList({ id, label, hint, paths, disabled, onAdd, onRemove }: { id: string; label: string; hint: string; paths: string[]; disabled: boolean; onAdd: (p: string) => void; onRemove: (p: string) => void }) {
   const [text, setText] = useState('');
   const [error, setError] = useState<string | null>(null);
   const add = () => {
@@ -421,7 +510,7 @@ function PathList({ id, label, hint, paths, disabled, onChange }: { id: string; 
     const problem = responsePathProblem(p);
     setError(problem);
     if (problem) return;
-    onChange([...new Set([...paths, p])]);
+    onAdd(p);
     setText('');
   };
   return (
@@ -433,7 +522,7 @@ function PathList({ id, label, hint, paths, disabled, onChange }: { id: string; 
         {paths.map((p) => (
           <Pill key={p} tone="brand">
             <span className="font-mono">{p}</span>
-            <button type="button" disabled={disabled} aria-label={`Remove ${p} from ${label.toLowerCase()}`} onClick={() => onChange(paths.filter((x) => x !== p))}>
+            <button type="button" disabled={disabled} aria-label={`Remove ${p} from ${label.toLowerCase()}`} onClick={() => onRemove(p)}>
               <XIcon aria-hidden="true" className="size-3" />
             </button>
           </Pill>
@@ -462,7 +551,7 @@ function PathList({ id, label, hint, paths, disabled, onChange }: { id: string; 
 }
 
 /** `flatten`: a nested value moved up under a new name (`user.login` → `author`). */
-function FlattenEditor({ flatten, disabled, onChange }: { flatten: Record<string, string>; disabled: boolean; onChange: (v: Record<string, string>) => void }) {
+function FlattenEditor({ flatten, disabled, onAdd, onRemove }: { flatten: Record<string, string>; disabled: boolean; onAdd: (path: string, name: string) => void; onRemove: (path: string) => void }) {
   const [path, setPath] = useState('');
   const [name, setName] = useState('');
   const [error, setError] = useState<string | null>(null);
@@ -470,7 +559,7 @@ function FlattenEditor({ flatten, disabled, onChange }: { flatten: Record<string
     const problem = responsePathProblem(path) ?? (/^[A-Za-z_][A-Za-z0-9_]*$/.test(name.trim()) ? null : 'Name the new field (letters, digits, _)');
     setError(problem);
     if (problem) return;
-    onChange({ ...flatten, [path.trim()]: name.trim() });
+    onAdd(path.trim(), name.trim());
     setPath('');
     setName('');
   };
@@ -486,7 +575,7 @@ function FlattenEditor({ flatten, disabled, onChange }: { flatten: Record<string
             <span aria-hidden="true" className="text-muted-foreground">→</span>
             <span className="sr-only">becomes</span>
             <span>{n}</span>
-            <button type="button" disabled={disabled} aria-label={`Remove flatten ${p}`} onClick={() => onChange(Object.fromEntries(Object.entries(flatten).filter(([k]) => k !== p)))} className="text-muted-foreground hover:text-destructive disabled:opacity-50">
+            <button type="button" disabled={disabled} aria-label={`Remove flatten ${p}`} onClick={() => onRemove(p)} className="text-muted-foreground hover:text-destructive disabled:opacity-50">
               <XIcon aria-hidden="true" className="size-3" />
             </button>
           </li>
@@ -507,20 +596,20 @@ function FlattenEditor({ flatten, disabled, onChange }: { flatten: Record<string
   );
 }
 
-function LimitsEditor({ r, list, disabled, save }: { r: OverlayResponseValue; list: boolean; disabled: boolean; save: (r: OverlayResponseValue) => void }) {
+function LimitsEditor({ r, list, disabled, update }: { r: OverlayResponseValue; list: boolean; disabled: boolean; update: ResponseUpdate }) {
   const items = r.maxItems ? String(r.maxItems) : '';
   const bytes = r.maxBytes ? String(r.maxBytes) : '';
   const [maxItems, setMaxItems] = useServerState(items);
   const [maxBytes, setMaxBytes] = useServerState(bytes);
   useDebouncedSave(maxItems, items, 600, (v) => {
     const n = Number(v);
-    if (!v) save({ ...r, maxItems: undefined });
-    else if (Number.isInteger(n) && n >= 1 && n <= 10_000) save({ ...r, maxItems: n });
+    if (!v) update((cur) => ({ ...cur, maxItems: undefined }));
+    else if (Number.isInteger(n) && n >= 1 && n <= 10_000) update((cur) => ({ ...cur, maxItems: n }));
   });
   useDebouncedSave(maxBytes, bytes, 600, (v) => {
     const n = Number(v);
-    if (!v) save({ ...r, maxBytes: undefined });
-    else if (Number.isInteger(n) && n >= 256 && n <= 16 * 1024 * 1024) save({ ...r, maxBytes: n });
+    if (!v) update((cur) => ({ ...cur, maxBytes: undefined }));
+    else if (Number.isInteger(n) && n >= 256 && n <= 16 * 1024 * 1024) update((cur) => ({ ...cur, maxBytes: n }));
   });
   const bytesBad = maxBytes !== '' && (Number(maxBytes) < 256 || Number(maxBytes) > 16 * 1024 * 1024);
   return (

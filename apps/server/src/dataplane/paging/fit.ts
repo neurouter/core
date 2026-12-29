@@ -188,15 +188,54 @@ export function strictInclude(tool: Pick<ToolDef, 'shaping'>): string[] | null {
   return tool.shaping?.strict && tool.shaping.include?.length ? tool.shaping.include : null;
 }
 
-/** `include` as an agent names fields: per item on lists (`data[].id` → `id`). */
-export function includeAsFields(include: string[], list: boolean): string[] {
-  return list ? include.map((p) => p.replace(/^[^.[\]]*\[\]\.?/, '')).filter(Boolean) : include;
+/**
+ * An overlay path as an agent names fields (dot keys, lists transparent): per item on lists. The list is the root
+ * (`[].id` and `id` → `id`) or the wrapper's list `listKey` (`data[].id` and `data.id` → `id`; `data` → `''`, the whole
+ * item). Null for a path outside the items (a wrapper field such as `total`).
+ */
+function itemPath(path: string, list: boolean, listKey: string | null): string | null {
+  let segs: PathSeg[];
+  try {
+    segs = parsePath(path);
+  } catch {
+    return null;
+  }
+  if (list) {
+    if (listKey === null) {
+      if (segs[0]?.kind === 'each') segs = segs.slice(1);
+    } else {
+      const head = segs[0];
+      if (head?.kind !== 'key' || head.key !== listKey) return null;
+      segs = segs.slice(1);
+      if (segs[0]?.kind === 'each') segs = segs.slice(1);
+    }
+  }
+  return segs.flatMap((x) => (x.kind === 'key' ? [x.key] : [])).join('.');
+}
+
+/**
+ * `include` as an agent names the fields it allows: per item on lists, with flatten applied (a flattened source shows
+ * as its new name; a source inside an included path adds its new name). `''` stands for the whole item.
+ */
+export function includeAsFields(tool: Pick<ToolDef, 'shaping'>, include: string[], list: boolean, listKey: string | null = null): string[] {
+  const inc = include.map((p) => itemPath(p, list, listKey)).filter((p): p is string => p !== null);
+  const flat = Object.entries(tool.shaping?.flatten ?? {}).map(([src, target]) => ({ src: itemPath(src, list, listKey), target }));
+  const out = new Set<string>();
+  for (const p of inc) out.add(flat.find((f) => f.src === p)?.target ?? p);
+  for (const f of flat) if (f.src !== null && inc.some((p) => p === '' || f.src!.startsWith(`${p}.`))) out.add(f.target);
+  return [...out];
+}
+
+/** Whether a `where` path (per item, dots; `[n]` ignored) is inside the allowed fields (`includeAsFields`). */
+export function insideFields(path: string, allowed: string[]): boolean {
+  const w = path.replace(/\[\d*\]/g, '').split('.').filter(Boolean).join('.');
+  return allowed.some((a) => a === '' || w === a || w.startsWith(`${a}.`) || a.startsWith(`${w}.`));
 }
 
 /** A `fields` check that names the overlay ceiling when the tool is strict and some fields were not there. */
-export function limitCheck<T extends FieldsCheck>(c: T, tool: Pick<ToolDef, 'shaping'>, list: boolean): T {
+export function limitCheck<T extends FieldsCheck>(c: T, tool: Pick<ToolDef, 'shaping'>, list: boolean, listKey: string | null = null): T {
   const inc = strictInclude(tool);
-  return inc && c.missing.length ? { ...c, limitedTo: includeAsFields(inc, list) } : c;
+  return inc && c.missing.length ? { ...c, limitedTo: includeAsFields(tool, inc, list, listKey).filter(Boolean) } : c;
 }
 
 /**

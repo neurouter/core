@@ -108,18 +108,26 @@ function invalidateOverlay(qc: ReturnType<typeof useQueryClient>, serverId: stri
  * Patches the overlay draft with `If-Match`. On 409 `draft_conflict` it refetches the draft and
  * re-applies the pending ops once (frontend spec §17.2), then gives up with the error.
  */
+/**
+ * Patch ops, or a function that builds them: called with `fresh: false` first, and again with `fresh: true` after a
+ * draft conflict (someone else saved), so ops that carry a whole field (`set response`) are rebuilt from the current
+ * draft instead of resending a stale value.
+ */
+export type PatchInput = OverlayPatchOp[] | ((fresh: boolean) => OverlayPatchOp[] | Promise<OverlayPatchOp[]>);
+
 export function usePatchDraft(serverId: string) {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: async (ops: OverlayPatchOp[]) => {
-      const send = (etag?: string) => apiFetch(api.overlays.updateDraft, { params: { id: serverId }, body: { ops }, headers: etag ? { 'if-match': etag } : {} });
+    mutationFn: async (input: PatchInput) => {
+      const opsFor = async (fresh: boolean) => (typeof input === 'function' ? input(fresh) : input);
+      const send = (ops: OverlayPatchOp[], etag?: string) => apiFetch(api.overlays.updateDraft, { params: { id: serverId }, body: { ops }, headers: etag ? { 'if-match': etag } : {} });
       const cached = qc.getQueryData<OverlayDraft>(toolKeys.draft(serverId));
       try {
-        return await send(cached?.etag);
+        return await send(await opsFor(false), cached?.etag);
       } catch (err) {
         if (!(err instanceof ApiError && err.code === 'draft_conflict')) throw err;
         const fresh = await qc.fetchQuery({ ...draftQuery(serverId), staleTime: 0 });
-        return send(fresh.etag);
+        return send(await opsFor(true), fresh.etag);
       }
     },
     onSuccess: (draft) => {

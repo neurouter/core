@@ -81,7 +81,15 @@ Paths are dot paths on the response (`address.city`). `[]` means every item of a
 plain key that meets a list applies to each item in `include`, `exclude` and `redact` (`flatten` needs the `[]`):
 on a tool that returns a list of people, `personalId` and `[].personalId` are the same path, and `data.personalId`
 reaches into the items of a `data` list. No indexes, filters or wildcards. Shaping runs include, exclude, flatten,
-the item cap, redact, then the byte cap.
+the item cap, redact, then the byte cap. Redact also runs before flatten, so a redact path may name a field as the
+response has it or as flatten renames it, and a value flatten moves stays redacted.
+
+When several entries match a tool (`"*"`, `tag:`, a specific selector), `exclude` and `redact` add up: a specific
+entry cannot bring back what a broader one removes. `include`, `flatten`, `strict`, `maxItems` and `maxBytes` take the
+most specific entry's value.
+
+A response that cannot be shaped (an internal error) is withheld: the call answers `internal_error`, never the raw
+response.
 
 **Include is the default view.** Without `strict`, an agent that passes `fields` can ask for fields outside `include`
 (they are still subject to `exclude` and `redact`), `where` can filter on them, and eval reference calls see whole
@@ -92,8 +100,10 @@ objects.
 - `fields` outside `include` are not returned; the hint says so, for example
   `fields: personalId not available: the overlay limits this tool to id, name.` (lists: "this tool's items");
   when none of the fields is inside, the include fields are returned.
-- `where` on a field outside `include` is refused with `invalid_args`:
-  `where: personalId is outside the fields the overlay allows for list_people (id, name, address.city); nothing was returned.`
+- `where` on a field outside `include` is refused with `invalid_args`, before the API is called:
+  `where: personalId is outside the fields the overlay allows for list_people (id, name, address.city). Filter on those fields only; nothing was called.`
+  The decision reads only the overlay (include per item, with flattened names), never the data, so it says nothing
+  about whether items have a value there.
 - Scripts get values with `include` applied (as they always did), and their `fields` hint names the limit.
 - Eval reference calls (ground truth) keep `include`.
 - On GraphQL tools, the document built for `fields` selects only what is inside `include` (page info and counts
@@ -102,18 +112,21 @@ objects.
 
 `strict` without `include` limits nothing; validation warns about it.
 
-**GraphQL never fetches excluded fields for `fields`.** When an agent's `fields` narrow a GraphQL query, `exclude`d and
-`redact`ed paths are left out of the document, with or without `strict`. The response is still shaped after the
-call, so the overlay applies twice. `graphql.selection` replaces a GraphQL tool's default selection set.
+**GraphQL never fetches excluded fields.** `exclude`d and `redact`ed paths are left out of the document a GraphQL tool
+sends, the default one and the one an agent's `fields` narrow, with or without `strict`. The response is still shaped
+after the call, so the overlay applies twice. `graphql.selection` replaces a GraphQL tool's default selection set.
 
-**Path warnings.** Validation and publish warn (they never fail) when a path can match nothing in the tool's response
-schema: a typo, or a list path under the wrong prefix. The warning suggests a path when it finds one, for example
-`response.exclude "personalId" matches nothing in the response of list_people; did you mean "data[].personalId"?`,
-or names the fields there. Tools without a response schema, and free-form objects, are not checked. For a selector
+**Path warnings.** Validation and publish warn (they never fail) when a path is not in the tool's response schema: a
+typo, or a list path under the wrong prefix. GraphQL tools are checked against the result's type in the API schema
+(an agent's `fields` can reach past the default selection). The warning suggests a path when it finds one, for
+example `response.exclude "personalId" is not in the response schema of list_people; did you mean "data[].personalId"?`,
+or names the fields there. Redact paths may also name fields flatten creates. Tools without a response schema, and
+free-form objects, are not checked. For a selector
 that matches several tools (`"*"`, `tag:`), a path warns only when it matches none of them.
 
 In the console, the tool page's **Response** section edits all of this: field quick picks, include / exclude /
-redact path lists, the strict switch (off until there is an include), flatten pairs, the item and byte caps, and the
+redact path lists, the strict switch (it needs an include, here or in a broader `"*"` / `tag:` rule, and says
+which), flatten pairs, the item and byte caps, and the
 GraphQL selection for GraphQL tools. The path warnings of the draft show under it. Through the
 [Admin MCP](admin-mcp.md), `edit_overlay_draft` sets the same with patch ops, for example
 `{"op": "set", "selector": "operationId:listPeople", "field": "response", "value": {"include": ["id", "name"], "strict": true}}`

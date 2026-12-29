@@ -168,10 +168,10 @@ describe('response path lint (warnings at validate/publish)', () => {
     const d = lints(r);
     expect(d.every((x) => x.severity === 'warning')).toBe(true);
     expect(d.map((x) => x.message)).toEqual([
-      'operationId:listNotes: response.include "titel" matches nothing in the response of list_notes; fields there: id, title, body, state, updated_at',
-      'operationId:listNotes: response.redact "[].state.x" matches nothing in the response of list_notes; the response has no such field',
-      'operationId:listNotes: response.flatten "nope.x" matches nothing in the response of list_notes; the response has no such field',
-      'operationId:getNote: response.exclude "[].body" matches nothing in the response of get_note; did you mean "body"?',
+      'operationId:listNotes: response.include "titel" is not in the response schema of list_notes; fields there: id, title, body, state, updated_at',
+      'operationId:listNotes: response.redact "[].state.x" is not in the response schema of list_notes; the response has no such field',
+      'operationId:listNotes: response.flatten "nope.x" is not in the response schema of list_notes; the response has no such field',
+      'operationId:getNote: response.exclude "[].body" is not in the response schema of get_note; did you mean "body"?',
     ]);
     expect(d[0]).toMatchObject({ overlayPath: 'tools["operationId:listNotes"].response.include', line: 3 });
   });
@@ -179,10 +179,10 @@ describe('response path lint (warnings at validate/publish)', () => {
   it('a plain key on a list tool matches per item; a wrapper list is suggested; no schema, no warning', async () => {
     const wrapped = spec31({ '/people': { get: { operationId: 'listPeople', responses: { '200': { description: 'ok', content: { 'application/json': { schema: { type: 'object', properties: { data: { type: 'array', items: { type: 'object', properties: { id: { type: 'integer' }, personalId: { type: 'string' } } } }, total: { type: 'integer' } } } } } } } } }, '/free': { get: { operationId: 'getFree', responses: { '200': { description: 'ok' } } } } });
     const r = await compileText(wrapped, `overlay: 1\ntools:\n  "operationId:listPeople":\n    response: { exclude: ["personalId", "data.personalId", "data[].personalId"] }\n  "operationId:getFree":\n    response: { exclude: ["anything"] }\n`);
-    expect(lints(r).map((x) => x.message)).toEqual(['operationId:listPeople: response.exclude "personalId" matches nothing in the response of list_people; did you mean "data[].personalId"?']);
+    expect(lints(r).map((x) => x.message)).toEqual(['operationId:listPeople: response.exclude "personalId" is not in the response schema of list_people; did you mean "data[].personalId"?']);
     // flatten has no per-item rule: a plain key on a list warns and suggests the [] form
     const fl = await compileText(NOTES_SPEC, `overlay: 1\ntools:\n  "operationId:listNotes":\n    response: { flatten: { "title": "name", "[].body": "text" } }\n`);
-    expect(lints(fl).map((x) => x.message)).toEqual(['operationId:listNotes: response.flatten "title" matches nothing in the response of list_notes; did you mean "[].title"?']);
+    expect(lints(fl).map((x) => x.message)).toEqual(['operationId:listNotes: response.flatten "title" is not in the response schema of list_notes; did you mean "[].title"?']);
     const flat = await compileText(NOTES_SPEC, `overlay: 1\ntools:\n  "operationId:listNotes":\n    response: { exclude: ["body"], include: ["id", "title", "[].state"] }\n`);
     expect(lints(flat)).toEqual([]);
     expect(tool(flat, 'list_notes').outputSchema).toMatchObject({ properties: { items: { items: { properties: { id: {}, title: {}, state: {} } } } } });
@@ -191,7 +191,7 @@ describe('response path lint (warnings at validate/publish)', () => {
 
   it('a broad selector warns only when a path matches none of its tools', async () => {
     const r = await compileText(NOTES_SPEC, `overlay: 1\ntools:\n  "tag:notes":\n    response: { exclude: ["body", "bogus"] }\n`);
-    expect(lints(r).map((x) => x.message)).toEqual([expect.stringMatching(/^tag:notes: response.exclude "bogus" matches nothing in the responses of the \d+ tools it selects; fields there: id, title/)]);
+    expect(lints(r).map((x) => x.message)).toEqual([expect.stringMatching(/^tag:notes: response.exclude "bogus" is not in the response schemas of the \d+ tools it selects; fields there: id, title/)]);
   });
 
   it('strict: reaches the tool shaping; without include it warns (and limits nothing)', async () => {
@@ -201,6 +201,24 @@ describe('response path lint (warnings at validate/publish)', () => {
     // include from another selector counts
     const both = await compileText(NOTES_SPEC, `overlay: 1\ntools:\n  "*":\n    response: { strict: true }\n  "operationId:getNote":\n    response: { include: [id] }\n`);
     expect(lints(both)).toEqual([]);
+  });
+
+  it('redact may name a field flatten creates; exclude and redact add up across selectors', async () => {
+    const r = await compileText(NOTES_SPEC, `overlay: 1\ntools:\n  "*":\n    response: { exclude: [body], redact: [secret_x] }\n  "operationId:listNotes":\n    response: { flatten: { "[].title": heading }, redact: ["[].heading"], exclude: ["[].state"] }\n`);
+    expect(lints(r).filter((d) => d.message.includes('heading'))).toEqual([]);
+    // a more specific selector's exclude does not bring back what "*" excluded
+    expect(tool(r, 'list_notes').shaping).toMatchObject({ exclude: ['body', '[].state'], redact: ['secret_x', '[].heading'], flatten: { '[].title': 'heading' } });
+    expect(tool(r, 'get_note').shaping).toMatchObject({ exclude: ['body'] });
+    const props = Object.keys((tool(r, 'list_notes').outputSchema as any).properties.items.items.properties);
+    expect(props).not.toContain('body');
+    expect(props).not.toContain('state');
+  });
+
+  it('GraphQL tools: paths are read against the API schema (fields reach past the default selection)', async () => {
+    const sdl = 'type Query { "List users." users: [User!]! }\ntype User { id: ID! name: String! friends: [Friend!]! }\ntype Friend { id: ID! secret: String }';
+    const r = await compileText(sdl, `overlay: 1\ntools:\n  "graphql:Query.users":\n    response: { exclude: ["friends.secret", "[].friends[].id", "nmae"] }\n`);
+    expect((r.tools[0]!.binding as { document: string }).document).not.toContain('friends');
+    expect(lints(r).map((d) => d.message)).toEqual(['graphql:Query.users: response.exclude "nmae" is not in the response schema of users; fields there: id, name, friends']);
   });
 
   it('`graphql` is a patch-op field (the selection of a GraphQL tool)', async () => {

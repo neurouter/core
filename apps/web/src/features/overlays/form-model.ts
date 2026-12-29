@@ -141,8 +141,8 @@ export function pruneResponse(r: OverlayResponseValue): OverlayResponseValue | u
     if (v === undefined || (Array.isArray(v) && !v.length) || (k === 'flatten' && v && typeof v === 'object' && !Object.keys(v).length)) continue;
     out[k] = v;
   }
-  // strict without include limits nothing: not written
-  if (out.strict === false || (out.strict && !out.include)) delete out.strict;
+  // strict is kept without this entry's include: the include may come from a broader selector ("*", tag:)
+  if (out.strict === false) delete out.strict;
   return Object.keys(out).length ? (out as OverlayResponseValue) : undefined;
 }
 
@@ -158,6 +158,11 @@ export function responseFieldsOf(t: Pick<ToolDetail, 'outputSchema'>): { list: b
   const list = s?.type === 'array';
   const props = list ? s?.items?.properties : s?.properties;
   return { list, fields: Object.entries(props ?? {}).map(([path, v]) => ({ path, type: v.type ?? 'object' })) };
+}
+
+/** Whether a field is in `include`, as `id` or (lists) `[].id`. */
+export function includesField(include: readonly string[], path: string, list: boolean): boolean {
+  return include.includes(path) || (list && include.includes(`[].${path}`));
 }
 
 /** Draft warnings about this tool's response (path lint, strict without include), by the selector's overlay path. */

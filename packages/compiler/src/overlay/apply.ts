@@ -175,7 +175,15 @@ function applyEntry(tool: ToolDef, selector: string, e: OverlayToolEntry, ctx: C
   if (e.args) applyArgs(tool, selector, e.args, ctx);
   if (e.response) {
     const { error, ...shaping } = e.response;
-    if (Object.keys(shaping).length || error === undefined) tool.shaping = { ...(tool.shaping ?? {}), ...shaping };
+    if (Object.keys(shaping).length || error === undefined) {
+      // exclude and redact only ever remove more: they add up across the selectors that match (a specific entry's
+      // exclude does not bring back what "*" excluded); include, flatten and the limits are overridden
+      const prev = tool.shaping ?? {};
+      const union = (a?: string[], b?: string[]) => (a?.length || b?.length ? [...new Set([...(a ?? []), ...(b ?? [])])] : undefined);
+      const exclude = union(prev.exclude, shaping.exclude);
+      const redact = union(prev.redact, shaping.redact);
+      tool.shaping = { ...prev, ...shaping, ...(exclude ? { exclude } : {}), ...(redact ? { redact } : {}) };
+    }
     if (error !== undefined) applyErrorRule(tool, selector, error, ctx);
   }
   if (e.examples) tool.examples = e.examples.map((x) => ({ ...(x.title ? { title: x.title } : {}), arguments: x.arguments, source: 'overlay' as const }));
@@ -279,7 +287,7 @@ export function applyOverlay(baseTools: ToolDef[], overlay: Overlay | null, opts
     if (entry.response && hits.length) selected.push([sel, entry.response, hits]);
   }
   // response paths that can match nothing the tools return, and strict without include: warnings
-  for (const [sel, r, hits] of selected) diagnostics.push(...lintResponseEntry(sel, r, hits, ctx.lineOf));
+  for (const [sel, r, hits] of selected) diagnostics.push(...lintResponseEntry(sel, r, hits, ctx.lineOf, ctx.graphqlSchema));
   for (const t of tools) remapSpecExamples(t);
   for (const [name, c] of Object.entries(overlay.composites ?? {})) tools.push(compositeTool(name, c, opts.namespace));
 

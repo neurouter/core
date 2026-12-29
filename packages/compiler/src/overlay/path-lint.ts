@@ -4,7 +4,8 @@
  * would silently do nothing. A plain key that meets a list applies to each item (the rule shaping follows for
  * include, exclude and redact; flatten needs `[]`), so `personalId` matches a list of people. Undecidable schemas (free-form objects, unions without the key) never warn.
  */
-import type { Diagnostic, OverlayToolEntry, ToolDef } from '@neurouter/shared';
+import { getNamedType, isInterfaceType, isListType, isNonNullType, isObjectType, isUnionType, type GraphQLNamedType, type GraphQLOutputType, type GraphQLSchema } from 'graphql';
+import type { Diagnostic, GraphqlBinding, OverlayToolEntry, ToolDef } from '@neurouter/shared';
 import { defRefName, defsOf } from '../openapi/schema.js';
 import { isObj } from '../util.js';
 import { parsePath, type PathSeg } from './paths.js';
@@ -109,21 +110,80 @@ export function responsePaths(r: Response): Array<{ kind: 'include' | 'exclude' 
   ];
 }
 
+/** A path read against a GraphQL type (the API's full schema: `fields` can reach past the default selection). */
+function gqlMatch(type: GraphQLOutputType, segs: PathSeg[], perItem: boolean, depth = 0): Match {
+  if (segs.length === 0) return YES;
+  if (depth > 32) return UNKNOWN;
+  const t = isNonNullType(type) ? type.ofType : type;
+  const [head, ...rest] = segs as [PathSeg, ...PathSeg[]];
+  if (isListType(t)) {
+    if (head.kind === 'each') return gqlMatch(t.ofType, rest, perItem, depth + 1);
+    return perItem ? gqlMatch(t.ofType, segs, perItem, depth + 1) : { ok: 'no', available: [] };
+  }
+  if (head.kind === 'each') return isObjectType(t) || isInterfaceType(t) ? { ok: 'no', available: Object.keys(t.getFields()) } : { ok: 'no', available: [] };
+  if (isObjectType(t) || isInterfaceType(t)) {
+    const f = t.getFields()[head.key];
+    return f ? gqlMatch(f.type, rest, perItem, depth + 1) : { ok: 'no', available: Object.keys(t.getFields()) };
+  }
+  if (isUnionType(t)) return UNKNOWN;
+  return { ok: 'no', available: [] };
+}
+
+/** What a tool's response paths are read against: its JSON response schema, or (GraphQL tools) the result's type. */
+export type ResponseShape = { kind: 'json'; schema: Schema } | { kind: 'graphql'; type: GraphQLOutputType };
+
+/** The response shape of a tool: the GraphQL result type when the build has the schema, else the output schema. */
+export function responseShapeOf(tool: ToolDef, graphqlSchema: GraphQLSchema | null): ResponseShape | null {
+  if (tool.binding.type === 'graphql') {
+    if (!graphqlSchema) return null;
+    const b = tool.binding as GraphqlBinding;
+    let type: GraphQLOutputType | undefined = b.operationType === 'mutation' ? (graphqlSchema.getMutationType() ?? undefined) : (graphqlSchema.getQueryType() ?? undefined);
+    for (const k of b.resultPath) {
+      const named: GraphQLNamedType | undefined = type ? getNamedType(type) : undefined;
+      type = named && (isObjectType(named) || isInterfaceType(named)) ? named.getFields()[k]?.type : undefined;
+    }
+    return type ? { kind: 'graphql', type } : null;
+  }
+  return isObj(tool.outputSchema) ? { kind: 'json', schema: tool.outputSchema as Schema } : null;
+}
+
+function shapeProblem(shape: ResponseShape, path: string, perItem: boolean): string | null {
+  if (shape.kind === 'json') return responsePathProblem(shape.schema, path, perItem);
+  let segs: PathSeg[];
+  try {
+    segs = parsePath(path);
+  } catch {
+    return null;
+  }
+  const m = gqlMatch(shape.type, segs, perItem);
+  if (m.ok !== 'no') return null;
+  if (!perItem && segs[0]?.kind === 'key' && gqlMatch(shape.type, [{ kind: 'each' }, ...segs], perItem).ok === 'yes') return `did you mean "[].${path}"?`;
+  if (segs[0]?.kind === 'each' && segs.length > 1 && gqlMatch(shape.type, segs.slice(1), perItem).ok === 'yes') return `did you mean "${path.replace(/^\[\]\.?/, '')}"?`;
+  return m.available.length ? `fields there: ${m.available.slice(0, 8).join(', ')}${m.available.length > 8 ? ', …' : ''}` : 'the response has no such field';
+}
+
+/** A redact path that names a field flatten creates (redact also runs after flatten). */
+function namesFlattenTarget(path: string, flatten: Record<string, string> | undefined): boolean {
+  const targets = new Set(Object.values(flatten ?? {}));
+  return path.split(/\.|\[\]/).some((k) => targets.has(k));
+}
+
 /**
- * Warnings for one overlay entry over the tools it selected (before shaping): a path that can match none of their
- * response schemas (tools without a response schema are skipped), and `strict` on tools that end up with no
- * `include` (call it after every entry applied).
+ * Warnings for one overlay entry over the tools it selected, read against each tool's response before shaping (its
+ * output schema; GraphQL tools: the result's type in the API schema): a path that is in none of their responses
+ * (tools without one are skipped; redact also accepts fields flatten creates), and `strict` on tools that end up with
+ * no `include`. Call it after every entry applied (it reads the merged shaping).
  */
-export function lintResponseEntry(selector: string, r: Response, tools: ToolDef[], lineOf: (selector: string) => number | undefined): Diagnostic[] {
+export function lintResponseEntry(selector: string, r: Response, tools: ToolDef[], lineOf: (selector: string) => number | undefined, graphqlSchema: GraphQLSchema | null = null): Diagnostic[] {
   const out: Diagnostic[] = [];
   const line = lineOf(selector);
-  const withSchema = tools.filter((t) => isObj(t.outputSchema));
-  if (withSchema.length) {
+  const shaped = tools.map((t) => ({ t, shape: responseShapeOf(t, graphqlSchema) })).filter((x): x is { t: ToolDef; shape: ResponseShape } => x.shape !== null);
+  if (shaped.length) {
     for (const { kind, path } of responsePaths(r)) {
-      const problems = withSchema.map((t) => responsePathProblem(t.outputSchema as Schema, path, kind !== 'flatten'));
+      const problems = shaped.map(({ t, shape }) => (kind === 'redact' && namesFlattenTarget(path, t.shaping?.flatten) ? null : shapeProblem(shape, path, kind !== 'flatten')));
       if (problems.some((p) => p === null)) continue;
-      const where = withSchema.length === 1 ? `the response of ${withSchema[0]!.name}` : `the responses of the ${withSchema.length} tools it selects`;
-      out.push({ severity: 'warning', code: 'overlay_response_path', message: `${selector}: response.${kind} "${path}" matches nothing in ${where}; ${problems[0]}`, overlayPath: `tools["${selector}"].response.${kind}`, ...(line !== undefined ? { line } : {}) });
+      const where = shaped.length === 1 ? `the response schema of ${shaped[0]!.t.name}` : `the response schemas of the ${shaped.length} tools it selects`;
+      out.push({ severity: 'warning', code: 'overlay_response_path', message: `${selector}: response.${kind} "${path}" is not in ${where}; ${problems[0]}`, overlayPath: `tools["${selector}"].response.${kind}`, ...(line !== undefined ? { line } : {}) });
     }
   }
   if (r.strict && tools.length && tools.every((t) => !t.shaping?.include?.length)) {

@@ -47,8 +47,8 @@ import { clippedView, isListTool, listView, untrustedPaths, type ListPaging } fr
 import { CursorError, isNeurouterCursor, type CursorBinding, type CursorCodec, type CursorPayload } from '../paging/cursor.js';
 import { projectFields } from '../paging/fields.js';
 import { joinHints } from '../envelope/hint.js';
-import { checkFields, fieldsHint, fitList, includeAsFields, limitCheck, listMarks, sizeMaximum, strictInclude, type FieldsCheck, type ListFit } from '../paging/fit.js';
-import { applyWhere, listFiltersOn, pageFilter, whereHint, whereOutsideInclude, type Where, type WhereResult } from '../paging/where.js';
+import { checkFields, fieldsHint, fitList, includeAsFields, insideFields, limitCheck, listMarks, sizeMaximum, strictInclude, type FieldsCheck, type ListFit } from '../paging/fit.js';
+import { applyWhere, listFiltersOn, pageFilter, whereHint, type Where, type WhereResult } from '../paging/where.js';
 import { BUDGET } from '../envelope/types.js';
 import { applyPosition, boundArgs, itemsOf, nextSignals, pagingPlan, splitArgs, type NextSignals, type PagingPlan } from '../paging/plan.js';
 import { nounOf, pathId } from '../envelope/relations.js';
@@ -519,6 +519,21 @@ export class Pipeline {
       step('arguments', 'fail', own.issues.map((i) => i.path).join(', '));
       const bad = new Set(own.issues.map((i) => i.path.slice(1)));
       return fail('allowed', 'invalid_args', 'invalid_args', `Invalid arguments for ${tool.name}: ${own.issues.map((i) => `${i.path.slice(1)} ${i.message}`).join('; ')}`, { errors: own.issues.map((i) => i.message).join('; ') }, { spec: { issues: own.issues, next: [{ tool: tool.name, args: Object.fromEntries(Object.entries(rawArgs).filter(([k]) => !bad.has(k))) }] } });
+    }
+    // `response.strict`: `where` may filter only on fields inside the overlay's include. Decided from the overlay alone,
+    // before the API is called, so the answer never depends on the data (no side channel on hidden fields)
+    const ceiling = strictInclude(tool);
+    if (ceiling && own?.where && plan) {
+      const allowed = includeAsFields(tool, ceiling, plan.list, plan.listKey);
+      const outside = Object.keys(own.where).filter((w) => !insideFields(w, allowed));
+      if (outside.length) {
+        const shown = allowed.filter(Boolean);
+        const why = `${outside.join(', ')} ${outside.length > 1 ? 'are' : 'is'} outside the fields the overlay allows for ${tool.name} (${shown.slice(0, 8).join(', ')}${shown.length > 8 ? ', …' : ''})`;
+        step('arguments', 'fail', 'where outside include');
+        const whereArg = plan.names.where ?? 'where';
+        const { [whereArg]: _w, ...withoutWhere } = rawArgs;
+        return fail('allowed', 'invalid_args', 'invalid_args', `where: ${why}; ${tool.name} was not called.`, { errors: `where: ${why}` }, { spec: { text: `where: ${why}. Filter on those fields only; nothing was called.`, issues: [{ path: `/${whereArg}`, keyword: 'strict', params: { fields: outside }, message: why }], next: [{ tool: tool.name, args: withoutWhere }] } });
+      }
     }
     let position: CursorPayload | null = opts.position ?? null;
     if (own?.cursor !== undefined && plan) {
@@ -1098,32 +1113,13 @@ export class Pipeline {
       for (const p of tool.binding.resultPath) v = v && typeof v === 'object' ? (v as Record<string, unknown>)[p] : undefined;
       body = v ?? null;
     }
-    let value: unknown = body;
+    let value: unknown;
     let text: string;
     let shaped: ReturnType<typeof shapeResponse> | undefined;
     let listFit: ListFitNotes | null = null;
     let fieldsNote: (FieldsCheck & { fellBack: boolean }) | null = null;
     // contract 2: where the upstream's next page starts (read from the raw body, before shaping drops keys)
     const signals = plan?.list ? nextSignals(plan, specArgs, body, upstream.headers, system ? SYSTEM_BASE : toMock ? MOCK_BASE : env.baseUrl, sizeDefault(tool, plan), position?.k === 'p' ? position.b : undefined, position?.k === 'l') : null;
-    // `response.strict`: `where` may not filter on fields outside the overlay's include (refused, nothing returned)
-    const ceiling = strictInclude(tool);
-    if (ceiling && own?.where && plan?.list) {
-      const { maxItems: _m, maxBytes: _b, include: _i, ...view } = tool.shaping ?? {};
-      let outside: string[];
-      try {
-        outside = whereOutsideInclude(shapeResponse(body, { ...view, include: ceiling }, { limits: false }).value, shapeResponse(body, view, { limits: false }).value, own.where);
-      } catch {
-        outside = [];
-      }
-      if (outside.length) {
-        const allowed = includeAsFields(ceiling, true);
-        const why = `${outside.join(', ')} ${outside.length > 1 ? 'are' : 'is'} outside the fields the overlay allows for ${tool.name} (${allowed.slice(0, 8).join(', ')}${allowed.length > 8 ? ', …' : ''})`;
-        step('response', 'fail', 'where outside include');
-        const whereArg = plan.names.where ?? 'where';
-        const { [whereArg]: _w, ...withoutWhere } = rawArgs;
-        return fail(decision, 'invalid_args', 'invalid_args', `where: ${why}; nothing was returned.`, { errors: `where: ${why}` }, { audit: upstreamMeta, spec: { text: `where: ${why}. Filter on those fields only; nothing was returned.`, issues: [{ path: `/${whereArg}`, keyword: 'strict', params: { fields: outside }, message: why }], next: [{ tool: tool.name, args: withoutWhere }] } });
-      }
-    }
     try {
       // scripts get whole (shaped) values: no maxItems/maxBytes on inner calls; the script reduces the data
       // and run_script's result-size limit bounds what it returns. Tool-mode results keep both limits.
@@ -1139,7 +1135,7 @@ export class Pipeline {
         const agentLimit = agentLimitOf(plan, rawArgs) ?? whereLimit;
         const r = this.shapeList(body, shaping, own.fields, agentLimit, own.where, strict);
         shaped = r.shaped;
-        listFit = r.fit ? { fit: r.fit, full: r.full, fields: r.fields && limitCheck(r.fields, tool, true), filter: r.filter, agentLimit, shaping: { ...(shaping?.maxItems !== undefined ? { maxItems: shaping.maxItems } : {}), ...(shaping?.maxBytes !== undefined ? { maxBytes: shaping.maxBytes } : {}) } } : null;
+        listFit = r.fit ? { fit: r.fit, full: r.full, fields: r.fields && limitCheck(r.fields, tool, true, plan.listKey), filter: r.filter, agentLimit, shaping: { ...(shaping?.maxItems !== undefined ? { maxItems: shaping.maxItems } : {}), ...(shaping?.maxBytes !== undefined ? { maxBytes: shaping.maxBytes } : {}) } } : null;
       } else if (own?.fields) {
         const r = this.shapeFields(body, tool, own.fields, false, shaping, strict);
         shaped = r;
@@ -1154,8 +1150,10 @@ export class Pipeline {
       }
       step('response', 'pass', shaped.truncated ? 'truncated' : undefined);
     } catch (err) {
-      this.d.log.warn({ err, tool: tool.name }, 'response shaping failed; returning the raw result');
-      step('response', 'skip', 'shaping failed');
+      // fail closed: the raw result may hold what the overlay excludes, redacts or keeps out (strict)
+      this.d.log.warn({ err, tool: tool.name }, 'response shaping failed; the result is withheld');
+      step('response', 'fail', 'shaping failed');
+      return fail(decision, 'tool_error', 'internal_error', `Neurouter could not shape the result of ${tool.name} (an internal error, not the API); the result is withheld.`, { detail: 'response shaping failed' }, { audit: upstreamMeta });
     }
     text = compactJson(value);
     if (shaped?.truncated) {
