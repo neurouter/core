@@ -1,6 +1,6 @@
 {
   "name": "@neurouter/web",
-  "version": "0.6.23",
+  "version": "0.6.24",
   "private": true,
   "license": "Apache-2.0",
   "type": "module",
@@ -28,7 +28,7 @@
     "@codemirror/state": "6.7.6",
     "@codemirror/view": "6.44.5",
     "@hookform/resolvers": "7.0.8",
-    "@neurouter/shared": "0.6.23",
+    "@neurouter/shared": "0.6.24",
     "@shikijs/langs": "4.6.0",
     "@shikijs/themes": "4.6.0",
     "@tanstack/react-query": "5.108.4",
