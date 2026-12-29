@@ -289,7 +289,7 @@ function CompositeDialog({
               Script (Python)
             </span>
             <span id={`${id}-script-hint`} className="text-[12px] text-muted-foreground">
-              <code>args</code> holds the input; call tools by name; the shared code (lib) runs first. Helpers: <code>ops.to_local</code>, <code>ops.from_local</code>, <code>ops.now_in</code>.
+              The input arguments are plain variables; call tools as <code>&lt;namespace&gt;.&lt;tool&gt;(...)</code> (the namespace is the server slug); the shared code (lib) runs first. Helpers: <code>ops.to_local</code>, <code>ops.from_local</code>, <code>ops.now_in</code>.
             </span>
             <Suspense fallback={<Skeleton className="h-44" />}>
               <PythonEditor value={f.script} onChange={(v) => set('script', v)} label="Script (Python)" readOnly={disabled} placeholder={SCRIPT_PLACEHOLDER} describedBy={errors.script ? `${id}-script-err` : `${id}-script-hint`} invalid={!!errors.script} />

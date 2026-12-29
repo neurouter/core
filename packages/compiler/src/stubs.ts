@@ -311,8 +311,6 @@ export const SCRIPT_TIME_HELPERS = [
   { name: 'now_in', params: 'tz: str = "UTC"', call: 'tz="UTC"', kw: 'tz=tz', doc: 'The run start time (fixed for the run, as now()) as local time in an IANA zone, with its offset.' },
 ] as const;
 
-/** One line for docs and descriptions: the time helpers. */
-export const SCRIPT_TIME_LINE = 'Time zones: ops.to_local(iso, tz), ops.from_local(local, tz), ops.now_in(tz) (IANA names such as "Europe/Berlin"; real DST).';
 
 /** The `ops` namespace stub: enabled ops tools + `parallel`, `days_since`, `now` and the time helpers. */
 export function generateOpsStub(enabledOpsTools: readonly string[]): string {

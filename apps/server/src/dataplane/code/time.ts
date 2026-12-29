@@ -1,5 +1,5 @@
 /**
- * Script time helpers (docs/code-mode.md, "Time zones"): `ops.to_local`, `ops.from_local` and `ops.now_in`, answered
+ * Script time helpers (docs/overlays.md, "Time zones in scripts"): `ops.to_local`, `ops.from_local` and `ops.now_in`, answered
  * by the host (Node's `Intl` time zone data, real DST rules), so scripts need no datetime/zoneinfo. Zones are IANA
  * names (`Europe/Berlin`, `America/New_York`, `UTC`); an unknown zone is refused with a clear error.
  */
@@ -10,6 +10,14 @@ export type TimeOp = (typeof TIME_OPS)[number];
 
 /** At most this many timestamps per call (a list argument). */
 export const TIME_LIST_MAX = 1000;
+/** At most this many conversions per script run (each item of a list counts): bounds the work a run puts on the gateway. */
+export const TIME_ITEMS_PER_RUN = 5000;
+
+/** The conversions a call asks for (a list counts each item; a call that is not a list counts 1). */
+export function timeCost(op: TimeOp, kwargs: Record<string, unknown>): number {
+  const v = op === 'to_local' ? kwargs.iso : op === 'from_local' ? kwargs.local : undefined;
+  return Array.isArray(v) ? Math.max(1, v.length) : 1;
+}
 
 export class TimeArgError extends Error {}
 
@@ -20,6 +28,8 @@ function formatter(tz: unknown): Intl.DateTimeFormat {
   if (typeof tz !== 'string' || !tz.trim()) throw new TimeArgError('tz must be an IANA time zone name, e.g. "Europe/Berlin" or "America/New_York"');
   const hit = formatters.get(tz);
   if (hit) return hit;
+  // a fixed offset is not a zone (no DST rules); IANA has Etc/GMT±N for that (signs inverted: Etc/GMT-2 is +02:00)
+  if (/^[+-]\d/.test(tz.trim())) throw new TimeArgError(`"${tz.slice(0, 16)}" is a UTC offset, not a time zone: use an IANA name such as "Europe/Berlin" (Etc/GMT-2 is a fixed +02:00)`);
   let f: Intl.DateTimeFormat;
   try {
     f = new Intl.DateTimeFormat('en-US', { timeZone: tz, hourCycle: 'h23', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' });
@@ -59,6 +69,7 @@ function parseIso(text: unknown, what: string): Parsed {
   const m = ISO_INSTANT.exec(text.trim());
   if (!m) throw new TimeArgError(`${what} is not an ISO-8601 date-time: "${text.slice(0, 64)}" (e.g. "2026-03-29T01:30:00Z")`);
   const [, y, mo, d, h = '0', mi = '0', s = '0', frac, off] = m;
+  if (Number(y) < YEAR_MIN) throw new TimeArgError(`${what} has the year ${y}: years ${YEAR_MIN}–${YEAR_MAX} are supported`);
   const ms = frac ? Math.floor(Number(`0.${frac}`) * 1000) : 0;
   const wall = Date.UTC(Number(y), Number(mo) - 1, Number(d), Number(h), Number(mi), Number(s), ms);
   const check = new Date(wall);
@@ -79,6 +90,10 @@ function parseIso(text: unknown, what: string): Parsed {
   return { wall, offset, hasMs: ms !== 0 };
 }
 
+/** Supported years (4-digit ISO-8601, in and out). */
+const YEAR_MIN = 1000;
+const YEAR_MAX = 9999;
+
 function pad(n: number, w = 2): string {
   return String(n).padStart(w, '0');
 }
@@ -86,6 +101,7 @@ function pad(n: number, w = 2): string {
 /** `YYYY-MM-DDTHH:MM:SS[.mmm]` of a UTC epoch's fields. */
 function fields(ms: number, withMs: boolean): string {
   const d = new Date(ms);
+  if (d.getUTCFullYear() < YEAR_MIN || d.getUTCFullYear() > YEAR_MAX) throw new TimeArgError(`the result is outside years ${YEAR_MIN}–${YEAR_MAX}`);
   const base = `${pad(d.getUTCFullYear(), 4)}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}T${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}:${pad(d.getUTCSeconds())}`;
   return withMs ? `${base}.${pad(d.getUTCMilliseconds(), 3)}` : base;
 }

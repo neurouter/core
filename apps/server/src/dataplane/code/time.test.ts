@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { fromLocal, nowIn, timeCall, TimeArgError, toLocal } from './time.js';
+import { fromLocal, nowIn, timeCall, timeCost, TimeArgError, toLocal } from './time.js';
 
 describe('script time helpers', () => {
   it('to_local: the zone offset at the instant, across the spring-forward change (Europe/Berlin)', () => {
@@ -61,5 +61,21 @@ describe('script time helpers', () => {
     expect(timeCall('to_local', { iso: ['2026-01-01T00:00:00Z', '2026-07-01T00:00:00Z'], tz: 'Europe/Berlin' }, 0)).toEqual(['2026-01-01T01:00:00+01:00', '2026-07-01T02:00:00+02:00']);
     expect(timeCall('from_local', { local: ['2026-01-01T01:00:00'], tz: 'Europe/Berlin' }, 0)).toEqual(['2026-01-01T00:00:00Z']);
     expect(() => timeCall('to_local', { iso: new Array(1001).fill('2026-01-01'), tz: 'UTC' }, 0)).toThrow(/at most 1000/);
+  });
+
+  it('years 1000–9999 only, in and out; offsets are not zones; zone names ignore case', () => {
+    expect(() => toLocal('0050-01-01T00:00:00Z', 'UTC')).toThrow(/year 0050: years 1000–9999 are supported/);
+    expect(() => fromLocal('0999-12-31T23:00:00', 'Europe/Berlin')).toThrow(/years 1000–9999/);
+    expect(() => toLocal('9999-12-31T23:30:00Z', 'Asia/Tokyo')).toThrow(/the result is outside years 1000–9999/);
+    expect(toLocal('1000-06-01T00:00:00Z', 'UTC')).toBe('1000-06-01T00:00:00+00:00');
+    expect(() => toLocal('2026-01-01T00:00:00Z', '+02:00')).toThrow(/is a UTC offset, not a time zone/);
+    expect(toLocal('2026-01-01T00:00:00Z', 'Etc/GMT-2')).toBe('2026-01-01T02:00:00+02:00');
+    expect(toLocal('2026-07-01T00:00:00Z', 'europe/berlin')).toBe('2026-07-01T02:00:00+02:00');
+  });
+
+  it('counts each list item toward the run budget', () => {
+    expect(timeCost('to_local', { iso: ['a', 'b', 'c'] })).toBe(3);
+    expect(timeCost('from_local', { local: 'x' })).toBe(1);
+    expect(timeCost('now_in', {})).toBe(1);
   });
 });

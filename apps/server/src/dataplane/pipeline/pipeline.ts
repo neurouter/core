@@ -687,7 +687,10 @@ export class Pipeline {
             ? `${pol.message} Approval policies apply to writes; a read can't wait for one.`
             : batch
               ? `${pol.message} The approval this batch runs under does not cover it; run the script again to ask for one.`
-              : ctx.via === 'script'
+              : ctx.via === 'script' && ctx.composite
+                ? // composite tools can't wait for an approval (docs/overlays.md); run_script can, for a tool the agent sees
+                  `${pol.message} ${ctx.composite.name} is a composite tool, and a composite can't wait for an approval${resolveVisibleTool({ ...ctx, composite: undefined }, tool.name) ? `; make this write directly or with run_script to ask for one` : ''}.`
+                : ctx.via === 'script'
                 ? `${pol.message} This run holds no approval for it; run the script again (run_script) to ask for one.`
                 : gate
                   ? `${pol.message} The approval this call holds does not cover it; repeat the call to ask for a new one.`

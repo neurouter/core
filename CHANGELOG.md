@@ -73,7 +73,9 @@
   tools its script calls in `calls`; a hidden tool listed there is a function of that composite's script only. It stays
   unknown to tools/list, search, `call_tool`, `run_script`, other composites and direct calls, and a key's profile that
   admits the composite admits what it calls. Inner calls keep scopes, writes, kill switches, policies, approvals,
-  rate limits and audit (the script run's audit row names the composite). Publish checks the names: an unknown tool, a
+  rate limits and audit (the script run's audit row names the composite). An inner call of a hidden tool that fails
+  is reported as a failed step of the composite (its code only); `neurouter_explain_error` and
+  `neurouter_get_examples` treat hidden tools as unknown. A composite can't wait for an approval. Publish checks the names: an unknown tool, a
   composite, or a write tool on a composite without `write: true` is an error; a script that calls a tool `calls`
   leaves out, or a hidden tool without listing it, is a warning.
 - **Shared composite code: overlay `lib`.** Python (up to 16 KiB) put before every composite script, for helper
@@ -82,7 +84,7 @@
   `edit_overlay_draft`), and `lib` change records.
 - **Time zone helpers in scripts:** `ops.to_local(iso, tz)`, `ops.from_local(local, tz)` and `ops.now_in(tz)` convert
   between UTC and local time in an IANA zone with real DST rules (a list converts many in one call). They work in
-  `run_script` and composites, in both contracts, and are not counted as tool calls.
+  `run_script` and composites, in both contracts, and are not counted as tool calls (at most 5,000 conversions a run).
 - **Console: a Composites tab on the overlay page** to add, edit and remove composites (script editor, input schema,
   write flag, tags, a `calls` picker that includes hidden tools) and edit the shared `lib`. Edits go through the
   draft like other overlay edits.

@@ -18,6 +18,8 @@ import { bootServer, keyFor, REPO_ROOT } from '../fakes/server.js';
 import { adminClient, call } from '../fakes/admin-mcp.js';
 import { rawMcp } from '../fakes/golden.js';
 import { CLASSIFICATION } from '../../kernel/admin-mcp/classification.js';
+import { compiledFor, withNativeCedar, type EngineSet } from '../../dataplane/pipeline/cedar.js';
+import type { PolicySpec } from '../../kernel/runtime-config.js';
 
 type Env = Record<string, any>;
 const ACME = resolve(REPO_ROOT, 'examples/acme-orders/openapi.yaml');
@@ -29,6 +31,22 @@ const SCRIPT = `o = shop.get_order(order_id=order_id)
 c = shop.get_customer(customer_id=o["customerId"])
 return {"order": o["id"], "customer": customer_label(c), "at": ops.to_local("2026-03-29T01:30:00Z", "Europe/Berlin")}
 `;
+
+const contract2Data = (r: { env: Env }) => r.env.data;
+
+/** Native Cedar policies for every environment of a server, appended after the YAML rules. */
+function useNative(s: RunningServer, text: string): void {
+  const ev = s.services.policies;
+  const cache = new WeakMap<readonly PolicySpec[], EngineSet>();
+  ev.native = (_env, rules) => {
+    let set = cache.get(rules);
+    if (!set) {
+      set = withNativeCedar(compiledFor(rules), text, ev.engine!.host.cedar);
+      cache.set(rules, set);
+    }
+    return set;
+  };
+}
 
 async function agentClient(s: RunningServer, server: string, env: string, key: string, contract: 1 | 2, session: string) {
   const c = rawMcp(`${s.url}/mcp/${server}/${env}`, key, { headers: { 'x-neurouter-contract': String(contract), 'mcp-session-id': session } });
@@ -117,6 +135,16 @@ describe('composites calling hidden tools, set up through the Admin MCP', () => 
     expect(other.text).toMatch(/unknown_tool|No function|no function|not found|has no attribute|has no member/i);
   });
 
+  it('hidden tools leave no traffic examples, and get_examples treats them as unknown', async () => {
+    const c = await agentClient(s, 'shop', 'dev', key, 2, 'cc-examples');
+    expect((await callTool(c, 'order_customer', { order_id: 'order_2' })).isError).toBe(false);
+    const rows = await s.services.dbs.main.db.selectFrom('examples').select(['tool_name']).where('tool_name', '=', 'get_customer').execute();
+    expect(rows).toEqual([]);
+    const ex = await callTool(c, 'neurouter_get_examples', { tool: 'get_customer' });
+    expect(ex.isError, ex.text).toBe(false);
+    expect(contract2Data(ex)).toMatchObject({ examples: [], source: 'none' });
+  });
+
   it('audits the inner call of the hidden tool under the composite run', async () => {
     await s.services.auditStore.flush();
     const rows = await s.services.dbs.audit.db.selectFrom('audit_log').select(['kind', 'tool_name', 'decision', 'script_run_id', 'params_redacted']).where('tenant_id', '=', DEFAULT_TENANT_ID).orderBy('ts').execute();
@@ -169,6 +197,22 @@ composites:
           ops.to_local("2026-01-01T00:00:00Z", "Mars/Base")
       except ValueError as e:
           return str(e)
+  pages_unknown:
+    description: Reads a function that does not exist.
+    script: |
+      return ops.pages("acme.nope_tool")
+  time_flood:
+    description: Converts without end.
+    script: |
+      while True:
+          ops.from_local(["2026-01-01T00:00:00"] * 1000, "UTC")
+  note_order:
+    description: Note an order.
+    write: true
+    inputSchema: { type: object, properties: { order_id: { type: string } }, required: [order_id] }
+    calls: [update_order]
+    script: |
+      return acme.update_order(order_id=order_id, note="checked")
 profiles:
   narrow: { tools: [order_customer] }
 `;
@@ -195,6 +239,11 @@ servers:
 ${policies ? `        policies:\n${policies}\n` : ''}      - slug: open
         kind: dev
         baseUrl: "mock:"
+        codeMode: true
+      - slug: writes
+        kind: dev
+        baseUrl: "mock:"
+        writes: { enabled: true }
         codeMode: true`,
   );
   return file;
@@ -205,11 +254,14 @@ describe.each([1, 2] as const)('composites with a file overlay (contract %i)', (
   let key: string;
   let openKey: string;
   let narrowKey: string;
+  let writeKey: string;
   beforeAll(async () => {
     s = await bootServer({ NEUROUTER_CONFIG: config('          - { name: no-customers, deny: { tools: [get_customer] }, message: "Customer records are off." }') });
     key = await keyFor(s, 'acme', 'mock', ['tools:read', 'code:run']);
     openKey = await keyFor(s, 'acme', 'open', ['tools:read', 'code:run']);
     narrowKey = await keyFor(s, 'acme', 'open', ['tools:read', 'code:run'], { profile: 'narrow' });
+    writeKey = await keyFor(s, 'acme', 'writes', ['tools:read', 'tools:write', 'code:run']);
+    useNative(s, '@id("update-needs-admin") @approval("role:admin") @message("Order updates need an admin\'s approval.") forbid (principal, action == Action::"update_order", resource);');
   }, 120_000);
   afterAll(async () => {
     await s?.close();
@@ -219,9 +271,42 @@ describe.each([1, 2] as const)('composites with a file overlay (contract %i)', (
     const c = await agentClient(s, 'acme', 'mock', key, contract, `fo-policy-${contract}`);
     const r = await callTool(c, 'order_customer', { order_id: 'order_1' });
     expect(r.isError).toBe(true);
-    expect(r.text).toMatch(/Customer records are off/);
-    // the composite's error does not offer the hidden tool as a next call
-    expect(JSON.stringify(r.env.error?.next ?? [])).not.toContain('get_customer');
+    // reported as a failed step of the composite: its code, no hidden name, message, fields or error id
+    expect(r.text).toMatch(/A step of order_customer failed \(policy_denied\)/);
+    expect(r.text).not.toMatch(/get_customer|Customer records are off|error_id/);
+    if (contract === 2) expect(r.env.error).toMatchObject({ code: 'policy_denied', next: [] });
+    if (contract === 2) expect(r.env.error.error_id).toBeUndefined();
+    // the inner call's error event is unknown to the agent's explain_error
+    const ev = await s.services.dbs.main.db.selectFrom('error_events').select(['error_id']).where('tool_name', '=', 'get_customer').executeTakeFirst();
+    expect(ev).toBeTruthy();
+    const explained = await callTool(c, 'neurouter_explain_error', { error_id: ev!.error_id });
+    expect(explained.text, explained.text).toMatch(/Unknown error id|No error err_\w+ is known/);
+    expect(explained.text).not.toContain('get_customer');
+  });
+
+  it('keeps next calls of built-in tools (search_tools) in a composite error', async () => {
+    if (contract !== 2) return;
+    const c = await agentClient(s, 'acme', 'open', openKey, contract, `fo-next-${contract}`);
+    const r = await callTool(c, 'pages_unknown', {});
+    expect(r.isError).toBe(true);
+    expect(r.env.error.next.map((n: { tool: string }) => n.tool)).toContain('search_tools');
+  });
+
+  it('time helpers have a per-run budget: an endless loop stops with a limit error', async () => {
+    const c = await agentClient(s, 'acme', 'open', openKey, contract, `fo-flood-${contract}`);
+    const t0 = Date.now();
+    const r = await callTool(c, 'time_flood', {});
+    expect(r.isError).toBe(true);
+    expect(r.text, r.text).toMatch(/at most 5000 conversions per run/);
+    expect(Date.now() - t0).toBeLessThan(10_000);
+  });
+
+  it('an inner write that needs an approval is refused with a hint that fits composites', async () => {
+    const c = await agentClient(s, 'acme', 'writes', writeKey, contract, `fo-approval-${contract}`);
+    const r = await callTool(c, 'note_order', { order_id: 'order_1' });
+    expect(r.isError).toBe(true);
+    expect(r.text).toMatch(/note_order is a composite tool, and a composite can't wait for an approval; make this write directly or with run_script/);
+    expect(r.text).not.toMatch(/run the script again/);
   });
 
   it('a profile that admits the composite admits its calls; the tool stays out of the profile elsewhere', async () => {

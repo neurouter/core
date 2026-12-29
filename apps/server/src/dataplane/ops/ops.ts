@@ -15,7 +15,7 @@ import { explain, type ErrorEvents } from '../pipeline/errors.js';
 import type { McpToolResult, Pipeline } from '../pipeline/pipeline.js';
 import { errorDraft, okDraft, type Draft } from '../envelope/draft.js';
 import { v1Result } from '../envelope/v1.js';
-import { writeEnabled } from '../pipeline/pipeline.js';
+import { resolveVisibleTool, writeEnabled } from '../pipeline/pipeline.js';
 
 const TEXT_CAP = 500;
 
@@ -317,12 +317,17 @@ export class OpsTools {
       case 'explain_error': {
         const id = typeof a.error_id === 'string' ? a.error_id : '';
         const ev = id ? await this.d.errors.get(ctx.tenantId, id, errorScope(ctx)) : null;
-        if (!ev) return { code: 'unknown', title: 'Unknown error id', explanation: `No error ${id} is known (they expire after 7 days).`, how_to_fix: 'Retry the call to get a fresh error_id.', details: {} };
+        // an error of a tool the caller can't see (a hidden tool a composite calls) is unknown to it, as the tool is
+        const tool = ev && typeof (ev.detail as { tool?: unknown } | null)?.tool === 'string' ? ((ev.detail as { tool: string }).tool) : null;
+        const unseen = tool !== null && ctx.bundle.build.tools.some((t) => t.name === tool) && !resolveVisibleTool(ctx, tool);
+        if (!ev || unseen) return { code: 'unknown', title: 'Unknown error id', explanation: `No error ${id} is known (they expire after 7 days).`, how_to_fix: 'Retry the call to get a fresh error_id.', details: {} };
         return { ...explain(ev.code as ErrorCode, ev.detail), details: ev.detail };
       }
       case 'get_examples': {
         const toolName = cap(a.tool, 64);
         const kind = a.kind === 'script' ? 'script' : 'call';
+        // a tool the caller can't see (hidden, outside its profile) has no examples for it, recorded or not
+        if (ctx.bundle.build.tools.some((x) => x.name === toolName) && !resolveVisibleTool(ctx, toolName)) return { examples: [], source: 'none' };
         const rows = await db.selectFrom('examples').where('tenant_id', '=', ctx.tenantId).select(['arguments', 'code', 'source']).where('server_id', '=', ctx.server.id).where('tool_name', '=', toolName).where('kind', '=', kind).orderBy('success_count', 'desc').limit(5).execute();
         const t = ctx.bundle.build.tools.find((x) => x.name === toolName && !x.hidden);
         const out: Array<Record<string, unknown>> = rows.map((r) => (kind === 'call' ? { arguments: parseJsonColumn(r.arguments) } : { code: r.code }));

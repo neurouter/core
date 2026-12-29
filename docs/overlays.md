@@ -55,7 +55,13 @@ composite changes data; default `false`), `tags`, `pinned` and `calls`. Tools ar
 `calls` lists the tools the script calls, by tool name. A tool listed there may be hidden: inside that composite's
 script it is a function like any other. Everywhere else a hidden tool stays unknown: tools/list, search, `call_tool`,
 `run_script`, other composites and direct calls answer as for a tool that does not exist, and a failed composite does
-not offer it as a next call.
+not offer it as a next call. When a call of such a tool fails inside the composite, the agent gets the error code
+in terms of the composite ("A step of order_customer failed (policy_denied)"), without the tool's name, message,
+fields or error id; the details are in the audit log. `neurouter_explain_error` and `neurouter_get_examples` treat
+hidden tools as unknown, and calls of hidden tools leave no traffic examples. One exception: when a composite's
+write needs the user's confirmation, the dry-run plan shown to the user names the tool it will call.
+- **Approvals.** A composite can't wait for an approval: a write an approval policy matches is refused inside a
+  composite (for a tool the agent can see, it can make the write directly or with `run_script`, which can wait).
 
 - **Optional for visible tools.** A visible tool the principal may call works from a composite whether or not `calls`
   lists it. `calls` is needed only for hidden tools (and for tools outside a key's profile, below).
@@ -75,24 +81,30 @@ not offer it as a next call.
 
 `lib` is Python put before every composite script, for helper functions and constants several composites use. It
 runs in the same scope as the script, so its functions can call tools, `ops` helpers and the script's variables. It
-follows the script rules (no imports, classes, `global`; at most 16 KiB and 400 lines, the same limits as a script,
-each counted on its own) and must not `return` at the top level. Publish refuses a lib that breaks the rules. When a
+follows the script rules of contract 1 (no imports, classes, `global`, `getattr`/`hasattr`; at most 16 KiB and 400
+lines, the same limits as a script, each counted on its own), must not `return` at the top level and must not end in
+a line continuation (`\`). Publish refuses a lib that breaks the rules. When a
 composite fails, an error in the lib says `lib line N`; an error in the script keeps the script's line numbers. A lib
-function that calls a hidden tool works only in composites whose `calls` lists that tool.
+function that calls a hidden tool works only in composites whose `calls` lists that tool; publish warns for each
+composite whose script reaches such a lib call (through the functions it calls, or the lib's top-level code) without
+listing the tool.
 
 ### Time zones in scripts
 
 Scripts have no `datetime` or `zoneinfo`; these helpers convert times with the gateway's IANA time zone data (real
-DST rules). They work in `run_script` and in composites, in both agent contracts, and do not count as tool calls.
+DST rules). They work in `run_script` and in composites, in both agent contracts, and do not count as tool calls
+(they have their own limit, below).
 
 | Helper | Returns |
 |---|---|
-| `ops.to_local(iso, tz)` | The instant as local time in `tz`, ISO-8601 with the offset in effect then: `ops.to_local("2026-03-29T01:30:00Z", "Europe/Berlin")` → `"2026-03-29T03:30:00+02:00"`. `iso` needs `Z` or an offset; without one it is read as UTC. |
+| `ops.to_local(iso, tz)` | The instant as local time in `tz`, ISO-8601 with the offset in effect then: `ops.to_local("2026-03-29T01:30:00Z", "Europe/Berlin")` → `"2026-03-29T03:30:00+02:00"`. `iso` normally ends in `Z` or an offset; a time with neither is taken as UTC. |
 | `ops.from_local(local, tz)` | A wall-clock time in `tz` as a UTC instant: `ops.from_local("2026-07-01T12:00:00", "America/New_York")` → `"2026-07-01T16:00:00Z"`. A time that happens twice (clocks going back) is the earlier one; a time that is skipped (clocks going forward) moves forward by the gap. |
 | `ops.now_in(tz="UTC")` | The run's start time (the same fixed clock as `ops.now()`) as local time in `tz`. |
 
-`tz` is an IANA name such as `Europe/Berlin`, `America/New_York` or `UTC`; an unknown name raises `ValueError` with
-that advice. `iso` / `local` may be a list, which converts each item in one call (up to 1,000). Arguments can be
+`tz` is an IANA name such as `Europe/Berlin`, `America/New_York` or `UTC` (case does not matter). An unknown name,
+or a UTC offset such as `+02:00` (not a zone: use `Etc/GMT-2` for a fixed +02:00), raises `ValueError` saying so.
+Years 1000–9999 are supported, in and out. Each run may convert at most 5,000 times in all (a list counts each item);
+past that the run stops with a limit error. `iso` / `local` may be a list, which converts each item in one call (up to 1,000). Arguments can be
 positional or keywords (`iso=`, `local=`, `tz=`).
 
 ### Editing composites

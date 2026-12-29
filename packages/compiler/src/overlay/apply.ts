@@ -7,9 +7,8 @@ import type { GraphQLSchema } from 'graphql';
 import { META_TOOL_NAMES, OPS_PREFIX, type ArgTransforms, type CompositeBinding, type Diagnostic, type GraphqlBinding, type HttpBinding, type JsonSchema, type Overlay, type OverlayToolEntry, type ToolDef } from '@neurouter/shared';
 import { documentWithSelection } from '../graphql/compile-graphql.js';
 import { pyIdent, uniquify } from '../naming.js';
-import { scriptToolRefs } from '../script/composite.js';
+import { calledNames, libProblem, libToolRefs, reachableDefs, scriptToolRefs } from '../script/composite.js';
 import { validateScript } from '../script/validate.js';
-import { tokenize } from '../script/tokenize.js';
 import { clone, isObj } from '../util.js';
 import { cleanDescription } from '../openapi/compile-openapi.js';
 import { errorRuleProblem } from '../error-body.js';
@@ -351,17 +350,19 @@ export function applyOverlay(baseTools: ToolDef[], overlay: Overlay | null, opts
  */
 function compositeChecks(tools: ToolDef[], overlay: Overlay, ns: string, diagnostics: Diagnostic[]): void {
   const composites = Object.entries(overlay.composites ?? {});
-  const rules = { namespaces: [ns, 'ops'], allow: ['getattr', 'hasattr'] as const, maxErrors: 5 };
+  // the contract-1 rules (no getattr/hasattr): a composite runs under the caller's contract, which may be either
+  const rules = { namespaces: [ns, 'ops'], maxErrors: 5 };
   if (overlay.lib !== undefined && overlay.lib.trim()) {
     const v = validateScript(overlay.lib, rules);
     if (!v.ok) for (const e of v.errors) diagnostics.push({ severity: 'error', code: 'overlay_lib_invalid', message: `lib line ${e.line}: ${e.message}. ${e.hint}`, overlayPath: 'lib' });
-    // the lib runs before each script in the same function: a top-level return would end every composite there
-    const ret = topLevelReturn(overlay.lib);
-    if (ret) diagnostics.push({ severity: 'error', code: 'overlay_lib_invalid', message: `lib line ${ret}: return outside a function. The lib holds helper functions and constants; return from the composite script.`, overlayPath: 'lib' });
+    const p = libProblem(overlay.lib);
+    if (p) diagnostics.push({ severity: 'error', code: 'overlay_lib_invalid', message: `lib line ${p.line}: ${p.message}`, overlayPath: 'lib' });
     if (!composites.length) diagnostics.push({ severity: 'warning', code: 'overlay_lib_unused', message: 'lib is set but the overlay has no composites; only composite scripts use it', overlayPath: 'lib' });
   }
   const byName = new Map(tools.map((t) => [t.name, t]));
+  // the script's function name of a tool: finalize sets pyName to `<ns>.${pyIdent(name)}` from these final names
   const byFn = new Map(tools.filter((t) => t.kind !== 'composite').map((t) => [pyIdent(t.name), t]));
+  const lib = overlay.lib?.trim() ? libToolRefs(overlay.lib, ns) : null;
   for (const [name, c] of composites) {
     const path = `composites.${name}`;
     const v = validateScript(c.script, rules);
@@ -371,25 +372,21 @@ function compositeChecks(tools: ToolDef[], overlay: Overlay, ns: string, diagnos
       const problem = n === name ? 'lists the composite itself' : !t ? `lists unknown tool "${n}"` : t.kind === 'composite' ? `lists the composite "${n}" (a composite script calls API tools only)` : t.risk.write && !c.write ? `lists the write tool "${n}", but the composite is not a write (set write: true)` : null;
       if (problem) diagnostics.push({ severity: 'error', code: 'overlay_composite_calls', message: `${path}: calls ${problem}`, overlayPath: `${path}.calls` });
     }
-    for (const fn of scriptToolRefs(c.script, ns)) {
+    // the script's own calls, then the lib's that this script reaches (its top-level code and the functions it calls)
+    const viaLib = lib ? [...lib.always, ...reachableDefs(calledNames(c.script), lib.defs).flatMap((d) => lib.defs.get(d)!.refs)] : [];
+    const refs: Array<[string, string]> = [...scriptToolRefs(c.script, ns).map((f) => [f, 'the script'] as [string, string]), ...[...new Set(viaLib)].map((f) => [f, 'the lib'] as [string, string])];
+    const seen = new Set<string>();
+    for (const [fn, who] of refs) {
+      if (seen.has(fn)) continue;
+      seen.add(fn);
       const t = byFn.get(fn);
       if (!t) {
-        diagnostics.push({ severity: 'warning', code: 'overlay_composite_unknown_call', message: `${path}: the script calls ${ns}.${fn}, which is not a tool of this server`, overlayPath: `${path}.script` });
+        diagnostics.push({ severity: 'warning', code: 'overlay_composite_unknown_call', message: `${path}: ${who} calls ${ns}.${fn}, which is not a tool of this server`, overlayPath: who === 'the lib' ? 'lib' : `${path}.script` });
         continue;
       }
-      if (c.calls && !c.calls.includes(t.name)) diagnostics.push({ severity: 'warning', code: 'overlay_composite_unlisted_call', message: `${path}: the script calls ${ns}.${fn}, but calls does not list "${t.name}"${t.hidden ? ' (a hidden tool: the call will fail)' : ''}`, overlayPath: `${path}.calls` });
-      else if (!c.calls && t.hidden) diagnostics.push({ severity: 'warning', code: 'overlay_composite_unlisted_call', message: `${path}: the script calls ${ns}.${fn}, a hidden tool; list "${t.name}" in calls or the call will fail`, overlayPath: `${path}.calls` });
+      if (c.calls && !c.calls.includes(t.name)) diagnostics.push({ severity: 'warning', code: 'overlay_composite_unlisted_call', message: `${path}: ${who} calls ${ns}.${fn}, but calls does not list "${t.name}"${t.hidden ? ' (a hidden tool: the call will fail)' : ''}`, overlayPath: `${path}.calls` });
+      else if (!c.calls && t.hidden) diagnostics.push({ severity: 'warning', code: 'overlay_composite_unlisted_call', message: `${path}: ${who} calls ${ns}.${fn}, a hidden tool; list "${t.name}" in calls or the call will fail`, overlayPath: `${path}.calls` });
     }
   }
 }
 
-/** The line of the first `return` at indentation level 0, or null. */
-function topLevelReturn(code: string): number | null {
-  let level = 0;
-  for (const t of tokenize(code).tokens) {
-    if (t.type === 'INDENT') level++;
-    else if (t.type === 'DEDENT') level--;
-    else if (level === 0 && t.type === 'NAME' && t.value === 'return' && !t.inFString) return t.line;
-  }
-  return null;
-}

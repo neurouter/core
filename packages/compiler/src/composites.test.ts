@@ -97,6 +97,12 @@ describe('composites: calls', () => {
     expect(r.diagnostics.find((d) => d.code === 'overlay_composite_script')).toMatchObject({ severity: 'warning', message: expect.stringContaining('composites.imports: script line 1: Imports are not allowed') });
   });
 
+  it('the function names the checks use are the built tools\' Python names', async () => {
+    const r = await compileText(NOTES_SPEC, `overlay: 1\ntools:\n  "operationId:getNote": { name: read_note }\ncomposites:\n  c:\n    description: Reads a note.\n    script: return test.read_note(project="p", note_id="1")\n`);
+    expect(r.tools.find((t) => t.name === 'read_note')!.pyName).toBe('test.read_note');
+    expect(codes(r)).toEqual([]);
+  });
+
   it('uses the final tool names (a renamed tool is listed by its new name)', async () => {
     const r = await compileText(NOTES_SPEC, `overlay: 1\ntools:\n  "operationId:getNote": { name: read_note, hidden: true }\ncomposites:\n  c:\n    description: Reads a note.\n    calls: [read_note]\n    script: return test.read_note(project="p", note_id="1")\n`);
     expect(r.ok, JSON.stringify(r.diagnostics)).toBe(true);
@@ -114,6 +120,26 @@ describe('composites: lib', () => {
   it('a top-level return in the lib is an error (it would end every composite)', async () => {
     const r = await compileText(NOTES_SPEC, overlay(NOTE_SUMMARY, 'lib: |\n  X = 1\n  return X\n'));
     expect(r.diagnostics.find((d) => d.code === 'overlay_lib_invalid')?.message).toMatch(/^lib line 2: return outside a function/);
+  });
+
+  it('a lib is checked with the contract-1 rules (getattr is refused: composites may run under either contract)', async () => {
+    const r = await compileText(NOTES_SPEC, overlay(NOTE_SUMMARY, 'lib: |\n  def f(x):\n      return getattr(x, "a")\n'));
+    expect(r.diagnostics.find((d) => d.code === 'overlay_lib_invalid')?.message).toMatch(/^lib line 2: 'getattr' is not available/);
+  });
+
+  it('a lib that ends in a line continuation is an error (it would join the script)', async () => {
+    const r = await compileText(NOTES_SPEC, overlay(NOTE_SUMMARY, 'lib: |\n  X = 1 + \\\n'));
+    expect(r.diagnostics.find((d) => d.code === 'overlay_lib_invalid')?.message).toMatch(/^lib line 1: the last line ends in a line continuation/);
+  });
+
+  it('lib calls are checked against each composite that reaches them', async () => {
+    const lib = 'lib: |\n  def note_title(p, n):\n      return test.get_note(project=p, note_id=n)["title"]\n  def unused():\n      return test.delete_note(project="p", note_id="1")\n  def outer(p, n):\n      return note_title(p, n)\n';
+    const r = await compileText(
+      NOTES_SPEC,
+      overlay(`  listed:\n    description: Lists get_note and uses the lib.\n    calls: [get_note]\n    script: return outer(project, note_id)\n  unlisted:\n    description: Uses the lib without listing get_note.\n    script: return outer(project, note_id)\n  plain:\n    description: Does not use the lib.\n    script: return 1\n`, lib),
+    );
+    const warn = r.diagnostics.filter((d) => d.code === 'overlay_composite_unlisted_call').map((d) => d.message);
+    expect(warn).toEqual(['composites.unlisted: the lib calls test.get_note, a hidden tool; list "get_note" in calls or the call will fail']);
   });
 
   it('a lib without composites is a warning', async () => {
