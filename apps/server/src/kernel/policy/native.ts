@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { MAX_CEDAR_TEXT_BYTES } from '@neurouter/shared';
-import { approvalSpecOf, compileLayeredShorthand, NR_DEFAULT_ALLOW, NR_NO_RAW_URLS, type CompiledPolicySet, type PolicyMeta, type ShorthandPolicy } from '@neurouter/shared/policy';
+import { approvalSpecOf, approvalWhenOf, compileLayeredShorthand, NR_DEFAULT_ALLOW, NR_NO_RAW_URLS, type CompiledPolicySet, type PolicyMeta, type ShorthandPolicy } from '@neurouter/shared/policy';
 import type { Cedar } from './wasm.js';
 
 /**
@@ -107,7 +107,7 @@ export function parseNative(cedar: Cedar, text: string, scope: 'org' | 'env'): P
       return;
     }
     seen.add(id);
-    // batch-approval annotations (`@approval`, `@quorum`, `@ttl`, `@assurance`, `@self_approve`) are checked here
+    // approval annotations (`@approval`, `@quorum`, `@ttl`, `@assurance`, `@self_approve`, `@approval_when`) are checked here
     try {
       approvalSpecOf(ann, json.effect, id);
     } catch (err) {
@@ -248,7 +248,8 @@ export function buildLayeredSet(cedar: Cedar | null, l: PolicyLayers): HashedPol
     for (const p of native.find((n) => n.scope === scope)?.parsed ?? []) {
       if (Object.hasOwn(policies, p.id)) throw new Error(`policy id ${p.id} is used twice`);
       const approval = approvalSpecOf(p.json.annotations ?? {}, p.json.effect, p.id);
-      put(p.id, p.text, { name: p.id, message: p.message ?? (approval ? `The "${p.id}" policy needs an approval.` : `Blocked by the "${p.id}" policy.`), effect: p.json.effect, source: 'cedar', ...(approval ? { approval } : {}) });
+      const approvalWhen = approval ? approvalWhenOf(p.json.annotations ?? {}, p.id) : undefined;
+      put(p.id, p.text, { name: p.id, message: p.message ?? (approval ? `The "${p.id}" policy needs an approval.` : `Blocked by the "${p.id}" policy.`), effect: p.json.effect, source: 'cedar', ...(approval ? { approval } : {}), ...(approvalWhen ? { approvalWhen } : {}) });
       argRefsOf(p.json, argRefs);
       if (refersToGroups(p.json)) groups = true;
     }

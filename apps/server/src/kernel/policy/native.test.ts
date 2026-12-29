@@ -50,6 +50,12 @@ describe('parseNative', () => {
   it('keeps @message', () => {
     expect(parseNative(cedar, '@id("a") @message("No.") forbid (principal, action, resource);', 'env').policies[0]!.message).toBe('No.');
   });
+
+  it('accepts @approval_when on an approval policy; refuses it alone or empty', () => {
+    expect(parseNative(cedar, '@id("a") @approval("role:admin") @approval_when("only for refunds over 100") forbid (principal, action, resource);', 'env').issues).toEqual([]);
+    expect(parseNative(cedar, '@id("a") @approval_when("only for refunds") forbid (principal, action, resource);', 'env').issues.map((i) => i.code)).toEqual(['approval_annotation']);
+    expect(parseNative(cedar, '@id("a") @approval("role:admin") @approval_when("") forbid (principal, action, resource);', 'env').issues.map((i) => i.code)).toEqual(['approval_annotation']);
+  });
 });
 
 describe('lintNative', () => {

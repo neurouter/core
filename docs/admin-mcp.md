@@ -91,6 +91,21 @@ ones are always listed (`whoami`, `list_servers`, `get_server`, `list_environmen
 
 Long jobs (spec imports, rebuilds, suite generation) return a job id. The agent waits for it with `get_job`.
 
+### Overlay drafts
+
+- `get_overlay_draft` answers the whole draft: its YAML, the changes from the published overlay, validation and
+  preview counts. With `selector` it answers one entry only, parsed: a `tools:` key (`operationId:getPetById`,
+  `GET /pets/{id}`), a composite name, or the name a `tools:` entry gives its tool. The answer is
+  `{entry: {selector, kind, value}, etag, changeCount, basedOnRev}`. `kind` is `tool` or `composite`, or null when
+  the draft has no such entry.
+- `edit_overlay_draft` answers a summary: `changeCount`, `changes`, `etag`, `validation`, `preview`, `basedOnRev` and
+  `managedBy`, without the YAML. `fields: ["yaml"]` returns the YAML. Fields that match nothing return the summary
+  and a hint that lists the fields there are.
+- `publish_overlay` answers the new revision and build, which environments moved to it, and the warnings. It never
+  includes the YAML.
+- The agent passes no etag. Neurouter sends the current draft's etag with each edit and publish, so patch ops apply
+  to the draft as it is now.
+
 Starting an eval run needs no approval. The tool's description says that runs use your organization's model
 provider and cost tokens.
 
@@ -154,6 +169,14 @@ gateway policies don't apply to admin tools. The built-in rules:
 | `admin-owner` | Deleting a server that has production environments needs an owner's approval. |
 
 Changes that only take power away, such as setting a kill switch, never need an approval.
+
+**Approvals in tool search.** Search marks the tools that may need an approval, before the agent calls them. A
+destructive tool says "Needs approval", because every call needs one. A tool that needs one only for some targets
+says "May need approval" and when: `publish_overlay` says "only when it changes production (a prod environment, or
+a server a prod environment follows)". The built-in rules carry that text in `@approval_when`. When the organization
+has no prod environment, a tool that changes an existing server or environment can't change production, so search
+doesn't mark it for `admin-prod`. Creating a server or an environment can still create a prod one, so those tools
+keep the mark. The call itself always checks its target, and a target it can't find counts as production.
 
 Approvals work as for any agent ([approvals.md](approvals.md), one-call approvals): the call answers
 `approval_pending` with a link, an admin approves on the console page, and the agent repeats the same call. The

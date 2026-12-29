@@ -58,6 +58,10 @@ export interface ExposedEndpoint {
   hideArgs?: string[];
   /** Why a GET is not a read, or a non-GET is a read. */
   why?: string;
+  /** The answer is one object, never a list (the draft's `changes` would otherwise make it a list of changes). */
+  object?: true;
+  /** The default answer (overlay `response`): the fields shown unless the call asks for others with `fields`. */
+  response?: { include: string[] };
   /** Profiles (API key `profile`) that include the tool. Default: by class (`observer` reads, `builder` and `operator` per area). */
   profiles?: Array<'observer' | 'operator' | 'builder'>;
 }
@@ -93,6 +97,9 @@ export function usesEnvRef(v: unknown, depth = 0): boolean {
   if (v && typeof v === 'object') return Object.values(v as Record<string, unknown>).some((x) => usesEnvRef(x, depth + 1));
   return false;
 }
+
+/** What edit_overlay_draft answers by default (the YAML only with `fields`). */
+const DRAFT_SUMMARY = ['basedOnRev', 'changeCount', 'changes', 'etag', 'validation', 'preview', 'managedBy'];
 
 const R = (tool: string, description: string, extra: Partial<ExposedEndpoint> = {}): ExposedEndpoint => ({ expose: true, tool, class: 'R', scope: 'read', description, ...extra });
 const W = (tool: string, description: string, extra: Partial<ExposedEndpoint> = {}): ExposedEndpoint => ({ expose: true, tool, class: 'W', scope: 'write', description, ...extra });
@@ -172,8 +179,8 @@ export const CLASSIFICATION: Record<string, Classification> = {
   'tools.byKey': R('get_tool_by_key', 'Get one tool by its stable key (it survives renames) in an environment\'s build, default the latest, with its former names.'),
 
   // ---- overlays
-  'overlays.getDraft': R('get_overlay_draft', 'Get the overlay draft of a server as YAML, with its etag. Pass the etag to edit_overlay_draft and publish_overlay.'),
-  'overlays.updateDraft': W('edit_overlay_draft', 'Change the overlay draft of a server with patch ops (applied to the draft as it is now) or new YAML (replaces the whole draft: read it first with get_overlay_draft). Drafts are not served until published. A tool\'s response limits are the op field `response` ({include, exclude, redact, flatten, maxItems, maxBytes, strict}: strict makes include the most a call returns); a GraphQL tool\'s selection is `graphql` ({selection}). Composites: set_composite takes the script and calls (the tools it calls; a hidden tool listed there is callable from that composite only), remove_composite; set_lib / unset_lib set the Python code put before every composite script.'),
+  'overlays.getDraft': R('get_overlay_draft', 'Get the overlay draft of a server as YAML, with its changes from the published overlay and validation. With selector (a tools: key such as operationId:getPetById, a composite name, or a tool name the draft sets) only that entry, parsed, with the change count. edit_overlay_draft and publish_overlay need no etag.', { object: true }),
+  'overlays.updateDraft': W('edit_overlay_draft', 'Change the overlay draft of a server with patch ops (applied to the draft as it is now) or new YAML (replaces the whole draft: read it first with get_overlay_draft). Answers the changes, change count, validation and preview counts, not the YAML (fields: ["yaml"] returns it). Drafts are not served until published. A tool\'s response limits are the op field `response` ({include, exclude, redact, flatten, maxItems, maxBytes, strict}: strict makes include the most a call returns); a GraphQL tool\'s selection is `graphql` ({selection}). Composites: set_composite takes the script and calls (the tools it calls; a hidden tool listed there is callable from that composite only), remove_composite; set_lib / unset_lib set the Python code put before every composite script.', { object: true, response: { include: DRAFT_SUMMARY } }),
   'overlays.discardDraft': W('discard_overlay_draft', 'Discard the overlay draft of a server.'),
   'overlays.publish': W('publish_overlay', 'Publish the overlay draft as a new revision and build. Needs your approval when a prod environment follows the server automatically or pinTo names one.', { tags: ['risk:prod-capable'], target: { kind: 'promote', arg: 'id' } }),
   'overlays.versions': R('list_overlay_versions', 'List the published overlay revisions of a server, newest first.'),

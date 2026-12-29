@@ -123,7 +123,8 @@ Without policies, or with policies off, the answers are unchanged.
   - `policies`: the ids of the policies that decided, when other than the default allow.
 - **`blocked`**: the calls a policy refused during the dry run, as `{fn, policy, message}`.
 - **`preflight`**: the functions the script names, by policy status: `forbidden` (denied whatever the arguments,
-  with the reason), `restricted` (some calls may be denied) and `allowed`.
+  with the reason), `restricted` (some calls may be denied), `approval` (calls need an approval; `when` is set when
+  only some calls do, see [approvals.md](approvals.md#how-tool-search-shows-approvals)) and `allowed`.
 
 Contract 2 (`run_script` with `mode: "dry_run"`, and the plan of `confirmation_required`):
 

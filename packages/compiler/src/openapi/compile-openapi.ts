@@ -460,6 +460,8 @@ export function compileOpenApi(doc: Obj, opts: { maxTools: number }): OpenApiCom
           let out: Obj = schema;
           if (schema.type === 'array') out = { type: 'object', properties: { items: schema }, 'x-neurouter-wrapped': 'items' };
           else if (!(schema.type === 'object' || isObj(schema.properties))) out = { type: 'object', properties: { data: schema }, 'x-neurouter-wrapped': 'data' };
+          // `x-neurouter-list: false` on the operation: its answer is one object, even when it is shaped like a list wrapper
+          if (op['x-neurouter-list'] === false) out = { ...out, 'x-neurouter-list': false };
           if (Object.keys(defs).length) out = { ...out, $defs: defs };
           // a root that alone exceeds the budget: no output schema (clients accept any structured result)
           if (rootBytes > OUTPUT_SCHEMA_LIMITS.maxBytes) droppedOutputs.push(`${METHOD} ${path}`);

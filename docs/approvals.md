@@ -48,9 +48,25 @@ when { context.args has amount && context.args.amount.greaterThan(decimal("100.0
 | `@ttl` | ISO-8601 duration, at most 24 hours (`PT30M`, `PT2H`, `P1D`) | `PT30M` |
 | `@assurance` | `human` (the console page), `client` (the user confirms in the MCP client), `step_up` | `human` |
 | `@self_approve` | `"true"` lets the user who started the run approve it | `"false"` |
+| `@approval_when` | When the approval applies, in plain words, for tool search (one line, up to 160 characters) | (none) |
 
 `@approval` goes only on a `forbid`. The other annotations need `@approval` on the same policy. An invalid value is a
 validation error when you save, and a stored set with one does not load (fail closed).
+
+### How tool search shows approvals
+
+Tool search marks a tool that an approval policy may match (`policy.status: "approval"`), before the agent calls it:
+
+- **Needs approval**: every call needs one. The policy's condition holds whatever the arguments (for example it only
+  reads the tool's tags). Search says `Needs approval (the call returns an approval link): <message>`.
+- **May need approval**: only some calls do. The condition reads something search can't know yet, such as the
+  arguments, the time or the task's earlier calls. The hit carries `conditional: true` and `when`, and search says
+  `May need approval <when> (the call then returns an approval link): <message>`. `when` is the policy's
+  `@approval_when`, or `depending on the call's arguments or context` when the policy has none.
+
+For the example above, `create_refund` shows "May need approval depending on the call's arguments or context". With
+`@approval_when("only for refunds over 100 EUR")` it shows "May need approval only for refunds over 100 EUR". The
+annotation changes only the label: the call itself is decided as before.
 
 ### Outcome order: forbid > approval > permit
 

@@ -1,6 +1,6 @@
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { applyOverlayPatch, COMPILER_VERSION, diffOverlays, overlaySelectors, parseOverlay, shapeResponse } from '@neurouter/compiler';
-import { api, type Diagnostic, type OverlayDraft, type ToolDef } from '@neurouter/shared';
+import { api, type Diagnostic, type OverlayDraft, type OverlayDraftEntry, type ToolDef } from '@neurouter/shared';
 import { toIso } from '../../../kernel/lib/clock.js';
 import { sha256Hex } from '../../../kernel/lib/crypto.js';
 import { AppError } from '../../../kernel/lib/errors.js';
@@ -88,6 +88,20 @@ export class OverlayDrafts {
     };
   }
 
+  /**
+   * One entry of the draft (`?selector=`): a `tools:` key, else a composite name, else the `tools:` entry that names
+   * its tool so; `kind: null` when the draft has none (or doesn't parse).
+   */
+  entryOf(yaml: string, selector: string): OverlayDraftEntry {
+    const o = parseOverlay(yaml).overlay;
+    const tools = o?.tools ?? {};
+    const composites = o?.composites ?? {};
+    if (Object.hasOwn(tools, selector)) return { selector, kind: 'tool', value: tools[selector] };
+    if (Object.hasOwn(composites, selector)) return { selector, kind: 'composite', value: composites[selector] };
+    const named = Object.entries(tools).find(([, e]) => e?.name === selector);
+    return named ? { selector: named[0], kind: 'tool', value: named[1] } : { selector, kind: null, value: null };
+  }
+
   fileManaged(s: ServerRowDb): boolean {
     return Boolean(s.overlay_path) && s.managed_by === 'file' && this.c.config.configMode !== 'console';
   }
@@ -119,7 +133,10 @@ export async function overlayRoutes(app: FastifyInstance, c: ApiContext): Promis
     return out;
   };
 
-  route(app, 'overlays.getDraft', api.overlays.getDraft, async (req, reply) => withEtag(reply, await serverOr404(c, req, req.params.id)));
+  route(app, 'overlays.getDraft', api.overlays.getDraft, async (req, reply) => {
+    const out = await withEtag(reply, await serverOr404(c, req, req.params.id));
+    return req.query.selector ? { ...out, entry: drafts.entryOf(out.yaml, req.query.selector) } : out;
+  });
 
   route(app, 'overlays.updateDraft', api.overlays.updateDraft, async (req, reply) => {
     const u = requireUser(req);

@@ -137,6 +137,11 @@ export class ControlPlaneSystemUpstream implements SystemUpstream {
         elicit = { url: b.url, message: `Enter the value for ${name} in Neurouter. The agent never sees it.` };
       }
     }
+    // get_overlay_draft with a selector: that entry and what an edit needs, not the whole YAML
+    if (ok && req.method === 'GET' && req.query.selector !== undefined && /^\/api\/servers\/[^/]+\/overlay\/draft$/.test(req.path) && body && typeof body === 'object') {
+      const d = body as { entry?: unknown; etag?: unknown; changeCount?: unknown; basedOnRev?: unknown };
+      body = { entry: d.entry ?? null, etag: d.etag, changeCount: d.changeCount, basedOnRev: d.basedOnRev };
+    }
     return { status: res.status, headers: res.headers, body: scrubSecrets(body), ...(elicit ? { elicit } : {}) };
   }
 

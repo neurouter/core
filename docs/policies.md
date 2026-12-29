@@ -15,7 +15,9 @@ Shorthand rules compile to Cedar. Both kinds can live in the same policy set: th
 the native policies.
 
 A native `forbid` with `@approval` asks for an approval instead of refusing (a batch approval for a script, a one-call
-approval for a direct tool call): see [approvals.md](approvals.md).
+approval for a direct tool call): see [approvals.md](approvals.md). Its `@approval_when("...")` says in plain words
+which calls need the approval ("only for refunds over 100 EUR"). Tool search shows it on tools that only sometimes
+need one.
 
 ## Layers
 
@@ -140,6 +142,10 @@ What a client can and cannot do:
 Search marks a tool that a data-flow, argument or time rule may deny as `restricted`, with every such rule:
 `May be blocked by policy: <rule>; <rule>` (up to 200 characters, then how many more). The mark does not mean the
 call is blocked now: in a fresh task, a "no write after a read" rule allows the write.
+
+Approval policies mark a tool `approval`: "Needs approval" when every call needs one, "May need approval <when>"
+when only some calls do (`conditional: true`, with `when` from `@approval_when`). See
+[how tool search shows approvals](approvals.md#how-tool-search-shows-approvals).
 
 ## Fail-closed semantics
 

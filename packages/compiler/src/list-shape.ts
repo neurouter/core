@@ -20,7 +20,8 @@
  * paging parameter, `GET /repos/{owner}/{repo}/git/trees/{tree_sha}`) returns that object: a wrapper-shaped value
  * (`{sha, url, truncated, tree[]}`) is the object, not a page of its array. A bare array stays a list.
  *
- * The compiled output schema decides first; the value only when the schema is missing or not an object/array.
+ * The compiled output schema decides first; the value only when the schema is missing or not an object/array. An
+ * operation marked `x-neurouter-list: false` (kept on its output schema) answers one object, whatever its shape.
  */
 import type { ToolDef } from '@neurouter/shared';
 import { defsOf, derefSchema } from './openapi/schema.js';
@@ -75,6 +76,7 @@ export function schemaListKey(schema: unknown): { key: string | null } | false |
   let s: Schema = derefSchema(schema, defs);
   const wrapped = s['x-neurouter-wrapped'];
   if (typeof wrapped === 'string' && isObj(s.properties) && isObj((s.properties as Schema)[wrapped])) s = derefSchema((s.properties as Schema)[wrapped], defs);
+  if (s['x-neurouter-list'] === false) return false;
   if (isArrayType(s)) return { key: null };
   if (!isObj(s.properties)) return s.type === 'object' ? false : null;
   const props = Object.entries(s.properties as Record<string, unknown>).map(([k, v]) => [k, isObj(v) ? derefSchema(v, defs) : {}] as const);

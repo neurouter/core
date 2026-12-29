@@ -55,13 +55,14 @@ import { nounOf, pathId } from '../envelope/relations.js';
 import { NO_RESULT, v1Result, withStructured } from '../envelope/v1.js';
 import { TASK_HISTORY_CALLS, type TaskTracker } from '../tasks/tracker.js';
 import { rawUrlArg, type PriorCall } from './cedar-request.js';
-import { adminTargetOf, isSystemEnvironment, mentionsSystem, type AdminPipelineHooks } from '../../kernel/admin-mcp/hooks.js';
+import { adminTargetOf, classOfToolKey, isSystemEnvironment, mentionsSystem, type AdminPipelineHooks } from '../../kernel/admin-mcp/hooks.js';
+import { discoveryTarget } from '../../kernel/admin-mcp/target.js';
 import { upstreamConnectUrl } from '../../kernel/connect-url.js';
 import type { UpstreamAuthDescriptor } from '../../kernel/runtime-config.js';
 import type { ArgValidator } from './arg-validate.js';
 import { principalUserId, traceIdOf, type RunContext } from './context.js';
 import { errorResult, type ErrorEvents } from './errors.js';
-import { NR_APPROVAL_NOT_COVERED, NR_APPROVAL_UNAVAILABLE, POLICY_ERROR_MESSAGE, PolicyEvaluator, policyMarks, type PolicyOutcome, type PolicyTrailExtra } from './cedar.js';
+import { NR_APPROVAL_NOT_COVERED, NR_APPROVAL_UNAVAILABLE, POLICY_ERROR_MESSAGE, PolicyEvaluator, policyMarks, type MarksInput, type PolicyOutcome, type PolicyTrailExtra } from './cedar.js';
 import { NO_RAW_URLS_NAME, NR_DEFAULT_ALLOW, NR_POLICY_ERROR } from '@neurouter/shared/policy';
 import { approvalPrecheck, PolicyMarksCache, type PolicyMark } from './policy-marks.js';
 import { readBackView, writePlan, type ConfirmProblem, type ConfirmTokens, type WritePlan } from './confirm-token.js';
@@ -306,8 +307,20 @@ export class Pipeline {
   }
 
   /** Discovery marks (forbidden / restricted by policy) of `tools` for this caller; empty when the environment has no policies. */
-  policyMarks(ctx: RunContext, tools: readonly ToolDef[]): Map<string, PolicyMark> {
-    return policyMarks(this.policies, this.marks, { ctx, rules: ctx.bundle.environment.policies, tools, buildHash: ctx.bundle.build.hash });
+  policyMarks(ctx: RunContext, tools: readonly ToolDef[], target?: MarksInput['target']): Map<string, PolicyMark> {
+    return policyMarks(this.policies, this.marks, { ctx, rules: ctx.bundle.environment.policies, tools, buildHash: ctx.bundle.build.hash, ...(target ? { target } : {}) });
+  }
+
+  /**
+   * Marks for tool search. On the Admin MCP, each tool's `context.target` is what is known before its arguments
+   * (`discoveryTarget`): whether the organization has a prod environment settles the prod rule for tools that change
+   * an existing server or environment. Unknown when that can't be read (the mark may then over-ask, never under-ask).
+   */
+  async searchMarks(ctx: RunContext, tools: readonly ToolDef[]): Promise<Map<string, PolicyMark>> {
+    const admin = this.d.admin;
+    if (!admin || !ctx.admin || ctx.admin.target || !isSystemEnvironment(ctx.bundle.environment)) return this.policyMarks(ctx, tools);
+    const hasProd = await admin.targets.hasProd(ctx.tenantId).catch(() => true);
+    return this.policyMarks(ctx, tools, { of: (t) => discoveryTarget(classOfToolKey(t.key, admin.host), hasProd), key: hasProd ? 'prod' : 'no-prod' });
   }
 
   /**

@@ -405,12 +405,13 @@ export class ScriptRunner {
     const marks = this.d.pipeline.policyMarks(ctx, named);
     const forbidden: Array<{ fn: string; reason: string }> = [];
     const restricted: Array<{ fn: string; reason: string }> = [];
-    const approval: Array<{ fn: string; reason: string }> = [];
+    const approval: Array<{ fn: string; reason: string; when?: string }> = [];
     const allowed: string[] = [];
     for (const t of named) {
       const m = marks.get(t.name);
       if (!m) allowed.push(t.pyName);
-      else (m.status === 'forbidden' ? forbidden : m.status === 'approval' ? approval : restricted).push({ fn: t.pyName, reason: m.reason });
+      else if (m.status === 'approval') approval.push({ fn: t.pyName, reason: m.reason, ...(m.conditional && m.when ? { when: m.when } : {}) });
+      else (m.status === 'forbidden' ? forbidden : restricted).push({ fn: t.pyName, reason: m.reason });
     }
     const seen = new Set<string>();
     const unique = blocked.filter((b) => {
@@ -1204,7 +1205,7 @@ export interface BlockedCall {
  */
 export interface DryRunPolicy {
   blocked: BlockedCall[];
-  preflight: { forbidden?: Array<{ fn: string; reason: string }>; restricted?: Array<{ fn: string; reason: string }>; approval?: Array<{ fn: string; reason: string }>; allowed?: string[] };
+  preflight: { forbidden?: Array<{ fn: string; reason: string }>; restricted?: Array<{ fn: string; reason: string }>; approval?: Array<{ fn: string; reason: string; when?: string }>; allowed?: string[] };
 }
 
 /** A script's tool call through the pipeline (scripts: `planned`, `pace`, `position`, `signal`). */

@@ -132,6 +132,13 @@ describe('OpenAPI pipeline', () => {
     expect(r.tools[0]!.risk).toMatchObject({ readOnly: true, write: false });
   });
 
+  it('keeps x-neurouter-list: false on the output schema (the answer is one object)', async () => {
+    const res = { '200': { description: 'ok', content: { 'application/json': { schema: { type: 'object', properties: { yaml: { type: 'string' }, changes: { type: 'array', items: { type: 'object' } } } } } } } };
+    const r = await compileText(spec31({ '/draft': { patch: { operationId: 'edit', 'x-neurouter-list': false, responses: res } }, '/other': { patch: { operationId: 'other', responses: res } } }));
+    expect(r.tools.find((t) => t.name === 'edit')!.outputSchema).toMatchObject({ 'x-neurouter-list': false });
+    expect(r.tools.find((t) => t.name === 'other')!.outputSchema).not.toHaveProperty('x-neurouter-list');
+  });
+
   it('compiles the GitHub subset (48 ops) and the curated overlay raises the lint score', async () => {
     const raw = await compileFile(GITHUB_SUBSET, undefined, 'github');
     expect(raw.ok).toBe(true);
