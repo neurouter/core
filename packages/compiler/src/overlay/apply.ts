@@ -6,7 +6,9 @@
 import type { GraphQLSchema } from 'graphql';
 import { META_TOOL_NAMES, OPS_PREFIX, type ArgTransforms, type CompositeBinding, type Diagnostic, type GraphqlBinding, type HttpBinding, type JsonSchema, type Overlay, type OverlayToolEntry, type ToolDef } from '@neurouter/shared';
 import { documentWithSelection } from '../graphql/compile-graphql.js';
-import { uniquify } from '../naming.js';
+import { pyIdent, uniquify } from '../naming.js';
+import { calledNames, libProblem, libToolRefs, reachableDefs, scriptToolRefs } from '../script/composite.js';
+import { validateScript } from '../script/validate.js';
 import { clone, isObj } from '../util.js';
 import { cleanDescription } from '../openapi/compile-openapi.js';
 import { errorRuleProblem } from '../error-body.js';
@@ -237,9 +239,9 @@ function remapSpecExamples(tool: ToolDef): void {
   });
 }
 
-export function compositeTool(name: string, c: NonNullable<Overlay['composites']>[string], namespace: string): ToolDef {
+export function compositeTool(name: string, c: NonNullable<Overlay['composites']>[string], namespace: string, lib?: string): ToolDef {
   const schema: JsonSchema = { type: 'object', properties: {}, ...clone(c.inputSchema), additionalProperties: false };
-  const binding: CompositeBinding = { type: 'composite', script: c.script, namespace };
+  const binding: CompositeBinding = { type: 'composite', script: c.script, namespace, ...(c.calls?.length ? { calls: [...new Set(c.calls)] } : {}), ...(lib?.trim() ? { lib } : {}) };
   const words = name.split('_').join(' ');
   return {
     name,
@@ -289,7 +291,7 @@ export function applyOverlay(baseTools: ToolDef[], overlay: Overlay | null, opts
   // response paths that can match nothing the tools return, and strict without include: warnings
   for (const [sel, r, hits] of selected) diagnostics.push(...lintResponseEntry(sel, r, hits, ctx.lineOf, ctx.graphqlSchema));
   for (const t of tools) remapSpecExamples(t);
-  for (const [name, c] of Object.entries(overlay.composites ?? {})) tools.push(compositeTool(name, c, opts.namespace));
+  for (const [name, c] of Object.entries(overlay.composites ?? {})) tools.push(compositeTool(name, c, opts.namespace, overlay.lib));
 
   // a name the overlay gives must be free: not a Neurouter tool's, not another tool's (the spec's own clashes are
   // suffixed with a warning, as the compiler always did; one the overlay makes is an error, so it never publishes)
@@ -316,6 +318,7 @@ export function applyOverlay(baseTools: ToolDef[], overlay: Overlay | null, opts
     diagnostics.push({ severity: 'warning', code: 'name_collision', message: `Tool name "${tools[i]!.name}" is used more than once after the overlay; renamed to "${names[i]}"` });
     tools[i]!.name = names[i]!;
   }
+  compositeChecks(tools, overlay, opts.namespace, diagnostics);
   const profiles: Record<string, string[]> = {};
   const known = new Set(tools.map((t) => t.name));
   for (const [p, def] of Object.entries(overlay.profiles ?? {})) {
@@ -337,3 +340,53 @@ export function applyOverlay(baseTools: ToolDef[], overlay: Overlay | null, opts
   for (const o of orphaned) diagnostics.push({ severity: 'warning', code: 'overlay_orphaned', message: `Overlay key "${o}" matches no operation`, overlayPath: `tools["${o}"]`, line: ctx.lineOf(o) });
   return { tools, diagnostics, orphanedOverlayKeys: orphaned, profiles };
 }
+
+/**
+ * Composite checks (docs/overlays.md, "Composites"): the shared `lib` must pass the script rules (an error: it would
+ * fail every composite run); each name in `calls` must be a tool of the server that is not a composite, and a write
+ * tool only on a `write: true` composite (errors); a script that names a function its `calls` does not list, a hidden
+ * tool without listing it, or no tool at all is warned about (the run would refuse that call). Script rule violations
+ * in a composite's own script are warnings (they were not checked before; the run refuses the script).
+ */
+function compositeChecks(tools: ToolDef[], overlay: Overlay, ns: string, diagnostics: Diagnostic[]): void {
+  const composites = Object.entries(overlay.composites ?? {});
+  // the contract-1 rules (no getattr/hasattr): a composite runs under the caller's contract, which may be either
+  const rules = { namespaces: [ns, 'ops'], maxErrors: 5 };
+  if (overlay.lib !== undefined && overlay.lib.trim()) {
+    const v = validateScript(overlay.lib, rules);
+    if (!v.ok) for (const e of v.errors) diagnostics.push({ severity: 'error', code: 'overlay_lib_invalid', message: `lib line ${e.line}: ${e.message}. ${e.hint}`, overlayPath: 'lib' });
+    const p = libProblem(overlay.lib);
+    if (p) diagnostics.push({ severity: 'error', code: 'overlay_lib_invalid', message: `lib line ${p.line}: ${p.message}`, overlayPath: 'lib' });
+    if (!composites.length) diagnostics.push({ severity: 'warning', code: 'overlay_lib_unused', message: 'lib is set but the overlay has no composites; only composite scripts use it', overlayPath: 'lib' });
+  }
+  const byName = new Map(tools.map((t) => [t.name, t]));
+  // the script's function name of a tool: finalize sets pyName to `<ns>.${pyIdent(name)}` from these final names
+  const byFn = new Map(tools.filter((t) => t.kind !== 'composite').map((t) => [pyIdent(t.name), t]));
+  const lib = overlay.lib?.trim() ? libToolRefs(overlay.lib, ns) : null;
+  for (const [name, c] of composites) {
+    const path = `composites.${name}`;
+    const v = validateScript(c.script, rules);
+    if (!v.ok) for (const e of v.errors.slice(0, 3)) diagnostics.push({ severity: 'warning', code: 'overlay_composite_script', message: `${path}: script line ${e.line}: ${e.message}. ${e.hint}`, overlayPath: `${path}.script` });
+    for (const n of c.calls ?? []) {
+      const t = byName.get(n);
+      const problem = n === name ? 'lists the composite itself' : !t ? `lists unknown tool "${n}"` : t.kind === 'composite' ? `lists the composite "${n}" (a composite script calls API tools only)` : t.risk.write && !c.write ? `lists the write tool "${n}", but the composite is not a write (set write: true)` : null;
+      if (problem) diagnostics.push({ severity: 'error', code: 'overlay_composite_calls', message: `${path}: calls ${problem}`, overlayPath: `${path}.calls` });
+    }
+    // the script's own calls, then the lib's that this script reaches (its top-level code and the functions it calls)
+    const viaLib = lib ? [...lib.always, ...reachableDefs(calledNames(c.script), lib.defs).flatMap((d) => lib.defs.get(d)!.refs)] : [];
+    const refs: Array<[string, string]> = [...scriptToolRefs(c.script, ns).map((f) => [f, 'the script'] as [string, string]), ...[...new Set(viaLib)].map((f) => [f, 'the lib'] as [string, string])];
+    const seen = new Set<string>();
+    for (const [fn, who] of refs) {
+      if (seen.has(fn)) continue;
+      seen.add(fn);
+      const t = byFn.get(fn);
+      if (!t) {
+        diagnostics.push({ severity: 'warning', code: 'overlay_composite_unknown_call', message: `${path}: ${who} calls ${ns}.${fn}, which is not a tool of this server`, overlayPath: who === 'the lib' ? 'lib' : `${path}.script` });
+        continue;
+      }
+      if (c.calls && !c.calls.includes(t.name)) diagnostics.push({ severity: 'warning', code: 'overlay_composite_unlisted_call', message: `${path}: ${who} calls ${ns}.${fn}, but calls does not list "${t.name}"${t.hidden ? ' (a hidden tool: the call will fail)' : ''}`, overlayPath: `${path}.calls` });
+      else if (!c.calls && t.hidden) diagnostics.push({ severity: 'warning', code: 'overlay_composite_unlisted_call', message: `${path}: ${who} calls ${ns}.${fn}, a hidden tool; list "${t.name}" in calls or the call will fail`, overlayPath: `${path}.calls` });
+    }
+  }
+}
+

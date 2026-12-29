@@ -455,7 +455,8 @@ export function createServices(input: ServiceInputs) {
     confirms,
     // quotas (spec §6.2): only an extension's enforcer is consulted on the hot path (the core default allows everything)
     ...(ext.quotas ? { quotas: ext.quotas, tenantRef: (id: string) => tenancy.byId(id) } : {}),
-    onSuccess: (ctx, tool, args) => void recordTrafficExample(db, ctx.bundle.server.id, ctx.tenantId, tool.name, args, ctx.bundle.build.hash).catch(() => {}),
+    // hidden tools (called from a composite) leave no traffic examples: agents can't see them
+    onSuccess: (ctx, tool, args) => void (tool.hidden ? undefined : recordTrafficExample(db, ctx.bundle.server.id, ctx.tenantId, tool.name, args, ctx.bundle.build.hash).catch(() => {})),
   });
   const ops = new OpsTools({
     db,

@@ -105,9 +105,17 @@ export const OverlayComposite = z
     tags: z.array(z.string()).optional(),
     pinned: z.boolean().optional(),
     script: z.string().min(1).max(16384),
+    /**
+     * Tools the script calls (tool names). A listed tool may be hidden: it is a function of this composite's script
+     * only (tools/list, search, run_script and other composites still don't know it). Optional for visible tools.
+     */
+    calls: z.array(z.string().regex(/^[a-z][a-z0-9_]{0,63}$/)).max(100).optional(),
   })
   .strict();
 export type OverlayComposite = z.infer<typeof OverlayComposite>;
+
+/** Size limit of the overlay `lib` (the same as one script's). */
+export const OVERLAY_LIB_MAX_BYTES = 16384;
 
 export const OverlayProfile = z.object({ tools: z.array(z.string()) }).strict();
 
@@ -119,6 +127,8 @@ export const Overlay = z
     tools: z.record(z.string(), OverlayToolEntry).optional(),
     composites: z.record(z.string().regex(/^[a-z][a-z0-9_]{0,63}$/), OverlayComposite).optional(),
     profiles: z.record(z.string().regex(/^[a-z][a-z0-9_-]{0,63}$/), OverlayProfile).optional(),
+    /** Shared Python code put before every composite script (helper functions and constants), 16 KiB at most. */
+    lib: z.string().max(OVERLAY_LIB_MAX_BYTES).optional(),
   })
   .strict();
 export type Overlay = z.infer<typeof Overlay>;
@@ -135,13 +145,15 @@ export const OverlayPatchOp = z.discriminatedUnion('op', [
   z.object({ op: z.literal('set_composite'), name: z.string().regex(/^[a-z][a-z0-9_]{0,63}$/), value: OverlayComposite }),
   z.object({ op: z.literal('remove_composite'), name: z.string() }),
   z.object({ op: z.literal('set_profile'), name: z.string().regex(/^[a-z][a-z0-9_-]{0,63}$/), tools: z.array(z.string()) }),
+  z.object({ op: z.literal('set_lib'), value: z.string().min(1).max(OVERLAY_LIB_MAX_BYTES) }),
+  z.object({ op: z.literal('unset_lib') }),
 ]);
 export type OverlayPatchOp = z.infer<typeof OverlayPatchOp>;
 
 /** One logical change between two overlay versions (draft vs published), for change counts and diffs. */
 export const OverlayChange = z.object({
-  kind: z.enum(['tool', 'default', 'composite', 'profile', 'info']),
-  /** selector, composite name or profile name */
+  kind: z.enum(['tool', 'default', 'composite', 'profile', 'info', 'lib']),
+  /** selector, composite name or profile name (`lib` for the shared composite code) */
   target: z.string(),
   field: z.string().nullable(),
   change: z.enum(['added', 'removed', 'changed']),

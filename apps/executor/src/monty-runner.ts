@@ -67,6 +67,11 @@ def now() -> str:
 const BUILTIN_OPS = new Set(['parallel', 'days_since', 'now']);
 /** Also callable without the `ops.` prefix (composite scripts in overlays use them bare). */
 const BARE_GLOBALS = new Set(['days_since']);
+/**
+ * Host helpers that are not tool calls (the gateway's time zone helpers, `ops.to_local` …): not counted against
+ * `maxToolCalls`, and positional arguments are passed by these names.
+ */
+const HOST_HELPERS: Record<string, readonly string[]> = { 'ops.to_local': ['iso', 'tz'], 'ops.from_local': ['local', 'tz'], 'ops.now_in': ['tz'] };
 const LIMIT_EXCEPTIONS = new Set(['TimeoutError', 'MemoryError', 'RecursionError']);
 const IDENT = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const SCRIPT_NAME = 'script.py';
@@ -218,7 +223,7 @@ export class MontyRunner {
     const denyOs = () => notHandled;
 
     const callHost = async (fn: string, kwargs: Record<string, unknown>): Promise<HostCallResult> => {
-      stats.toolCalls++;
+      if (!HOST_HELPERS[fn]) stats.toolCalls++;
       if (stats.toolCalls > limits.maxToolCalls) {
         limitTripped = `limit_exceeded: ${limits.maxToolCalls} tool calls`;
         return { ok: false, error: { code: 'limit_exceeded', message: `${limits.maxToolCalls} tool calls` } };
@@ -362,6 +367,20 @@ export class MontyRunner {
             continue;
           }
           if (allowed.has(name)) {
+            const helper = HOST_HELPERS[name];
+            if (helper && snap.args.length > 0) {
+              const call = snap;
+              paused = call;
+              if (call.args.length > helper.length) {
+                snap = await race(call.resumeError(new TypeError(`${name}() takes at most ${helper.length} positional arguments`)));
+                continue;
+              }
+              const kw = { ...(toJson(call.kwargs) as Record<string, unknown>) };
+              call.args.forEach((a, i) => (kw[helper[i]!] = toJson(a)));
+              const r = await callHost(name, kw);
+              snap = await race(r.ok ? call.resume(r.value) : call.resumeError(toPyError(r.error)));
+              continue;
+            }
             if (snap.args.length > 0) {
               snap = await race(snap.resumeError(new TypeError(`${name}() takes keyword arguments only: use keyword arguments, e.g. ${name}(name=value)`)));
               continue;

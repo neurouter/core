@@ -82,6 +82,10 @@ export interface CompositeBinding {
   type: 'composite';
   script: string;
   namespace: string;
+  /** Overlay `calls`: tools the script may call even when they are hidden (only from this composite's run). */
+  calls?: string[];
+  /** Overlay `lib`: shared Python code put before the script. */
+  lib?: string;
 }
 
 /**

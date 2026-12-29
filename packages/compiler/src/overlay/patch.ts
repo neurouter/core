@@ -2,7 +2,7 @@
  * Structured console edits applied to overlay YAML with the `yaml` Document API, so comments and
  * formatting survive (backend spec §8.4 end, §14.6).
  */
-import { isMap, parseDocument, type Document } from 'yaml';
+import { isMap, isScalar, parseDocument, Scalar, type Document } from 'yaml';
 import { Overlay, OverlayPatchOp, type OverlayChange } from '@neurouter/shared';
 import { isObj, jcsHash } from '../util.js';
 
@@ -61,7 +61,10 @@ export function applyOverlayPatch(yamlText: string, ops: unknown[]): PatchResult
       }
       case 'set_composite': {
         const before = doc.getIn(['composites', op.name]);
-        doc.setIn(['composites', op.name], doc.createNode(op.value));
+        const node = doc.createNode(op.value);
+        const script = isMap(node) ? node.get('script', true) : undefined;
+        if (isScalar(script) && String(script.value).includes('\n')) script.type = Scalar.BLOCK_LITERAL;
+        doc.setIn(['composites', op.name], node);
         changes.push({ kind: 'composite', target: op.name, field: null, change: before === undefined ? 'added' : 'changed', before: toJs(before), after: op.value });
         break;
       }
@@ -77,6 +80,21 @@ export function applyOverlayPatch(yamlText: string, ops: unknown[]): PatchResult
         const before = doc.getIn(['profiles', op.name]);
         doc.setIn(['profiles', op.name], doc.createNode({ tools: op.tools }));
         changes.push({ kind: 'profile', target: op.name, field: 'tools', change: before === undefined ? 'added' : 'changed', before: toJs(before), after: { tools: op.tools } });
+        break;
+      }
+      case 'set_lib': {
+        const before = doc.get('lib');
+        const node = doc.createNode(op.value) as Scalar;
+        if (op.value.includes('\n')) node.type = Scalar.BLOCK_LITERAL;
+        doc.set('lib', node);
+        changes.push({ kind: 'lib', target: 'lib', field: null, change: before === undefined ? 'added' : 'changed', before: toJs(before), after: op.value });
+        break;
+      }
+      case 'unset_lib': {
+        const before = doc.get('lib');
+        if (before === undefined) break;
+        doc.delete('lib');
+        changes.push({ kind: 'lib', target: 'lib', field: null, change: 'removed', before: toJs(before) });
         break;
       }
     }
@@ -103,6 +121,7 @@ export function diffOverlays(fromYaml: string, toYaml: string): OverlayChange[] 
   const out: OverlayChange[] = [];
   const same = (x: unknown, y: unknown) => jcsHash(x ?? null) === jcsHash(y ?? null);
   if (!same(a.defaults?.hidden, b.defaults?.hidden)) out.push({ kind: 'default', target: 'defaults', field: 'hidden', change: a.defaults?.hidden === undefined ? 'added' : b.defaults?.hidden === undefined ? 'removed' : 'changed', before: a.defaults?.hidden, after: b.defaults?.hidden });
+  if (!same(a.lib, b.lib)) out.push({ kind: 'lib', target: 'lib', field: null, change: a.lib === undefined ? 'added' : b.lib === undefined ? 'removed' : 'changed', before: a.lib, after: b.lib });
   const sels = new Set([...Object.keys(a.tools ?? {}), ...Object.keys(b.tools ?? {})]);
   for (const sel of sels) {
     const ea = (a.tools?.[sel] ?? {}) as Record<string, unknown>;

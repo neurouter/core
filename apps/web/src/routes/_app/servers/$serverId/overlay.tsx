@@ -1,9 +1,9 @@
-import { useState } from 'react';
+import { Suspense, lazy, useState } from 'react';
 import { Link, createFileRoute, useNavigate } from '@tanstack/react-router';
 import { useQuery } from '@tanstack/react-query';
 import * as z from 'zod';
 import { DownloadIcon, Undo2Icon } from 'lucide-react';
-import type { OverlayChange, OverlaySource } from '@/contract';
+import type { OverlayChange, OverlayComposite, OverlaySource } from '@/contract';
 import { GatedButton } from '@/components/app/gated';
 import { ButtonTabs } from '@/components/app/link-tabs';
 import { describeChange, keyName } from '@/components/app/labels';
@@ -28,7 +28,7 @@ import { notifyError, notifySuccess } from '@/lib/notify';
 const search = z.object({
   publish: z.coerce.number().optional().catch(undefined),
   compare: z.coerce.number().optional().catch(undefined),
-  tab: z.enum(['changes', 'yaml']).optional().catch(undefined),
+  tab: z.enum(['changes', 'yaml', 'composites']).optional().catch(undefined),
 });
 
 /** Where a published revision came from (Versions table). */
@@ -41,6 +41,8 @@ export const SOURCE_LABEL: Record<OverlaySource, { label: string; tone: Tone }> 
   mcp: { label: 'MCP', tone: 'outline' },
 };
 
+const CompositesTab = lazy(() => import('@/features/overlays/composites-tab'));
+
 export const Route = createFileRoute('/_app/servers/$serverId/overlay')({
   validateSearch: search,
   component: OverlayPage,
@@ -49,8 +51,12 @@ export const Route = createFileRoute('/_app/servers/$serverId/overlay')({
 /** Groups draft changes by tool selector (overlay draft → change list, spec §14 unit test). */
 export function changesByTool(changes: OverlayChange[]): { target: string; changes: OverlayChange[] }[] {
   const map = new Map<string, OverlayChange[]>();
-  for (const c of changes) map.set(c.target, [...(map.get(c.target) ?? []), c]);
-  return [...map.entries()].map(([target, list]) => ({ target, changes: list }));
+  // composites and the lib are grouped apart from tools (a composite may share a name with a tool selector)
+  for (const c of changes) {
+    const k = c.kind === 'tool' ? c.target : `${c.kind}\u0000${c.target}`;
+    map.set(k, [...(map.get(k) ?? []), c]);
+  }
+  return [...map.values()].map((list) => ({ target: list[0]!.target, changes: list }));
 }
 
 /** Overlay draft (changes and the YAML editor), publish, versions and revert (spec §9.7). */
@@ -80,6 +86,8 @@ function OverlayPage() {
   const tab = s.tab ?? 'changes';
   if (draft.isError) return <ErrorState error={draft.error} onRetry={() => void draft.refetch()} />;
   const discardOne = (c: OverlayChange) => {
+    if (c.kind === 'composite') return patch.mutate([c.before === undefined ? { op: 'remove_composite', name: c.target } : { op: 'set_composite', name: c.target, value: c.before as OverlayComposite }]);
+    if (c.kind === 'lib') return patch.mutate([typeof c.before === 'string' && c.before ? { op: 'set_lib', value: c.before } : { op: 'unset_lib' }]);
     const field = (c.field ?? '').split('.')[0] as 'name';
     if (c.field?.startsWith('response.')) {
       const rest = Object.fromEntries(draft.data!.changes.filter((x) => x.target === c.target && x.field?.startsWith('response.') && x !== c).map((x) => [x.field!.slice(9), x.after]));
@@ -126,12 +134,17 @@ function OverlayPage() {
         onChange={(v) => void navigate({ search: (p) => ({ ...p, tab: v === 'changes' ? undefined : v }), replace: true })}
         tabs={[
           { value: 'changes', label: 'Changes' },
+          { value: 'composites', label: 'Composites' },
           { value: 'yaml', label: 'Edit YAML' },
         ]}
       />
       <div role="tabpanel" id={`panel-${tab}`} aria-labelledby={`tab-${tab}`}>
         {tab === 'yaml' ? (
           <YamlTab serverId={serverId} />
+        ) : tab === 'composites' ? (
+          <Suspense fallback={<Skeleton className="h-40" />}>
+            <CompositesTab serverId={serverId} />
+          </Suspense>
         ) : (
           <div className="grid gap-5 lg:grid-cols-[minmax(0,2fr)_minmax(0,3fr)]">
             <section aria-labelledby="changes-title" className="flex flex-col gap-2 rounded-xl border bg-card p-4">
@@ -139,14 +152,21 @@ function OverlayPage() {
                 Draft changes
               </h2>
               {!draft.data ? <Skeleton className="h-32" /> : null}
-              {draft.data && !groups.length ? <EmptyState title="No changes" description="Edit a tool on the Tools tab, or the whole overlay in Edit YAML." /> : null}
+              {draft.data && !groups.length ? <EmptyState title="No changes" description="Edit a tool on the Tools tab, composites on the Composites tab, or the whole overlay in Edit YAML." /> : null}
               <ul className="flex flex-col divide-y">
                 {groups.map((g) => {
                   const b = draftBadges(g.changes, g.target);
                   return (
-                    <li key={g.target} className="flex flex-col gap-1 py-2.5">
+                    <li key={`${g.changes[0]?.kind}:${g.target}`} className="flex flex-col gap-1 py-2.5">
                       <span className="flex flex-wrap items-center gap-1.5">
-                        {idOf(g.target) ? (
+                        {g.changes[0]?.kind === 'lib' ? (
+                          <span className="text-[13px] font-medium">Shared code (lib)</span>
+                        ) : g.changes[0]?.kind === 'composite' ? (
+                          <span className="inline-flex items-center gap-1.5">
+                            <span className="font-mono text-[13px] font-medium">{g.target}</span>
+                            <Pill tone="outline">composite</Pill>
+                          </span>
+                        ) : idOf(g.target) ? (
                           <Link to="/servers/$serverId/tools/$toolId" params={{ serverId, toolId: idOf(g.target)! }} search={{ tab: 'overlay' }} className="font-mono text-[13px] font-medium hover:underline">
                             {nameOf(g.target)}
                           </Link>

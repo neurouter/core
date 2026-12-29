@@ -8,7 +8,9 @@ Turn an OpenAPI or GraphQL API into a governed MCP server that AI agents can act
   protocol 2026-07-28 plus the 2025-11-25 path), read-only by default, prod writes confirmed by the
   user through MCP elicitation, policies, rate limits, kill switches, hash-chained audit log.
 - **Code mode**: `run_script` runs short Python scripts (Pydantic Monty, sandboxed in a separate
-  executor process) that call the API tools as functions, with dry runs and planned changes.
+  executor process) that call the API tools as functions, with dry runs and planned changes; time zone helpers
+  (`ops.to_local`, `ops.from_local`, `ops.now_in`) convert with real DST rules. Overlay composites are scripts
+  published as tools, and may call tools hidden from agents ([docs/overlays.md](docs/overlays.md#composite-tools)).
 - **Ops tools**: `neurouter_begin_task`, `end_task`, `report_unmet_need`, `report_issue`,
   `explain_error`, … so agents frame their work and tell you what the API is missing.
 - **Traces**: each agent run as one trace (calls, scripts with their inner calls, decisions) with a timing

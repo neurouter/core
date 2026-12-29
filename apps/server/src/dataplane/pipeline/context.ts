@@ -126,6 +126,11 @@ export interface RunContext {
   batchPlan?: boolean;
   /** A resumed batch (docs/approvals.md): the approval it runs under. Every write must be in `approvedPlan`. */
   batch?: BatchRun;
+  /**
+   * A composite tool's script run (docs/overlays.md, "Composites"): the composite, the tools its overlay `calls` lists
+   * (callable from this run even when hidden or outside the key's profile) and the overlay `lib` put before the script.
+   */
+  composite?: { name: string; calls: readonly string[]; lib?: string };
   /** Negotiated agent contract of the session (contract-v2 §1); absent = 1 (console and internal callers). */
   contract?: ContractVersion;
   /** `exposure.outputSchema` in effect for this session. */

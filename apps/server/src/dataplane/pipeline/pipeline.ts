@@ -220,11 +220,17 @@ function compactJson(v: unknown): string {
   return `${Buffer.from(s).subarray(0, PREVIEW_TEXT_BYTES - 40).toString('utf8')}… (truncated preview)`;
 }
 
-/** Finds a visible tool the principal may see (profile filter); hidden/out-of-profile = unknown (§18.3). */
+/**
+ * Finds a visible tool the principal may see (profile filter); hidden/out-of-profile = unknown (§18.3). Inside a
+ * composite's script run, the tools its overlay `calls` lists are visible too: the composite itself passed the
+ * profile filter, and a profile that admits it admits what it calls (docs/overlays.md, "Composites").
+ */
 export function resolveVisibleTool(ctx: RunContext, name: string, byPyName = false): ToolDef | null {
   const tools = ctx.bundle.build.tools;
   const t = byPyName ? tools.find((x) => x.pyName === name) : tools.find((x) => x.name === name);
-  if (!t || t.hidden) return null;
+  if (!t) return null;
+  if (t.kind !== 'composite' && ctx.composite?.calls.includes(t.name)) return t;
+  if (t.hidden) return null;
   if (ctx.principal.type === 'api_key' && ctx.principal.profile) {
     const allowed = ctx.bundle.build.profiles[ctx.principal.profile];
     if (allowed && !allowed.includes(t.name)) return null;
@@ -681,7 +687,10 @@ export class Pipeline {
             ? `${pol.message} Approval policies apply to writes; a read can't wait for one.`
             : batch
               ? `${pol.message} The approval this batch runs under does not cover it; run the script again to ask for one.`
-              : ctx.via === 'script'
+              : ctx.via === 'script' && ctx.composite
+                ? // composite tools can't wait for an approval (docs/overlays.md); run_script can, for a tool the agent sees
+                  `${pol.message} ${ctx.composite.name} is a composite tool, and a composite can't wait for an approval${resolveVisibleTool({ ...ctx, composite: undefined }, tool.name) ? `; make this write directly or with run_script to ask for one` : ''}.`
+                : ctx.via === 'script'
                 ? `${pol.message} This run holds no approval for it; run the script again (run_script) to ask for one.`
                 : gate
                   ? `${pol.message} The approval this call holds does not cover it; repeat the call to ask for a new one.`

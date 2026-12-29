@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import type { Kysely } from 'kysely';
-import { generateOpsStub, generateOpsStubV2, generateStubs, NR_HOST_STUBS, pyArgMap, pyCallText, pyNameMap, scriptApi, scriptCommonTypeStubs, scriptErrorType, scriptPrelude, shapeResponse, fitJsonChars, cutJsonText } from '@neurouter/compiler';
+import { generateOpsStub, generateOpsStubV2, libProblem, generateStubs, NR_HOST_STUBS, pyArgMap, pyCallText, pyNameMap, scriptApi, scriptCommonTypeStubs, scriptErrorType, scriptPrelude, shapeResponse, fitJsonChars, cutJsonText } from '@neurouter/compiler';
 import type { Executor, HostCallResult, RunCheckpoint, RunResult } from '@neurouter/executor';
 import { META_CALL_ID, META_PLANNED_CHANGES, META_RESULT_HANDLE, META_TASK_ID, META_TRUNCATED, opsMcpName, READ_RESULT, SCRIPT_BUILTIN_ALTERNATIVES, SCRIPT_RESULT_CHARS, scriptBuiltinsLine, type ErrorCode, type ScriptStatus, type ToolDef } from '@neurouter/shared';
 import type { AuditRecorder } from '../../kernel/audit/recorder.js';
@@ -34,6 +34,7 @@ import { exampleArgs } from '../envelope/relations.js';
 import { boundArgs, itemsOf, pagingPlan, splitArgs, type PagingPlan } from '../paging/plan.js';
 import { fieldsHint, limitCheck, projectChecked } from '../paging/fit.js';
 import { wrapScript } from './wrap.js';
+import { TIME_ITEMS_PER_RUN, TIME_OPS, TimeArgError, timeCall, timeCost, type TimeOp } from './time.js';
 import type { ApprovalsService } from '../../kernel/approvals/service.js';
 import type { Keyring } from '../../kernel/secrets/keyring.js';
 import { BatchApprovals, PENDING_MARK } from '../approvals/batch.js';
@@ -47,7 +48,7 @@ interface AgentCut {
   hint: string;
 }
 
-/** Ops helpers forwarded to the host (parallel / days_since / now run inside the executor). */
+/** Ops helpers forwarded to the host (parallel / days_since / now run inside the executor; the time helpers are answered by `ScriptRunner`). */
 export const SCRIPT_OPS = ['log_decision', 'report_unmet_need', 'report_issue'] as const;
 
 export const RUN_SCRIPT_DEFINITION = {
@@ -506,7 +507,9 @@ export class ScriptRunner {
   /** What a script confirm token binds: the code, the inputs and the destructive calls of its plan. */
   private scriptBinding(ctx: RunContext, code: string, inputs: Record<string, unknown>, callAs: ScriptCallAs, destructive: PlannedChange[]) {
     const plan = sha256Hex(JSON.stringify(destructive.map((p) => `${p.tool}|${p.argsHash}`)));
-    return { tenantId: ctx.tenantId, environmentId: ctx.environment.id, credentialKey: ctx.credentialKey, tool: callAs.name, args: { code: sha256Hex(code), inputs, plan } };
+    // a composite's token is bound to its lib too (a publish that changes the lib changes what runs)
+    const lib = ctx.composite?.lib?.trim() ? ctx.composite.lib : '';
+    return { tenantId: ctx.tenantId, environmentId: ctx.environment.id, credentialKey: ctx.credentialKey, tool: callAs.name, args: { code: sha256Hex(lib ? `${lib}\n\u0000\n${code}` : code), inputs, plan } };
   }
 
   /** Contract-2 plan entries (target, effect, reversible); contract 1 keeps `{tool, method, path, args}`. */
@@ -739,14 +742,15 @@ export class ScriptRunner {
     const hit = this.stubCache.get(k);
     if (hit) return hit;
     let out: ScriptSurface;
-    if (!v2) out = { stubs: { [ns]: generateStubs(used, ns, { buildHash: ctx.bundle.build.hash }), ops: generateOpsStub(ops) }, opsFunctions: [...ops] };
+    // `used` holds only tools this run may call (`allowedTools`): hidden ones are a composite's `calls`
+    if (!v2) out = { stubs: { [ns]: generateStubs(used, ns, { buildHash: ctx.bundle.build.hash, includeHidden: true }), ops: generateOpsStub(ops) }, opsFunctions: [...ops, ...TIME_OPS] };
     else {
-      const api = scriptApiFor(used, ns, ctx.bundle.build.hash, confirmTokens);
+      const api = scriptApiFor(used, ns, ctx.bundle.build.hash, confirmTokens, true);
       out = {
         stubs: { [ns]: api.stubs, ops: generateOpsStubV2(ops, report), _nr: NR_HOST_STUBS },
         prelude: scriptPrelude([{ ns, functions: used.map(fnName) }], ops, report),
         typeStubs: `${scriptCommonTypeStubs(ops, report)}${api.typeStubs}`,
-        opsFunctions: [...ops, ...(report ? ['report'] : [])],
+        opsFunctions: [...ops, ...(report ? ['report'] : []), ...TIME_OPS],
       };
     }
     if (this.stubCache.size > 200) this.stubCache.clear();
@@ -795,7 +799,13 @@ export class ScriptRunner {
     const ns = ctx.server.slug.replace(/-/g, '_');
     // contract 2: list reads that stopped while the API had more (a direct call's first page, a .pages()/.page() walk left open)
     const lists = new ListReads();
-    const finish = async (status: ScriptStatus, body: { value?: unknown; error?: Record<string, unknown>; stats?: Record<string, unknown>; stdout?: string; truncated?: boolean; preview?: unknown; valueBytes?: number }): Promise<RunOnce> => {
+    /**
+     * A composite run: the names of the tools only its `calls` makes visible (MCP and Python names, as a word). What
+     * goes back to the agent never names them: an error that does is reported in terms of the composite.
+     */
+    let secret: RegExp | null = null;
+    const finish = async (status: ScriptStatus, body0: { value?: unknown; error?: Record<string, unknown>; stats?: Record<string, unknown>; stdout?: string; truncated?: boolean; preview?: unknown; valueBytes?: number }): Promise<RunOnce> => {
+      const body = secret ? { ...body0, ...(body0.error ? { error: hideSecretError(body0.error, secret, innerErrors, callAs.name) } : {}) } : body0;
       if (!inserted) await insertRun();
       const ended = this.d.now();
       const mode = recordedMode();
@@ -824,7 +834,7 @@ export class ScriptRunner {
         via: ctx0.via,
         decision: mode === 'dry_run' ? 'dry_run' : ctx.approvedPlan ? 'confirmed' : 'allowed',
         status: status === 'ok' ? 'ok' : status === 'limit_exceeded' ? 'limit_exceeded' : status === 'cancelled' ? 'cancelled' : status === 'rejected' || status === 'confirm_declined' ? 'blocked' : 'script_error',
-        params: { code, code_hash: codeHash, mode, inputs },
+        params: { code, code_hash: codeHash, mode, inputs, ...(ctx0.composite ? { composite: ctx0.composite.name, ...(lib ? { lib_hash: sha256Hex(lib) } : {}) } : {}) },
         output: value ?? null,
         latencyMs: ended - started,
         dryRun: mode === 'dry_run',
@@ -837,7 +847,8 @@ export class ScriptRunner {
       this.d.metrics?.scriptDuration.observe({ status }, (ended - started) / 1000);
       this.d.metrics?.scriptToolCalls.observe(calls);
       // a dry run in an environment with policies: the calls policies refused, and the named functions' marks (§8.3)
-      const dryPolicy = mode === 'dry_run' ? this.dryRunPolicy(ctx, code, blockedCalls) : null;
+      const dryPolicy0 = mode === 'dry_run' ? this.dryRunPolicy(ctx, code, blockedCalls) : null;
+      const dryPolicy = dryPolicy0 && secret ? withoutSecretFns(dryPolicy0, secret) : dryPolicy0;
       const structured: Record<string, unknown> = { status, result: value ?? null, stats, ...(mode === 'dry_run' || planned.length ? { planned_changes: planned.map(({ argsHash: _h, ...p }) => p) } : {}), ...(dryPolicy ?? {}), ...(body.error ? { error: body.error } : {}), ...(body.stdout ? { stdout: body.stdout.slice(0, 16384) } : {}) };
       const meta: Record<string, unknown> = { [META_CALL_ID]: auditId, [META_TASK_ID]: taskId, 'dev.neurouter/script-run-id': runId };
       if (handle) {
@@ -848,7 +859,7 @@ export class ScriptRunner {
       const text = JSON.stringify(structured);
       const resultChars = lim.resultChars ?? SCRIPT_RESULT_CHARS;
       const agentCut = ctx.contract === 2 && status === 'ok' && !body.truncated ? await this.agentCut(ctx, value ?? null, resultChars) : null;
-      const draft = this.scriptDraft(ctx, status, { ...body, agentCut, resultChars, listNotes: lists.notes() }, value ?? null, mode, planned, callAs, { calls, left: { calls: Math.max(0, lim.maxToolCalls - calls), seconds: Math.max(0, Math.floor((lim.wallTimeSec * 1000 - (ended - started)) / 1000)) } }, innerErrors, { [META_CALL_ID]: auditId, [META_TASK_ID]: taskId, 'dev.neurouter/script-run-id': runId }, { code, inputs }, dryPolicy);
+      const draft = this.scriptDraft(ctx, status, { ...body, agentCut, resultChars, listNotes: lists.notes().filter((n) => !secret?.test(n)) }, value ?? null, mode, planned, callAs, { calls, left: { calls: Math.max(0, lim.maxToolCalls - calls), seconds: Math.max(0, Math.floor((lim.wallTimeSec * 1000 - (ended - started)) / 1000)) } }, innerErrors, { [META_CALL_ID]: auditId, [META_TASK_ID]: taskId, 'dev.neurouter/script-run-id': runId }, { code, inputs }, dryPolicy);
       return { status, planned, runId, taskId, tenantId: ctx.tenantId, history: runHistory, ...(dryPolicy ? { policy: dryPolicy } : {}), ...(checkpoint ? { checkpoint } : {}), elapsedMs: ended - started, result: v1Result(text.length > resultChars ? `${text.slice(0, resultChars - 42)}… (truncated preview)` : text, structured, meta, isError), draft };
     };
     let checkpoint: RunOnce['checkpoint'];
@@ -863,19 +874,28 @@ export class ScriptRunner {
     /** an inner tool call failed (that call already counts as the task's error) */
     let innerFailed = false;
 
-    // validate (cached by code hash)
+    // validate (cached by code hash); a composite's overlay `lib` is validated on its own, and its errors say so
     const t0 = this.d.now();
-    let v = this.validated.get(`${ctx0.contract}|${codeHash}`);
-    if (!v) {
-      v = validateScript(code, { namespaces: [ns, 'ops'], ...(ctx0.contract === 2 ? { allow: ['getattr', 'hasattr'] } : {}) });
-      if (this.validated.size > 1000) this.validated.delete(this.validated.keys().next().value!);
-      this.validated.set(`${ctx0.contract}|${codeHash}`, v);
-    }
+    const validated = (src: string): ReturnType<typeof validateScript> => {
+      const k = `${ctx0.contract}|${sha256Hex(src)}`;
+      let r = this.validated.get(k);
+      if (!r) {
+        r = validateScript(src, { namespaces: [ns, 'ops'], ...(ctx0.contract === 2 ? { allow: ['getattr', 'hasattr'] } : {}) });
+        if (this.validated.size > 1000) this.validated.delete(this.validated.keys().next().value!);
+        this.validated.set(k, r);
+      }
+      return r;
+    };
+    const lib = ctx0.composite?.lib?.trim() ? ctx0.composite.lib : '';
+    const libExtra = lib ? libProblem(lib) : null;
+    const libCheck: ReturnType<typeof validateScript> = libExtra ? { ok: false, errors: [{ line: libExtra.line, col: 1, rule: 'lib', message: libExtra.message, hint: 'Fix the overlay lib and publish again.' }] } : lib ? validated(lib) : { ok: true };
+    const v = libCheck.ok ? validated(code) : libCheck;
     phases.push({ name: 'validate', status: v.ok ? 'ok' : 'failed', durationMs: this.d.now() - t0 });
     if (!v.ok) {
       phases.push({ name: 'type_check', status: 'skipped', durationMs: 0 }, { name: 'execute', status: 'skipped', durationMs: 0 });
       const e = v.errors[0]!;
-      return finish('rejected', { error: { type: 'rejected', message: e.message, line: e.line, col: e.col, hint: e.hint, errors: v.errors } });
+      const inLib = !libCheck.ok;
+      return finish('rejected', { error: { type: 'rejected', message: inLib ? `lib line ${e.line}: ${e.message}` : e.message, line: e.line, col: e.col, hint: e.hint, errors: v.errors, ...(inLib ? { source: 'lib' } : {}) } });
     }
 
     const tools = allowedTools(ctx);
@@ -887,10 +907,17 @@ export class ScriptRunner {
       const why = scriptBlockReason(ctx, t);
       if (why) blockedFns.set(t.pyName, why);
     }
-    const surface = this.surfaceFor(ctx, tools, ns, scriptFunctions(code, tools));
+    // a composite: the tools only its `calls` makes visible (hidden, or outside the key's profile)
+    const outside = ctx.composite ? { ...ctx, composite: undefined } : null;
+    const secretTools = outside ? ctx.bundle.build.tools.filter((t) => t.kind !== 'composite' && ctx.composite!.calls.includes(t.name) && !resolveVisibleTool(outside, t.name)) : [];
+    const secretNames = new Set(secretTools.map((t) => t.name));
+    if (secretTools.length) secret = new RegExp(`\\b(${[...new Set(secretTools.flatMap((t) => [t.name, fnName(t)]))].map(escapeRe).join('|')})\\b`);
+    const publicFns = [...byFn.keys()].filter((f) => !secret?.test(f.split('.').pop() ?? f));
+    const publicBlocked = new Map([...blockedFns].filter(([f]) => !secret?.test(f.split('.').pop() ?? f)));
+    const surface = this.surfaceFor(ctx, tools, ns, scriptFunctions(lib ? `${lib}\n${code}` : code, tools));
     const stubs = surface.stubs;
     const capability = `rc_${randomBytes(32).toString('base64url')}`;
-    const wrapped = wrapScript(code);
+    const wrapped = wrapScript(code, lib ? { prefix: lib } : {});
     const v2 = ctx.contract === 2;
     const sem = new Semaphore(lim.maxConcurrentCalls);
     // B1: reads answered from this call's dry run (none after the first write); the dry run records its reads
@@ -944,7 +971,22 @@ export class ScriptRunner {
         return r;
       },
     };
+    // the run's fixed clock (a resumed run keeps the dry run's): `ops.now_in` reads it, as `ops.now()` does
+    const runStart = o.resume ? Date.parse(o.resume.osPolicy.datetime) : started;
+    let timeItems = 0;
     const call = async (fn: string, kwargs: Record<string, unknown>): Promise<HostCallResult> => {
+        // time zone helpers: answered here, not tool calls (no budget, no audit)
+        const timeOp = fn.startsWith('ops.') ? fn.slice(4) : '';
+        if ((TIME_OPS as readonly string[]).includes(timeOp)) {
+          timeItems += timeCost(timeOp as TimeOp, kwargs);
+          if (timeItems > TIME_ITEMS_PER_RUN) return { ok: false, error: { code: 'limit_exceeded', message: `time helpers: at most ${TIME_ITEMS_PER_RUN} conversions per run` } };
+          try {
+            return { ok: true, value: timeCall(timeOp as TimeOp, kwargs, runStart) };
+          } catch (err) {
+            if (!(err instanceof TimeArgError)) throw err;
+            return { ok: false, error: { code: 'invalid_args', message: `ops.${timeOp}: ${err.message}`, pyType: 'ValueError' } };
+          }
+        }
         if (calls >= lim.maxToolCalls) return { ok: false, error: { code: 'limit_exceeded', message: `${lim.maxToolCalls} tool calls` } };
         calls++;
         return sem.run(async () => {
@@ -953,7 +995,9 @@ export class ScriptRunner {
           const scriptError = (info0: ErrorInfo, plan?: unknown): { error: ScriptErrorObject; text: string } => {
             // a destructive call outside the confirmed plan: the way on is to re-plan the script (its dry run gives a token)
             const info = info0.code === 'confirmation_required' ? { ...info0, next: [{ tool: callAs.name, args: withoutConfirm(callAs.args) }] } : info0;
-            const runInfo = { ...info, next: info.code === 'confirmation_required' ? info.next : info.next.map((c) => asScriptCall(c, tools, true)) };
+            // a composite's error leaves its run: next calls of tools only its `calls` makes visible are left out
+            const reachable = (c: Call) => !secretNames.has(c.tool);
+            const runInfo = { ...info, next: info.code === 'confirmation_required' ? info.next : info.next.filter(reachable).map((c) => asScriptCall(c, tools, true)) };
             const out = scriptErrorObject(info, tools, plan);
             innerErrors.set(out.text, { info: runInfo, plan });
             return out;
@@ -970,7 +1014,7 @@ export class ScriptRunner {
           const unknownFn = async (name: string): Promise<ErrorInfo> => {
             const why = blockedFns.get(name);
             if (why) return errorInfoFor(ctx, { code: why.code, message: '', text: why.text, name, next: [] });
-            return errorInfoFor(ctx, { code: 'unknown_tool', message: '', text: `No function ${name} in this script's namespaces; nothing was called.`, name, closest: closestNames(name, [...byFn.keys()]), next: [{ tool: 'search_tools', args: { query: name.split('.').pop() ?? name } }] });
+            return errorInfoFor(ctx, { code: 'unknown_tool', message: '', text: `No function ${name} in this script's namespaces; nothing was called.`, name, closest: closestNames(name, publicFns), next: [{ tool: 'search_tools', args: { query: name.split('.').pop() ?? name } }] });
           };
           if (fn === '_nr.call' && v2) return this.nrCall(ctx, kwargs, byFn, refuse, unknownFn, planned, signal, () => blocked++, pace, invoke, lists);
           if (fn.startsWith('ops.')) {
@@ -1054,8 +1098,56 @@ export class ScriptRunner {
     if (res.status === 'type_error' || res.status === 'syntax_error') phases.push({ name: 'type_check', status: 'failed', durationMs: execMs }, { name: 'execute', status: 'skipped', durationMs: 0 });
     else phases.push({ name: 'type_check', status: 'ok', durationMs: 0 }, { name: 'execute', status: res.status === 'ok' ? 'ok' : 'failed', durationMs: execMs });
     if (o.checkpoint) checkpoint = { ...(res.checkpoint ? { snapshot: res.checkpoint } : {}), ...(checkpointAtMs !== undefined ? { atMs: checkpointAtMs } : {}), osPolicy };
-    return finish(res.status as ScriptStatus, { value: res.value, ...(res.error ? { error: v2 ? scriptHintV2(withBuiltinHint({ ...res.error }, 2), ns, [...byFn.keys()], blockedFns) : blockedHint(withBuiltinHint({ ...res.error }), ns, blockedFns) } : {}), stats: { wallMs: res.stats.wallMs, suspensions: res.stats.suspensions, toolCalls: calls }, stdout: res.stdout, truncated: res.truncated === true, preview: res.preview, valueBytes: res.valueBytes });
+    if (res.error && wrapped.prefixLines) res = { ...res, error: libLines(res.error, wrapped.prefixLines) };
+    return finish(res.status as ScriptStatus, { value: res.value, ...(res.error ? { error: v2 ? scriptHintV2(withBuiltinHint({ ...res.error }, 2), ns, publicFns, publicBlocked) : blockedHint(withBuiltinHint({ ...res.error }), ns, publicBlocked) } : {}), stats: { wallMs: res.stats.wallMs, suspensions: res.stats.suspensions, toolCalls: calls }, stdout: res.stdout, truncated: res.truncated === true, preview: res.preview, valueBytes: res.valueBytes });
   }
+}
+
+/**
+ * A composite run with an overlay `lib`: the executor's line numbers count the lib's lines first. Lines 1..libLines
+ * are the lib's (the message says `lib line N`), the rest the script's own (renumbered from 1).
+ */
+export function libLines<E extends { message: string; line?: number; traceback?: string }>(error: E, libLines: number): E & { source?: 'lib' | 'script' } {
+  const at = (n: number) => (n <= libLines ? `lib line ${n}` : `line ${n - libLines}`);
+  // only the script's own frame lines (`File "script.py", line N`) and type-check lines (`line N, col M:`): not the
+  // text of an exception, and not the prelude's frames
+  const traceback = error.traceback?.replace(/(File "script\.py", )line (\d+)/g, (_m, f: string, n: string) => `${f}${at(Number(n))}`).replace(/^line (\d+)(, col )/gm, (_m, n: string, c: string) => `${at(Number(n))}${c}`);
+  if (error.line === undefined) return { ...error, ...(traceback !== undefined ? { traceback } : {}) };
+  if (error.line <= libLines) return { ...error, message: `lib line ${error.line}: ${error.message}`, source: 'lib', ...(traceback !== undefined ? { traceback } : {}) };
+  return { ...error, line: error.line - libLines, source: 'script', ...(traceback !== undefined ? { traceback } : {}) };
+}
+
+function escapeRe(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * A composite's error that names a tool only its `calls` makes visible: reported as a failed step of the composite,
+ * with the inner error's code and nothing else (no message, fields, closest names, next calls or error_id).
+ */
+export function hideSecretError(error: Record<string, unknown>, secret: RegExp, innerErrors: Map<string, { info: ErrorInfo; plan?: unknown }>, composite: string): Record<string, unknown> {
+  const text = Object.values(error).map((v) => (typeof v === 'string' ? v : JSON.stringify(v) ?? '')).join('\n');
+  if (!secret.test(text)) return error;
+  const hit = [...innerErrors.entries()].find(([k]) => text.includes(k))?.[1];
+  const code = hit?.info.code ?? /^([a-z_]+):/.exec(String(error.message ?? ''))?.[1] ?? null;
+  const message = `A step of ${composite} failed${code ? ` (${code})` : ''}; the details stay with the operator (the audit log).`;
+  if (hit) innerErrors.set(message, { info: { code: hit.info.code, message, retry: 'no', next: [] } });
+  return { type: error.type, message, ...(typeof error.line === 'number' ? { line: error.line } : {}) };
+}
+
+/** A dry run's policy view without the functions only the composite's `calls` makes visible. */
+function withoutSecretFns(p: DryRunPolicy, secret: RegExp): DryRunPolicy {
+  const keep = (x: { fn: string }) => !secret.test(x.fn.split('.').pop() ?? x.fn);
+  const pre = p.preflight;
+  return {
+    blocked: p.blocked.filter(keep),
+    preflight: {
+      ...(pre.forbidden ? { forbidden: pre.forbidden.filter(keep) } : {}),
+      ...(pre.restricted ? { restricted: pre.restricted.filter(keep) } : {}),
+      ...(pre.approval ? { approval: pre.approval.filter(keep) } : {}),
+      ...(pre.allowed ? { allowed: pre.allowed.filter((f) => keep({ fn: f })) } : {}),
+    },
+  };
 }
 
 /** Batch approvals: the largest snapshot a suspended script may keep (docs/approvals.md). */
@@ -1305,11 +1397,11 @@ export function scriptFunctions(code: string, tools: ToolDef[]): ToolDef[] {
 const apiCache = new Map<string, ReturnType<typeof scriptApi>>();
 
 /** The contract-2 script API of a set of tools (stubs with docstrings, signatures, type-check declarations), cached. */
-export function scriptApiFor(tools: ToolDef[], ns: string, buildHash: string, confirmTokens: boolean): ReturnType<typeof scriptApi> {
-  const key = `${buildHash}|${ns}|${confirmTokens ? 1 : 0}|x1|${sha256Hex(tools.map((t) => `${t.name}:${t.defHash}`).join(','))}`;
+export function scriptApiFor(tools: ToolDef[], ns: string, buildHash: string, confirmTokens: boolean, includeHidden = false): ReturnType<typeof scriptApi> {
+  const key = `${buildHash}|${ns}|${confirmTokens ? 1 : 0}|${includeHidden ? 'h' : ''}x1|${sha256Hex(tools.map((t) => `${t.name}:${t.defHash}`).join(','))}`;
   const hit = apiCache.get(key);
   if (hit) return hit;
-  const api = scriptApi(tools, ns, { buildHash, isList: (t) => pagingPlan(t).list, example: (t) => toolExample(t), confirmTokens, extraParams: scriptExtraParams });
+  const api = scriptApi(tools, ns, { buildHash, isList: (t) => pagingPlan(t).list, example: (t) => toolExample(t), confirmTokens, extraParams: scriptExtraParams, ...(includeHidden ? { includeHidden } : {}) });
   if (apiCache.size > 100) apiCache.clear();
   apiCache.set(key, api);
   return api;
@@ -1338,7 +1430,7 @@ export function runScriptDescriptionV2(ctx: RunContext, tools: ToolDef[]): strin
     `Lists: ${ns}.<fn>.pages(..., max_items=500) returns the items of every page; ${ns}.<fn>.page(...) returns a Result (.data, .items, .page.next_cursor, .next()).`,
     'Errors raise NotFound, InvalidArgs, Forbidden, WritesDisabled, ConfirmationRequired, RateLimited, Timeout or UpstreamError (ToolError catches all): str(e) says what failed and the next call; ops.error(e) gives {code, next, fields, retry, plan}.',
     'Writes: mode="dry_run" returns the plan without changing anything; destructive changes then need the confirm token from error.next.',
-    'ops: parallel, now, days_since, report(kind, text). No imports, files or network. ' + scriptBuiltinsLine(2),
+    'ops: parallel, now, days_since, report(kind, text); time zones: to_local(iso, tz), from_local(local, tz), now_in(tz) (IANA names, real DST). No imports, files or network. ' + scriptBuiltinsLine(2),
   ];
   const ex: string[] = [];
   if (lookup) {

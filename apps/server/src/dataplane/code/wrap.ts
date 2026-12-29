@@ -20,6 +20,8 @@ export interface WrappedScript {
   returnInjected: boolean;
   /** Wrapped-code line → user line (clamped to the script). */
   mapLine(line: number): number;
+  /** Lines of the `prefix` (the overlay `lib`) before the script's first line inside the function (0 without one). */
+  prefixLines: number;
 }
 
 const STATEMENT_KEYWORDS = new Set([
@@ -28,19 +30,34 @@ const STATEMENT_KEYWORDS = new Set([
 ]);
 const ASSIGN_OPS = new Set(['=', '+=', '-=', '*=', '/=', '//=', '%=', '**=', '>>=', '<<=', '&=', '|=', '^=', '@=']);
 
-export function wrapScript(source: string): WrappedScript {
-  const src = iterGeneratorsInNext(source.replace(/\r\n/g, '\n'));
-  const userLines = src.split('\n');
-  const { tokens } = tokenize(src);
-  const sig = tokens.filter((t) => t.type !== 'COMMENT');
-
-  // physical lines that begin inside a multi-line string: keep them byte-for-byte
+/** Lines that begin inside a multi-line string (1-based): kept byte-for-byte when indenting. */
+function stringContinuationLines(tokens: Token[]): Set<number> {
   const keep = new Set<number>();
   for (const t of tokens) {
     if (t.type !== 'STRING') continue;
     const endLine = t.line + (t.value.match(/\n/g)?.length ?? 0);
     for (let l = t.line + 1; l <= endLine; l++) keep.add(l);
   }
+  return keep;
+}
+
+/**
+ * `opts.prefix` (a composite's overlay `lib`): code put before the script inside the same function, so its helpers
+ * see the tool namespaces, `ops` and the inputs. It is not part of the `return` analysis. User lines 1..prefixLines
+ * are the prefix's, the rest the script's (line - prefixLines).
+ */
+export function wrapScript(source: string, opts: { prefix?: string } = {}): WrappedScript {
+  const prefix = opts.prefix?.replace(/\r\n/g, '\n').replace(/\s+$/, '') ?? '';
+  const prefixKeep = prefix ? stringContinuationLines(tokenize(prefix).tokens) : new Set<number>();
+  const prefixBody = prefix ? prefix.split('\n').map((l, i) => (prefixKeep.has(i + 1) ? l : l.trim() ? INDENT + l : '')).join('\n') + '\n' : '';
+  const prefixLines = prefix ? prefix.split('\n').length : 0;
+  const src = iterGeneratorsInNext(source.replace(/\r\n/g, '\n'));
+  const userLines = src.split('\n');
+  const { tokens } = tokenize(src);
+  const sig = tokens.filter((t) => t.type !== 'COMMENT');
+
+  // physical lines that begin inside a multi-line string: keep them byte-for-byte
+  const keep = stringContinuationLines(tokens);
 
   let insertAt = -1;
   const hasReturn = sig.some((t) => t.type === 'NAME' && t.value === 'return' && !t.inFString);
@@ -53,9 +70,9 @@ export function wrapScript(source: string): WrappedScript {
   const hasCode = sig.some((t) => t.type !== 'NEWLINE' && t.type !== 'INDENT' && t.type !== 'DEDENT');
   body = bodyLines.map((l, i) => (keep.has(i + 1) ? l : l.trim() ? INDENT + l : '')).join('\n');
   if (!hasCode) body += `\n${INDENT}return None`;
-  const code = `def ${WRAPPER_FN}():\n${body}\n${WRAPPER_FN}()\n`;
-  const n = userLines.length;
-  return { code, lineOffset: 1, colOffset: INDENT.length, returnInjected: insertAt >= 0, mapLine: (line) => Math.min(Math.max(1, line - 1), Math.max(1, n)) };
+  const code = `def ${WRAPPER_FN}():\n${prefixBody}${body}\n${WRAPPER_FN}()\n`;
+  const n = userLines.length + prefixLines;
+  return { code, lineOffset: 1, colOffset: INDENT.length, returnInjected: insertAt >= 0, prefixLines, mapLine: (line) => Math.min(Math.max(1, line - 1), Math.max(1, n)) };
 }
 
 /** Tokens of the last simple statement at indentation level 0 (after the last top-level `;`). */

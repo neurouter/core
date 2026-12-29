@@ -227,7 +227,7 @@ export function yamlBlock(yaml: string, key: string): string {
 export function changedSelectorsPatch(yaml: string, changes: readonly OverlayChange[]): string {
   const keys = [...new Set(changes.filter((c) => c.kind === 'tool').map((c) => c.target))];
   const blocks = keys.map((k) => yamlBlock(yaml, k) || `  ${JSON.stringify(k)}: {}  # removed in the draft`);
-  const other = changes.filter((c) => c.kind !== 'tool').map((c) => `# ${c.kind} ${c.target}: ${c.change}`);
+  const other = changes.filter((c) => c.kind !== 'tool').map((c) => (c.kind === 'lib' ? `# lib (shared code): ${c.change}` : `# ${c.kind} ${c.target}: ${c.change}`));
   return ['overlay: 1', ...(blocks.length ? ['tools:', ...blocks] : []), ...other].join('\n') + '\n';
 }
 
