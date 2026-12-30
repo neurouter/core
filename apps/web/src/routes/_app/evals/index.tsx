@@ -157,6 +157,8 @@ function NewRunDialog({ defaultServer, onClose }: { defaultServer?: string | und
   // a real-API environment needs an explicit opt-in (API `live`); both boxes start unticked for every environment
   const [live, setLive] = useState(false);
   const [allowWrites, setAllowWrites] = useState(false);
+  // evals spec C6: silent failures in the mock; off by default, mock environments only
+  const [stressTest, setStressTest] = useState(false);
   const create = useCreateRun();
   const envList = envs.data?.items ?? [];
   const envId = env || envList.find((e) => e.isMock)?.id || '';
@@ -166,7 +168,8 @@ function NewRunDialog({ defaultServer, onClose }: { defaultServer?: string | und
   const MODEL_LIST = availableModels(settings.data);
   const models = picked ?? MODEL_LIST.slice(0, 1);
   // evals spec C4: the estimate before the run starts (attempts and tokens, from the suite's last runs)
-  const estimate = useQuery({ ...estimateQuery({ serverId: sid, ...(envId ? { environmentId: envId } : {}), ...(suiteId ? { suiteId } : {}), models, modes, repeats }), enabled: !!sid && !!models.length && !!modes.length && me.features.evals });
+  const stress = stressTest && !realApi;
+  const estimate = useQuery({ ...estimateQuery({ serverId: sid, ...(envId ? { environmentId: envId } : {}), ...(suiteId ? { suiteId } : {}), models, modes, repeats, ...(stress ? { stressTest: true } : {}) }), enabled: !!sid && !!models.length && !!modes.length && me.features.evals });
   if (!me.features.evals)
     return (
       <Dialog open onOpenChange={(o) => !o && onClose()}>
@@ -201,7 +204,7 @@ function NewRunDialog({ defaultServer, onClose }: { defaultServer?: string | und
             e.preventDefault();
             setError(null);
             create.mutate(
-              { serverId: sid, environmentId: envId, ...(suiteId ? { suiteId } : {}), models, modes, repeats, ...(realApi && live ? { live: { writes: allowWrites } } : {}) },
+              { serverId: sid, environmentId: envId, ...(suiteId ? { suiteId } : {}), models, modes, repeats, ...(realApi && live ? { live: { writes: allowWrites } } : {}), ...(stress ? { stressTest: true } : {}) },
               {
                 onSuccess: (run) => {
                   notifySuccess('Eval run started');
@@ -280,6 +283,14 @@ function NewRunDialog({ defaultServer, onClose }: { defaultServer?: string | und
               ))}
             </div>
           </fieldset>
+          {!realApi ? (
+            <div className="flex flex-col gap-1">
+              <label className="inline-flex items-center gap-1.5 text-[13.5px] font-medium">
+                <Checkbox checked={stressTest} onCheckedChange={(v) => setStressTest(v === true)} /> Stress test
+              </label>
+              <p className="ml-5 text-[12.5px] text-muted-foreground">Also runs tasks with a silent failure in the mock (a list quietly cut to half, a write that quietly does nothing) to see whether agents notice. Shown separately; not part of the score.</p>
+            </div>
+          ) : null}
           <div className="flex items-center gap-2">
             <Label htmlFor="nr-n">Repetitions</Label>
             <select id="nr-n" className="h-9 rounded-lg border bg-background px-2 text-sm" value={repeats} onChange={(e) => setRepeats(Number(e.target.value))}>

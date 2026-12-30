@@ -217,7 +217,9 @@ describe('evals', () => {
     const { user } = await renderRoute('/evals/runs/run_14?tab=fixes', { db });
     const card = await screen.findByRole('article', { name: 'Hide legacyExportOrders' });
     await user.click(within(card).getByRole('button', { name: 'Verify' }));
-    expect(await within(card).findByText(/Verified \+3 pts/)).toBeInTheDocument();
+    // evals spec C5: the result on unseen tasks, not points
+    expect(await within(card).findByText('Proven')).toBeInTheDocument();
+    expect(within(card).queryByText(/Verified \+\d+ pts/)).not.toBeInTheDocument();
     const desc = screen.getByRole('article', { name: 'Rewrite search_customers description' });
     await user.click(within(desc).getByRole('button', { name: 'Apply as overlay' }));
     expect(await within(desc).findByText('Applied to draft')).toBeInTheDocument();

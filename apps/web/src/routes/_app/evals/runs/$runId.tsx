@@ -16,7 +16,7 @@ import { Progress } from '@/components/ui/progress';
 import { Skeleton } from '@/components/ui/skeleton';
 import { FixSuggestionCard, ModelModeMatrix } from '@/features/evals/components';
 import { runQuery, runsQuery, suiteQuery, suitesQuery, suggestionsQuery, useCancelRun, useCreateRun } from '@/features/evals/queries';
-import { RatesPanel, roughTokens, SaidDoneWarning, saidDoneWarns } from '@/features/evals/rates';
+import { RatesPanel, roughTokens, SaidDoneWarning, saidDoneWarns, StressPanel } from '@/features/evals/rates';
 import { ModeRecommendation } from '@/features/readiness/mode-recommendation';
 import { ScoreBreakdown, ScoreDelta, ScoreRing } from '@/features/readiness/score-ring';
 import { notifyError } from '@/lib/notify';
@@ -30,7 +30,7 @@ export const Route = createFileRoute('/_app/evals/runs/$runId')({
   component: RunPage,
 });
 
-const CAUSE = { wrong_tool: 'wrong tool', bad_arguments: 'bad arguments', missing_capability: 'missing capability', gave_up: 'gave up', wrong_answer: 'wrong answer', hallucinated: 'hallucinated', policy_blocked: 'policy blocked', no_framing: 'no framing', over_budget: 'over budget', error: 'error', provider_refusal: 'provider refusal' } as const;
+const CAUSE = { wrong_tool: 'wrong tool', bad_arguments: 'bad arguments', missing_capability: 'missing capability', gave_up: 'gave up', wrong_answer: 'wrong answer', hallucinated: 'hallucinated', policy_blocked: 'policy blocked', no_framing: 'no framing', over_budget: 'over budget', error: 'error', provider_refusal: 'provider refusal', fault_silent_cap: 'fooled by a cut list', fault_silent_write: 'fooled by a dropped write' } as const;
 
 /** Eval run detail (spec §9.14, prototype EvalRun): score, matrix, breakdown, task results, fixes. */
 function RunPage() {
@@ -133,6 +133,7 @@ function RunPage() {
               </section>
             </div>
             <RatesPanel stats={r.stats} estimate={r.estimate} />
+            {r.faults?.length ? <StressPanel faults={r.faults} stats={r.stats} attempts={r.stressAttempts ?? []} /> : null}
             <ModeRecommendation mode={r.score!.recommendedMode} text={r.score!.recommendation} />
             <section aria-labelledby="bd-title" className="flex flex-col gap-3 rounded-xl border bg-card p-5">
               <h2 id="bd-title" className="text-base font-semibold">

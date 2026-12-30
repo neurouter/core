@@ -941,23 +941,25 @@ const SUGGESTIONS: Omit<SuggestionState, 'runId' | 'serverId' | 'createdAt' | 'u
   {
     id: 'sug_rename_list_orders', title: 'Rename getOrdersV2 → list_orders', cause: 'wrong_tool', kind: 'rename', tools: ['list_orders'], affectedTaskKeys: ['t08', 't10', 't12', 't11', 't09', 't07'],
     overlayPatch: 'tools:\n  "operationId:getOrdersV2":\n    name: list_orders', ops: [{ selector: 'operationId:getOrdersV2', field: 'name', value: 'list_orders' }],
-    specPatch: '[{"op":"replace","path":"/paths/~1v2~1orders/get/operationId","value":"listOrders"}]', rationale: 'Agents searched for “list orders” and skipped the tool in 6 tasks.', predictedDelta: 3, status: 'verified', verifyRunId: 'run_15', verifiedDelta: 4,
+    specPatch: '[{"op":"replace","path":"/paths/~1v2~1orders/get/operationId","value":"listOrders"}]', rationale: 'Agents searched for “list orders” and skipped the tool in 6 tasks.', predictedDelta: 3, status: 'verified', verifyRunId: 'run_15', verifiedDelta: 4, unseenToolTasks: 6, generatedTasks: 0,
+    verdict: 'proven', verdictDetail: { version: 1, verdict: 'proven', diff: 0.21, low: 0.08, high: 0.34, tasks: 12, toolTasks: 6, sameTasks: false, targeted: { fixed: 5, total: 6 }, flipped: [{ task: 't21', prompt: 'List the orders placed this week', before: 0, after: 1, change: 'better', broke: false, traces: [] }], notes: [] },
   },
   {
     id: 'sug_search_customers_desc', title: 'Rewrite search_customers description', cause: 'wrong_tool', kind: 'describe', tools: ['search_customers'], affectedTaskKeys: ['t02', 't13', 't07', 't10', 't14', 't15', 't08', 't09', 't12'],
     overlayPatch: 'tools:\n  "operationId:customersSearch":\n    description: Search customers by email, name or phone. Use list_customers to page through all customers.',
     ops: [{ selector: 'operationId:customersSearch', field: 'description', value: 'Search customers by email, name or phone. Use list_customers to page through all customers.' }],
-    specPatch: '[{"op":"replace","path":"/paths/~1customers~1search/get/description","value":"Search customers by email, name or phone."}]', rationale: 'Confused with list_customers in 9 tasks.', predictedDelta: 5, status: 'verified', verifyRunId: 'run_16', verifiedDelta: 6,
+    specPatch: '[{"op":"replace","path":"/paths/~1customers~1search/get/description","value":"Search customers by email, name or phone."}]', rationale: 'Confused with list_customers in 9 tasks.', predictedDelta: 5, status: 'verified', verifyRunId: 'run_16', verifiedDelta: 6, unseenToolTasks: 2, generatedTasks: 0,
+    verdict: 'unclear', verdictDetail: { version: 1, verdict: 'unclear', diff: 0.06, low: -0.04, high: 0.17, tasks: 12, toolTasks: 2, sameTasks: false, targeted: { fixed: 4, total: 6 }, flipped: [], notes: ['only 2 unseen tasks use this tool'] },
   },
   {
     id: 'sug_hide_legacy_export', title: 'Hide legacyExportOrders', cause: 'wrong_tool', kind: 'hide', tools: ['legacy_export_orders'], affectedTaskKeys: ['t12', 't16', 't08', 't11', 't09', 't07', 't10'],
     overlayPatch: 'tools:\n  "operationId:legacyExportOrders":\n    hidden: true', ops: [{ selector: 'operationId:legacyExportOrders', field: 'hidden', value: true }], specPatch: null,
-    rationale: 'Picked by mistake 7 times; it returns a deprecated CSV format.', predictedDelta: 4, status: 'proposed', verifyRunId: null, verifiedDelta: null,
+    rationale: 'Picked by mistake 7 times; it returns a deprecated CSV format.', predictedDelta: 4, status: 'proposed', verifyRunId: null, verifiedDelta: null, unseenToolTasks: 5, verdict: null, verdictDetail: null,
   },
   {
     id: 'sug_refund_example', title: 'Add an example to create_refund', cause: 'bad_arguments', kind: 'example', tools: ['create_refund'], affectedTaskKeys: ['t07', 't15', 't17'],
     overlayPatch: 'tools:\n  "operationId:postRefund":\n    examples:\n      - arguments: { order_id: ORD-1, amount_cents: 1299 }', ops: [{ selector: 'operationId:postRefund', field: 'examples', value: [{ arguments: { order_id: 'ORD-1', amount_cents: 1299 } }] }],
-    specPatch: null, rationale: 'Amount passed in euros instead of cents in 11 failures.', predictedDelta: 5, status: 'proposed', verifyRunId: null, verifiedDelta: null,
+    specPatch: null, rationale: 'Amount passed in euros instead of cents in 11 failures.', predictedDelta: 5, status: 'proposed', verifyRunId: null, verifiedDelta: null, unseenToolTasks: 3, generatedTasks: 0, verdict: null, verdictDetail: null,
   },
   {
     id: 'sug_bulk_refund', title: 'Missing capability: bulk refund', cause: 'missing_capability', kind: 'composite', tools: ['create_refund'], affectedTaskKeys: ['t17', 't07', 't16', 't18', 't15'],

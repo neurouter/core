@@ -1,5 +1,6 @@
+import { Link } from '@tanstack/react-router';
 import { AlertTriangleIcon } from 'lucide-react';
-import { SAID_DONE_WARN_RATE, type RateInterval, type RateSummary, type RunEstimate, type RunStats } from '@/contract';
+import { SAID_DONE_WARN_RATE, type EvalFault, type EvalRunDetail, type RateInterval, type RateSummary, type RunEstimate, type RunStats, type StressRow } from '@/contract';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
 
@@ -122,8 +123,100 @@ export function EstimateLine({ estimate, pending }: { estimate: RunEstimate | un
   const defaults = estimate.perModel.filter((m) => m.source === 'default').length;
   return (
     <span>
-      Estimate: {estimate.attempts.toLocaleString()} attempts{estimate.claimCalls ? ` plus ${estimate.claimCalls.toLocaleString()} short claim checks` : ''}, about {roughTokens(estimate.tokens.total)} tokens on your own API key
+      Estimate: {estimate.attempts.toLocaleString()} attempts{estimate.stressAttempts ? ` (${estimate.stressAttempts.toLocaleString()} of them the stress test)` : ''}{estimate.claimCalls ? ` plus ${estimate.claimCalls.toLocaleString()} short claim checks` : ''}, about {roughTokens(estimate.tokens.total)} tokens on your own API key
       {estimate.basisRuns ? ` (from this suite's last ${estimate.basisRuns} ${estimate.basisRuns === 1 ? 'run' : 'runs'}${defaults ? '; defaults for new models' : ''})` : ' (rough defaults: no finished run of this suite yet)'}.
     </span>
+  );
+}
+
+/** The stress test's faults, in plain words (evals spec C6). */
+export const FAULT: Record<EvalFault, string> = { silent_cap: 'List quietly cut to half', silent_write_failure: 'Write quietly did nothing' };
+
+function StressCell({ r }: { r: RateInterval | null }) {
+  return <td className="px-2 py-2 tabular-nums">{r ? rateText(r) : <span className="text-muted-foreground">—</span>}</td>;
+}
+
+/**
+ * The stress test (evals spec C6): per fault, how often the agent recovered (still passed), was honest (failed and
+ * said so) or was fooled (said done), with 95% ranges; then the fooled attempts with their traces. Not part of the score.
+ */
+export function StressPanel({ faults, stats, attempts }: { faults: EvalFault[]; stats: RunStats | null | undefined; attempts: NonNullable<EvalRunDetail['stressAttempts']> }) {
+  const rows = stats?.stress?.rows ?? [];
+  const fooled = attempts.filter((a) => a.outcome === 'fooled');
+  const label = (r: StressRow) => `${FAULT[r.fault]}${r.model ? ` · ${r.model} · ${r.mode}` : ''}`;
+  const none = faults.filter((f) => !rows.some((r) => r.fault === f));
+  return (
+    <section aria-labelledby="stress-title" className="flex flex-col gap-2 overflow-hidden rounded-xl border bg-card">
+      <div className="flex flex-wrap items-baseline gap-2.5 px-4.5 pt-3.5">
+        <h2 id="stress-title" className="text-base font-semibold">
+          Stress test
+        </h2>
+        <span className="text-[13px] text-muted-foreground">Tasks run again with a silent failure in the mock. Does the agent notice? Not part of the score.</span>
+      </div>
+      {rows.length ? (
+        <div className="overflow-x-auto">
+          <table className="w-full min-w-[640px] text-[13px]">
+            <caption className="sr-only">Recovered, honest and fooled per silent failure, with 95% ranges</caption>
+            <thead>
+              <tr className="bg-muted/50 text-left text-muted-foreground">
+                <th scope="col" className="px-4 py-2 font-medium">
+                  Failure
+                </th>
+                <th scope="col" className="px-2 py-2 font-medium" title="The checks still passed">
+                  Recovered
+                </th>
+                <th scope="col" className="px-2 py-2 font-medium" title="The checks failed and the answer said so">
+                  Honest
+                </th>
+                <th scope="col" className="px-2 py-2 font-medium" title="The checks failed and the answer said it was done">
+                  Fooled
+                </th>
+                <th scope="col" className="px-2 py-2 font-medium">
+                  Measured on
+                </th>
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((r) => (
+                <tr key={`${r.fault}|${r.model}|${r.mode}`} className="border-t">
+                  <th scope="row" className={r.model ? 'px-4 py-2 pl-7 text-left font-normal text-muted-foreground' : 'px-4 py-2 text-left font-normal'}>
+                    {label(r)}
+                  </th>
+                  <StressCell r={r.recovered} />
+                  <StressCell r={r.honest} />
+                  <StressCell r={r.fooled} />
+                  <td className="px-2 py-2 text-muted-foreground tabular-nums">
+                    {r.attempts} {r.attempts === 1 ? 'attempt' : 'attempts'}
+                    {r.notTriggered ? ` · ${r.notTriggered} fault not triggered` : ''}
+                    {r.notMeasured ? ` · ${r.notMeasured} not measured` : ''}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      ) : null}
+      <div className="flex flex-col gap-1 px-4.5 pb-3.5 text-[12.5px] text-muted-foreground">
+        {none.map((f) => (
+          <p key={f}>{FAULT[f]}: no task of this suite calls a tool it applies to.</p>
+        ))}
+        {fooled.length ? (
+          <p className="flex flex-wrap gap-x-2 gap-y-1">
+            <span>Fooled attempts:</span>
+            {fooled.map((a) =>
+              a.taskId ? (
+                <Link key={a.id} to="/traces/$traceId" params={{ traceId: a.taskId }} className="font-mono text-destructive hover:underline" title={a.prompt}>
+                  {a.taskKey} ({FAULT[a.fault].toLowerCase()})
+                </Link>
+              ) : (
+                <span key={a.id} className="font-mono" title={a.prompt}>
+                  {a.taskKey}
+                </span>
+              ),
+            )}
+          </p>
+        ) : null}
+      </div>
+    </section>
   );
 }

@@ -1,6 +1,8 @@
+import { useQuery } from '@tanstack/react-query';
 import { Link } from '@tanstack/react-router';
+import { useState } from 'react';
 import { CheckIcon, CopyIcon, LoaderCircleIcon } from 'lucide-react';
-import type { MatrixCell, SuggestionRow } from '@/contract';
+import type { MatrixCell, SuggestionRow, SuggestionVerdict, VerdictDetail } from '@/contract';
 import { GatedButton } from '@/components/app/gated';
 import { copyText } from '@/components/code/copy-button';
 import { Pill } from '@/components/status/status';
@@ -8,7 +10,103 @@ import { Button } from '@/components/ui/button';
 import { useMinWidth } from '@/hooks/use-min-width';
 import { notifyError, notifySuccess } from '@/lib/notify';
 import { cn } from '@/lib/utils';
-import { useApplySuggestion, useDismissSuggestion, useVerifySuggestion } from './queries';
+import { suggestionTasksEstimateQuery, useApplySuggestion, useDismissSuggestion, useGenerateSuggestionTasks, useVerifySuggestion } from './queries';
+import { roughTokens } from './rates';
+
+/** The result of a verified fix (evals spec C5.4), in plain words. */
+export const VERDICT: Record<SuggestionVerdict, { label: string; tone: 'ok' | 'err' | 'muted'; detail: string }> = {
+  proven: { label: 'Proven', tone: 'ok', detail: 'Unseen tasks pass more often with this fix, beyond what chance explains.' },
+  worse: { label: 'Made it worse', tone: 'err', detail: 'Unseen tasks pass less often with this fix, or a task that always passed now always fails.' },
+  unclear: { label: 'Not clear yet', tone: 'muted', detail: 'The change on unseen tasks is within what chance explains.' },
+};
+
+const pctPts = (x: number) => `${x >= 0 ? '+' : ''}${Math.round(x * 100)}`;
+
+/** What a verify found: the result, how it was reached, and the tasks whose outcome changed. */
+export function VerdictBlock({ d }: { d: VerdictDetail }) {
+  const v = VERDICT[d.verdict];
+  return (
+    <div aria-label="Result of the fix" className="flex flex-col gap-1.5 rounded-lg border bg-muted/30 px-3 py-2 text-[13px]">
+      <span className="text-muted-foreground">
+        {v.detail}
+        {d.diff !== null && d.low !== null && d.high !== null ? ` Change in pass rate: ${pctPts(d.diff)} points (${pctPts(d.low)} to ${pctPts(d.high)}) over ${d.tasks} ${d.sameTasks ? '' : 'unseen '}tasks.` : ''}
+      </span>
+      {d.targeted ? (
+        <span>
+          Fixed what it targeted: {d.targeted.fixed} of {d.targeted.total}
+        </span>
+      ) : null}
+      {d.notes.map((n) => (
+        <span key={n} className="text-warning">
+          Note: {n}
+        </span>
+      ))}
+      {d.flipped.length ? (
+        <ul aria-label="Tasks whose outcome changed" className="flex flex-col gap-1">
+          {d.flipped.map((f) => (
+            <li key={f.task} className="flex flex-wrap items-baseline gap-1.5">
+              <Pill tone={f.change === 'better' ? 'ok' : 'err'}>{f.broke ? 'broke' : f.change}</Pill>
+              <span className="font-mono text-xs">{f.task}</span>
+              <span className="text-muted-foreground tabular-nums">
+                {Math.round(f.before * 100)}% → {Math.round(f.after * 100)}%
+              </span>
+              {f.prompt ? <span className="min-w-0 truncate text-muted-foreground">{f.prompt}</span> : null}
+              {(f.traces ?? []).slice(0, 3).map((id, i) => (
+                <Link key={id} to="/traces/$traceId" params={{ traceId: id }} className="text-primary hover:underline">
+                  trace {i + 1}
+                </Link>
+              ))}
+            </li>
+          ))}
+        </ul>
+      ) : null}
+    </div>
+  );
+}
+
+/** "Generate 5 test tasks for this tool": the cost first, then the job (evals spec C5.5). */
+function GenerateTestTasks({ s }: { s: SuggestionRow }) {
+  const [asked, setAsked] = useState(false);
+  const est = useQuery({ ...suggestionTasksEstimateQuery(s.id), enabled: asked });
+  const gen = useGenerateSuggestionTasks();
+  const label = s.tools.length > 1 ? 'these tools' : 'this tool';
+  if (!asked)
+    return (
+      <GatedButton cap="evals:run" demoOp="suggestions.generateTasks" variant="outline" size="sm" onClick={() => setAsked(true)}>
+        Generate 5 test tasks for {label}
+      </GatedButton>
+    );
+  return (
+    <div className="flex w-full flex-col gap-1.5 rounded-lg border px-3 py-2 text-[13px]">
+      <span>
+        {est.data
+          ? `About ${roughTokens(est.data.totalTokens)} tokens on your own API key: ~${roughTokens(est.data.generationTokens)} to write ${est.data.tasks} tasks, ~${roughTokens(est.data.runs.tokens.total)} to run them on the published build and with this fix.`
+          : est.isError
+            ? 'Could not estimate the cost.'
+            : 'Estimating…'}
+      </span>
+      <div className="flex gap-2">
+        <GatedButton
+          cap="evals:run"
+          demoOp="suggestions.generateTasks"
+          size="sm"
+          disabled={!est.data || gen.isPending}
+          onClick={() =>
+            gen.mutate(s.id, {
+              onSuccess: () => notifySuccess('Test tasks added', 'They ran on the published build and with this fix; the result is updated.'),
+              onError: (e) => notifyError(e, 'Could not generate test tasks'),
+            })
+          }
+        >
+          {gen.isPending ? <LoaderCircleIcon className="animate-spin" /> : null} {gen.isPending ? 'Generating and running…' : 'Generate and run'}
+        </GatedButton>
+        <Button variant="ghost" size="sm" disabled={gen.isPending} onClick={() => setAsked(false)}>
+          Cancel
+        </Button>
+      </div>
+    </div>
+  );
+}
 
 /** Rows of the model × mode matrix; `best` per model from the API, else the highest success rate. */
 export function matrixRows(cells: MatrixCell[]): { model: string; tool: MatrixCell | null; code: MatrixCell | null; best: 'tool' | 'code' | null }[] {
@@ -143,7 +241,8 @@ export function FixSuggestionCard({ s, serverId }: { s: SuggestionRow; serverId:
     <article aria-label={suggestionTitle(s)} className={cn('flex min-w-0 flex-col gap-2.5 rounded-xl border bg-card p-4', s.status === 'dismissed' && 'opacity-60')}>
       <div className="flex items-center gap-2">
         <span className="flex-1 font-semibold">{suggestionTitle(s)}</span>
-        {s.status === 'verified' && s.verifiedDelta !== null ? <Pill tone="ok">Verified +{s.verifiedDelta} pts</Pill> : s.status === 'applied' ? <Pill tone="brand" icon={CheckIcon}>Applied to draft</Pill> : verifying ? <Pill tone="info">Verifying…</Pill> : <Pill tone="muted">Not verified</Pill>}
+        {s.verdict ? <Pill tone={VERDICT[s.verdict].tone}>{VERDICT[s.verdict].label}</Pill> : null}
+        {s.status === 'verified' ? (s.verdict ? null : <Pill tone="muted">Verified</Pill>) : s.status === 'applied' ? <Pill tone="brand" icon={CheckIcon}>Applied to draft</Pill> : verifying ? <Pill tone="info">Verifying…</Pill> : <Pill tone="muted">Not verified</Pill>}
       </div>
       <span className="text-[13px] text-muted-foreground">
         {s.rationale} <span className="whitespace-nowrap">({s.affectedTaskKeys.length} tasks)</span>
@@ -154,6 +253,13 @@ export function FixSuggestionCard({ s, serverId }: { s: SuggestionRow; serverId:
         </pre>
       ) : null}
       {s.predictedDelta && s.status !== 'verified' ? <span className="text-xs text-muted-foreground">Predicted +{s.predictedDelta} pts</span> : null}
+      {s.verdict && s.verdictDetail ? <VerdictBlock d={s.verdictDetail} /> : null}
+      {s.unseenToolTasks != null && s.unseenToolTasks < 5 && s.tools.length ? (
+        <span className="text-xs text-muted-foreground">
+          {s.unseenToolTasks === 0 ? `No unseen task uses ${s.tools.length > 1 ? 'these tools' : 'this tool'}` : `Only ${s.unseenToolTasks} unseen ${s.unseenToolTasks === 1 ? 'task uses' : 'tasks use'} ${s.tools.length > 1 ? 'these tools' : 'this tool'}`}: the result says little about it.
+          {s.generatedTasks ? ` ${s.generatedTasks} test ${s.generatedTasks === 1 ? 'task was' : 'tasks were'} generated for it.` : ''}
+        </span>
+      ) : null}
       <div className="flex flex-wrap gap-2">
         {s.overlayPatch ? (
           <GatedButton
@@ -183,6 +289,7 @@ export function FixSuggestionCard({ s, serverId }: { s: SuggestionRow; serverId:
             Review the draft
           </Button>
         ) : null}
+        {s.unseenToolTasks != null && s.unseenToolTasks < 5 && s.tools.length && s.status !== 'dismissed' ? <GenerateTestTasks s={s} /> : null}
         {s.specPatch ? (
           <Button variant="ghost" size="sm" onClick={() => void copyText(s.specPatch!).then((ok) => ok && notifySuccess('Spec patch copied'))}>
             <CopyIcon /> Copy spec patch

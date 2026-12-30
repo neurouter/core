@@ -12,6 +12,8 @@ export const DEMO_READ_ONLY_ALLOW_UI = new Set<string>([
   'evals.estimateRun',
   'overlays.updateDraft',
   'suggestions.verify',
+  // read-only: the cost of generating test tasks for a suggestion's tool
+  'suggestions.estimateTasks',
   'audit.verify',
   // read-only POSTs of the overlay editor (publish impact, search preview)
   'overlays.impact',

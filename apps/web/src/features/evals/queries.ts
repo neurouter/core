@@ -73,6 +73,31 @@ export function useVerifySuggestion() {
   return useMutation({ mutationFn: (id: string) => apiFetch(api.suggestions.verify, { params: { id } }), onSuccess: () => qc.invalidateQueries({ queryKey: ['evals'] }) });
 }
 
+/** The cost of "Generate 5 test tasks for this tool" (evals spec C5.5), fetched before anything starts. */
+export const suggestionTasksEstimateQuery = (id: string) =>
+  queryOptions({ queryKey: ['evals', 'suggestion', id, 'tasks-estimate'] as const, queryFn: ({ signal }) => apiFetch(api.suggestions.estimateTasks, { params: { id }, signal }), staleTime: 30_000, retry: false });
+
+/**
+ * "Generate 5 test tasks for this tool": starts a job (202) that writes the tasks, runs them on the published build and
+ * on the suggestion, and updates its result; polls `jobs.get` until it ends.
+ */
+export function useGenerateSuggestionTasks(opts: { pollMs?: number } = {}) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: async (id: string) => {
+      const job = await apiFetch(api.suggestions.generateTasks, { params: { id } });
+      for (let i = 0; i < 600; i++) {
+        const j = await apiFetch(api.jobs.get, { params: { id: job.jobId } });
+        if (j.status === 'succeeded') return;
+        if (j.status === 'failed') throw new Error(typeof j.problem?.detail === 'string' ? j.problem.detail : (j.error ?? 'Generating test tasks failed'));
+        await new Promise((r) => setTimeout(r, opts.pollMs ?? 1000));
+      }
+      throw new Error('Still running; the suggestion updates when the test tasks have run');
+    },
+    onSettled: () => qc.invalidateQueries({ queryKey: ['evals'] }),
+  });
+}
+
 /** Apply as overlay: patches the server's overlay draft (mode draft) and invalidates it. */
 export function useApplySuggestion(serverId: string) {
   const qc = useQueryClient();
