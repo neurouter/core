@@ -9,6 +9,7 @@ import type { CheckResult, JudgeResult, JudgeUsage, JudgeVotes } from './types.j
 import { fallbackUsed, LlmKeyError, LlmRateLimitError, type LlmClient, type LlmMessageParam, type LlmRequest, type LlmResponse, type LlmToolResultBlock, type LlmToolUseBlock } from './llm/types.js';
 import { resultText, taskIdFromResult, type McpSession } from './mcp.js';
 import type { StateReader } from './check.js';
+import type { EvalFault } from '@neurouter/shared';
 import type { AgentCall, AttemptRecord, AttemptRun, EndReason, EvalMode, EvalTask, LlmRetry, ObservedCall, TaskRunResult, TranscriptItem } from './types.js';
 
 export interface RunSettings {
@@ -322,8 +323,10 @@ export interface AttemptContext {
   model: string;
   mode: EvalMode;
   attempt: number;
-  /** `${taskKey}|${model}|${mode}|${attempt}` — the resumability key. */
+  /** `${taskKey}|${model}|${mode}|${attempt}` (`|<fault>` on a stress-test attempt) — the resumability key. */
   key: string;
+  /** The silent failure to inject into this attempt's mock (stress test, evals spec C6); absent: a normal attempt. */
+  fault?: EvalFault;
 }
 
 /** A per-attempt MCP session (fresh mock namespace `eval:<runId>:<taskRunId>`, exposure for the mode). */
@@ -332,6 +335,8 @@ export interface AttemptSession {
   /** Audit-log calls of the attempt's Neurouter task (incl. inner script calls). Defaults to the agent's calls. */
   collectCalls?: (run: AttemptRun) => Promise<ObservedCall[]>;
   stateReader?: StateReader;
+  /** Stress test: whether the injected fault could hide anything in this attempt (read before `close`). */
+  faultTriggered?: () => boolean | Promise<boolean>;
   close?: () => Promise<void>;
 }
 
@@ -377,12 +382,18 @@ export interface RunSuiteOptions {
    * not measured. A failed claim call leaves the attempt's claim unmeasured; it never fails the attempt.
    */
   claims?: { llm?: LlmClient; model: string } | null;
+  /**
+   * Stress test (evals spec C6): one extra attempt per (task, fault) pair, model, mode and repeat, with the fault
+   * injected into its mock (`openSession` gets `ctx.fault`). Their claims are labelled with `claims`, else with
+   * `stress.claims` (grading needs the claim).
+   */
+  stress?: { pairs: Array<{ task: EvalTask; fault: EvalFault }>; claims?: { llm?: LlmClient; model: string } | null } | null;
   onResult?: (r: TaskRunResult) => void | Promise<void>;
   onProgress?: (done: number, total: number) => void;
 }
 
-export function attemptKey(taskKey: string, model: string, mode: EvalMode, attempt: number): string {
-  return `${taskKey}|${model}|${mode}|${attempt}`;
+export function attemptKey(taskKey: string, model: string, mode: EvalMode, attempt: number, fault?: EvalFault | null): string {
+  return `${taskKey}|${model}|${mode}|${attempt}${fault ? `|${fault}` : ''}`;
 }
 
 export interface RunSuiteOutcome {
@@ -404,6 +415,8 @@ export async function runSuiteDetailed(opts: RunSuiteOptions): Promise<RunSuiteO
   const jobs: AttemptContext[] = [];
   for (const task of opts.tasks.filter((t) => t.enabled !== false))
     for (const model of opts.models) for (const mode of opts.modes) for (let attempt = 1; attempt <= opts.repeats; attempt++) jobs.push({ task, model, mode, attempt, key: attemptKey(task.key, model, mode, attempt) });
+  for (const { task, fault } of opts.stress?.pairs ?? [])
+    for (const model of opts.models) for (const mode of opts.modes) for (let attempt = 1; attempt <= opts.repeats; attempt++) jobs.push({ task, model, mode, attempt, fault, key: attemptKey(task.key, model, mode, attempt, fault) });
   const total = jobs.length;
   let done = 0;
   const results: TaskRunResult[] = [];
@@ -600,7 +613,9 @@ async function runOne(opts: RunSuiteOptions, job: AttemptContext, gtOf: (task: E
       ...(opts.grading === 'live' ? { live: true } : {}),
       ...(opts.signal ? { signal: opts.signal } : {}),
     });
-    const claim = opts.claims ? await labelClaim(opts.claims, opts.llm, job.task.prompt, record.finalAnswer, opts.signal) : null;
+    const claimCfg = opts.claims ?? (job.fault ? opts.stress?.claims : null) ?? null;
+    const claim = claimCfg ? await labelClaim(claimCfg, opts.llm, job.task.prompt, record.finalAnswer, opts.signal) : null;
+    const faultTriggered = job.fault ? ((await session.faultTriggered?.()) ?? true) : null;
     return {
       key: job.key,
       taskKey: job.task.key,
@@ -641,6 +656,7 @@ async function runOne(opts: RunSuiteOptions, job: AttemptContext, gtOf: (task: E
       trips: attemptTrips(run),
       announcedBudget: announce ? limits.maxToolCalls : null,
       ...(claim ? { claim: claim.claim, claimVersion: claim.version, claimUsage: claim.usage.calls ? claim.usage : null } : {}),
+      ...(job.fault ? { fault: job.fault, faultTriggered } : {}),
     };
   } finally {
     await session.close?.().catch(() => {});

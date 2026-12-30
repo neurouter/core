@@ -24,3 +24,6 @@ export * from './trips.js';
 export * from './claim.js';
 export * from './stats.js';
 export * from './estimate.js';
+export * from './split.js';
+export * from './verdict.js';
+export * from './stress.js';

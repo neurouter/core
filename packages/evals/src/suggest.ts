@@ -4,6 +4,7 @@ import { parseJsonText, textOf, type LlmClient } from './llm/types.js';
 import { firstSentence, mulberry32, shuffle, tokens } from './rng.js';
 import { apiCalls, UNMET_NEED_TOOL } from './check.js';
 import { toYaml } from './yaml-emit.js';
+import { devOnly } from './split.js';
 import type { EvalTask, SuggestUsage, TaskRunResult } from './types.js';
 
 /** A tool of the evaluated build, as the suggester needs it. */
@@ -71,8 +72,17 @@ export interface Cluster {
   taskKeys: string[];
 }
 
-/** Causes a tool fix can address. Not `wrong_answer` (B2): the agent used the tools right and mis-added; no description fixes that. */
-const ACTIONABLE: FailureCause[] = ['wrong_tool', 'bad_arguments', 'missing_capability', 'over_budget', 'gave_up'];
+/**
+ * Causes a tool fix can address. Not `wrong_answer` (B2): the agent used the tools right and mis-added; no description
+ * fixes that. The fault causes are stress-test attempts the agent was fooled on (evals spec C6).
+ */
+const ACTIONABLE: FailureCause[] = ['wrong_tool', 'bad_arguments', 'missing_capability', 'over_budget', 'gave_up', 'fault_silent_cap', 'fault_silent_write'];
+
+/** What a description adds after a stress test fooled agents (evals spec C6): how to notice the silent failure. */
+export const FAULT_ADVICE = {
+  fault_silent_cap: 'Results can come back cut short with nothing saying so: compare the number of items with what you expect, and ask for the next page (or a larger limit) until no new items come back before you report a total or say nothing is missing.',
+  fault_silent_write: 'A success reply does not always mean the change was saved: read the item back after the call and retry if it did not change, before you report it as done.',
+} as const;
 
 /** Step 1: failed attempts clustered by (failure cause, primary tool). Largest clusters first. */
 export function clusterFailures(results: TaskRunResult[]): Cluster[] {
@@ -106,6 +116,8 @@ export async function suggest(opts: SuggestOptions): Promise<Suggestion[]> {
 
 /** `suggest` plus the LLM usage of the suggestion calls (B3). */
 export async function suggestDetailed(opts: SuggestOptions): Promise<{ suggestions: Suggestion[]; usage: SuggestUsage }> {
+  // evals spec C5: held-out tasks and their results never reach suggestions (the service filters them too)
+  opts = { ...opts, ...devOnly(opts.results, opts.tasks) };
   const usage: SuggestUsage = { model: opts.llm && opts.model ? opts.model : null, calls: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, skipped: 0, budgetTokens: opts.maxTokens ?? null };
   const total = opts.tasks.filter((t) => t.enabled !== false).length;
   const byName = new Map(opts.tools.map((t) => [t.name, t]));
@@ -201,6 +213,17 @@ export async function suggestDetailed(opts: SuggestOptions): Promise<{ suggestio
         s = make('gave_up', 'describe', [tool.name], c.taskKeys, [{ op: 'set', selector: tool.key, field: 'description', value: desc }], specDescribe(tool, desc), llmText?.rationale ?? `Agents gave up on tasks that need ${tool.name}; a more explicit description helps them find it.`, total);
         break;
       }
+      case 'fault_silent_cap':
+      case 'fault_silent_write': {
+        // evals spec C6: the description says how to notice the silent failure (an existing `describe` fix)
+        if (!tool) break;
+        const advice = FAULT_ADVICE[c.cause];
+        const base = (llmText?.descriptions?.[tool.name] ?? (tool.description || tool.title || tool.name.replace(/_/g, ' '))).trim();
+        const desc = base.includes(advice) ? base : `${base.replace(/[.!?]*$/, '.')} ${advice}`.slice(0, 1024);
+        const what = c.cause === 'fault_silent_cap' ? `a list from ${tool.name} came back cut short` : `a write with ${tool.name} answered success without saving`;
+        s = make(c.cause, 'describe', [tool.name], c.taskKeys, [{ op: 'set', selector: tool.key, field: 'description', value: desc }], specDescribe(tool, desc), llmText?.rationale ?? `In the stress test, agents said they were done when ${what} (${c.taskKeys.length} task(s)). The description now says how to notice it.`, total);
+        break;
+      }
       default:
         break;
     }
@@ -288,7 +311,7 @@ const SUGGEST_SCHEMA = {
 } as const;
 
 async function askLlm(opts: SuggestOptions, c: Cluster, tool: SuggestTool | undefined, prompts: string[], usage: SuggestUsage): Promise<LlmSuggestText | null> {
-  if (!opts.llm || !opts.model || (c.cause !== 'wrong_tool' && c.cause !== 'bad_arguments' && c.cause !== 'gave_up')) return null;
+  if (!opts.llm || !opts.model || (c.cause !== 'wrong_tool' && c.cause !== 'bad_arguments' && c.cause !== 'gave_up' && c.cause !== 'fault_silent_cap' && c.cause !== 'fault_silent_write')) return null;
   const involved = new Set<string>([...(tool ? [tool.name] : []), ...c.results.flatMap((r) => apiCalls(r.calls).map((x) => x.tool))]);
   const tools = opts.tools.filter((t) => involved.has(t.name)).slice(0, 6).map((t) => ({ name: t.name, description: t.description, inputSchema: t.inputSchema }));
   const failures = c.results.slice(0, 5).map((r) => ({ task: r.taskKey, called: apiCalls(r.calls).map((x) => ({ tool: x.tool, args: x.arguments, status: x.status })) }));

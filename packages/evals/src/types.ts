@@ -1,4 +1,4 @@
-import type { Assertion, EvalCategory, EvalClaim, EvalConfidence, FailureCause, ReadinessBand, ReadinessComponentKey, ReferenceCall } from '@neurouter/shared';
+import type { Assertion, EvalCategory, EvalClaim, EvalConfidence, EvalFault, EvalTaskSplit, FailureCause, ReadinessBand, ReadinessComponentKey, ReferenceCall } from '@neurouter/shared';
 
 export type { Assertion, ReferenceCall };
 export type EvalMode = 'tool' | 'code';
@@ -16,6 +16,13 @@ export interface EvalTask {
   limits?: EvalLimitsOverride | null;
   tags: string[];
   enabled: boolean;
+  /**
+   * Which side of the suite's split the task is on (evals spec C5): `heldout` tasks never reach fix suggestions.
+   * Absent or null: not split (suites under 10 enabled tasks, tasks added by hand), treated as seen.
+   */
+  split?: EvalTaskSplit | null;
+  /** Why the task exists, when it was generated for something (`suggestion:<id>`: test tasks for a fix's tools). */
+  origin?: string | null;
 }
 
 /** Per-attempt limit overrides of a suite or a task (see `RunLimits`). */
@@ -264,6 +271,10 @@ export interface TaskRunResult {
   claimVersion?: string | null;
   /** LLM usage of the claim call (absent: none made). */
   claimUsage?: JudgeUsage | null;
+  /** The silent failure injected into this attempt's mock (stress test, evals spec C6); absent or null: a normal attempt. */
+  fault?: EvalFault | null;
+  /** Whether the fault could hide anything (false: "fault not triggered", left out of the numbers). */
+  faultTriggered?: boolean | null;
 }
 
 /**

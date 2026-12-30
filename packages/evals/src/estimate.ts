@@ -26,8 +26,10 @@ export interface RunEstimate {
   models: string[];
   modes: EvalMode[];
   repeats: number;
-  /** One per attempt when claims are labelled. */
+  /** One per attempt when claims are labelled (stress-test attempts always label theirs). */
   claimCalls: number;
+  /** Stress-test attempts among `attempts` (evals spec C6): applicable (task, fault) pairs × models × modes × repeats. */
+  stressAttempts?: number;
   perModel: Array<{ model: string; attempts: number; tokensPerAttempt: number; source: 'history' | 'default' }>;
   tokens: { agent: number; judge: number; claim: number; total: number };
   /** Completed runs the figures come from (0: defaults only). */
@@ -36,19 +38,21 @@ export interface RunEstimate {
 
 export const NO_HISTORY: EstimateHistory = { agentByModel: {}, judgePerAttempt: null, claimPerAttempt: null, runs: 0 };
 
-export function estimateRun(o: { tasks: number; models: string[]; modes: EvalMode[]; repeats: number; claims: boolean; history?: EstimateHistory }): RunEstimate {
+export function estimateRun(o: { tasks: number; models: string[]; modes: EvalMode[]; repeats: number; claims: boolean; history?: EstimateHistory; stressPairs?: number }): RunEstimate {
   const h = o.history ?? NO_HISTORY;
-  const perCombo = o.tasks * o.modes.length * o.repeats;
+  const stressPairs = o.stressPairs ?? 0;
+  const perCombo = (o.tasks + stressPairs) * o.modes.length * o.repeats;
   const attempts = perCombo * o.models.length;
+  const stressAttempts = stressPairs * o.modes.length * o.repeats * o.models.length;
   const perModel = o.models.map((model) => {
     const known = h.agentByModel[model];
     return known !== undefined ? { model, attempts: perCombo, tokensPerAttempt: Math.round(known), source: 'history' as const } : { model, attempts: perCombo, tokensPerAttempt: DEFAULT_ATTEMPT_TOKENS.agent, source: 'default' as const };
   });
-  const claimCalls = o.claims ? attempts : 0;
+  const claimCalls = o.claims ? attempts : stressAttempts;
   const agent = perModel.reduce((a, m) => a + m.attempts * m.tokensPerAttempt, 0);
   const judge = Math.round(attempts * (h.judgePerAttempt ?? DEFAULT_ATTEMPT_TOKENS.judge));
   const claim = Math.round(claimCalls * (h.claimPerAttempt ?? DEFAULT_ATTEMPT_TOKENS.claim));
-  return { attempts, tasks: o.tasks, models: o.models, modes: o.modes, repeats: o.repeats, claimCalls, perModel, tokens: { agent, judge, claim, total: agent + judge + claim }, basisRuns: h.runs };
+  return { attempts, tasks: o.tasks, models: o.models, modes: o.modes, repeats: o.repeats, claimCalls, ...(o.stressPairs !== undefined ? { stressAttempts } : {}), perModel, tokens: { agent, judge, claim, total: agent + judge + claim }, basisRuns: h.runs };
 }
 
 /** "~1.2M tokens" style figure for estimates (rounded: it is an estimate). */

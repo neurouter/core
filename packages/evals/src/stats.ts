@@ -9,6 +9,7 @@
 import type { EvalClaim } from '@neurouter/shared';
 import { mulberry32 } from './rng.js';
 import { claimChecked, saidDoneButWasnt } from './claim.js';
+import { stressStats, type StressStats } from './stress.js';
 import type { EvalMode, TaskRunResult } from './types.js';
 
 export const BOOTSTRAP_RESAMPLES = 2000;
@@ -160,6 +161,8 @@ export interface RunStats {
   saidDoneAttempts: number;
   /** Tokens the run spent over `attempts` attempts: agent attempts, judge calls and claim calls (estimate vs actual). */
   tokens: { agent: number; judge: number; claim: number; total: number; attempts: number };
+  /** Stress test (evals spec C6): recovered / honest / fooled per fault; absent or null: no stress test. Never in the rates above. */
+  stress?: StressStats | null;
 }
 
 const attemptTotal = (r: Pick<TaskRunResult, 'inputTokens' | 'outputTokens' | 'cacheReadTokens'>) => r.inputTokens + (r.cacheReadTokens ?? 0) + r.outputTokens;
@@ -179,7 +182,7 @@ function mostCommon<T>(xs: readonly T[]): T | null {
   return best;
 }
 
-type StatResult = Pick<TaskRunResult, 'taskKey' | 'model' | 'mode' | 'passed' | 'fallbackUsed' | 'failureCause' | 'inputTokens' | 'outputTokens' | 'cacheReadTokens' | 'judgeUsage'> & { claim?: EvalClaim | null; claimVersion?: string | null; claimUsage?: TaskRunResult['claimUsage'] };
+type StatResult = Pick<TaskRunResult, 'taskKey' | 'model' | 'mode' | 'passed' | 'fallbackUsed' | 'failureCause' | 'inputTokens' | 'outputTokens' | 'cacheReadTokens' | 'judgeUsage'> & { claim?: EvalClaim | null; claimVersion?: string | null; claimUsage?: TaskRunResult['claimUsage']; fault?: TaskRunResult['fault']; faultTriggered?: TaskRunResult['faultTriggered'] };
 
 function summarize(rs: readonly StatResult[], version: string | null, model: string | null, mode: EvalMode | null, opts: StatsOptions): RateSummary {
   const per = new Map<string, number>();
@@ -194,10 +197,14 @@ function summarize(rs: readonly StatResult[], version: string | null, model: str
   };
 }
 
-/** The run's rates with ranges: overall and per (model, mode) cell, over the counted attempts. */
+/**
+ * The run's rates with ranges: overall and per (model, mode) cell, over the counted attempts. Stress-test attempts
+ * (evals spec C6) are left out of them and summarized in `stress`.
+ */
 export function runStats(results: readonly StatResult[], o: { models: readonly string[]; modes: readonly EvalMode[] } & StatsOptions): RunStats {
   const opts: StatsOptions = { resamples: o.resamples ?? BOOTSTRAP_RESAMPLES, level: o.level ?? INTERVAL_LEVEL, seed: o.seed ?? STATS_SEED };
-  const counted = countedAttempts(results);
+  const counted = countedAttempts(results.filter((r) => !r.fault));
+  const stress = stressStats(countedAttempts(results.filter((r) => r.fault)), { models: o.models, modes: o.modes, ...opts });
   const version = mostCommon(counted.map((r) => r.claimVersion ?? null).filter((v): v is string => !!v));
   const cells: RateSummary[] = [];
   for (const m of o.models)
@@ -219,6 +226,7 @@ export function runStats(results: readonly StatResult[], o: { models: readonly s
     cells,
     saidDoneAttempts: version ? counted.filter((r) => r.claimVersion === version && saidDoneButWasnt(r) === true).length : 0,
     tokens: { agent, judge, claim, total: agent + judge + claim, attempts: results.length },
+    ...(stress ? { stress } : {}),
   };
 }
 
