@@ -445,7 +445,10 @@ export async function validateGenerated(
       const gt: GroundTruth = await computeGroundTruth(refs, open);
       task = upgradeTask(task, { tools: upTools, groundTruth: gt }).task;
       // the upgraded task on a fresh reference session (state assertions read its mock state, T1)
-      calibration = refs.length || task.assertions.some((a) => a.type === 'state') ? (await calibrateOnReference(task, open)).calibration : await calibrateTask(task, gt);
+      // evals spec C2: the read-only script needs to know which tools write
+      const writes = new Set(opts.tools.filter((t) => t.write).map((t) => t.name));
+      const isWrite = (tool: string) => writes.has(tool);
+      calibration = refs.length || task.assertions.some((a) => a.type === 'state') ? (await calibrateOnReference(task, open, { isWrite })).calibration : await calibrateTask(task, gt, { isWrite });
     } catch (err) {
       return { ok: false, errors: [`calibration: reference execution failed: ${(err as Error).message}`] };
     }
