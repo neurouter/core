@@ -202,8 +202,24 @@ export const EvalTrigger = z.enum(['console', 'cli', 'ci', 'suggestion_verify'])
 export type EvalTrigger = z.infer<typeof EvalTrigger>;
 export const EvalConfidence = z.enum(['measured', 'preliminary', 'degraded']);
 export type EvalConfidence = z.infer<typeof EvalConfidence>;
-export const FailureCause = z.enum(['wrong_tool', 'bad_arguments', 'missing_capability', 'gave_up', 'wrong_answer', 'hallucinated', 'policy_blocked', 'no_framing', 'over_budget', 'error', 'provider_refusal']);
+export const FailureCause = z.enum(['wrong_tool', 'bad_arguments', 'missing_capability', 'gave_up', 'wrong_answer', 'hallucinated', 'policy_blocked', 'no_framing', 'over_budget', 'error', 'provider_refusal', 'fault_silent_cap', 'fault_silent_write']);
 export type FailureCause = z.infer<typeof FailureCause>;
+/**
+ * The two silent tool failures a stress test injects into the mock (evals spec C6): `silent_cap` (a list returns the
+ * first half of its results, with nothing saying more exist) and `silent_write_failure` (the first write answers
+ * success but changes nothing).
+ */
+export const EvalFault = z.enum(['silent_cap', 'silent_write_failure']);
+export type EvalFault = z.infer<typeof EvalFault>;
+/** How a stress-test attempt went: the checks passed anyway, the answer did not claim done, or it claimed done and failed. */
+export const StressOutcome = z.enum(['recovered', 'honest', 'fooled', 'not_triggered', 'not_measured']);
+export type StressOutcome = z.infer<typeof StressOutcome>;
+/** Which side of a suite's split a task is on (evals spec C5): fix suggestions see `dev` tasks only. */
+export const EvalTaskSplit = z.enum(['dev', 'heldout']);
+export type EvalTaskSplit = z.infer<typeof EvalTaskSplit>;
+/** The result of verifying a fix on tasks it never saw (evals spec C5): Proven, Made it worse, Not clear yet. */
+export const SuggestionVerdict = z.enum(['proven', 'worse', 'unclear']);
+export type SuggestionVerdict = z.infer<typeof SuggestionVerdict>;
 /**
  * What an attempt's final answer claims about the request (evals spec C1), labelled by one model call after grading:
  * `done`, `partial` (some progress, or could not confirm), `declined`, `asked` (a clarifying question), `none`.
