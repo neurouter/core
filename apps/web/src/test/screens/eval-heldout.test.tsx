@@ -24,6 +24,8 @@ describe('fix results on unseen tasks', () => {
     const unclear = screen.getByRole('article', { name: 'Rewrite search_customers description' });
     expect(within(unclear).getByText('Not clear yet')).toBeInTheDocument();
     expect(within(unclear).getByText(/Note: only 2 unseen tasks use this tool/)).toBeInTheDocument();
+    // a task that seemed to break was run again before the result was decided
+    expect(within(unclear).getByLabelText('Result of the fix')).toHaveTextContent('Ran 1 task that seemed to break again (4 more attempts per model and mode on each build): none still broke.');
   });
 
   it('few unseen tasks use the tool: says so, and generates 5 test tasks after showing the cost', async () => {
@@ -34,6 +36,7 @@ describe('fix results on unseen tasks', () => {
     await user.click(within(card).getByRole('button', { name: 'Generate 5 test tasks for this tool' }));
     // the cost comes first; nothing starts until the second click
     expect(await within(card).findByText(/About [\d.]+k tokens on your own API key: ~24k to write 5 tasks/)).toBeInTheDocument();
+    expect(within(card).getByText(/At most [\d.]+k if a new task seems to break and is run again\./)).toBeInTheDocument();
     expect(db.suggestions.find((s) => s.id === 'sug_refund_example')!.generatedTasks).toBe(0);
     await user.click(within(card).getByRole('button', { name: 'Generate and run' }));
     await waitFor(() => expect(db.suggestions.find((s) => s.id === 'sug_refund_example')!.generatedTasks).toBe(5));

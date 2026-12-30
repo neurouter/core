@@ -36,6 +36,11 @@ export function VerdictBlock({ d }: { d: VerdictDetail }) {
           Fixed what it targeted: {d.targeted.fixed} of {d.targeted.total}
         </span>
       ) : null}
+      {d.recheck?.tasks.length ? (
+        <span>
+          {recheckText(d.recheck)}
+        </span>
+      ) : null}
       {d.notes.map((n) => (
         <span key={n} className="text-warning">
           Note: {n}
@@ -64,6 +69,13 @@ export function VerdictBlock({ d }: { d: VerdictDetail }) {
   );
 }
 
+/** "Ran 2 tasks that seemed to break again (4 more attempts on each build): 1 still broke." */
+export function recheckText(r: NonNullable<VerdictDetail['recheck']>): string {
+  const n = new Set(r.tasks.map((t) => t.task.split('@')[0])).size;
+  const broke = r.tasks.filter((t) => t.broke).length;
+  return `Ran ${n} ${n === 1 ? 'task' : 'tasks'} that seemed to break again (${r.attempts} more attempts per model and mode on each build): ${broke ? `${broke} still broke` : 'none still broke'}.`;
+}
+
 /** "Generate 5 test tasks for this tool": the cost first, then the job (evals spec C5.5). */
 function GenerateTestTasks({ s }: { s: SuggestionRow }) {
   const [asked, setAsked] = useState(false);
@@ -80,7 +92,7 @@ function GenerateTestTasks({ s }: { s: SuggestionRow }) {
     <div className="flex w-full flex-col gap-1.5 rounded-lg border px-3 py-2 text-[13px]">
       <span>
         {est.data
-          ? `About ${roughTokens(est.data.totalTokens)} tokens on your own API key: ~${roughTokens(est.data.generationTokens)} to write ${est.data.tasks} tasks, ~${roughTokens(est.data.runs.tokens.total)} to run them on the published build and with this fix.`
+          ? `About ${roughTokens(est.data.totalTokens)} tokens on your own API key: ~${roughTokens(est.data.generationTokens)} to write ${est.data.tasks} tasks, ~${roughTokens(est.data.runs.tokens.total)} to run them on the published build and with this fix.${est.data.maxTotalTokens ? ` At most ${roughTokens(est.data.maxTotalTokens)} if a new task seems to break and is run again.` : ''}`
           : est.isError
             ? 'Could not estimate the cost.'
             : 'Estimating…'}

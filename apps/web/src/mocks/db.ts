@@ -949,7 +949,7 @@ const SUGGESTIONS: Omit<SuggestionState, 'runId' | 'serverId' | 'createdAt' | 'u
     overlayPatch: 'tools:\n  "operationId:customersSearch":\n    description: Search customers by email, name or phone. Use list_customers to page through all customers.',
     ops: [{ selector: 'operationId:customersSearch', field: 'description', value: 'Search customers by email, name or phone. Use list_customers to page through all customers.' }],
     specPatch: '[{"op":"replace","path":"/paths/~1customers~1search/get/description","value":"Search customers by email, name or phone."}]', rationale: 'Confused with list_customers in 9 tasks.', predictedDelta: 5, status: 'verified', verifyRunId: 'run_16', verifiedDelta: 6, unseenToolTasks: 2, generatedTasks: 0,
-    verdict: 'unclear', verdictDetail: { version: 1, verdict: 'unclear', diff: 0.06, low: -0.04, high: 0.17, tasks: 12, toolTasks: 2, sameTasks: false, targeted: { fixed: 4, total: 6 }, flipped: [], notes: ['only 2 unseen tasks use this tool'] },
+    verdict: 'unclear', verdictDetail: { version: 1, verdict: 'unclear', diff: 0.06, low: -0.04, high: 0.17, tasks: 12, toolTasks: 2, sameTasks: false, targeted: { fixed: 4, total: 6 }, flipped: [{ task: 't31', before: 1, after: 0.8, change: 'worse', broke: false }], notes: ['only 2 unseen tasks use this tool'], recheck: { attempts: 4, runs: [{ before: 'run_17', after: 'run_18', tasks: ['t31'] }], tasks: [{ task: 't31', before: { passed: 5, attempts: 5 }, after: { passed: 4, attempts: 5 }, broke: false }] } },
   },
   {
     id: 'sug_hide_legacy_export', title: 'Hide legacyExportOrders', cause: 'wrong_tool', kind: 'hide', tools: ['legacy_export_orders'], affectedTaskKeys: ['t12', 't16', 't08', 't11', 't09', 't07', 't10'],

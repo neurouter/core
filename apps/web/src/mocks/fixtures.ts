@@ -1714,7 +1714,9 @@ export function contractFixtures(db: MockDb, opts: { demo?: boolean; me?: Me } =
       const sg = db.suggestions.find((x) => x.id === p(ctx, 'id'));
       if (!sg) return notFound('Suggestion');
       const runs = demoEstimate(5, [db.settings.evalModel], ['tool'], 2, true, 3);
-      return { tasks: 5, generationTokens: 24_000, runs, totalTokens: 24_000 + runs.tokens.total };
+      // the worst case: every new task seems to break and is run again (4 attempts on each build)
+      const recheck = demoEstimate(5, [db.settings.evalModel], ['tool'], 8, true, 3);
+      return { tasks: 5, generationTokens: 24_000, runs, totalTokens: 24_000 + runs.tokens.total, recheck, maxTotalTokens: 24_000 + runs.tokens.total + recheck.tokens.total };
     },
     'suggestions.generateTasks': (ctx) => {
       const sg = db.suggestions.find((x) => x.id === p(ctx, 'id'));
