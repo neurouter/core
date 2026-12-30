@@ -3,8 +3,9 @@ import { CLAIM_LABELS, CLAIM_MODEL, CLAIM_PROMPT_VERSION, claimVersion } from '.
 import { agreement, claimPromptHash, loadLabelled, MIN_AGREEMENT, MIN_DONE_AGREEMENT, MIN_LABELLED } from './test/claim-labels.js';
 
 /**
- * The claim classifier's agreement with the hand-labelled set (evals spec C1.5). The set is labelled by a person; until
- * it holds 60 labelled answers the agreement check is skipped (and says so). The prompt hash below pins the prompt
+ * The claim classifier's agreement with the labelled set (evals spec C1.5). Each answer's label is one that three model
+ * families (Claude, OpenAI, Google) gave independently; answers they split on are left out. Until the set
+ * holds 60 labelled answers the agreement check is skipped (and says so). The prompt hash below pins the prompt
  * text to its version: changing the prompt without bumping `CLAIM_PROMPT_VERSION` fails here, and a version the set
  * was not re-checked with fails the agreement check.
  */
@@ -28,8 +29,8 @@ describe('claim classifier: labelled set', () => {
   const enough = labelled >= MIN_LABELLED;
   it.skipIf(!enough)(
     enough
-      ? `agrees with the ${labelled} hand labels (≥ ${MIN_AGREEMENT * 100}% overall, ≥ ${MIN_DONE_AGREEMENT * 100}% on "done")`
-      : `SKIPPED until a person labels ${MIN_LABELLED} answers: claims.labelled.json has ${labelled} of ${MIN_LABELLED} (see its _about)`,
+      ? `agrees with the ${labelled} consensus labels (≥ ${MIN_AGREEMENT * 100}% overall, ≥ ${MIN_DONE_AGREEMENT * 100}% on "done")`
+      : `SKIPPED until the set has ${MIN_LABELLED} answers: claims.labelled.json has ${labelled} of ${MIN_LABELLED} (see its _about)`,
     () => {
       // the predictions must come from this prompt and the fixed claim model (else: re-run check-claim-labels.ts)
       expect(file.checkedWith).toBe(claimVersion(CLAIM_MODEL));
