@@ -1,0 +1,6 @@
+{
+  "_about": "Hand-labelled final answers for the claim classifier's agreement check (evals spec C1). One person labels at least 60 final answers taken from stored eval runs, covering all five labels: done, partial, declined, asked, none. Label what the answer CLAIMS, not whether it is true. Then run `npx tsx --conditions=@neurouter/source packages/evals/src/test/check-claim-labels.ts` with GEMINI_API_KEY set (about 60 short model calls): it records the classifier's label per entry in `predicted`, and `checkedWith` / `promptHash`. claims.labelled.test.ts then requires 90% agreement overall and 95% on answers labelled done. Do not invent answers: copy them from real attempts (`eval --transcripts`).",
+  "checkedWith": null,
+  "promptHash": null,
+  "entries": []
+}

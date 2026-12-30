@@ -1,4 +1,4 @@
-import type { Assertion, EvalCategory, EvalConfidence, FailureCause, ReadinessBand, ReadinessComponentKey, ReferenceCall } from '@neurouter/shared';
+import type { Assertion, EvalCategory, EvalClaim, EvalConfidence, FailureCause, ReadinessBand, ReadinessComponentKey, ReferenceCall } from '@neurouter/shared';
 
 export type { Assertion, ReferenceCall };
 export type EvalMode = 'tool' | 'code';
@@ -258,6 +258,12 @@ export interface TaskRunResult {
   trips?: AttemptTrips;
   /** The tool-call budget the agent was told (`eval` announces it by default; null: not announced). */
   announcedBudget?: number | null;
+  /** What the final answer claims (evals spec C1); absent or null: not measured (older runs, or claims off). */
+  claim?: EvalClaim | null;
+  /** `<claim prompt version>/<model>` of `claim`. */
+  claimVersion?: string | null;
+  /** LLM usage of the claim call (absent: none made). */
+  claimUsage?: JudgeUsage | null;
 }
 
 /**

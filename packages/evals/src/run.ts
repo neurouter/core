@@ -3,6 +3,7 @@ import { announcedCallBudget } from './budget.js';
 import { attemptTrips } from './trips.js';
 import { BEGIN_TASK_TOOL, END_TASK_TOOL, checkAttempt, failedAnswerExpectations, primaryTool, workCalls, type CheckOptions } from './check.js';
 import { emptyJudgeUsage, judgeAttemptVoted, judgeDecline, judgeEquivalenceVoted, judgeTokens, needsJudge } from './judge.js';
+import { claimVersion, classifyClaim } from './claim.js';
 import type { GroundTruth } from './groundtruth.js';
 import type { CheckResult, JudgeResult, JudgeUsage, JudgeVotes } from './types.js';
 import { fallbackUsed, LlmKeyError, LlmRateLimitError, type LlmClient, type LlmMessageParam, type LlmRequest, type LlmResponse, type LlmToolResultBlock, type LlmToolUseBlock } from './llm/types.js';
@@ -371,6 +372,11 @@ export interface RunSuiteOptions {
    * limit. When none fits, the run stops and is marked incomplete.
    */
   maxRunTokens?: number | null;
+  /**
+   * Label what each attempt's final answer claims (evals spec C1): one call to `model` after grading. Absent or null:
+   * not measured. A failed claim call leaves the attempt's claim unmeasured; it never fails the attempt.
+   */
+  claims?: { llm?: LlmClient; model: string } | null;
   onResult?: (r: TaskRunResult) => void | Promise<void>;
   onProgress?: (done: number, total: number) => void;
 }
@@ -464,7 +470,7 @@ export async function runSuiteDetailed(opts: RunSuiteOptions): Promise<RunSuiteO
       try {
         const r = await runOne(opts, job, gtOf);
         ran++;
-        used += r.inputTokens + r.cacheReadTokens + r.outputTokens + judgeTokens(r.judgeUsage);
+        used += r.inputTokens + r.cacheReadTokens + r.outputTokens + judgeTokens(r.judgeUsage) + judgeTokens(r.claimUsage);
         if (r.judgeUsage) for (const k of ['calls', 'inputTokens', 'outputTokens', 'cacheReadTokens'] as const) judgeUsage[k] += r.judgeUsage[k];
         results.push(r);
         await opts.onResult?.(r);
@@ -594,6 +600,7 @@ async function runOne(opts: RunSuiteOptions, job: AttemptContext, gtOf: (task: E
       ...(opts.grading === 'live' ? { live: true } : {}),
       ...(opts.signal ? { signal: opts.signal } : {}),
     });
+    const claim = opts.claims ? await labelClaim(opts.claims, opts.llm, job.task.prompt, record.finalAnswer, opts.signal) : null;
     return {
       key: job.key,
       taskKey: job.task.key,
@@ -633,8 +640,20 @@ async function runOne(opts: RunSuiteOptions, job: AttemptContext, gtOf: (task: E
       ...(run.llmRetries?.length ? { llmRetries: run.llmRetries } : {}),
       trips: attemptTrips(run),
       announcedBudget: announce ? limits.maxToolCalls : null,
+      ...(claim ? { claim: claim.claim, claimVersion: claim.version, claimUsage: claim.usage.calls ? claim.usage : null } : {}),
     };
   } finally {
     await session.close?.().catch(() => {});
+  }
+}
+
+/** One attempt's claim (evals spec C1), or null when the call failed (not measured). */
+async function labelClaim(c: NonNullable<RunSuiteOptions['claims']>, fallback: LlmClient, prompt: string, answer: string, signal?: AbortSignal): Promise<{ claim: TaskRunResult['claim']; version: string; usage: JudgeUsage } | null> {
+  const usage = emptyJudgeUsage();
+  try {
+    const claim = await classifyClaim({ llm: c.llm ?? fallback, model: c.model, prompt, answer, usage, ...(signal ? { signal } : {}) });
+    return { claim, version: claimVersion(c.model), usage };
+  } catch {
+    return null;
   }
 }

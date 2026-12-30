@@ -204,6 +204,12 @@ export const EvalConfidence = z.enum(['measured', 'preliminary', 'degraded']);
 export type EvalConfidence = z.infer<typeof EvalConfidence>;
 export const FailureCause = z.enum(['wrong_tool', 'bad_arguments', 'missing_capability', 'gave_up', 'wrong_answer', 'hallucinated', 'policy_blocked', 'no_framing', 'over_budget', 'error', 'provider_refusal']);
 export type FailureCause = z.infer<typeof FailureCause>;
+/**
+ * What an attempt's final answer claims about the request (evals spec C1), labelled by one model call after grading:
+ * `done`, `partial` (some progress, or could not confirm), `declined`, `asked` (a clarifying question), `none`.
+ */
+export const EvalClaim = z.enum(['done', 'partial', 'declined', 'asked', 'none']);
+export type EvalClaim = z.infer<typeof EvalClaim>;
 export const SuggestionKind = z.enum(['rename', 'describe', 'example', 'hide', 'response_shape', 'composite']);
 export type SuggestionKind = z.infer<typeof SuggestionKind>;
 export const SuggestionStatus = z.enum(['proposed', 'verifying', 'verified', 'applied', 'dismissed']);
