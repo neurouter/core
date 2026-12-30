@@ -133,7 +133,7 @@ export async function evalsRoutes(app: FastifyInstance, c0: ApiContext): Promise
   const verdictOf = async (s: SuggestionRowDb): Promise<VerdictDetail | null> => {
     const d = parseJsonColumn<VerdictDetail>(s.verdict_detail);
     if (!d || !s.verdict || !d.flipped?.length) return d && s.verdict ? d : null;
-    const runIds = [s.verify_run_id, ...(d.extraRuns ?? []).map((x) => x.after)].filter((x): x is string => !!x);
+    const runIds = [s.verify_run_id, ...(d.extraRuns ?? []).map((x) => x.after), ...(d.recheck?.runs ?? []).map((x) => x.after)].filter((x): x is string => !!x);
     const rows = runIds.length ? await db.selectFrom('eval_task_runs as x').innerJoin('eval_tasks as t', 't.id', 'x.task_id').select(['t.key', 't.prompt', 'x.task_id_neurouter', 'x.fault']).where('x.tenant_id', '=', s.tenant_id).where('x.run_id', 'in', runIds).execute() : [];
     return {
       ...d,

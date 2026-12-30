@@ -100,6 +100,9 @@ describe('held-out tasks, fix results and the stress test (stub provider)', () =
     expect(est.generationTokens).toBeGreaterThan(0);
     expect(est.runs.attempts).toBeGreaterThan(0);
     expect(est.totalTokens).toBe(est.generationTokens + est.runs.tokens.total);
+    // the worst case if new tasks seem to break: each run again 4 times per model and mode on both builds
+    expect(est.recheck.attempts).toBe(est.tasks * 4 * est.runs.models.length * est.runs.modes.length * 2);
+    expect(est.maxTotalTokens).toBe(est.totalTokens + est.recheck.tokens.total);
     const job = await t.json(t.admin, { method: 'POST', url: `/api/suggestions/${sid}/generate-tasks` }, 202);
     expect(job.jobId).toBeTruthy();
     await t.s.services.jobs.idle();

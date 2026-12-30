@@ -43,12 +43,15 @@ import {
   stressOutcome,
   stressPlan,
   verifyVerdict,
+  recheckTasks,
+  RECHECK_ATTEMPTS,
   seedFromId,
   GENERATOR_MAX_OUTPUT_TOKENS,
   GENERATOR_PROMPT_OVERHEAD_TOKENS,
   estimateTokens,
   type FaultToolInfo,
   type VerdictDetail,
+  type VerdictRecheck,
   type EvalTask,
   type EvalLimitsOverride,
   type GenTool,
@@ -253,6 +256,9 @@ export function faultToolInfo(tools: ToolDef[]): FaultToolInfo {
   const lists = new Set(kinds.filter((t) => t.list).map((t) => t.name));
   return { isWrite: (n) => writes.has(n), isList: (n) => lists.has(n) };
 }
+
+/** The task of a result unit (a stress-test attempt's unit is `<task>@<fault>`). */
+const unitTask = (u: string): string => u.split('@')[0]!;
 
 /** The faults stored with a run (null: no stress test). */
 export function runFaults(run: Pick<EvalRunRowDb, 'faults'>): EvalFault[] | null {
@@ -1232,7 +1238,15 @@ export class EvalsService {
     const run = plan.run;
     const buildId = await this.suggestionBuild(tenantId, sg);
     const vr = await this.createRun(tenantId, { serverId: sg.server_id, suiteId: run.suite_id, environmentId: run.environment_id, models: parseJsonColumn<string[]>(run.models), modes: parseJsonColumn(run.modes), repeats: run.repeats, buildId, taskKeys: plan.selection.keys, live: runLive(run), trigger: 'suggestion_verify', baseRunId: run.id, createdBy, faults: runFaults(run) });
-    await this.d.db.updateTable('suggestions').where('tenant_id', '=', tenantId).set({ status: 'verifying', verify_run_id: vr.id, updated_at: this.d.clock.now() }).where('id', '=', id).execute();
+    // a re-run of tasks that seemed to break belongs to the verify run it followed: a new verify starts without one
+    const prev = parseJsonColumn<VerdictDetail>(sg.verdict_detail);
+    const kept = prev?.recheck ? (({ recheck: _r, ...rest }) => rest)(prev) : null;
+    await this.d.db
+      .updateTable('suggestions')
+      .where('tenant_id', '=', tenantId)
+      .set({ status: 'verifying', verify_run_id: vr.id, updated_at: this.d.clock.now(), ...(kept ? { verdict_detail: toJsonColumn(kept) } : {}) })
+      .where('id', '=', id)
+      .execute();
     return this.suggestion(tenantId, id);
   }
 
@@ -1242,7 +1256,7 @@ export class EvalsService {
    * suggestion-build runs of those tasks). Stress-test attempts are their own units (`<task>@<fault>`); attempts whose
    * fault hid nothing, provider refusals and fallback-served attempts are left out.
    */
-  private async computeVerdict(tenantId: string, sg: SuggestionRowDb, extraRuns: Array<{ before: string; after: string }>): Promise<VerdictDetail | null> {
+  private async computeVerdict(tenantId: string, sg: SuggestionRowDb, extraRuns: Array<{ before: string; after: string }>, recheck: VerdictRecheck | null = null): Promise<VerdictDetail | null> {
     if (!sg.verify_run_id) return null;
     const vr = await this.run(tenantId, sg.verify_run_id);
     if (vr.status !== 'succeeded') return null;
@@ -1264,9 +1278,56 @@ export class EvalsService {
     // a generated task is judged once, on its own before/after runs (the verify run may have run it too, with no before)
     before.splice(0, before.length, ...before.filter((r) => !extraKeys.has(r.taskKey)), ...extraBefore);
     after.splice(0, after.length, ...after.filter((r) => !extraKeys.has(r.taskKey)), ...extraAfter.filter((r) => extraKeys.has(r.taskKey)));
+    // tasks that seemed to break, run again: their extra attempts on each build join the others
+    const rechecked = new Set<string>();
+    for (const x of recheck?.runs ?? []) {
+      const tasks = new Set(x.tasks);
+      before.push(...(await this.taskResults(tenantId, x.before).catch(() => [])).filter((r) => tasks.has(r.taskKey)));
+      after.push(...(await this.taskResults(tenantId, x.after).catch(() => [])).filter((r) => tasks.has(r.taskKey)));
+      for (const t of x.tasks) rechecked.add(t);
+    }
     const heldOut = plan.selection.sameTasks ? null : new Set(plan.tasks.filter((t) => t.split === 'heldout').map((t) => t.key));
-    const detail = verifyVerdict({ before: items(before), after: items(after), heldOut, targeted: plan.selection.targeted, toolTasks: plan.toolTasks, tools: plan.tools.length, taskOf: (u) => u.split('@')[0]! });
-    return { ...detail, ...(extraRuns.length ? { extraRuns } : {}) };
+    const detail = verifyVerdict({ before: items(before), after: items(after), heldOut, targeted: plan.selection.targeted, toolTasks: plan.toolTasks, tools: plan.tools.length, taskOf: unitTask, rechecked: [...rechecked] });
+    const notes = recheck?.error ? [...detail.notes, 'a task that seemed to break could not be run again: the result counts it as broken'] : detail.notes;
+    const rc: VerdictRecheck | null = recheck ? { attempts: recheck.attempts, runs: recheck.runs, tasks: detail.recheck?.tasks ?? [], ...(recheck.error ? { error: recheck.error } : {}) } : null;
+    return { ...detail, notes, ...(extraRuns.length ? { extraRuns } : {}), ...(rc ? { recheck: rc } : {}) };
+  }
+
+  /**
+   * The result of a verified suggestion, with tasks that seemed to break run again first (evals spec C5.4): a held-out
+   * task that passed every attempt before and failed every attempt after gets `RECHECK_ATTEMPTS` more attempts per model
+   * and mode on the published build and on the suggestion's build (with the base run's faults), and the result is
+   * computed again with every attempt. It counts as broken only if it still passed every attempt before and failed every
+   * attempt after. A task already run again is not run again.
+   */
+  private async settleVerdict(tenantId: string, sg: SuggestionRowDb, extraRuns: Array<{ before: string; after: string }>, prev: VerdictRecheck | null, createdBy: string | null): Promise<VerdictDetail | null> {
+    const detail = await this.computeVerdict(tenantId, sg, extraRuns, prev);
+    if (!detail) return null;
+    const again = recheckTasks(detail, (prev?.runs ?? []).flatMap((r) => r.tasks), unitTask);
+    if (!again.length) return detail;
+    let recheck: VerdictRecheck;
+    try {
+      const runs = await this.recheckRuns(tenantId, sg, again, createdBy);
+      recheck = { attempts: RECHECK_ATTEMPTS, runs: [...(prev?.runs ?? []), { ...runs, tasks: again }], tasks: [] };
+      this.d.log.info({ suggestionId: sg.id, tasks: again, ...runs }, 'verify: tasks that seemed to break were run again');
+    } catch (err) {
+      this.d.log.warn({ err, suggestionId: sg.id, tasks: again }, 'verify: re-running tasks that seemed to break failed');
+      recheck = { attempts: RECHECK_ATTEMPTS, runs: prev?.runs ?? [], tasks: [], error: (err as Error).message.slice(0, 300) };
+    }
+    return this.computeVerdict(tenantId, sg, extraRuns, recheck);
+  }
+
+  /** `RECHECK_ATTEMPTS` more attempts of `tasks` on the base run's build and on the verify run's build, at once (waited for). */
+  private async recheckRuns(tenantId: string, sg: SuggestionRowDb, tasks: string[], createdBy: string | null): Promise<{ before: string; after: string }> {
+    const base = await this.run(tenantId, sg.run_id);
+    const vr = await this.run(tenantId, sg.verify_run_id!);
+    const common = { serverId: sg.server_id, suiteId: base.suite_id, environmentId: base.environment_id, models: parseJsonColumn<string[]>(base.models), modes: parseJsonColumn<Array<'tool' | 'code'>>(base.modes), repeats: RECHECK_ATTEMPTS, taskKeys: tasks, live: runLive(base), trigger: 'suggestion_verify' as const, baseRunId: base.id, createdBy, faults: runFaults(base), wait: true, suggest: false };
+    const [before, after] = await Promise.all([this.createRun(tenantId, { ...common, buildId: base.build_id }), this.createRun(tenantId, { ...common, buildId: vr.build_id })]);
+    for (const r of [before, after]) {
+      const row = await this.run(tenantId, r.id);
+      if (row.status !== 'succeeded') throw new Error(`the re-run ${row.status}${row.error ? `: ${row.error}` : ''}`);
+    }
+    return { before: before.id, after: after.id };
   }
 
   private async finishVerify(tenantId: string, verifyRunId: string): Promise<void> {
@@ -1282,7 +1343,8 @@ export class EvalsService {
     // kept for API compatibility (the console shows the result instead)
     const delta = Math.round(100 * 0.45 * (rate(after) - rate(before)) * (keys.length / suiteSize));
     const prev = parseJsonColumn<VerdictDetail>(sg.verdict_detail);
-    const detail = await this.computeVerdict(tenantId, sg, prev?.extraRuns ?? []);
+    // the suggestion stays `verifying` while tasks that seemed to break are run again
+    const detail = await this.settleVerdict(tenantId, sg, prev?.extraRuns ?? [], prev?.recheck ?? null, vr.created_by ?? null);
     await this.d.db
       .updateTable('suggestions')
       .where('tenant_id', '=', tenantId)
@@ -1317,9 +1379,14 @@ export class EvalsService {
     const generation = Math.min(SUGGESTION_TASKS_MAX_TOKENS, counts.reduce((a, c) => a + GENERATOR_PROMPT_OVERHEAD_TOKENS + estimateTokens(tools) + Math.min(GENERATOR_MAX_OUTPUT_TOKENS, 1_500 + c * 1_500), 0));
     const history = await this.suiteHistory(tenantId, run.suite_id);
     const faults = runFaults(run);
-    const one = estimateRun({ tasks: n, models: parseJsonColumn<string[]>(run.models) ?? [], modes: parseJsonColumn<Array<'tool' | 'code'>>(run.modes) ?? ['tool'], repeats: run.repeats, claims: true, ...(history ? { history } : {}), ...(faults ? { stressPairs: 0 } : {}) });
-    const runs: RunEstimate = { ...one, attempts: one.attempts * 2, claimCalls: one.claimCalls * 2, perModel: one.perModel.map((m) => ({ ...m, attempts: m.attempts * 2 })), tokens: { agent: one.tokens.agent * 2, judge: one.tokens.judge * 2, claim: one.tokens.claim * 2, total: one.tokens.total * 2 } };
-    return { tasks: n, generationTokens: generation, runs, totalTokens: generation + runs.tokens.total };
+    const models = parseJsonColumn<string[]>(run.models) ?? [];
+    const modes = parseJsonColumn<Array<'tool' | 'code'>>(run.modes) ?? ['tool'];
+    const twice = (e: RunEstimate): RunEstimate => ({ ...e, attempts: e.attempts * 2, claimCalls: e.claimCalls * 2, ...(e.stressAttempts !== undefined ? { stressAttempts: e.stressAttempts * 2 } : {}), perModel: e.perModel.map((m) => ({ ...m, attempts: m.attempts * 2 })), tokens: { agent: e.tokens.agent * 2, judge: e.tokens.judge * 2, claim: e.tokens.claim * 2, total: e.tokens.total * 2 } });
+    const runs = twice(estimateRun({ tasks: n, models, modes, repeats: run.repeats, claims: true, ...(history ? { history } : {}), ...(faults ? { stressPairs: 0 } : {}) }));
+    // worst case: every new task seems to break and is run again on both builds (with each fault, when stress-tested)
+    const recheck = twice(estimateRun({ tasks: n, models, modes, repeats: RECHECK_ATTEMPTS, claims: true, ...(history ? { history } : {}), ...(faults ? { stressPairs: n * faults.length } : {}) }));
+    const totalTokens = generation + runs.tokens.total;
+    return { tasks: n, generationTokens: generation, runs, totalTokens, recheck, maxTotalTokens: totalTokens + recheck.tokens.total };
   }
 
   /**
@@ -1381,9 +1448,9 @@ export class EvalsService {
     const fresh = await this.suggestion(tenantId, id);
     const prev = parseJsonColumn<VerdictDetail>(fresh.verdict_detail);
     const extraRuns = [...(prev?.extraRuns ?? []), { before: before.id, after: after.id }];
-    const detail = await this.computeVerdict(tenantId, fresh, extraRuns);
+    const detail = await this.settleVerdict(tenantId, fresh, extraRuns, prev?.recheck ?? null, createdBy);
     // not verified yet: the runs are kept for verify to use (the result column stays empty until then)
-    const stored: VerdictDetail = detail ?? { version: 1, verdict: 'unclear', diff: null, low: null, high: null, tasks: 0, toolTasks: 0, sameTasks: false, targeted: null, flipped: [], notes: [], extraRuns };
+    const stored: VerdictDetail = detail ?? { version: 1, verdict: 'unclear', diff: null, low: null, high: null, tasks: 0, toolTasks: 0, sameTasks: false, targeted: null, flipped: [], notes: [], extraRuns, ...(prev?.recheck ? { recheck: prev.recheck } : {}) };
     await this.d.db.updateTable('suggestions').where('tenant_id', '=', tenantId).set({ verdict: detail?.verdict ?? fresh.verdict ?? null, verdict_detail: toJsonColumn(stored), updated_at: this.d.clock.now() }).where('id', '=', id).execute();
     return this.suggestion(tenantId, id);
   }
