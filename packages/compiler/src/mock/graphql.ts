@@ -9,6 +9,7 @@
  */
 import {
   execute,
+  getOperationAST,
   GraphQLError,
   getNamedType,
   GraphQLSchema,
@@ -448,6 +449,16 @@ function resolve(ds: Dataset, source: Entity | null, field: GraphQLField<unknown
 /** The dataset seed of a namespace: its seed and the data version (not the query). */
 export function graphqlDatasetSeed(nsSeed: number = DEFAULT_SEED, dv: MockDataVersion = MOCK_DATA_VERSION): number {
   return hashSeed(nsSeed, 'graphql', dv);
+}
+
+/** The operation a GraphQL request runs (`query`, `mutation`, `subscription`); null when it does not parse or name one. */
+export function graphqlOperationType(body: { query?: unknown; operationName?: unknown }): 'query' | 'mutation' | 'subscription' | null {
+  if (typeof body.query !== 'string') return null;
+  try {
+    return getOperationAST(parse(body.query), typeof body.operationName === 'string' ? body.operationName : undefined)?.operation ?? null;
+  } catch {
+    return null;
+  }
 }
 
 export async function handleGraphqlMock(model: GraphqlMockModel, body: { query?: string; variables?: Obj; operationName?: string }, opts: { nsSeed?: number; dv?: MockDataVersion } = {}): Promise<unknown> {

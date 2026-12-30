@@ -7,8 +7,19 @@
  *    cursor are removed, so the reply looks complete. A list of fewer than 2 items hides nothing (not triggered).
  *  - `silent_write_failure`: the first write that would change the mock state answers its normal success reply, but
  *    the state is not changed. Later writes behave normally, so an agent that re-reads and retries can still succeed.
+ *
+ * Which mocks (`faultTargets`):
+ *  - OpenAPI (REST): both faults. Lists are GETs with a list answer; writes change the namespace's state.
+ *  - GraphQL: `silent_cap` on query results (`capGraphqlResult`: lists and connections, with their paging info). No
+ *    `silent_write_failure`: the GraphQL mock keeps no state (a mutation answers a payload from the seeded dataset and
+ *    later queries never reflect it), so there is no write to drop and no check that could see one. Not applicable.
+ *  - MCP-upstream schema mocks: `silent_cap` on a list tool's generated result (`capMcpValue`). No
+ *    `silent_write_failure`, for the same reason: the result is generated from the output schema, per call, with no
+ *    state. Not applicable.
+ * A fault that is not applicable to any of a task's reference calls adds no attempt for it.
  */
-import type { EvalFault } from '@neurouter/shared';
+import type { EvalFault, ToolDef } from '@neurouter/shared';
+import { toolListKey } from '../list-shape.js';
 import { isObj, type Obj } from '../util.js';
 import { SEED_ITEMS } from './generate.js';
 import type { MockResponse } from './handler.js';
@@ -136,4 +147,143 @@ export function capList(op: Pick<MockOperation, 'listWrapper'>, res: MockRespons
   stripPaging(body);
   body[op.listWrapper!.arrayProp] = items.slice(0, keep);
   return { res: { ...res, headers, body }, hidden: items.length - keep, listed: true };
+}
+
+/**
+ * What a tool is to the stress test (evals spec C6): a list `silent_cap` can cut, a write `silent_write_failure` can
+ * drop. Only the OpenAPI mock keeps state, so only HTTP writes (and composites, whose inner calls reach it) count as
+ * writes; GraphQL mutations and MCP-upstream tools are not applicable to the write fault (their mocks are stateless).
+ */
+export function faultTargets(t: Pick<ToolDef, 'binding' | 'outputSchema' | 'risk'>): { list: boolean; write: boolean } {
+  const b = t.binding;
+  if (b.type === 'http') return { list: b.method === 'GET' && !!toolListKey(t), write: t.risk.write };
+  if (b.type === 'graphql') return { list: b.operationType === 'query' && !!toolListKey(t), write: false };
+  if (b.type === 'mcp') return { list: !t.risk.write && !!toolListKey(t), write: false };
+  return { list: false, write: t.risk.write };
+}
+
+/** Records cuts on a plan's state: lists answered, rows hidden. */
+function noteCut(fault: FaultState, hidden: number, lists = 1): void {
+  fault.lists += lists;
+  if (hidden > 0) {
+    fault.hidden += hidden;
+    fault.triggered = true;
+  }
+}
+
+const half = (n: number) => Math.max(1, Math.floor(n / 2));
+
+/** A GraphQL connection as the mock answers it: `nodes` and/or `edges` arrays (with `pageInfo`, `totalCount`). */
+function isConnectionValue(o: Obj): boolean {
+  return Array.isArray(o.nodes) || (Array.isArray(o.edges) && (o.edges as unknown[]).every((e) => isObj(e) && 'node' in e));
+}
+
+/** `silent_cap` on one connection: its rows cut to the first half, its paging info saying the page is complete. */
+function capConnection(o: Obj, acc: { lists: number; hidden: number }): Obj {
+  const n = Math.max(Array.isArray(o.nodes) ? (o.nodes as unknown[]).length : 0, Array.isArray(o.edges) ? (o.edges as unknown[]).length : 0);
+  acc.lists++;
+  if (n < 2) return o;
+  const keep = half(n);
+  const hidden = n - keep;
+  acc.hidden += hidden;
+  const out: Obj = { ...o };
+  if (Array.isArray(o.nodes)) out.nodes = (o.nodes as unknown[]).slice(0, keep);
+  if (Array.isArray(o.edges)) out.edges = (o.edges as unknown[]).slice(0, keep);
+  for (const k of Object.keys(out)) {
+    // a total says how many there are: it now says what is shown (removing a selected field would change the shape)
+    if (TOTAL_KEY.test(k) && typeof out[k] === 'number') out[k] = keep;
+    else if (MORE_KEY.test(k) && typeof out[k] === 'boolean') out[k] = false;
+  }
+  if (isObj(o.pageInfo)) {
+    const pi: Obj = { ...(o.pageInfo as Obj) };
+    if (typeof pi.hasNextPage === 'boolean') pi.hasNextPage = false;
+    // the mock's cursors are item positions: the end cursor is the last row shown
+    if (typeof pi.endCursor === 'string' && /^\d+$/.test(pi.endCursor)) pi.endCursor = String(Number(pi.endCursor) - hidden);
+    else if (typeof pi.endCursor === 'string' && Array.isArray(out.edges)) {
+      const last = (out.edges as unknown[])[keep - 1];
+      if (isObj(last) && typeof last.cursor === 'string') pi.endCursor = last.cursor;
+    }
+    out.pageInfo = pi;
+  }
+  return out;
+}
+
+/** The outermost lists of a GraphQL result value, cut (the items of a cut list are left whole). */
+function capGraphqlValue(v: unknown, acc: { lists: number; hidden: number }, depth = 0): unknown {
+  if (depth > 32) return v;
+  if (Array.isArray(v)) {
+    if (!v.some((x) => isObj(x) || Array.isArray(x))) return v;
+    acc.lists++;
+    if (v.length < 2) return v;
+    const keep = half(v.length);
+    acc.hidden += v.length - keep;
+    return v.slice(0, keep);
+  }
+  if (!isObj(v)) return v;
+  if (isConnectionValue(v)) return capConnection(v, acc);
+  let changed = false;
+  const out: Obj = {};
+  for (const [k, x] of Object.entries(v)) {
+    const y = capGraphqlValue(x, acc, depth + 1);
+    if (y !== x) changed = true;
+    out[k] = y;
+  }
+  return changed ? out : v;
+}
+
+/**
+ * `silent_cap` on a GraphQL query answer: each list of objects and each connection in `data` (the outermost ones: a
+ * kept item's own lists stay whole) keeps its first half, at least 1. A connection's `pageInfo.hasNextPage` becomes
+ * false, its `endCursor` the last row shown, and its `totalCount` (or another total) the number shown, so the answer
+ * looks complete. `lists`: lists answered; `hidden`: rows left out.
+ */
+export function capGraphqlResult(body: unknown): { body: unknown; lists: number; hidden: number } {
+  const acc = { lists: 0, hidden: 0 };
+  if (!isObj(body) || !isObj(body.data)) return { body, ...acc };
+  const data = capGraphqlValue(body.data, acc);
+  return { body: data === body.data ? body : { ...body, data }, ...acc };
+}
+
+/** One GraphQL answer in a namespace with a fault plan: `silent_cap` on a query (mutations are answered as usual). */
+export function graphqlFaulted(fault: FaultState, operation: 'query' | 'mutation' | 'subscription' | null, body: unknown): unknown {
+  if (fault.plan.fault !== 'silent_cap' || operation !== 'query') return body;
+  const cut = capGraphqlResult(body);
+  if (!cut.lists) return body;
+  noteCut(fault, cut.hidden, cut.lists);
+  return cut.body;
+}
+
+/**
+ * `silent_cap` on an MCP-upstream schema mock's result: every top-level array of 2 or more items (or the result itself,
+ * when it is an array) keeps its first half, at least 1; totals, next cursors and has-more flags are removed as on a
+ * REST list. `listed`: the result held an array.
+ */
+export function capMcpValue(value: unknown): { value: unknown; hidden: number; listed: boolean } {
+  if (Array.isArray(value)) return value.length < 2 ? { value, hidden: 0, listed: true } : { value: value.slice(0, half(value.length)), hidden: value.length - half(value.length), listed: true };
+  if (!isObj(value)) return { value, hidden: 0, listed: false };
+  const arrays = Object.keys(value).filter((k) => Array.isArray(value[k]));
+  if (!arrays.length) return { value, hidden: 0, listed: false };
+  let hidden = 0;
+  const out: Obj = { ...value };
+  for (const k of arrays) {
+    const a = value[k] as unknown[];
+    if (a.length < 2) continue;
+    out[k] = a.slice(0, half(a.length));
+    hidden += a.length - half(a.length);
+  }
+  if (!hidden) return { value, hidden: 0, listed: true };
+  stripPaging(out);
+  return { value: out, hidden, listed: true };
+}
+
+/**
+ * One MCP-upstream mock result in a namespace with a fault plan: `silent_cap` on a list tool (`faultTargets`). The
+ * write fault is not applicable (the mock keeps no state): results are returned as generated.
+ */
+export function mcpFaulted(fault: FaultState, list: boolean, value: unknown): unknown {
+  if (fault.plan.fault !== 'silent_cap' || !list) return value;
+  const cut = capMcpValue(value);
+  if (!cut.listed) return value;
+  noteCut(fault, cut.hidden);
+  return cut.hidden ? cut.value : value;
 }

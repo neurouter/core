@@ -6,11 +6,11 @@ import type { JsonSchema } from '@neurouter/shared';
 import { isObj, type Obj } from '../util.js';
 import { echoRequest, generateValue, hashSeed, MOCK_SCALE_PAGE_MAX, mockDataVersionOf, mockScaleOf, seededFaker, type MockDataVersion } from './generate.js';
 import { formBodyToObject, isFormContentType } from './form.js';
-import { handleGraphqlMock } from './graphql.js';
+import { graphqlOperationType, handleGraphqlMock } from './graphql.js';
 import { MATCH_KEYS, objectProps, type MockModel, type MockOperation, type MockResource, type OpenApiMockModel } from './model.js';
 import { asStateStore, DEFAULT_SEED, MockLimitError, mockIdOf, newItem, toMockNs, type MockNs, type MockStateStore, type MockStore } from './store.js';
 import { defsOf, derefSchema, withDefs } from '../openapi/schema.js';
-import { capList, droppingStore, isWriteMethod, type FaultState, type MockFaults } from './faults.js';
+import { capList, droppingStore, graphqlFaulted, isWriteMethod, type FaultState, type MockFaults } from './faults.js';
 
 export interface MockRequest {
   method: string;
@@ -353,7 +353,11 @@ export async function handleMockRequest(model: MockModel, store: MockStateStore 
     // the dataset of the namespace's seed and data version, as the REST mock's collections (P2)
     const ns = toMockNs(namespace);
     const nsSeed = (await asStateStore(store).seedOf?.(ns)) ?? DEFAULT_SEED;
-    return { status: 200, headers: JSON_HEADERS, body: await handleGraphqlMock(model, body as { query?: string; variables?: Obj }, { nsSeed, dv: mockDataVersionOf(ns.name) }) };
+    const answer = await handleGraphqlMock(model, body as { query?: string; variables?: Obj }, { nsSeed, dv: mockDataVersionOf(ns.name) });
+    // evals spec C6: `silent_cap` on a query's lists in a namespace with a plan (none: the answer as it is)
+    const fault = faults?.get(ns);
+    if (fault) return { status: 200, headers: JSON_HEADERS, body: graphqlFaulted(fault, graphqlOperationType(body as { query?: unknown; operationName?: unknown }), answer) };
+    return { status: 200, headers: JSON_HEADERS, body: answer };
   }
 
   let matchedPath = false;

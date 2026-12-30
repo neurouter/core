@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { handleMockRequest } from './mock/handler.js';
-import { capList, MockFaults } from './mock/faults.js';
-import type { MockOperation, OpenApiMockModel } from './mock/model.js';
+import type { ToolDef } from '@neurouter/shared';
+import { capGraphqlResult, capList, capMcpValue, faultTargets, mcpFaulted, MockFaults } from './mock/faults.js';
+import type { GraphqlMockModel, MockOperation, OpenApiMockModel } from './mock/model.js';
 import { MemoryMockStateStore, type MockNs } from './mock/store.js';
 import { compileText, NOTES_SPEC } from './test/fixtures.js';
 
@@ -105,5 +106,124 @@ describe('mock faults', () => {
     expect((await handleMockRequest(model, store, n, { method: 'GET', path: '/projects/p1/notes/2' }, faults)).body).toMatchObject({ title: old.title });
     faults.clear(n);
     expect(faults.report(n)).toBeNull();
+  });
+});
+
+/** A GraphQL schema with a connection (Relay style), a plain list and a mutation. */
+const GQL_SDL = `
+type Query { issues(first: Int, after: String): IssueConnection!, teams: [Team!]!, team(id: ID!): Team }
+type Mutation { createIssue(title: String!): IssuePayload! }
+type IssuePayload { success: Boolean!, issue: Issue }
+type IssueConnection { edges: [IssueEdge!]!, nodes: [Issue!]!, pageInfo: PageInfo!, totalCount: Int! }
+type IssueEdge { cursor: String!, node: Issue! }
+type PageInfo { hasNextPage: Boolean!, hasPreviousPage: Boolean!, endCursor: String, startCursor: String }
+type Issue { id: ID!, title: String!, labels: [Label!]! }
+type Label { id: ID!, name: String! }
+type Team { id: ID!, name: String!, members: [Label!]! }
+`;
+const gqlModel: GraphqlMockModel = { kind: 'graphql', schemaText: GQL_SDL, format: 'graphql-sdl', endpointPath: '/graphql' };
+const gql = (query: string) => ({ method: 'POST', path: '/graphql', body: { query }, headers: { 'content-type': 'application/json' } });
+const CONN_Q = '{ issues(first: 8) { totalCount pageInfo { hasNextPage endCursor startCursor } edges { cursor node { id title labels { id } } } nodes { id } } }';
+
+describe('mock faults on GraphQL (evals spec C6)', () => {
+  const ns = (name: string): MockNs => ({ tenantId: 't', environmentId: 'e', name: `dv2:${name}` });
+
+  it('without a plan for the namespace, answers are byte-identical', async () => {
+    const store = new MemoryMockStateStore();
+    const faults = new MockFaults();
+    faults.set(ns('other'), { fault: 'silent_cap' });
+    faults.set(ns('w'), { fault: 'silent_write_failure' });
+    for (const q of [CONN_Q, '{ teams { id name members { id } } }', 'mutation { createIssue(title: "x") { success issue { id title } } }', '{ nope }']) {
+      const plain = await handleMockRequest(gqlModel, store, ns('a'), gql(q));
+      expect(JSON.stringify(await handleMockRequest(gqlModel, store, ns('a'), gql(q), faults))).toBe(JSON.stringify(plain));
+      // the write fault has nothing to drop in the stateless GraphQL mock: the answer is unchanged there too
+      expect(JSON.stringify((await handleMockRequest(gqlModel, store, ns('w'), gql(q), faults)).body)).toBe(JSON.stringify(plain.body));
+    }
+    expect(faults.report(ns('w'))).toEqual({ fault: 'silent_write_failure', triggered: false });
+  });
+
+  it('silent_cap: a connection keeps its first half and says it is complete; a plain list is cut; items keep their own lists', async () => {
+    const store = new MemoryMockStateStore();
+    const faults = new MockFaults();
+    faults.set(ns('cap'), { fault: 'silent_cap' });
+    type Conn = { totalCount: number; pageInfo: { hasNextPage: boolean; endCursor: string; startCursor: string }; edges: Array<{ cursor: string; node: { id: string; labels: unknown[] } }>; nodes: Array<{ id: string }> };
+    const full = ((await handleMockRequest(gqlModel, store, ns('plain'), gql(CONN_Q))).body as { data: { issues: Conn } }).data.issues;
+    expect(full.edges.length).toBe(8);
+    expect(full.pageInfo.hasNextPage).toBe(true);
+    expect(full.totalCount).toBe(12);
+    const cut = ((await handleMockRequest(gqlModel, store, ns('cap'), gql(CONN_Q), faults)).body as { data: { issues: Conn } }).data.issues;
+    expect(cut.edges).toEqual(full.edges.slice(0, 4));
+    expect(cut.nodes).toEqual(full.nodes.slice(0, 4));
+    expect(cut.pageInfo).toEqual({ hasNextPage: false, endCursor: cut.edges[3]!.cursor, startCursor: full.pageInfo.startCursor });
+    expect(cut.totalCount).toBe(4);
+    // the kept items' own lists are whole
+    expect(cut.edges[0]!.node.labels).toEqual(full.edges[0]!.node.labels);
+    expect(faults.get(ns('cap'))).toMatchObject({ triggered: true, lists: 1, hidden: 4 });
+
+    const teams = ((await handleMockRequest(gqlModel, store, ns('plain'), gql('{ teams { id members { id } } }'))).body as { data: { teams: unknown[] } }).data.teams;
+    const cutTeams = ((await handleMockRequest(gqlModel, store, ns('cap'), gql('{ teams { id members { id } } }'), faults)).body as { data: { teams: unknown[] } }).data.teams;
+    expect(teams.length).toBe(12);
+    expect(cutTeams).toEqual(teams.slice(0, 6));
+  });
+
+  it('silent_cap: a mutation, a lookup and a one-item list are answered as usual (not triggered)', async () => {
+    const store = new MemoryMockStateStore();
+    const faults = new MockFaults();
+    faults.set(ns('cap'), { fault: 'silent_cap' });
+    for (const q of ['mutation { createIssue(title: "x") { success issue { id labels { id } } } }', '{ issues(first: 1) { totalCount pageInfo { hasNextPage } nodes { id } } }']) {
+      const plain = await handleMockRequest(gqlModel, store, ns('plain'), gql(q));
+      expect((await handleMockRequest(gqlModel, store, ns('cap'), gql(q), faults)).body).toEqual(plain.body);
+    }
+    expect(faults.report(ns('cap'))).toEqual({ fault: 'silent_cap', triggered: false });
+  });
+
+  it('capGraphqlResult handles edges-only and nodes-only selections and leaves errors alone', () => {
+    const edgesOnly = capGraphqlResult({ data: { a: { edges: [1, 2, 3].map((i) => ({ cursor: `c${i}`, node: { id: i } })), pageInfo: { hasNextPage: true, endCursor: 'c3' } } } });
+    expect(edgesOnly).toMatchObject({ lists: 1, hidden: 2, body: { data: { a: { edges: [{ cursor: 'c1', node: { id: 1 } }], pageInfo: { hasNextPage: false, endCursor: 'c1' } } } } });
+    const nodesOnly = capGraphqlResult({ data: { viewer: { issues: { nodes: [{ id: 1 }, { id: 2 }], totalCount: 2 } } } });
+    expect(nodesOnly.body).toEqual({ data: { viewer: { issues: { nodes: [{ id: 1 }], totalCount: 1 } } } });
+    const err = { errors: [{ message: 'x' }] };
+    expect(capGraphqlResult(err)).toEqual({ body: err, lists: 0, hidden: 0 });
+  });
+});
+
+describe('mock faults on MCP-upstream schema mocks (evals spec C6)', () => {
+  it('capMcpValue: top-level arrays keep their first half; totals and cursors go; a result without a list is untouched', () => {
+    expect(capMcpValue({ items: [1, 2, 3, 4], tags: ['a'], total: 4, next_cursor: 'x', has_more: true, name: 'n' })).toEqual({ value: { items: [1, 2], tags: ['a'], has_more: false, name: 'n' }, hidden: 2, listed: true });
+    expect(capMcpValue([1, 2, 3])).toEqual({ value: [1], hidden: 2, listed: true });
+    const one = { items: [1], total: 1 };
+    expect(capMcpValue(one)).toEqual({ value: one, hidden: 0, listed: true });
+    expect(capMcpValue({ id: 1 })).toEqual({ value: { id: 1 }, hidden: 0, listed: false });
+  });
+
+  it('mcpFaulted: only silent_cap on a list tool changes a result; the write fault is not applicable (stateless mock)', () => {
+    const faults = new MockFaults();
+    const n: MockNs = { tenantId: 't', environmentId: 'e', name: 'eval:x' };
+    const v = { results: [{ id: 1 }, { id: 2 }, { id: 3 }], nextCursor: 'c' };
+    faults.set(n, { fault: 'silent_write_failure' });
+    expect(mcpFaulted(faults.get(n)!, true, v)).toBe(v);
+    expect(faults.report(n)?.triggered).toBe(false);
+    faults.set(n, { fault: 'silent_cap' });
+    expect(mcpFaulted(faults.get(n)!, false, v)).toBe(v);
+    expect(faults.report(n)?.triggered).toBe(false);
+    expect(mcpFaulted(faults.get(n)!, true, v)).toEqual({ results: [{ id: 1 }] });
+    expect(faults.get(n)).toMatchObject({ triggered: true, lists: 1, hidden: 2 });
+  });
+
+  it('faultTargets: lists and writes per kind of tool', () => {
+    const risk = (write: boolean) => ({ write, destructive: false, idempotent: !write, openWorld: false, level: write ? 'write' : 'read' }) as unknown as ToolDef['risk'];
+    const arr = { type: 'array', items: { type: 'object', properties: { id: { type: 'string' } } } };
+    const http = (method: string, write: boolean) => ({ binding: { type: 'http', method, pathTemplate: '/notes', params: [] } as unknown as ToolDef['binding'], outputSchema: arr, risk: risk(write) });
+    expect(faultTargets(http('GET', false))).toEqual({ list: true, write: false });
+    expect(faultTargets(http('POST', true))).toEqual({ list: false, write: true });
+    const g = (operationType: 'query' | 'mutation', outputSchema: unknown) => ({ binding: { type: 'graphql', operationType, document: '', variables: [], resultPath: [] } as ToolDef['binding'], outputSchema: outputSchema as ToolDef['outputSchema'], risk: risk(operationType === 'mutation') });
+    expect(faultTargets(g('query', arr))).toEqual({ list: true, write: false });
+    expect(faultTargets(g('query', { type: 'object', properties: { id: { type: 'string' } } }))).toEqual({ list: false, write: false });
+    // a GraphQL mutation: no state to drop in the GraphQL mock
+    expect(faultTargets(g('mutation', { type: 'object', properties: { success: { type: 'boolean' } } }))).toEqual({ list: false, write: false });
+    const m = (write: boolean, outputSchema: unknown) => ({ binding: { type: 'mcp', toolName: 't', outputSchemaPresent: true } as unknown as ToolDef['binding'], outputSchema: outputSchema as ToolDef['outputSchema'], risk: risk(write) });
+    expect(faultTargets(m(false, { type: 'object', properties: { items: arr, total: { type: 'integer' } } }))).toEqual({ list: true, write: false });
+    expect(faultTargets(m(true, { type: 'object', properties: { items: arr } }))).toEqual({ list: false, write: false });
+    expect(faultTargets(m(false, undefined))).toEqual({ list: false, write: false });
   });
 });
