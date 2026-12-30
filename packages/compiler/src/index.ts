@@ -48,6 +48,7 @@ export {
   type MockStateStore,
 } from './mock/store.js';
 export { handleMockRequest, applyListQuery, MOCK_PAGING_HEADER, type MockRequest, type MockResponse } from './mock/handler.js';
+export { MockFaults, capList, droppingStore, isWriteMethod, type FaultPlan, type FaultState } from './mock/faults.js';
 export { handleGraphqlMock, graphqlSchemaOf, executableSchema, withoutIncremental } from './mock/graphql.js';
 export { applySeedState, planSeedState, seedStateCollections, SeedStateError, SEED_STATE_SETTINGS, type SeedPlanEntry } from './mock/seed-state.js';
 export { generateValue, seededFaker, hashSeed, stringFits, exampleFits, mockDataVersionOf, withMockDataVersion, MOCK_DATA_VERSION, mockScaleOf, withMockScale, mockScaleSegment, normalizeMockScale, scaledCount, MOCK_SCALE_MAX, MOCK_SCALE_PAGE_MAX, type MockDataVersion, type MockScale } from './mock/generate.js';
