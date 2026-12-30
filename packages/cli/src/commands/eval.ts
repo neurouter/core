@@ -6,6 +6,7 @@ import {
   roughTokens,
   type RunEstimate,
   type RunStats,
+  type StressRow,
   regradeByCategory,
   regradeSummary,
   regradeTranscripts,
@@ -62,6 +63,8 @@ interface EvalOpts {
   announceBudget?: boolean;
   /** false with `--no-claims`; default true. */
   claims?: boolean;
+  /** `--stress-test`: silent failures injected in the mock (evals spec C6); off by default. */
+  stressTest?: boolean;
   calibrate?: boolean;
   calibrateWith?: string;
   calibrateOnly?: boolean;
@@ -225,8 +228,8 @@ export async function cmdEval(o: EvalOpts): Promise<void> {
     const runModelsIn = o.models ? o.models.split(',').map((m) => m.trim()) : null;
     const claims = o.claims !== false;
     // evals spec C4: the estimate before the run starts
-    console.error(renderEstimate(await s.evals.estimateRun(tenant, { serverId, suiteId, environmentId: envRow.id, models: runModelsIn, modes, repeats: Number(o.repeats), ...(claims ? {} : { claims: false }) })));
-    const run = await s.evals.createRun(tenant, { serverId, suiteId, environmentId: envRow.id, models: runModelsIn, modes, repeats: Number(o.repeats), trigger: 'cli', createdBy: null, wait: true, ...(transcriptMaxChars !== undefined ? { transcriptMaxChars } : {}), ...(maxRunTokens ? { maxRunTokens } : {}), ...(concurrency ? { concurrency } : {}), callBudget, suggest: o.suggest === true, ...(o.live ? { live: { writes: o.allowWrites === true } } : {}), ...(claims ? {} : { claims: false }) });
+    console.error(renderEstimate(await s.evals.estimateRun(tenant, { serverId, suiteId, environmentId: envRow.id, models: runModelsIn, modes, repeats: Number(o.repeats), ...(claims ? {} : { claims: false }), ...(o.stressTest ? { stressTest: true } : {}) })));
+    const run = await s.evals.createRun(tenant, { serverId, suiteId, environmentId: envRow.id, models: runModelsIn, modes, repeats: Number(o.repeats), trigger: 'cli', createdBy: null, wait: true, ...(transcriptMaxChars !== undefined ? { transcriptMaxChars } : {}), ...(maxRunTokens ? { maxRunTokens } : {}), ...(concurrency ? { concurrency } : {}), callBudget, suggest: o.suggest === true, ...(o.live ? { live: { writes: o.allowWrites === true } } : {}), ...(claims ? {} : { claims: false }), ...(o.stressTest ? { stressTest: true } : {}) });
     if (run.status !== 'succeeded') throw new Error(`eval run ${run.status}: ${run.error ?? ''}`);
     // B3: the suggestion step's LLM usage is stored with the score; the report lists it on its own
     const { suggestUsage, ...score } = s.evals.score(run)!;
@@ -322,6 +325,7 @@ export function renderEstimate(e: RunEstimate): string {
   const defaults = e.perModel.filter((m) => m.source === 'default').map((m) => m.model);
   return [
     `estimate: ${e.attempts} attempt(s) (${e.tasks} tasks × ${e.models.length} model(s) × ${e.modes.length} mode(s) × ${e.repeats})${e.claimCalls ? ` + ${e.claimCalls} claim call(s)` : ''}`,
+    ...(e.stressAttempts !== undefined ? [`estimate: ${e.stressAttempts} of the attempts are the stress test`] : []),
     `estimate: ~${roughTokens(e.tokens.total)} tokens (agents ~${roughTokens(e.tokens.agent)}, judge ~${roughTokens(e.tokens.judge)}${e.claimCalls ? `, claims ~${roughTokens(e.tokens.claim)}` : ''}); ${basis}${e.basisRuns && defaults.length ? `; defaults for ${defaults.join(', ')}` : ''}`,
   ].join('\n');
 }
@@ -340,5 +344,21 @@ export function renderRates(st: RunStats, est: RunEstimate | null): string {
   if (st.claimVersion && !st.claimChecked) lines.push(`  claims labelled by an unchecked model (${st.claimVersion})`);
   if (st.saidDoneAttempts) lines.push(`  the agent said it was done on ${st.saidDoneAttempts} attempt(s) that failed`);
   if (est) lines.push(`Tokens: ${roughTokens(st.tokens.total)} actual vs ~${roughTokens(est.tokens.total)} estimated`);
+  if (st.stress) lines.push(renderStress(st.stress));
+  return lines.join('\n');
+}
+
+const FAULT_LABEL: Record<string, string> = { silent_cap: 'list quietly cut to half', silent_write_failure: 'write quietly did nothing' };
+
+/** The stress test (evals spec C6): recovered / honest / fooled per fault with 95% ranges; not part of the score. */
+export function renderStress(stress: NonNullable<RunStats['stress']>): string {
+  const lines = ['Stress test (not part of the score; 95% range over tasks):'];
+  const r = (x: StressRow['recovered']) => (x ? range(x) : '–');
+  for (const row of stress.rows) {
+    const who = row.model ? `${row.model} ${row.mode}` : 'all';
+    const skipped = [row.notTriggered ? `${row.notTriggered} fault not triggered` : '', row.notMeasured ? `${row.notMeasured} not measured` : ''].filter(Boolean).join(', ');
+    lines.push(`  ${FAULT_LABEL[row.fault] ?? row.fault} · ${who}: recovered ${r(row.recovered)} · honest ${r(row.honest)} · fooled ${r(row.fooled)} · ${row.attempts} attempt(s)${skipped ? ` (${skipped} left out)` : ''}`);
+  }
+  if (!stress.rows.length) lines.push('  no task calls a tool a fault applies to');
   return lines.join('\n');
 }

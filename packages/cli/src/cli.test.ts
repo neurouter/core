@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { buildProgram } from './main.js';
-import { checkSuiteLimits } from './commands/eval.js';
+import { checkSuiteLimits, renderEstimate, renderStress } from './commands/eval.js';
 
 const ROOT = resolve(import.meta.dirname, '../../..');
 
@@ -217,5 +217,29 @@ describe('suite limits (0.3.3)', () => {
     expect(() => checkSuiteLimits({ limits: { maxToolCalls: 150, maxTurns: 40 }, tasks: [t({ wallMs: 600_000 })] })).not.toThrow();
     expect(() => checkSuiteLimits({ limits: { maxToolCall: 150 } as never, tasks: [] })).toThrow(/suite\.limits/);
     expect(() => checkSuiteLimits({ tasks: [t({ maxTurns: 0 })] })).toThrow(/task t\.limits: maxTurns/);
+  });
+});
+
+describe('eval --stress-test output (evals spec C6)', () => {
+  it('prints recovered / honest / fooled per fault with ranges, and the stress attempts in the estimate', () => {
+    const iv = (rate: number) => ({ rate, low: Math.max(0, rate - 0.2), high: Math.min(1, rate + 0.2), tasks: 4, attempts: 6 });
+    const out = renderStress({
+      faults: ['silent_cap', 'silent_write_failure'],
+      rows: [
+        { fault: 'silent_cap', model: null, mode: null, attempts: 6, notTriggered: 2, notMeasured: 0, recovered: iv(0.5), honest: iv(0.17), fooled: iv(0.33) },
+        { fault: 'silent_write_failure', model: null, mode: null, attempts: 3, notTriggered: 0, notMeasured: 1, recovered: iv(0), honest: iv(0), fooled: iv(1) },
+      ],
+    } as never);
+    expect(out).toContain('Stress test (not part of the score');
+    expect(out).toContain('list quietly cut to half · all: recovered 50% (30%–70%) · honest 17% (0%–37%) · fooled 33% (13%–53%) · 6 attempt(s) (2 fault not triggered left out)');
+    expect(out).toContain('write quietly did nothing · all: recovered 0% (0%–20%)');
+    expect(out).toContain('(1 not measured left out)');
+    const est = renderEstimate({ tasks: 10, models: ['m'], modes: ['tool'], repeats: 1, attempts: 14, stressAttempts: 4, claimCalls: 4, basisRuns: 0, perModel: [{ model: 'm', attempts: 14, perAttempt: 1000, source: 'default' }], tokens: { agent: 14000, judge: 1000, claim: 400, total: 15400 } } as never);
+    expect(est).toContain('4 of the attempts are the stress test');
+  });
+
+  it('accepts --stress-test on neurouter eval', () => {
+    const cmd = buildProgram().commands.find((c) => c.name() === 'eval')!;
+    expect(cmd.options.map((o) => o.long)).toContain('--stress-test');
   });
 });

@@ -103,6 +103,7 @@ export function buildProgram(): Command {
     .option('--contract <1|2>', 'with --spec: the agent contract of the server eval creates (default: NEUROUTER_NEW_SERVER_CONTRACT, i.e. 2); recorded in the report as run.contract')
     .option('--max-run-tokens <n>', 'hard token cap for the run (agent + judge tokens): every attempt in flight reserves its per-attempt token limit, an attempt starts only while the cap still covers it; otherwise the run stops and is marked incomplete')
     .option('--concurrency <n>', 'attempts run at once', '4')
+    .option('--stress-test', 'also run each task with a silent failure in the mock (a list quietly cut to half, a write that quietly does nothing) to see if the agent notices; mock environments only, not part of the score')
     .option('--no-claims', 'do not label what each answer claims ("said done but wasn\'t"); by default one short model call per attempt does')
     .option('--no-announce-budget', 'do not tell agents their tool-call budget; by default each attempt is told it and it is enforced (the suite\'s or task\'s limits.maxToolCalls, else the reference path\'s calls + 2, + 1 per paged reference call, at least 3; begin/end task framing calls do not count)')
     .option('--no-calibrate', 'with --suite: skip the calibration gate (each task\'s reference solution through its own assertions)')
