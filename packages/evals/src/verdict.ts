@@ -4,10 +4,18 @@
  *    attempt before fails every attempt now;
  *  - Made it worse: the range is below 0, or such a task broke;
  *  - Not clear yet: anything else.
+ * A task that seems to break is run again first (`recheckTasks`): `RECHECK_ATTEMPTS` more attempts per model and mode on
+ * the build before and on the build after. It counts as broken only if it still passed every attempt before and failed
+ * every attempt after, all attempts included, and the result is computed again with them. A flaky task (one that passes
+ * some of the time on both builds) rarely fails 3 attempts in a row on one build and passes 3 on the other; it almost
+ * never does so over 7 and 7.
  * A suite that is not split is judged on the tasks the fix came from, and says so.
  */
 import type { SuggestionVerdict } from '@neurouter/shared';
 import { pairedDiff, type RateItem, type StatsOptions } from './stats.js';
+
+/** Extra attempts per model and mode, on each build, for a task that seems to break before it counts as broken. */
+export const RECHECK_ATTEMPTS = 4;
 
 /** Below this many unseen tasks using the changed tools, the result says how few there were (and offers more). */
 export const MIN_TOOL_TASKS = 5;
@@ -43,6 +51,20 @@ export interface VerdictDetail {
   notes: string[];
   /** Runs of tasks generated for this suggestion: their before (published build) and after (temporary build) runs. */
   extraRuns?: Array<{ before: string; after: string }>;
+  /** Tasks that seemed to break and were run again before the result was decided. */
+  recheck?: VerdictRecheck;
+}
+
+/** The re-run of tasks that seemed to break (`suggestions.verdict_detail.recheck`). */
+export interface VerdictRecheck {
+  /** Extra attempts per model and mode on each build. */
+  attempts: number;
+  /** The re-runs: `before` on the published build, `after` on the suggestion's temporary build. */
+  runs: Array<{ before: string; after: string; tasks: string[] }>;
+  /** Each re-run task's judged units, over all attempts: passed / attempts before and after, and whether it broke. */
+  tasks: Array<{ task: string; before: { passed: number; attempts: number }; after: { passed: number; attempts: number }; broke: boolean }>;
+  /** Why a re-run could not be made (the result is then decided without it). */
+  error?: string;
 }
 
 export interface VerdictInput extends StatsOptions {
@@ -55,6 +77,8 @@ export interface VerdictInput extends StatsOptions {
   toolTasks: number;
   /** The task a unit belongs to (units of stress-test attempts are `<task>@<fault>`); default: the unit itself. */
   taskOf?: (unit: string) => string;
+  /** Tasks already run again (their extra attempts are in `before` and `after`): reported in `recheck.tasks`. */
+  rechecked?: readonly string[];
 }
 
 function perUnit(items: readonly RateItem[]): Map<string, { s: number; n: number }> {
@@ -76,6 +100,15 @@ export function toolTasksNote(n: number, tools: number): string | null {
 }
 
 export const SAME_TASKS_NOTE = 'tested on the same tasks the fix came from';
+
+/**
+ * The tasks to run again before the result is final: those of judged units that passed every attempt before and fail
+ * every attempt after, not run again yet.
+ */
+export function recheckTasks(d: Pick<VerdictDetail, 'flipped'>, done: Iterable<string> = [], taskOf: (unit: string) => string = (u) => u): string[] {
+  const seen = new Set(done);
+  return [...new Set(d.flipped.filter((f) => f.broke).map((f) => taskOf(f.task)))].filter((t) => !seen.has(t));
+}
 
 export function verifyVerdict(o: VerdictInput & { tools?: number }): VerdictDetail {
   const taskOf = o.taskOf ?? ((u: string) => u);
@@ -101,6 +134,21 @@ export function verifyVerdict(o: VerdictInput & { tools?: number }): VerdictDeta
     const n = toolTasksNote(o.toolTasks, o.tools ?? 1);
     if (n) notes.push(n);
   }
+  const rechecked = new Set(o.rechecked ?? []);
+  const recheck: VerdictRecheck | null = rechecked.size
+    ? {
+        attempts: RECHECK_ATTEMPTS,
+        runs: [],
+        tasks: [...b.keys()]
+          .filter((u) => rechecked.has(taskOf(u)) && a.has(u))
+          .sort()
+          .map((u) => {
+            const x = b.get(u)!;
+            const y = a.get(u)!;
+            return { task: u, before: { passed: x.s, attempts: x.n }, after: { passed: y.s, attempts: y.n }, broke: x.s === x.n && y.s === 0 };
+          }),
+      }
+    : null;
   return {
     version: 1,
     verdict,
@@ -113,5 +161,6 @@ export function verifyVerdict(o: VerdictInput & { tools?: number }): VerdictDeta
     targeted: targetedRun.length ? { fixed, total: targetedRun.length } : null,
     flipped,
     notes,
+    ...(recheck ? { recheck } : {}),
   };
 }

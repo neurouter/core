@@ -466,6 +466,21 @@ export const VerdictDetail = z.object({
   notes: z.array(z.string()),
   /** Runs of the test tasks generated for this suggestion (before: published build; after: the suggestion's build). */
   extraRuns: z.array(z.object({ before: Id, after: Id })).optional(),
+  /**
+   * Held-out tasks that seemed to break (passed every attempt before, failed every attempt after) were run again before
+   * the result was decided: `attempts` more per model and mode on each build. A task counts as broken only if it still
+   * passed every attempt before and failed every attempt after, all attempts included.
+   */
+  recheck: z
+    .object({
+      attempts: z.number().int(),
+      /** The re-runs: `before` on the published build, `after` on the suggestion's temporary build. */
+      runs: z.array(z.object({ before: Id, after: Id, tasks: z.array(z.string()) })),
+      tasks: z.array(z.object({ task: z.string(), before: z.object({ passed: z.number().int(), attempts: z.number().int() }), after: z.object({ passed: z.number().int(), attempts: z.number().int() }), broke: z.boolean() })),
+      /** Why the re-run could not be made (the result was then decided without it). */
+      error: z.string().optional(),
+    })
+    .optional(),
 });
 export type VerdictDetail = z.infer<typeof VerdictDetail>;
 
@@ -478,6 +493,13 @@ export const SuggestionTasksEstimate = z.object({
   /** Running the new tasks on the published build and on the suggestion's temporary build (two runs). */
   runs: RunEstimate,
   totalTokens: z.number().int(),
+  /**
+   * The worst case of the extra runs a result may need: every new task seems to break and is run again (4 more
+   * attempts per model and mode on each build). Usually none are needed. Not in `totalTokens`.
+   */
+  recheck: RunEstimate.optional(),
+  /** `totalTokens` plus the worst-case re-run. */
+  maxTotalTokens: z.number().int().optional(),
 });
 export type SuggestionTasksEstimate = z.infer<typeof SuggestionTasksEstimate>;
 
