@@ -21,3 +21,6 @@ export * from './migrate.js';
 export * from './regrade.js';
 export * from './mockscale.js';
 export * from './trips.js';
+export * from './claim.js';
+export * from './stats.js';
+export * from './estimate.js';
