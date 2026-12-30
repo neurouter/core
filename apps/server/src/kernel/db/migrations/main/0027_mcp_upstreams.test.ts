@@ -71,7 +71,7 @@ async function runScenario(db: AnyDb, ctx: MigrationContext) {
   for (const t of ['upstream_auth_servers', 'upstream_oauth_clients', 'upstream_mcp_states', 'upstream_mcp_sessions']) expect(await db.selectFrom(t).selectAll().execute()).toEqual([]);
 
   // later migrations first
-  for (const later of ['0029_eval_honest', '0028_admin_mcp']) {
+  for (const later of ['0030_eval_heldout', '0029_eval_honest', '0028_admin_mcp']) {
     const r = await migrator(db, ctx).migrateDown();
     if (r.error) throw r.error;
     expect((r.results ?? []).map((x) => x.migrationName)).toEqual([later]);
