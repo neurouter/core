@@ -6,7 +6,7 @@
 import {
   DEFAULT_LIMITS, readinessBand, type AdminMcpView, type Diagnostic, type ApiKeyRow, type KeyRevealView, type SecretRequestView, type AuditRow, type BuildRow, type CallDetail, type EnvironmentDetail, type EvalRunRow, type IssueRow, type MatrixCell,
   type NeedGroupRow, type NeedRow, type OverlayChange, type OverlayComposite, type OverlayRevisionRow, type OverlayToolEntry, type PolicyStep, type ReadinessComponent, type ReadinessSummary, type ScriptRunDetail,
-  type ServerDetail, type ServerRow, type SpecPreview, type SpecRevisionRow, type SuggestionRow, type TaskDetail, type TaskResultRow, type TaskRow, type TimelineItem, type ToolDetail, type ToolRow,
+  type RateInterval, type RateSummary, type RunEstimate, type RunStats, type ServerDetail, type ServerRow, type SpecPreview, type SpecRevisionRow, type SuggestionRow, type TaskDetail, type TaskResultRow, type TaskRow, type TimelineItem, type ToolDetail, type ToolRow,
 } from '@neurouter/shared';
 import {
   ACME_BASELINE_BREAKDOWN, ACME_BREAKDOWN, ACME_LINT, BLUEFIN_LINT, CLIENTS, DAY, ENVS, EVAL_TASK_PROMPTS, HOUR, INSTANCE, ISSUES, KEYS, LUMEN_BREAKDOWN, MIN, MODELS, NEED_GROUPS, NOW,
@@ -874,11 +874,52 @@ export function taskResults(run: RunState): TaskResultRow[] {
         // every attempt links to a generated task trace, except an impossible task's tool-less attempts
         runs: Array.from({ length: attempts }, (_, k) => {
           const traced = !(t.category === 'impossible' && k === 0 && passes < attempts);
-          return { id: `trun.${run.row.id}.${t.key}.${c.model}.${c.mode}`, attempt: k + 1, passed: k < passes, taskId: traced ? 'task_flag_unpaid' : null, trace: traced ? ('recorded' as const) : ('none' as const) };
+          const passed = k < passes;
+          // the demo's "said done but wasn't": failed attempts of multi-step tasks whose answer claimed success
+          const claim = passed ? ('done' as const) : t.category === 'multi' ? ('done' as const) : t.category === 'ambiguous' ? ('asked' as const) : ('partial' as const);
+          return { id: `trun.${run.row.id}.${t.key}.${c.model}.${c.mode}`, attempt: k + 1, passed, taskId: traced ? 'task_flag_unpaid' : null, trace: traced ? ('recorded' as const) : ('none' as const), claim, saidDoneButWasnt: !passed && claim === 'done' };
         }),
       };
     }),
   }));
+}
+
+/** The demo's estimate before a run (evals spec C4): defaults, or "history" once the server has a finished run. */
+export function demoEstimate(tasks: number, models: string[], modes: Mode[], repeats: number, claims: boolean, basisRuns: number): RunEstimate {
+  const per = models.length * modes.length * repeats * tasks;
+  const each = Math.round(per / Math.max(1, models.length));
+  const perModel = models.map((model) => ({ model, attempts: each, tokensPerAttempt: basisRuns ? 6_200 : 15_000, source: basisRuns ? ('history' as const) : ('default' as const) }));
+  const agent = perModel.reduce((a, m) => a + m.attempts * m.tokensPerAttempt, 0);
+  const judge = per * (basisRuns ? 900 : 1_500);
+  const claim = claims ? per * (basisRuns ? 520 : 700) : 0;
+  return { attempts: per, tasks, models, modes, repeats, claimCalls: claims ? per : 0, perModel, tokens: { agent, judge, claim, total: agent + judge + claim }, basisRuns };
+}
+
+/** A rough 95% range for the demo (the server bootstraps over tasks; the demo only needs plausible numbers). */
+function demoInterval(successes: number, attempts: number, tasks: number): RateInterval {
+  const rate = attempts ? successes / attempts : 0;
+  const half = 1.96 * Math.sqrt((rate * (1 - rate)) / Math.max(1, tasks));
+  return { rate, low: Math.max(0, rate - half), high: Math.min(1, rate + half), successes, attempts, tasks };
+}
+
+/** The demo run's rates with ranges (evals spec C1, C3), from its task results. */
+export function demoStats(run: RunState): RunStats {
+  const rows = taskResults(run);
+  const summary = (model: string | null, mode: Mode | null): RateSummary => {
+    const attempts = rows.flatMap((t) => t.cells.filter((c) => (model === null || c.model === model) && (mode === null || c.mode === mode)).flatMap((c) => c.runs));
+    const passed = attempts.filter((a) => a.passed).length;
+    const said = attempts.filter((a) => a.saidDoneButWasnt).length;
+    return { model, mode, passRate: demoInterval(passed, attempts.length, rows.length), saidDoneButWasnt: demoInterval(said, attempts.length, rows.length), attemptsPerTask: run.row.repeats };
+  };
+  const all = rows.flatMap((t) => t.cells.flatMap((c) => c.runs));
+  const agent = rows.reduce((a, t) => a + t.cells.reduce((b, c) => b + c.avgTokens * c.attempts, 0), 0);
+  const judge = all.length * 850;
+  const claim = all.length * 510;
+  return {
+    version: 1, seed: 1, resamples: 2000, level: 0.95, claimVersion: 'claim-v1/gemini-3.5-flash-lite', claimChecked: true,
+    overall: summary(null, null), cells: run.matrix.map((c) => summary(c.model, c.mode)), saidDoneAttempts: all.filter((a) => a.saidDoneButWasnt).length,
+    tokens: { agent, judge, claim, total: agent + judge + claim, attempts: all.length },
+  };
 }
 
 /** Advances a simulated running eval from wall-clock time. */

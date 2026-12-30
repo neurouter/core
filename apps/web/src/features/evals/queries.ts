@@ -10,6 +10,8 @@ export const evalKeys = {
   compare: (base: string, head: string) => ['evals', 'compare', base, head] as const,
   suites: (serverId: string) => ['evals', 'suites', serverId] as const,
   taskRun: (runId: string, taskRunId: string) => ['evals', 'run', runId, 'task-run', taskRunId] as const,
+  suite: (id: string) => ['evals', 'suite', id] as const,
+  estimate: (body: EvalRunCreate) => ['evals', 'estimate', body] as const,
 };
 
 export const runsQuery = (f: { serverId?: string } = {}) =>
@@ -32,6 +34,11 @@ export const suggestionSearchQuery = (f: { serverId?: string; toolName?: string;
 
 export const compareQuery = (base: string, head: string) => queryOptions({ queryKey: evalKeys.compare(base, head), queryFn: ({ signal }) => apiFetch(api.evals.compare, { query: { base, head }, signal }) });
 export const suitesQuery = (serverId: string) => queryOptions({ queryKey: evalKeys.suites(serverId), queryFn: ({ signal }) => apiFetch(api.evals.suites, { params: { id: serverId }, signal }) });
+/** A suite with its tasks (and each task's calibration: why a rejected task is not run). */
+export const suiteQuery = (id: string) => queryOptions({ queryKey: evalKeys.suite(id), queryFn: ({ signal }) => apiFetch(api.evals.suite, { params: { id }, signal }) });
+/** What a run would cost before it starts (evals spec C4): attempts and tokens; nothing is started. */
+export const estimateQuery = (body: EvalRunCreate) =>
+  queryOptions({ queryKey: evalKeys.estimate(body), queryFn: ({ signal }) => apiFetch(api.evals.estimateRun, { body, signal }), placeholderData: keepPreviousData, staleTime: 30_000, retry: false });
 export const taskRunQuery = (runId: string, taskRunId: string) => queryOptions({ queryKey: evalKeys.taskRun(runId, taskRunId), queryFn: ({ signal }) => apiFetch(api.evals.taskRun, { params: { id: runId, taskRunId }, signal }) });
 
 /**

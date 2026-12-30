@@ -20,7 +20,8 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Label } from '@/components/ui/label';
 import { Progress } from '@/components/ui/progress';
 import { environmentsQuery } from '@/features/environments/queries';
-import { runStartError, runsQuery, suitesQuery, useCreateRun } from '@/features/evals/queries';
+import { estimateQuery, runStartError, runsQuery, suitesQuery, useCreateRun } from '@/features/evals/queries';
+import { EstimateLine } from '@/features/evals/rates';
 import { formatScoreDelta } from '@/features/readiness/score';
 import { ScoreBadge } from '@/features/readiness/score-ring';
 import { serversQuery } from '@/features/servers/queries';
@@ -162,10 +163,10 @@ function NewRunDialog({ defaultServer, onClose }: { defaultServer?: string | und
   const realApi = envList.find((e) => e.id === envId)?.isMock === false;
   const suiteList = suites.data?.items ?? [];
   const suiteId = suite || suiteList.find((s) => s.status === 'frozen')?.id || suiteList[0]?.id || '';
-  const taskCount = suiteList.find((s) => s.id === suiteId)?.taskCount ?? 40;
   const MODEL_LIST = availableModels(settings.data);
   const models = picked ?? MODEL_LIST.slice(0, 1);
-  const calls = taskCount * models.length * modes.length * repeats;
+  // evals spec C4: the estimate before the run starts (attempts and tokens, from the suite's last runs)
+  const estimate = useQuery({ ...estimateQuery({ serverId: sid, ...(envId ? { environmentId: envId } : {}), ...(suiteId ? { suiteId } : {}), models, modes, repeats }), enabled: !!sid && !!models.length && !!modes.length && me.features.evals });
   if (!me.features.evals)
     return (
       <Dialog open onOpenChange={(o) => !o && onClose()}>
@@ -189,7 +190,9 @@ function NewRunDialog({ defaultServer, onClose }: { defaultServer?: string | und
       <DialogContent className="sm:max-w-lg">
         <DialogHeader>
           <DialogTitle>New eval run</DialogTitle>
-          <DialogDescription>~{calls.toLocaleString()} model conversations on your own API key.</DialogDescription>
+          <DialogDescription>
+            <EstimateLine estimate={estimate.data} pending={estimate.isPending} />
+          </DialogDescription>
         </DialogHeader>
         <form
           id="new-run"

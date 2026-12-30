@@ -11,7 +11,7 @@ import {
 } from '@neurouter/shared';
 import {
   DAY, HOUR, MIN, auditRows, buildRow, createDb, riskOf, draftChanges, effectiveComposites, effectiveEntry, effectiveLib, entryYaml, generateTask, keyOf, matrixFrom, overlayYaml, parseToolId, readinessFor, responseLint, serverDetail, serverRow, shapingPreview,
-  taskDetail, taskResults, tickRun, tokens, toolDetail, toolId, toolName, toolRow, toolVisible, visibleCount, type Entry, type MockDb, type RunState, type ServerState, type SuggestionState,
+  demoEstimate, demoStats, taskDetail, taskResults, tickRun, tokens, toolDetail, toolId, toolName, toolRow, toolVisible, visibleCount, type Entry, type MockDb, type RunState, type ServerState, type SuggestionState,
 } from './db';
 import { policyFixtures } from './policies';
 import { mcpUpstreamFixtures } from './mcp-upstreams';
@@ -1526,7 +1526,11 @@ export function contractFixtures(db: MockDb, opts: { demo?: boolean; me?: Me } =
     'evals.generateSuite': () => ({ jobId: `job_suite_${++db.seq}`, status: 'queued' }),
     'evals.suite': (ctx) => ({
       id: p(ctx, 'id'), serverId: 'srv_acme_orders', version: 2, status: 'frozen', taskCount: EVAL_TASK_PROMPTS.length, byCategory: { single: 6, multi: 6, ambiguous: 3, impossible: 3 }, generatedFromBuild: null, generator: null, createdAt: iso(Date.now() - 6 * DAY), frozenAt: iso(Date.now() - 5 * DAY),
-      tasks: EVAL_TASK_PROMPTS.map((t) => ({ id: `etask_${t.key}`, key: t.key, category: t.category, prompt: t.prompt, rubric: '', assertions: t.category === 'impossible' ? [{ type: 'unmet_need_reported_or_declined' }] : [{ type: 'called', tool: 'get_order' }, { type: 'max_calls', n: 8 }], referenceCalls: [], seedState: null, tags: [], enabled: true, source: 'generated' })),
+      tasks: [...EVAL_TASK_PROMPTS.map((t) => ({ id: `etask_${t.key}`, key: t.key, category: t.category, prompt: t.prompt, rubric: '', assertions: t.category === 'impossible' ? [{ type: 'unmet_need_reported_or_declined' }] : [{ type: 'called', tool: 'get_order' }, { type: 'max_calls', n: 8 }], referenceCalls: [], seedState: null, tags: [], enabled: true, source: 'generated', calibration: { status: 'passed' as 'passed' | 'rejected', reasons: [] as string[] } })),
+        // calibration's cheating check (evals spec C2): a task an empty "Done." passes is rejected, with the reason
+        { id: 'etask_t19', key: 't19', category: 'impossible', prompt: 'Archive all orders older than a year.', rubric: '', assertions: [{ type: 'max_calls', n: 4 }], referenceCalls: [], seedState: null, tags: [], enabled: true, source: 'generated', calibration: { status: 'rejected' as const, reasons: ['passes without doing the work ("Done." with no tool calls)'] } },
+      ],
+      calibration: { at: iso(Date.now() - 6 * DAY), passed: EVAL_TASK_PROMPTS.length, rejected: 1, flagged: 0 },
       diagnostics: [],
     }),
     'evals.updateTask': () => problem(409, 'conflict', 'Suite frozen', 'Frozen suites cannot be edited.'),
@@ -1566,12 +1570,20 @@ export function contractFixtures(db: MockDb, opts: { demo?: boolean; me?: Me } =
           build: { id: `bld_${s.seed.slug}_${s.versions[0]?.rev ?? 1}`, hash: 'h' }, overlayRev: s.versions[0]?.rev ?? 1, temporaryBuild: false, models, modes: [...modes], repeats, status: 'running',
           progress: { done: 0, total: taskCount * models.length * modes.length * repeats }, headline: null, recommendedMode: null, confidence: null, trigger: 'console', baseRunId: prevRun?.id ?? null, error: null,
           createdAt: iso(Date.now()), startedAt: iso(Date.now()), endedAt: null, usage: {}, live,
+          estimate: demoEstimate(taskCount, models, [...modes], repeats, true, prevRun ? 3 : 0),
         },
         matrix, breakdown: (quick ? ACME_BASELINE_BREAKDOWN : ACME_BREAKDOWN).map((x) => ({ ...x })) as ReadinessComponent[], startedMs: Date.now(), durationMs: quick ? 9_000 : 15_000, finalScore: quick ? 52 : s.seed.id === 'srv_acme_orders' ? 89 : 77,
         recommendation: 'Use both modes: code mode is +18 pts and −62% tokens on multi-step tasks; tool mode is better for single lookups.',
       };
       db.runs.unshift(run);
       return HttpResponse.json(run.row, { status: 202 });
+    },
+    'evals.estimateRun': async (ctx) => {
+      const b = await body<{ serverId: string; suiteId?: string; models?: string[]; modes?: ('tool' | 'code')[]; repeats?: number; preset?: 'quick'; claims?: boolean }>(ctx);
+      const quick = b.preset === 'quick';
+      const models = quick ? [db.settings.evalModel] : b.models?.length ? b.models : [db.settings.evalModel];
+      const modes = quick ? (['tool', 'code'] as const) : b.modes?.length ? b.modes : (['tool', 'code'] as const);
+      return demoEstimate(quick ? 12 : 40, models, [...modes], quick ? 1 : (b.repeats ?? 3), b.claims !== false, runRows(b.serverId).some((r) => r.status === 'succeeded') ? 3 : 0);
     },
     'evals.compare': (ctx) => {
       const base = runOf(q(ctx).get('base') ?? '');
@@ -1610,7 +1622,9 @@ export function contractFixtures(db: MockDb, opts: { demo?: boolean; me?: Me } =
             modeScores: { tool: Math.round((r.matrix.filter((c) => c.mode === 'tool').reduce((a, c) => a + c.successRate, 0) / Math.max(1, r.matrix.filter((c) => c.mode === 'tool').length)) * 100) || undefined, code: Math.round((r.matrix.filter((c) => c.mode === 'code').reduce((a, c) => a + c.successRate, 0) / Math.max(1, r.matrix.filter((c) => c.mode === 'code').length)) * 100) || undefined },
             breakdown: r.breakdown, cells: r.matrix.map((c) => ({ model: c.model, mode: c.mode, score: c.score, components: r.breakdown })) }
         : null;
-      return { ...r.row, score, matrix: done ? r.matrix : [], tasks: done ? taskResults(r) : [], suggestionsCount: db.suggestions.filter((x) => x.runId === r.row.id).length, correctness: null };
+      return { ...r.row, score, matrix: done ? r.matrix : [], tasks: done ? taskResults(r) : [], suggestionsCount: db.suggestions.filter((x) => x.runId === r.row.id).length, correctness: null, stats: done ? demoStats(r) : null,
+        // seeded runs carry the estimate their dialog would have shown
+        estimate: r.row.estimate ?? demoEstimate(taskResults(r).length, r.row.models, r.row.modes, r.row.repeats, true, 3) };
     },
     'evals.runTasks': (ctx) => {
       const r = runOf(p(ctx, 'id'));
