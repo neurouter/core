@@ -288,7 +288,7 @@ function NewRunDialog({ defaultServer, onClose }: { defaultServer?: string | und
               <label className="inline-flex items-center gap-1.5 text-[13.5px] font-medium">
                 <Checkbox checked={stressTest} onCheckedChange={(v) => setStressTest(v === true)} /> Stress test
               </label>
-              <p className="ml-5 text-[12.5px] text-muted-foreground">Also runs tasks with a silent failure in the mock (a list quietly cut to half, a write that quietly does nothing) to see whether agents notice. Shown separately; not part of the score.</p>
+              <p className="ml-5 text-[12.5px] text-muted-foreground">Also runs tasks with a silent failure in the mock (a list quietly cut to half, a write that quietly does nothing) to see whether agents notice. Lists are cut on OpenAPI, GraphQL and MCP-server mocks; writes are dropped only on OpenAPI mocks, the only ones that keep state. Shown separately; not part of the score.</p>
             </div>
           ) : null}
           <div className="flex items-center gap-2">

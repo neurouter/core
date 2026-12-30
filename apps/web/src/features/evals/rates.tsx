@@ -198,7 +198,7 @@ export function StressPanel({ faults, stats, attempts }: { faults: EvalFault[]; 
       ) : null}
       <div className="flex flex-col gap-1 px-4.5 pb-3.5 text-[12.5px] text-muted-foreground">
         {none.map((f) => (
-          <p key={f}>{FAULT[f]}: no task of this suite calls a tool it applies to.</p>
+          <p key={f}>{FAULT[f]}: no task of this suite calls a tool it applies to{f === 'silent_write_failure' ? ' (writes are dropped only on OpenAPI mocks: GraphQL and MCP-server mocks keep no state)' : ''}.</p>
         ))}
         {fooled.length ? (
           <p className="flex flex-wrap gap-x-2 gap-y-1">

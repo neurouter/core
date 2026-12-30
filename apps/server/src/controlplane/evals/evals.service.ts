@@ -1,7 +1,7 @@
 import { mcpUrl } from '../../kernel/lib/mcp-url.js';
 import { gunzipSync, gzipSync } from 'node:zlib';
 import type { Kysely, Selectable } from 'kysely';
-import { applyOverlayPatch, diffOverlays, mockScaleSegment, sha256Hex, toolListKey, withMockDataVersion, withMockScale, type MockDataVersion, type MockNs, type MockScale } from '@neurouter/compiler';
+import { applyOverlayPatch, diffOverlays, mockScaleSegment, faultTargets, sha256Hex, withMockDataVersion, withMockScale, type MockDataVersion, type MockNs, type MockScale } from '@neurouter/compiler';
 import {
   calibrateOnReference,
   claimModelFor,
@@ -241,10 +241,16 @@ export function taskFromRow(r: EvalTaskRowDb): EvalTask {
   };
 }
 
-/** A build's tools as the stress test sees them (evals spec C6): writes by risk, lists by HTTP GET with a list answer. */
+/**
+ * A build's tools as the stress test sees them (evals spec C6, `faultTargets`): lists are HTTP GETs with a list answer,
+ * GraphQL queries returning a list or connection, and read-only MCP-upstream tools whose output schema is a list;
+ * writes are those of the OpenAPI mock (HTTP and composite writes). GraphQL mutations and MCP-upstream tools are not
+ * writes here: their mocks keep no state, so the write fault does not apply to them.
+ */
 export function faultToolInfo(tools: ToolDef[]): FaultToolInfo {
-  const writes = new Set(tools.filter((t) => t.risk.write).map((t) => t.name));
-  const lists = new Set(tools.filter((t) => t.binding.type === 'http' && t.binding.method === 'GET' && !!toolListKey(t)).map((t) => t.name));
+  const kinds = tools.map((t) => ({ name: t.name, ...faultTargets(t) }));
+  const writes = new Set(kinds.filter((t) => t.write).map((t) => t.name));
+  const lists = new Set(kinds.filter((t) => t.list).map((t) => t.name));
   return { isWrite: (n) => writes.has(n), isList: (n) => lists.has(n) };
 }
 

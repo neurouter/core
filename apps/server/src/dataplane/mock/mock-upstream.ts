@@ -1,4 +1,4 @@
-import { handleMockRequest, MemoryMockStateStore, MockFaults, type MockModel, type MockStateStore } from '@neurouter/compiler';
+import { handleMockRequest, mcpFaulted, MemoryMockStateStore, MockFaults, type MockModel, type MockNs, type MockStateStore } from '@neurouter/compiler';
 import type { MockUpstream } from '../http/invoker.js';
 
 /**
@@ -10,7 +10,11 @@ import type { MockUpstream } from '../http/invoker.js';
  */
 export class InProcessMock implements MockUpstream {
   readonly store: MockStateStore;
-  /** Stress-test fault plans per eval attempt namespace (evals spec C6); a namespace without one is answered as usual. */
+  /**
+   * Stress-test fault plans per eval attempt namespace (evals spec C6); a namespace without one is answered as usual.
+   * In memory: the eval runner reaches the mock of its own process over loopback, so an attempt's calls are answered by
+   * the instance that set its plan, however many instances there are.
+   */
   readonly faults = new MockFaults();
   private readonly latencyMs: number;
 
@@ -24,5 +28,10 @@ export class InProcessMock implements MockUpstream {
     if (this.latencyMs > 0) await new Promise((r) => setTimeout(r, this.latencyMs));
     const q: Record<string, string | string[] | undefined> = req.query;
     return handleMockRequest(req.mockModel as MockModel, this.store, req.ns, { method: req.method, path: req.path, query: q, body: req.body, headers: req.headers }, this.faults.size ? this.faults : undefined);
+  }
+
+  mcpResult(ns: MockNs, list: boolean, value: unknown): unknown {
+    const fault = this.faults.size ? this.faults.get(ns) : undefined;
+    return fault ? mcpFaulted(fault, list, value) : value;
   }
 }

@@ -1,5 +1,5 @@
 import type { ApprovalRequirement } from '@neurouter/shared/policy';
-import { GRAPHQL_ACCEPT, MOCK_PAGING_HEADER, matchErrorBody, mcpMockCall, shapeResponse, wrapStructured, type McpMockModel } from '@neurouter/compiler';
+import { faultTargets, GRAPHQL_ACCEPT, MOCK_PAGING_HEADER, matchErrorBody, mcpMockCall, shapeResponse, wrapStructured, type McpMockModel } from '@neurouter/compiler';
 import { runMcpCall, type McpUpstreamHooks } from '../mcp-upstream/call.js';
 import type { McpInvoker } from '../mcp-upstream/invoker.js';
 import type { McpMappedResult } from '../mcp-upstream/result.js';
@@ -1490,7 +1490,9 @@ export class Pipeline {
       // the schema mock of an MCP upstream: generated from the tool's output schema (labeled; not the server's answer)
       const model = ctx.bundle.build.mockModel() as McpMockModel | null;
       const r = mcpMockCall(model && model.kind === 'mcp' ? model : { kind: 'mcp', tools: { [tool.binding.toolName]: {} } }, tool.binding.toolName, specArgs);
-      const value = r.structuredContent ?? { text: r.content.map((c) => c.text).join('\n') };
+      const generated = r.structuredContent ?? { text: r.content.map((c) => c.text).join('\n') };
+      // evals spec C6: the attempt's stress-test fault (`silent_cap` on a list tool); no plan: the value as generated
+      const value = r.isError || !this.d.mock.mcpResult ? generated : this.d.mock.mcpResult(ns, faultTargets(tool).list, generated);
       return { status: r.isError ? 400 : 200, body: value, bytes: Buffer.byteLength(JSON.stringify(value)), headers: {}, latencyMs: this.d.now() - started };
     }
     let method = 'POST';
