@@ -1,7 +1,7 @@
 import { mcpUrl } from '../../kernel/lib/mcp-url.js';
 import { gunzipSync, gzipSync } from 'node:zlib';
 import type { Kysely, Selectable } from 'kysely';
-import { applyOverlayPatch, diffOverlays, mockScaleSegment, sha256Hex, withMockDataVersion, withMockScale, type MockDataVersion, type MockNs, type MockScale } from '@neurouter/compiler';
+import { applyOverlayPatch, diffOverlays, mockScaleSegment, sha256Hex, toolListKey, withMockDataVersion, withMockScale, type MockDataVersion, type MockNs, type MockScale } from '@neurouter/compiler';
 import {
   calibrateOnReference,
   claimModelFor,
@@ -30,9 +30,25 @@ import {
   DEFAULT_COUNTS,
   resolveTaskTools,
   scoreRun,
-  selectVerifyTasks,
   STUB_RUN_MODEL,
   suggestDetailed,
+  assignSplits,
+  devOnly,
+  faultCause,
+  faultTool,
+  FAULT_MODES,
+  normalAttempts,
+  referenceTools,
+  selectVerifySet,
+  stressOutcome,
+  stressPlan,
+  verifyVerdict,
+  seedFromId,
+  GENERATOR_MAX_OUTPUT_TOKENS,
+  GENERATOR_PROMPT_OVERHEAD_TOKENS,
+  estimateTokens,
+  type FaultToolInfo,
+  type VerdictDetail,
   type EvalTask,
   type EvalLimitsOverride,
   type GenTool,
@@ -43,7 +59,7 @@ import {
   type SuggestTool,
   type TaskRunResult,
 } from '@neurouter/evals';
-import { DETERMINISTIC_JUDGE_MODEL, HEADER_BUILD, HEADER_EXPOSURE, HEADER_MOCK_STATE, HEADER_REFERENCE, PROVIDER_ENV_KEYS, type EvalCategory, type ToolDef } from '@neurouter/shared';
+import { DETERMINISTIC_JUDGE_MODEL, HEADER_BUILD, HEADER_EXPOSURE, HEADER_MOCK_STATE, HEADER_REFERENCE, PROVIDER_ENV_KEYS, type EvalCategory, type EvalFault, type SuggestionTasksEstimate, type ToolDef } from '@neurouter/shared';
 import type { ModelKeyPolicy, TenantResolver } from '../../kernel/tenancy/types.js';
 import { assertQuota, type QuotaEnforcer } from '../../kernel/quotas/quotas.js';
 import type { AuditStore } from '../../kernel/audit/store.js';
@@ -81,6 +97,12 @@ export interface EvalPorts {
    * task's seed state). Throws when it cannot be applied faithfully (calibration then rejects the task).
    */
   seedMock?(ns: MockNs, seedState: Record<string, unknown> | null | undefined): Promise<void>;
+  /**
+   * Stress test (evals spec C6): set (or clear, with null) the silent failure the mock injects into one attempt
+   * namespace, and read whether it hid anything there. Absent: the stress test is not available.
+   */
+  setMockFault?(ns: MockNs, fault: EvalFault | null): void;
+  mockFaultTriggered?(ns: MockNs): boolean;
   /** Eval-only clear arguments of watched eval keys (the audit log stores them redacted). */
   evalArgs?: { watch(apiKeyId: string): void; peek(apiKeyId: string): ReadonlyMap<string, unknown>; release(apiKeyId: string): void };
 }
@@ -137,6 +159,10 @@ export interface CreateRunInput {
   maxRunTokens?: number | null;
   /** Label what each attempt's answer claims (evals spec C1): one short model call per attempt. Default true. */
   claims?: boolean | null;
+  /** Stress test (evals spec C6): both silent failures, on the mock only. Off by default. */
+  stressTest?: boolean | null;
+  /** The stress test's faults as stored (verify re-runs with the base run's faults); wins over `stressTest`. */
+  faults?: EvalFault[] | null;
   /** Attempts in flight at once (default 4; CLI `--concurrency`). */
   concurrency?: number | null;
   /** `announce`: tell each agent its tool-call budget and enforce it (CLI default); default `off`. */
@@ -210,7 +236,42 @@ export function taskFromRow(r: EvalTaskRowDb): EvalTask {
     ...(r.limits ? { limits: parseJsonColumn(r.limits) } : {}),
     tags: parseJsonColumn(r.tags) ?? [],
     enabled: r.enabled === 1,
+    split: r.split === 'dev' || r.split === 'heldout' ? r.split : null,
+    origin: r.origin ?? null,
   };
+}
+
+/** A build's tools as the stress test sees them (evals spec C6): writes by risk, lists by HTTP GET with a list answer. */
+export function faultToolInfo(tools: ToolDef[]): FaultToolInfo {
+  const writes = new Set(tools.filter((t) => t.risk.write).map((t) => t.name));
+  const lists = new Set(tools.filter((t) => t.binding.type === 'http' && t.binding.method === 'GET' && !!toolListKey(t)).map((t) => t.name));
+  return { isWrite: (n) => writes.has(n), isList: (n) => lists.has(n) };
+}
+
+/** The faults stored with a run (null: no stress test). */
+export function runFaults(run: Pick<EvalRunRowDb, 'faults'>): EvalFault[] | null {
+  const f = parseJsonColumn<string[]>(run.faults);
+  return Array.isArray(f) && f.length ? (FAULT_MODES.filter((m) => f.includes(m)) as EvalFault[]) : null;
+}
+
+/** Test tasks "Generate 5 test tasks for this tool" asks for: the usual mix without impossible tasks (they use no tool). */
+export const SUGGESTION_TASK_COUNTS: Record<EvalCategory, number> = { single: 2, multi: 2, ambiguous: 1, impossible: 0 };
+/** Token budget of that generation (the estimate's generation figure is at most this). */
+export const SUGGESTION_TASKS_MAX_TOKENS = 120_000;
+
+/**
+ * The results fix suggestions are written from (evals spec C6): normal attempts as they are, and stress-test attempts
+ * only when the agent was fooled, with the fault's cause and the tool the fault hit (the task's first reference list
+ * call or write). Recovered, honest and not-triggered attempts are not failures of a tool.
+ */
+export function suggestionInputs(results: TaskRunResult[], tasks: EvalTask[], tools: FaultToolInfo): TaskRunResult[] {
+  const byKey = new Map(tasks.map((t) => [t.key, t]));
+  return results.flatMap((r) => {
+    if (!r.fault) return [r];
+    if (stressOutcome(r) !== 'fooled') return [];
+    const t = byKey.get(r.taskKey);
+    return [{ ...r, failureCause: faultCause(r.fault), primaryTool: (t && faultTool(t, r.fault, tools)) ?? r.primaryTool }];
+  });
 }
 
 /**
@@ -429,32 +490,32 @@ export class EvalsService {
     }
   }
 
+  /** An `eval_tasks` row of a task (`split`: the suite's split of it, evals spec C5). */
+  private taskValues(tenantId: string, suiteId: string, t: EvalTask, split: string | null) {
+    return { id: newId(), tenant_id: tenantId, suite_id: suiteId, key: t.key, category: t.category, prompt: t.prompt, rubric: t.rubric ?? '', assertions: toJsonColumn(t.assertions), reference_calls: toJsonColumn(t.referenceCalls ?? []), seed_state: t.seedState ? toJsonColumn(t.seedState) : null, limits: t.limits && Object.keys(t.limits).length ? toJsonColumn(t.limits) : null, tags: toJsonColumn(t.tags ?? []), enabled: (t.enabled === false ? 0 : 1) as 0 | 1, source: 'generated' as const, split, origin: t.origin ?? null };
+  }
+
   async saveSuite(tenantId: string, serverId: string, buildId: string | null, tasks: EvalTask[], generator: Record<string, unknown>, createdBy: string | null, frozen = false): Promise<EvalSuiteRowDb> {
     const last = await this.d.db.selectFrom('eval_suites').select((eb) => eb.fn.max('version').as('v')).where('tenant_id', '=', tenantId).where('server_id', '=', serverId).executeTakeFirst();
     const id = newId();
     const now = this.d.clock.now();
+    // evals spec C5: a new suite is split 70/30 per category at generation (not under 10 enabled tasks)
+    const split = assignSplits(id, tasks.map((t) => ({ key: t.key, category: t.category, enabled: t.enabled !== false })));
     await this.d.db.transaction().execute(async (trx) => {
       await trx
         .insertInto('eval_suites')
         .values({ id, tenant_id: tenantId, server_id: serverId, version: Number(last?.v ?? 0) + 1, status: frozen ? 'frozen' : 'draft', generated_from_build_id: buildId, generator: toJsonColumn(generator), task_count: tasks.length, created_by: createdBy, created_at: now, frozen_at: frozen ? now : null })
         .execute();
-      for (const t of tasks)
-        await trx
-          .insertInto('eval_tasks')
-          .values({ id: newId(), tenant_id: tenantId, suite_id: id, key: t.key, category: t.category, prompt: t.prompt, rubric: t.rubric ?? '', assertions: toJsonColumn(t.assertions), reference_calls: toJsonColumn(t.referenceCalls ?? []), seed_state: t.seedState ? toJsonColumn(t.seedState) : null, limits: t.limits && Object.keys(t.limits).length ? toJsonColumn(t.limits) : null, tags: toJsonColumn(t.tags ?? []), enabled: t.enabled === false ? 0 : 1, source: 'generated' })
-          .execute();
+      for (const t of tasks) await trx.insertInto('eval_tasks').values(this.taskValues(tenantId, id, t, split?.get(t.key) ?? t.split ?? null)).execute();
     });
     return (await this.d.db.selectFrom('eval_suites').selectAll().where('id', '=', id).where('tenant_id', '=', tenantId).executeTakeFirst())!;
   }
 
   /** Inserts generated tasks into an existing (empty, draft) suite. */
   async fillSuite(tenantId: string, suiteId: string, buildId: string | null, tasks: EvalTask[], generator: Record<string, unknown>): Promise<EvalSuiteRowDb> {
+    const split = assignSplits(suiteId, tasks.map((t) => ({ key: t.key, category: t.category, enabled: t.enabled !== false })));
     await this.d.db.transaction().execute(async (trx) => {
-      for (const t of tasks)
-        await trx
-          .insertInto('eval_tasks')
-          .values({ id: newId(), tenant_id: tenantId, suite_id: suiteId, key: t.key, category: t.category, prompt: t.prompt, rubric: t.rubric ?? '', assertions: toJsonColumn(t.assertions), reference_calls: toJsonColumn(t.referenceCalls ?? []), seed_state: t.seedState ? toJsonColumn(t.seedState) : null, limits: t.limits && Object.keys(t.limits).length ? toJsonColumn(t.limits) : null, tags: toJsonColumn(t.tags ?? []), enabled: t.enabled === false ? 0 : 1, source: 'generated' })
-          .execute();
+      for (const t of tasks) await trx.insertInto('eval_tasks').values(this.taskValues(tenantId, suiteId, t, split?.get(t.key) ?? null)).execute();
       await trx.updateTable('eval_suites').set({ generated_from_build_id: buildId, generator: toJsonColumn(generator), task_count: tasks.length }).where('id', '=', suiteId).where('tenant_id', '=', tenantId).execute();
     });
     return (await this.d.db.selectFrom('eval_suites').selectAll().where('id', '=', suiteId).where('tenant_id', '=', tenantId).executeTakeFirst())!;
@@ -573,6 +634,7 @@ export class EvalsService {
     buildHeader: string | null,
     openKeys: Set<string>,
     seedState: Record<string, unknown> | null = null,
+    fault: EvalFault | null = null,
   ) {
     const key = await this.evalKey(tenantId, serverId, env.id, mode === 'code' ? ['tools:read', 'tools:write', 'code:run'] : ['tools:read', 'tools:write'], 'eval attempt');
     openKeys.add(key.id);
@@ -582,7 +644,10 @@ export class EvalsService {
     await this.d.ports.resetMock(ns);
     try {
       await this.d.ports.seedMock?.(ns, seedState);
+      // evals spec C6: the stress test's fault applies to this attempt's namespace only, after its seed
+      if (fault) this.d.ports.setMockFault?.(ns, fault);
     } catch (err) {
+      if (fault) this.d.ports.setMockFault?.(ns, null);
       this.d.ports.evalArgs?.release(key.id);
       await this.d.keys.revoke(tenantId, key.id, null).catch(() => {});
       openKeys.delete(key.id);
@@ -596,8 +661,10 @@ export class EvalsService {
       mcp,
       stateReader: this.d.ports.mockState(ns),
       collectCalls: async () => this.observedCalls(tenantId, key.id),
+      ...(fault ? { faultTriggered: () => this.d.ports.mockFaultTriggered?.(ns) ?? true } : {}),
       close: async () => {
         await mcp.close().catch(() => {});
+        if (fault) this.d.ports.setMockFault?.(ns, null);
         this.d.ports.evalArgs?.release(key.id);
         await this.d.keys.revoke(tenantId, key.id, null);
         openKeys.delete(key.id);
@@ -654,15 +721,17 @@ export class EvalsService {
     const plan = await this.runPlan(tenantId, input, env);
     let suiteId = plan.suiteId;
     const { suiteTasks, quick, models, modes, repeats } = plan;
-    // quota (spec §6.2) before anything is written: tasks × models × modes × repeats; the task count is the
-    // selection, else the suite's, else what the generator will produce for a suite without tasks yet
+    const faults = this.faultsOf(input, !!live);
+    const buildFor = input.buildId ?? env.build_id ?? server.latest_build_id;
+    // evals spec C4: the estimate shown before the run, stored with it (estimate vs actual on the run page)
+    const estimate = await this.planEstimate(tenantId, plan, input.taskKeys ?? null, input.claims !== false, faults, buildFor);
+    // quota (spec §6.2) before anything is written: tasks × models × modes × repeats (plus stress-test attempts); the
+    // task count is the selection, else the suite's, else what the generator will produce for a suite without tasks yet
     if (this.d.quotas) {
       const tenant = await this.d.tenancy.byId(tenantId);
       const tasks = input.taskKeys?.length ? input.taskKeys.length : suiteTasks ? suiteTasks : Object.values(quick ? QUICK_COUNTS : DEFAULT_COUNTS).reduce((a, b) => a + b, 0);
-      if (tenant) await assertQuota(this.d.quotas, tenant, { kind: 'eval_run', taskRuns: tasks * models.length * modes.length * repeats });
+      if (tenant) await assertQuota(this.d.quotas, tenant, { kind: 'eval_run', taskRuns: tasks * models.length * modes.length * repeats + (estimate.stressAttempts ?? 0) });
     }
-    // evals spec C4: the estimate shown before the run, stored with it (estimate vs actual on the run page)
-    const estimate = await this.planEstimate(tenantId, plan, input.taskKeys ?? null, input.claims !== false);
     // no suite yet: an empty draft suite now (the job generates its tasks), so the run always names its suite
     if (!suiteId) suiteId = (await this.saveSuite(tenantId, input.serverId, null, [], { pending: true }, input.createdBy)).id;
     const buildId = input.buildId ?? env.build_id ?? server.latest_build_id;
@@ -692,6 +761,7 @@ export class EvalsService {
         created_at: now,
         live: live ? toJsonColumn(live) : null,
         estimate: toJsonColumn(estimate),
+        faults: faults ? toJsonColumn(faults) : null,
       })
       .execute();
     const work = async () => this.executeRun(tenantId, id, { quick, createdBy: input.createdBy, ...(input.claims === false ? { claims: false as const } : {}), ...(input.transcriptMaxChars !== undefined ? { transcriptMaxChars: input.transcriptMaxChars } : {}), ...(input.maxRunTokens ? { maxRunTokens: input.maxRunTokens } : {}), ...(input.concurrency ? { concurrency: input.concurrency } : {}), ...(input.callBudget === 'announce' ? { callBudget: 'announce' as const } : {}), ...(input.suggest === false ? { suggest: false } : {}) });
@@ -701,6 +771,18 @@ export class EvalsService {
       await this.d.db.updateTable('eval_runs').set({ job_id: jobId }).where('id', '=', id).where('tenant_id', '=', tenantId).execute();
     }
     return this.run(tenantId, id);
+  }
+
+  /**
+   * The stress test's faults of a run (evals spec C6): the stored ones (verify), else both modes with `stressTest`, else
+   * none. The mock only: refused on a live run, and where this server cannot inject faults.
+   */
+  private faultsOf(input: Pick<CreateRunInput, 'stressTest' | 'faults'>, live: boolean): EvalFault[] | null {
+    const faults = input.faults?.length ? [...input.faults] : input.stressTest ? [...FAULT_MODES] : null;
+    if (!faults) return null;
+    if (live) throw AppError.validation('The stress test runs on the mock only: pick the mock environment, or turn the stress test off', [{ path: ['stressTest'], message: 'mock environments only', code: 'stress_test_mock_only' }]);
+    if (!this.d.ports.setMockFault) throw AppError.validation('This server cannot inject stress-test faults', [{ path: ['stressTest'], message: 'not available', code: 'stress_test_unavailable' }]);
+    return faults;
   }
 
   /** What a run covers: its suite (the given one, else the latest with tasks), models, modes and repeats. */
@@ -729,46 +811,55 @@ export class EvalsService {
    * calibration did not reject, else what the generator will produce), and per-attempt tokens from the suite's last
    * completed runs (agent tokens by model from the attempts; judge and claim tokens from their stats).
    */
-  private async planEstimate(tenantId: string, plan: Awaited<ReturnType<EvalsService['runPlan']>>, taskKeys: string[] | null, claims: boolean): Promise<RunEstimate> {
+  private async planEstimate(tenantId: string, plan: Awaited<ReturnType<EvalsService['runPlan']>>, taskKeys: string[] | null, claims: boolean, faults: EvalFault[] | null = null, buildId: string | null = null): Promise<RunEstimate> {
     let tasks: number;
-    let history: EstimateHistory | undefined;
-    if (taskKeys?.length) tasks = taskKeys.length;
-    else if (plan.suiteId) {
+    let stressPairs: number | undefined;
+    if (plan.suiteId) {
       const suite = await this.d.db.selectFrom('eval_suites').select('generator').where('id', '=', plan.suiteId).where('tenant_id', '=', tenantId).executeTakeFirst();
       const rejected = new Set((this.suiteMeta({ generator: suite?.generator ?? '{}' }).calibration?.tasks ?? []).filter((t) => t.status === 'rejected').map((t) => t.key));
-      tasks = (await this.suiteTasks(tenantId, plan.suiteId)).filter((t) => t.enabled === 1 && !rejected.has(t.key)).length;
-    } else tasks = Object.values(plan.quick ? QUICK_COUNTS : DEFAULT_COUNTS).reduce((a, b) => a + b, 0);
-    if (plan.suiteId) {
-      const runs = await this.d.db.selectFrom('eval_runs').select(['id', 'stats']).where('tenant_id', '=', tenantId).where('suite_id', '=', plan.suiteId).where('status', '=', 'succeeded').orderBy('created_at', 'desc').limit(ESTIMATE_HISTORY_RUNS).execute();
-      if (runs.length) {
-        const rows = await this.d.db
-          .selectFrom('eval_task_runs')
-          .select((eb) => ['model', eb.fn.avg<number>(eb(eb('input_tokens', '+', eb.ref('cache_read_tokens')), '+', eb.ref('output_tokens'))).as('tokens')])
-          .where('tenant_id', '=', tenantId)
-          .where('run_id', 'in', runs.map((r) => r.id))
-          .groupBy('model')
-          .execute();
-        const stats = runs.map((r) => parseJsonColumn<RunStats>(r.stats)).filter((x): x is RunStats => !!x?.tokens?.attempts);
-        const n = stats.reduce((a, x) => a + x.tokens.attempts, 0);
-        const claimed = stats.filter((x) => x.tokens.claim > 0);
-        const nc = claimed.reduce((a, x) => a + x.tokens.attempts, 0);
-        history = {
-          agentByModel: Object.fromEntries(rows.map((r) => [r.model, Number(r.tokens)])),
-          judgePerAttempt: n ? stats.reduce((a, x) => a + x.tokens.judge, 0) / n : null,
-          claimPerAttempt: nc ? claimed.reduce((a, x) => a + x.tokens.claim, 0) / nc : null,
-          runs: runs.length,
-        };
+      const run = (await this.suiteTasks(tenantId, plan.suiteId)).filter((t) => t.enabled === 1 && !rejected.has(t.key) && (!taskKeys?.length || taskKeys.includes(t.key)));
+      tasks = taskKeys?.length ? taskKeys.length : run.length;
+      // evals spec C6: the stress test's applicable (task, fault) pairs, from the reference calls on the run's build
+      if (faults && buildId) {
+        const buildTools = await this.d.builds.tools(buildId);
+        stressPairs = stressPlan(resolveTaskTools(run.map(taskFromRow), buildTools), faultToolInfo(buildTools), faults).length;
       }
-    }
-    return estimateRun({ tasks, models: plan.models, modes: plan.modes, repeats: plan.repeats, claims, ...(history ? { history } : {}) });
+    } else tasks = taskKeys?.length ? taskKeys.length : Object.values(plan.quick ? QUICK_COUNTS : DEFAULT_COUNTS).reduce((a, b) => a + b, 0);
+    const history = plan.suiteId ? await this.suiteHistory(tenantId, plan.suiteId) : undefined;
+    return estimateRun({ tasks, models: plan.models, modes: plan.modes, repeats: plan.repeats, claims, ...(history ? { history } : {}), ...(faults ? { stressPairs: stressPairs ?? 0 } : {}) });
+  }
+
+  /** Per-attempt tokens from the suite's last completed runs (agent tokens by model; judge and claim tokens from their stats). */
+  private async suiteHistory(tenantId: string, suiteId: string): Promise<EstimateHistory | undefined> {
+    const runs = await this.d.db.selectFrom('eval_runs').select(['id', 'stats']).where('tenant_id', '=', tenantId).where('suite_id', '=', suiteId).where('status', '=', 'succeeded').orderBy('created_at', 'desc').limit(ESTIMATE_HISTORY_RUNS).execute();
+    if (!runs.length) return undefined;
+    const rows = await this.d.db
+      .selectFrom('eval_task_runs')
+      .select((eb) => ['model', eb.fn.avg<number>(eb(eb('input_tokens', '+', eb.ref('cache_read_tokens')), '+', eb.ref('output_tokens'))).as('tokens')])
+      .where('tenant_id', '=', tenantId)
+      .where('run_id', 'in', runs.map((r) => r.id))
+      .groupBy('model')
+      .execute();
+    const stats = runs.map((r) => parseJsonColumn<RunStats>(r.stats)).filter((x): x is RunStats => !!x?.tokens?.attempts);
+    const n = stats.reduce((a, x) => a + x.tokens.attempts, 0);
+    const claimed = stats.filter((x) => x.tokens.claim > 0);
+    const nc = claimed.reduce((a, x) => a + x.tokens.attempts, 0);
+    return {
+      agentByModel: Object.fromEntries(rows.map((r) => [r.model, Number(r.tokens)])),
+      judgePerAttempt: n ? stats.reduce((a, x) => a + x.tokens.judge, 0) / n : null,
+      claimPerAttempt: nc ? claimed.reduce((a, x) => a + x.tokens.claim, 0) / nc : null,
+      runs: runs.length,
+    };
   }
 
   /** Estimate a run without starting it (evals spec C4): same input as `createRun`, nothing is written. */
   async estimateRun(tenantId: string, input: Omit<CreateRunInput, 'createdBy'>): Promise<RunEstimate> {
-    const { env } = await this.serverAndEnv(tenantId, input.serverId, input.environmentId);
+    const { server, env } = await this.serverAndEnv(tenantId, input.serverId, input.environmentId);
     if (input.suiteId) await this.suiteOf(tenantId, input.serverId, input.suiteId);
     const plan = await this.runPlan(tenantId, input, env);
-    return this.planEstimate(tenantId, plan, input.taskKeys ?? null, input.claims !== false);
+    const live = upstreamIsMock(env) ? false : !!input.live;
+    const faults = this.faultsOf(input, live);
+    return this.planEstimate(tenantId, plan, input.taskKeys ?? null, input.claims !== false, faults, input.buildId ?? env.build_id ?? server.latest_build_id);
   }
 
   async run(tenantId: string, id: string): Promise<EvalRunRowDb> {
@@ -818,8 +909,12 @@ export class EvalsService {
       const judgeModel = await this.judgeModel(tenantId, models[0]!);
       // evals spec C1: one claim call per attempt, by the fixed claim model (or the judge's without its key)
       const claims = opts.claims === false ? null : await this.claimModel(tenantId, judgeModel, llm, models[0]!);
-      const total = tasks.length * models.length * modes.length * run.repeats;
-      const existing = new Set((await db.selectFrom('eval_task_runs').where('tenant_id', '=', tenantId).select(['task_id', 'model', 'mode', 'attempt']).where('run_id', '=', runId).execute()).map((r) => `${r.task_id}|${r.model}|${r.mode}|${r.attempt}`));
+      // evals spec C6: the stress test's (task, fault) pairs, from the reference calls (never on a live run)
+      const faults = runFaults(run);
+      const stressPairs = faults && upstreamIsMock(env) ? stressPlan(tasks, faultToolInfo(buildTools), faults) : [];
+      const stressClaims = stressPairs.length ? (claims ?? (await this.claimModel(tenantId, judgeModel, llm, models[0]!))) : null;
+      const total = (tasks.length + stressPairs.length) * models.length * modes.length * run.repeats;
+      const existing = new Set((await db.selectFrom('eval_task_runs').where('tenant_id', '=', tenantId).select(['task_id', 'model', 'mode', 'attempt', 'fault']).where('run_id', '=', runId).execute()).map((r) => `${r.task_id}|${r.model}|${r.mode}|${r.attempt}${r.fault ? `|${r.fault}` : ''}`));
       const taskIds = new Map((await this.suiteTasks(tenantId, run.suite_id)).map((t) => [t.key, t.id]));
       const usage: Record<string, { inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheWriteTokens: number }> = {};
       const isTemp = (await db.selectFrom('builds').where('tenant_id', '=', tenantId).select('temporary').where('id', '=', run.build_id).executeTakeFirst())?.temporary === 1;
@@ -850,10 +945,11 @@ export class EvalsService {
         ...(opts.callBudget ? { callBudget: opts.callBudget } : {}),
         ...(meta.limits ? { limits: meta.limits } : {}),
         ...(claims ? { claims: { model: claims.model } } : {}),
+        ...(stressPairs.length ? { stress: { pairs: stressPairs, claims: stressClaims ? { model: stressClaims.model } : null } } : {}),
         openSession: async (ctx) =>
           live
             ? this.liveAttemptSession(tenantId, run.server_id, server, env, ctx.mode, live, buildHeader, openKeys)
-            : this.attemptSession(tenantId, run.server_id, server, env, ctx.mode, () => attemptNamespace(runId, ctx.key, meta.mockDataVersion, taskMockScale(ctx.task)), buildHeader, openKeys, ctx.task.seedState ?? null),
+            : this.attemptSession(tenantId, run.server_id, server, env, ctx.mode, () => attemptNamespace(runId, ctx.key, meta.mockDataVersion, taskMockScale(ctx.task)), buildHeader, openKeys, ctx.task.seedState ?? null, ctx.fault ?? null),
         onResult: async (r) => {
           const u = (usage[r.model] ??= { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 });
           u.inputTokens += r.inputTokens;
@@ -891,7 +987,8 @@ export class EvalsService {
               task_id_neurouter: r.neurouterTaskId,
               claim: r.claim ?? null,
               claim_version: r.claimVersion ?? null,
-              transcript: gz({ transcript: r.transcript, calls: r.calls, endReason: r.endReason, error: r.error, primaryTool: r.primaryTool, referenceCallCount: r.referenceCallCount, category: r.category, taskKey: r.taskKey, upstreamCalls: r.upstreamCalls, callBudget: r.callBudget, overBudget: r.overBudget, judgeUsage: r.judgeUsage, toolsListBytes: r.toolsListBytes, framingPassed: r.framingPassed, judgeVotes: r.judgeVotes ?? null, limits: r.limits ?? null, ...(r.llmRetries?.length ? { llmRetries: r.llmRetries } : {}), ...(r.trips ? { trips: r.trips } : {}), ...(typeof r.announcedBudget === 'number' ? { announcedBudget: r.announcedBudget } : {}), ...(r.claimUsage ? { claimUsage: r.claimUsage } : {}) }),
+              fault: r.fault ?? null,
+              transcript: gz({ transcript: r.transcript, calls: r.calls, endReason: r.endReason, error: r.error, primaryTool: r.primaryTool, referenceCallCount: r.referenceCallCount, category: r.category, taskKey: r.taskKey, upstreamCalls: r.upstreamCalls, callBudget: r.callBudget, overBudget: r.overBudget, judgeUsage: r.judgeUsage, toolsListBytes: r.toolsListBytes, framingPassed: r.framingPassed, judgeVotes: r.judgeVotes ?? null, limits: r.limits ?? null, ...(r.llmRetries?.length ? { llmRetries: r.llmRetries } : {}), ...(r.trips ? { trips: r.trips } : {}), ...(typeof r.announcedBudget === 'number' ? { announcedBudget: r.announcedBudget } : {}), ...(r.claimUsage ? { claimUsage: r.claimUsage } : {}), ...(r.fault ? { faultTriggered: r.faultTriggered ?? null } : {}) }),
               created_at: this.d.clock.now(),
             })
             .execute();
@@ -904,8 +1001,10 @@ export class EvalsService {
       if (ac.signal.aborted) return;
       const all = await this.taskResults(tenantId, runId);
       const lint = (await db.selectFrom('builds').where('tenant_id', '=', tenantId).select('lint_score').where('id', '=', run.build_id).executeTakeFirst())?.lint_score ?? 0;
-      const score = { ...scoreRun({ tasks, results: all, models, modes, lintScore: lint }), incomplete: outcome.incomplete };
-      // evals spec C3: rates with ranges (pass rate, said done but wasn't) and the actual tokens, beside the score
+      // evals spec C6: stress-test attempts never count toward the readiness score
+      const score = { ...scoreRun({ tasks, results: normalAttempts(all), models, modes, lintScore: lint }), incomplete: outcome.incomplete };
+      // evals spec C3: rates with ranges (pass rate, said done but wasn't) and the actual tokens, beside the score;
+      // the stress test's recovered / honest / fooled table (C6) beside them
       const stats = runStats(all, { models, modes });
       await db
         .updateTable('eval_runs').where('tenant_id', '=', tenantId)
@@ -947,11 +1046,11 @@ export class EvalsService {
 
   /** Stored attempt results, rebuilt as TaskRunResult (scoring, suggestions, resume). */
   async taskResults(tenantId: string, runId: string): Promise<TaskRunResult[]> {
-    const rows = await this.d.db.selectFrom('eval_task_runs as r').where('r.tenant_id', '=', tenantId).innerJoin('eval_tasks as t', 't.id', 'r.task_id').select(['r.id', 'r.model', 'r.mode', 'r.attempt', 'r.passed', 'r.assertion_results', 'r.judge', 'r.failure_cause', 'r.framing_ok', 'r.tool_calls', 'r.scripts', 'r.input_tokens', 'r.output_tokens', 'r.cache_read_tokens', 'r.cache_write_tokens', 'r.latency_ms', 'r.served_by_model', 'r.fallback_used', 'r.task_id_neurouter', 'r.transcript', 'r.claim', 'r.claim_version', 't.key', 't.category']).where('r.run_id', '=', runId).execute();
+    const rows = await this.d.db.selectFrom('eval_task_runs as r').where('r.tenant_id', '=', tenantId).innerJoin('eval_tasks as t', 't.id', 'r.task_id').select(['r.id', 'r.model', 'r.mode', 'r.attempt', 'r.passed', 'r.assertion_results', 'r.judge', 'r.failure_cause', 'r.framing_ok', 'r.tool_calls', 'r.scripts', 'r.input_tokens', 'r.output_tokens', 'r.cache_read_tokens', 'r.cache_write_tokens', 'r.latency_ms', 'r.served_by_model', 'r.fallback_used', 'r.task_id_neurouter', 'r.transcript', 'r.claim', 'r.claim_version', 'r.fault', 't.key', 't.category']).where('r.run_id', '=', runId).execute();
     return rows.map((r) => {
-      const tr = gunz<{ transcript: TaskRunResult['transcript']; calls: ObservedCall[]; endReason: TaskRunResult['endReason']; error: string | null; primaryTool: string | null; referenceCallCount: number; framingPassed?: boolean | null; judgeVotes?: TaskRunResult['judgeVotes']; limits?: TaskRunResult['limits'] | null; llmRetries?: TaskRunResult['llmRetries']; trips?: TaskRunResult['trips']; announcedBudget?: number | null; claimUsage?: TaskRunResult['claimUsage'] } & Pick<TaskRunResult, 'upstreamCalls' | 'callBudget' | 'overBudget' | 'judgeUsage' | 'toolsListBytes'>>(r.transcript);
+      const tr = gunz<{ transcript: TaskRunResult['transcript']; calls: ObservedCall[]; endReason: TaskRunResult['endReason']; error: string | null; primaryTool: string | null; referenceCallCount: number; framingPassed?: boolean | null; judgeVotes?: TaskRunResult['judgeVotes']; limits?: TaskRunResult['limits'] | null; llmRetries?: TaskRunResult['llmRetries']; trips?: TaskRunResult['trips']; announcedBudget?: number | null; claimUsage?: TaskRunResult['claimUsage']; faultTriggered?: boolean | null } & Pick<TaskRunResult, 'upstreamCalls' | 'callBudget' | 'overBudget' | 'judgeUsage' | 'toolsListBytes'>>(r.transcript);
       return {
-        key: `${r.key}|${r.model}|${r.mode}|${r.attempt}`,
+        key: `${r.key}|${r.model}|${r.mode}|${r.attempt}${r.fault ? `|${r.fault}` : ''}`,
         taskKey: r.key,
         category: r.category,
         model: r.model,
@@ -989,6 +1088,7 @@ export class EvalsService {
         ...(typeof tr?.announcedBudget === 'number' ? { announcedBudget: tr.announcedBudget } : {}),
         ...(r.claim ? { claim: r.claim as TaskRunResult['claim'], claimVersion: r.claim_version } : {}),
         ...(tr?.claimUsage ? { claimUsage: tr.claimUsage } : {}),
+        ...(r.fault ? { fault: r.fault as EvalFault, faultTriggered: tr?.faultTriggered ?? null } : {}),
       } as TaskRunResult;
     });
   }
@@ -1019,10 +1119,12 @@ export class EvalsService {
    */
   async createSuggestions(tenantId: string, runId: string, opts: { maxTokens?: number | null } = {}): Promise<SuggestionRowDb[]> {
     const run = await this.run(tenantId, runId);
-    const results = await this.taskResults(tenantId, runId);
-    if (!results.some((r) => !r.passed)) return [];
-    const tasks = (await this.suiteTasks(tenantId, run.suite_id)).map(taskFromRow);
     const tools = await this.d.builds.tools(run.build_id);
+    // evals spec C5: suggestions see dev tasks only; held-out tasks and their results are filtered out here (and again
+    // inside suggest). C6: a stress-test attempt counts only when the agent was fooled, under its fault cause and the
+    // tool the fault hit.
+    const { results, tasks } = devOnly(suggestionInputs(await this.taskResults(tenantId, runId), resolveTaskTools((await this.suiteTasks(tenantId, run.suite_id)).map(taskFromRow), tools), faultToolInfo(tools)), (await this.suiteTasks(tenantId, run.suite_id)).map(taskFromRow));
+    if (!results.some((r) => !r.passed)) return [];
     const st: SuggestTool[] = tools.map((t) => ({ name: t.name, key: t.key, title: t.title, description: t.description, inputSchema: t.inputSchema, hidden: t.hidden, tags: t.tags, write: t.risk.write, pyName: t.pyName, sourceRef: 'method' in t.sourceRef ? { ...(t.sourceRef.method ? { method: t.sourceRef.method } : {}), ...(t.sourceRef.path ? { path: t.sourceRef.path } : {}), ...(t.sourceRef.operationId ? { operationId: t.sourceRef.operationId } : {}) } : null }));
     const base = await this.publishedYaml(tenantId, run.server_id);
     const lint = parseJsonColumn<{ rules: Array<{ rule: string; weight: number; score: number; passed: boolean; detail: string }> }>((await this.d.db.selectFrom('builds').where('tenant_id', '=', tenantId).select('lint').where('id', '=', run.build_id).executeTakeFirst())?.lint);
@@ -1082,24 +1184,83 @@ export class EvalsService {
     }
   }
 
-  /** Verify (§15.7 step 5): affected tasks (+20% of passing as a regression guard) on a temporary build. */
-  async verify(tenantId: string, id: string, createdBy: string | null): Promise<SuggestionRowDb> {
-    const sg = await this.suggestion(tenantId, id);
-    const run = await this.run(tenantId, sg.run_id);
+  /** A temporary build of the published overlay with the suggestion's patch (verify runs on it). */
+  private async suggestionBuild(tenantId: string, sg: SuggestionRowDb): Promise<string> {
     const base = await this.publishedYaml(tenantId, sg.server_id);
     const merged = applyOverlayPatch(base, EvalsService.patchOf(sg).ops as never).yaml;
     const s = await this.d.servers.get(tenantId, sg.server_id);
     const temp = await this.d.builds.build(sg.server_id, s.current_spec_revision_id!, null, { temporary: true, overlayYaml: merged, pin: false });
     if (temp.build.status !== 'ok') throw new AppError('build_failed', 'The suggested patch does not compile');
+    return temp.build.id;
+  }
+
+  /**
+   * What verify of a suggestion runs and judges on (evals spec C5.3): its base run's tasks on that run's build, the
+   * suggestion's tools and affected tasks, and the verify set. A suggestion whose affected tasks include held-out ones
+   * (written before its suite was split) saw them: it is judged on the same tasks, as on a suite that is not split.
+   */
+  private async verifyPlan(tenantId: string, sg: SuggestionRowDb) {
+    const run = await this.run(tenantId, sg.run_id);
+    const rows = await this.suiteTasks(tenantId, run.suite_id);
+    const tasks = resolveTaskTools(rows.map(taskFromRow), await this.d.builds.tools(run.build_id)).filter((t) => t.enabled);
+    const keyById = new Map(rows.map((t) => [t.id, t.key]));
+    const affected = (parseJsonColumn<string[]>(sg.affected_task_ids) ?? []).map((x) => keyById.get(x) ?? x);
+    const tools = parseJsonColumn<string[]>(sg.tools) ?? [];
+    const sawHeldOut = tasks.some((t) => t.split === 'heldout' && affected.includes(t.key));
+    const judged = sawHeldOut ? tasks.map((t) => ({ ...t, split: null })) : tasks;
     const results = await this.taskResults(tenantId, run.id);
-    const affectedIds = parseJsonColumn<string[]>(sg.affected_task_ids) ?? [];
-    const keyById = new Map((await this.suiteTasks(tenantId, run.suite_id)).map((t) => [t.id, t.key]));
-    const affected = affectedIds.map((x) => keyById.get(x) ?? x);
-    const passing = [...new Set(results.filter((r) => r.passed).map((r) => r.taskKey))].filter((k) => !affected.includes(k));
-    const keys = selectVerifyTasks(affected, passing, 0.2, 7);
-    const vr = await this.createRun(tenantId, { serverId: sg.server_id, suiteId: run.suite_id, environmentId: run.environment_id, models: parseJsonColumn<string[]>(run.models), modes: parseJsonColumn(run.modes), repeats: run.repeats, buildId: temp.build.id, taskKeys: keys, live: runLive(run), trigger: 'suggestion_verify', baseRunId: run.id, createdBy });
+    const passing = [...new Set(results.filter((r) => r.passed && !r.fault).map((r) => r.taskKey))].filter((k) => !affected.includes(k));
+    const selection = selectVerifySet({ affected, tasks: judged, tools, passing });
+    const toolTasks = tasks.filter((t) => t.split === 'heldout' && referenceTools(t).some((x) => tools.includes(x))).length;
+    return { run, tasks: judged, affected, tools, selection, toolTasks: sawHeldOut ? 0 : toolTasks };
+  }
+
+  /**
+   * Verify (§15.7 step 5, evals spec C5.3) on a temporary build: the affected dev tasks, the held-out tasks that use
+   * one of the suggestion's tools, and a seeded 20% of the other held-out tasks (on a suite that is not split: the
+   * affected tasks and 20% of the passing ones). The stress test's faults of the base run are on again.
+   */
+  async verify(tenantId: string, id: string, createdBy: string | null): Promise<SuggestionRowDb> {
+    const sg = await this.suggestion(tenantId, id);
+    const plan = await this.verifyPlan(tenantId, sg);
+    const run = plan.run;
+    const buildId = await this.suggestionBuild(tenantId, sg);
+    const vr = await this.createRun(tenantId, { serverId: sg.server_id, suiteId: run.suite_id, environmentId: run.environment_id, models: parseJsonColumn<string[]>(run.models), modes: parseJsonColumn(run.modes), repeats: run.repeats, buildId, taskKeys: plan.selection.keys, live: runLive(run), trigger: 'suggestion_verify', baseRunId: run.id, createdBy, faults: runFaults(run) });
     await this.d.db.updateTable('suggestions').where('tenant_id', '=', tenantId).set({ status: 'verifying', verify_run_id: vr.id, updated_at: this.d.clock.now() }).where('id', '=', id).execute();
     return this.suggestion(tenantId, id);
+  }
+
+  /**
+   * The result of a verified suggestion (evals spec C5.4): `pairedDiff` on the held-out tasks, before (the base run,
+   * and the published-build runs of tasks generated for the suggestion) against after (the verify run, and the
+   * suggestion-build runs of those tasks). Stress-test attempts are their own units (`<task>@<fault>`); attempts whose
+   * fault hid nothing, provider refusals and fallback-served attempts are left out.
+   */
+  private async computeVerdict(tenantId: string, sg: SuggestionRowDb, extraRuns: Array<{ before: string; after: string }>): Promise<VerdictDetail | null> {
+    if (!sg.verify_run_id) return null;
+    const vr = await this.run(tenantId, sg.verify_run_id);
+    if (vr.status !== 'succeeded') return null;
+    const plan = await this.verifyPlan(tenantId, sg);
+    const extraKeys = new Set<string>();
+    const unit = (r: TaskRunResult) => (r.fault ? `${r.taskKey}@${r.fault}` : r.taskKey);
+    const items = (rs: TaskRunResult[]) => rs.filter((r) => !r.fallbackUsed && r.failureCause !== 'provider_refusal' && (!r.fault || r.faultTriggered !== false)).map((r) => ({ task: unit(r), success: r.passed }));
+    const keys = new Set(parseJsonColumn<string[]>(vr.task_keys) ?? []);
+    const before = (await this.taskResults(tenantId, plan.run.id)).filter((r) => keys.has(r.taskKey));
+    const after = (await this.taskResults(tenantId, vr.id)).filter((r) => keys.has(r.taskKey));
+    const extraBefore: TaskRunResult[] = [];
+    const extraAfter: TaskRunResult[] = [];
+    for (const x of extraRuns) {
+      const b = await this.taskResults(tenantId, x.before).catch(() => []);
+      extraBefore.push(...b);
+      extraAfter.push(...(await this.taskResults(tenantId, x.after).catch(() => [])));
+      for (const r of b) extraKeys.add(r.taskKey);
+    }
+    // a generated task is judged once, on its own before/after runs (the verify run may have run it too, with no before)
+    before.splice(0, before.length, ...before.filter((r) => !extraKeys.has(r.taskKey)), ...extraBefore);
+    after.splice(0, after.length, ...after.filter((r) => !extraKeys.has(r.taskKey)), ...extraAfter.filter((r) => extraKeys.has(r.taskKey)));
+    const heldOut = plan.selection.sameTasks ? null : new Set(plan.tasks.filter((t) => t.split === 'heldout').map((t) => t.key));
+    const detail = verifyVerdict({ before: items(before), after: items(after), heldOut, targeted: plan.selection.targeted, toolTasks: plan.toolTasks, tools: plan.tools.length, taskOf: (u) => u.split('@')[0]! });
+    return { ...detail, ...(extraRuns.length ? { extraRuns } : {}) };
   }
 
   private async finishVerify(tenantId: string, verifyRunId: string): Promise<void> {
@@ -1108,12 +1269,117 @@ export class EvalsService {
     const vr = await this.run(tenantId, verifyRunId);
     const base = await this.run(tenantId, sg.run_id);
     const keys = parseJsonColumn<string[]>(vr.task_keys) ?? [];
-    const after = (await this.taskResults(tenantId, verifyRunId)).filter((r) => keys.includes(r.taskKey));
-    const before = (await this.taskResults(tenantId, base.id)).filter((r) => keys.includes(r.taskKey));
+    const after = normalAttempts(await this.taskResults(tenantId, verifyRunId)).filter((r) => keys.includes(r.taskKey));
+    const before = normalAttempts(await this.taskResults(tenantId, base.id)).filter((r) => keys.includes(r.taskKey));
     const rate = (rs: TaskRunResult[]) => (rs.length ? rs.filter((r) => r.passed).length / rs.length : 0);
     const suiteSize = (await this.suiteTasks(tenantId, base.suite_id)).filter((t) => t.enabled === 1).length || 1;
+    // kept for API compatibility (the console shows the result instead)
     const delta = Math.round(100 * 0.45 * (rate(after) - rate(before)) * (keys.length / suiteSize));
-    await this.d.db.updateTable('suggestions').where('tenant_id', '=', tenantId).set({ status: 'verified', verified_delta: delta, updated_at: this.d.clock.now() }).where('id', '=', sg.id).execute();
+    const prev = parseJsonColumn<VerdictDetail>(sg.verdict_detail);
+    const detail = await this.computeVerdict(tenantId, sg, prev?.extraRuns ?? []);
+    await this.d.db
+      .updateTable('suggestions')
+      .where('tenant_id', '=', tenantId)
+      .set({ status: 'verified', verified_delta: delta, verdict: detail?.verdict ?? null, verdict_detail: detail ? toJsonColumn(detail) : (sg.verdict_detail ?? null), updated_at: this.d.clock.now() })
+      .where('id', '=', sg.id)
+      .execute();
+  }
+
+  /** Held-out tasks of a suggestion's suite whose reference calls use one of its tools (null: the suite is not split). */
+  async unseenToolTasks(tenantId: string, sg: SuggestionRowDb): Promise<number | null> {
+    const plan = await this.verifyPlan(tenantId, sg);
+    return plan.selection.sameTasks ? null : plan.toolTasks;
+  }
+
+  /** The visible tools of a build as the generator sees them, limited to `names`. */
+  private async suggestionGenTools(buildId: string, names: string[]): Promise<GenTool[]> {
+    const { gen } = await this.genTools(buildId);
+    return gen.filter((t) => names.includes(t.name));
+  }
+
+  /**
+   * What "Generate 5 test tasks for this tool" costs (evals spec C5.5), before it starts: the generation (prompt and
+   * output per category call, at most its budget) and two runs of the new tasks (the published build and the
+   * suggestion's), from the suite's last runs.
+   */
+  async estimateSuggestionTasks(tenantId: string, id: string): Promise<SuggestionTasksEstimate> {
+    const sg = await this.suggestion(tenantId, id);
+    const run = await this.run(tenantId, sg.run_id);
+    const tools = await this.suggestionGenTools(run.build_id, parseJsonColumn<string[]>(sg.tools) ?? []);
+    const counts = Object.values(SUGGESTION_TASK_COUNTS).filter((n) => n > 0);
+    const n = counts.reduce((a, b) => a + b, 0);
+    const generation = Math.min(SUGGESTION_TASKS_MAX_TOKENS, counts.reduce((a, c) => a + GENERATOR_PROMPT_OVERHEAD_TOKENS + estimateTokens(tools) + Math.min(GENERATOR_MAX_OUTPUT_TOKENS, 1_500 + c * 1_500), 0));
+    const history = await this.suiteHistory(tenantId, run.suite_id);
+    const faults = runFaults(run);
+    const one = estimateRun({ tasks: n, models: parseJsonColumn<string[]>(run.models) ?? [], modes: parseJsonColumn<Array<'tool' | 'code'>>(run.modes) ?? ['tool'], repeats: run.repeats, claims: true, ...(history ? { history } : {}), ...(faults ? { stressPairs: 0 } : {}) });
+    const runs: RunEstimate = { ...one, attempts: one.attempts * 2, claimCalls: one.claimCalls * 2, perModel: one.perModel.map((m) => ({ ...m, attempts: m.attempts * 2 })), tokens: { agent: one.tokens.agent * 2, judge: one.tokens.judge * 2, claim: one.tokens.claim * 2, total: one.tokens.total * 2 } };
+    return { tasks: n, generationTokens: generation, runs, totalTokens: generation + runs.tokens.total };
+  }
+
+  /**
+   * "Generate 5 test tasks for this tool" (evals spec C5.5): `generateSuite` limited to the suggestion's tools, with the
+   * usual checks (calibration, the cheating check, `nearDuplicateOf` against the suite). Accepted tasks join the suite
+   * as held-out tasks marked `origin: suggestion:<id>`, run on the base run's build and on the suggestion's temporary
+   * build, and the result is recomputed with them (when the suggestion is verified).
+   */
+  async generateSuggestionTasks(tenantId: string, id: string, createdBy: string | null): Promise<SuggestionRowDb> {
+    const sg = await this.suggestion(tenantId, id);
+    const run = await this.run(tenantId, sg.run_id);
+    const suite = await this.suiteOf(tenantId, sg.server_id, run.suite_id);
+    if (suite.status === 'frozen') throw AppError.conflict('The suite is frozen: test tasks cannot be added to it');
+    const names = parseJsonColumn<string[]>(sg.tools) ?? [];
+    const gen = await this.suggestionGenTools(run.build_id, names);
+    if (!gen.length) throw AppError.validation('None of the suggestion\'s tools is visible in the build', [{ path: ['id'], message: 'no visible tools', code: 'no_tools' }]);
+    const { server, env } = await this.serverAndEnv(tenantId, sg.server_id, run.environment_id);
+    const model = (await this.d.settings.get('generatorModel', tenantId)) ?? (await this.model(tenantId));
+    const llm = await this.llm(tenantId, [model]);
+    const ns: MockNs = { tenantId: env.tenant_id, environmentId: env.id, name: `gen:samples-${newId()}` };
+    const samples = await this.d.ports.mockSamples(ns, 3);
+    const key = await this.evalKey(tenantId, sg.server_id, env.id, ['tools:read', 'tools:write'], 'eval generator (suggestion tasks)');
+    const existing = (await this.suiteTasks(tenantId, suite.id)).map(taskFromRow);
+    let added: EvalTask[];
+    try {
+      const out = await generateSuite({
+        llm,
+        model,
+        server: { name: server.name, slug: server.slug, description: server.description },
+        tools: gen,
+        samples,
+        counts: SUGGESTION_TASK_COUNTS,
+        seed: seedFromId(sg.id),
+        maxGeneratorTokens: SUGGESTION_TASKS_MAX_TOKENS,
+        existing,
+        instructions: `Write tasks that need the tool${names.length > 1 ? 's' : ''} ${names.join(', ')}.`,
+        openReference: (seedState) => this.refOpener(server, env, key, 2, null, { seedState: seedState ?? null })(),
+      });
+      added = out.tasks.map((t) => ({ ...t, split: 'heldout' as const, origin: `suggestion:${sg.id}` }));
+      this.d.log.info({ suggestionId: sg.id, tasks: added.length, diagnostics: out.diagnostics.length, usage: out.generator.usage }, 'suggestion test tasks generated');
+      const cal = this.suiteMeta(suite).calibration;
+      await this.d.db.transaction().execute(async (trx) => {
+        for (const t of added) await trx.insertInto('eval_tasks').values(this.taskValues(tenantId, suite.id, t, 'heldout')).execute();
+        const gen0 = parseJsonColumn<Record<string, unknown>>(suite.generator) ?? {};
+        // the new tasks passed calibration in generation: recorded with the suite's calibration
+        const calibration = cal ? { ...cal, passed: cal.passed + (out.generator.calibration?.tasks.length ?? 0), tasks: [...cal.tasks, ...(out.generator.calibration?.tasks ?? [])] } : (gen0.calibration ?? null);
+        await trx.updateTable('eval_suites').set({ task_count: existing.length + added.length, generator: toJsonColumn({ ...gen0, calibration }) }).where('id', '=', suite.id).where('tenant_id', '=', tenantId).execute();
+      });
+    } finally {
+      await this.d.keys.revoke(tenantId, key.id, null);
+      await this.d.ports.resetMock(ns).catch((err: unknown) => this.d.log.warn({ err }, 'mock reset failed'));
+    }
+    if (!added.length) return this.suggestion(tenantId, id);
+    // no "before" exists for new tasks: run them on the base run's build and on the suggestion's build
+    const common = { serverId: sg.server_id, suiteId: suite.id, environmentId: run.environment_id, models: parseJsonColumn<string[]>(run.models), modes: parseJsonColumn<Array<'tool' | 'code'>>(run.modes), repeats: run.repeats, taskKeys: added.map((t) => t.key), live: runLive(run), trigger: 'suggestion_verify' as const, baseRunId: run.id, createdBy, faults: runFaults(run), wait: true, suggest: false };
+    const before = await this.createRun(tenantId, { ...common, buildId: run.build_id });
+    const vrBuild = sg.verify_run_id ? (await this.run(tenantId, sg.verify_run_id).catch(() => null))?.build_id : null;
+    const after = await this.createRun(tenantId, { ...common, buildId: vrBuild ?? (await this.suggestionBuild(tenantId, sg)) });
+    const fresh = await this.suggestion(tenantId, id);
+    const prev = parseJsonColumn<VerdictDetail>(fresh.verdict_detail);
+    const extraRuns = [...(prev?.extraRuns ?? []), { before: before.id, after: after.id }];
+    const detail = await this.computeVerdict(tenantId, fresh, extraRuns);
+    // not verified yet: the runs are kept for verify to use (the result column stays empty until then)
+    const stored: VerdictDetail = detail ?? { version: 1, verdict: 'unclear', diff: null, low: null, high: null, tasks: 0, toolTasks: 0, sameTasks: false, targeted: null, flipped: [], notes: [], extraRuns };
+    await this.d.db.updateTable('suggestions').where('tenant_id', '=', tenantId).set({ verdict: detail?.verdict ?? fresh.verdict ?? null, verdict_detail: toJsonColumn(stored), updated_at: this.d.clock.now() }).where('id', '=', id).execute();
+    return this.suggestion(tenantId, id);
   }
 
   /** Apply (§14.11): write the patch into the overlay draft, or publish it as a new revision. */

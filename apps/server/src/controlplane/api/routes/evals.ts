@@ -2,14 +2,14 @@ import { tenantOf } from '../../auth/guards.js';
 import { gunzipSync } from 'node:zlib';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { applyOverlayPatch } from '@neurouter/compiler';
-import { saidDoneButWasnt, type ReadinessScore as EvalScore, type TaskRunResult } from '@neurouter/evals';
-import { api, type EvalClaim, type EvalRunCreate, type EvalRunRow, type EvalTaskCalibration, type EvalSuiteRow, type EvalTaskRow, type MatrixCell, type ReadinessScore, type SuggestionRow, type TaskResultRow, type TranscriptItem } from '@neurouter/shared';
+import { saidDoneButWasnt, stressOutcome, type ReadinessScore as EvalScore, type TaskRunResult } from '@neurouter/evals';
+import { api, type EvalClaim, type EvalRunCreate, type EvalRunRow, type EvalTaskCalibration, type EvalSuiteRow, type EvalTaskRow, type MatrixCell, type ReadinessScore, type EvalRunDetail, type SuggestionRow, type TaskResultRow, type TranscriptItem, type VerdictDetail } from '@neurouter/shared';
 import { toIso, toIsoOrNull } from '../../../kernel/lib/clock.js';
 import { AppError } from '../../../kernel/lib/errors.js';
 import { newId } from '../../../kernel/lib/ids.js';
 import { parseJsonColumn, toJsonColumn } from '../../../kernel/lib/json.js';
 import { clampLimit, decodeCursor, toPage } from '../../../kernel/lib/pagination.js';
-import { EvalsService, type EvalRunRowDb, type EvalSuiteRowDb, type EvalTaskRowDb, type SuggestionRowDb } from '../../evals/evals.service.js';
+import { EvalsService, runFaults, type EvalRunRowDb, type EvalSuiteRowDb, type EvalTaskRowDb, type SuggestionRowDb } from '../../evals/evals.service.js';
 import type { ApiContext } from '../context.js';
 import { route } from '../routes.js';
 import { OverlayPublisher } from '../overlay-publisher.js';
@@ -29,16 +29,19 @@ export async function evalsRoutes(app: FastifyInstance, c0: ApiContext): Promise
   const publisher = new OverlayPublisher(c);
 
   const suiteRow = async (s: EvalSuiteRowDb): Promise<EvalSuiteRow> => {
-    const tasks = await db.selectFrom('eval_tasks').where('tenant_id', '=', s.tenant_id).select(['category']).where('suite_id', '=', s.id).execute();
+    const tasks = await db.selectFrom('eval_tasks').where('tenant_id', '=', s.tenant_id).select(['category', 'split']).where('suite_id', '=', s.id).execute();
     const by = { single: 0, multi: 0, ambiguous: 0, impossible: 0 };
     for (const t of tasks) by[t.category]++;
+    // evals spec C5: dev and held-out counts (null: not split)
+    const heldout = tasks.filter((t) => t.split === 'heldout').length;
+    const split = heldout ? { dev: tasks.length - heldout, heldout } : null;
     const gen = parseJsonColumn<{ calibration?: { at: string; passed: number; rejected: number; flagged: number } | null; model?: string; promptVersion?: string; seed?: number; usage?: { calls: number; inputTokens: number; outputTokens: number; cacheReadTokens: number; totalTokens: number; budgetTokens: number }; diagnostics?: Array<{ category: never; key: string | null; message: string }> }>(s.generator) ?? {};
     const b = s.generated_from_build_id ? await db.selectFrom('builds').where('tenant_id', '=', s.tenant_id).select(['id', 'hash']).where('id', '=', s.generated_from_build_id).executeTakeFirst() : undefined;
-    return { id: s.id, serverId: s.server_id, version: s.version, status: s.status, taskCount: tasks.length, byCategory: by, generatedFromBuild: b ? { id: b.id, hash: b.hash } : null, generator: gen.model ? { model: gen.model, promptVersion: gen.promptVersion ?? '', seed: gen.seed ?? null, ...(gen.usage ? { usage: { calls: gen.usage.calls, inputTokens: gen.usage.inputTokens, outputTokens: gen.usage.outputTokens, cacheReadTokens: gen.usage.cacheReadTokens, totalTokens: gen.usage.totalTokens, budgetTokens: gen.usage.budgetTokens } } : {}), ...(gen.diagnostics ? { diagnostics: gen.diagnostics.slice(0, 50) } : {}) } : null, createdAt: toIso(s.created_at), frozenAt: toIsoOrNull(s.frozen_at), calibration: gen.calibration ? { at: gen.calibration.at, passed: gen.calibration.passed, rejected: gen.calibration.rejected, flagged: gen.calibration.flagged } : null };
+    return { id: s.id, serverId: s.server_id, version: s.version, status: s.status, taskCount: tasks.length, byCategory: by, generatedFromBuild: b ? { id: b.id, hash: b.hash } : null, generator: gen.model ? { model: gen.model, promptVersion: gen.promptVersion ?? '', seed: gen.seed ?? null, ...(gen.usage ? { usage: { calls: gen.usage.calls, inputTokens: gen.usage.inputTokens, outputTokens: gen.usage.outputTokens, cacheReadTokens: gen.usage.cacheReadTokens, totalTokens: gen.usage.totalTokens, budgetTokens: gen.usage.budgetTokens } } : {}), ...(gen.diagnostics ? { diagnostics: gen.diagnostics.slice(0, 50) } : {}) } : null, createdAt: toIso(s.created_at), frozenAt: toIsoOrNull(s.frozen_at), calibration: gen.calibration ? { at: gen.calibration.at, passed: gen.calibration.passed, rejected: gen.calibration.rejected, flagged: gen.calibration.flagged } : null, split };
   };
   /** Each task's calibration in the suite's last calibration (reasons say why a rejected task is not run). */
   const calibrations = (s: EvalSuiteRowDb): Map<string, EvalTaskCalibration> => new Map((ev.suiteMeta(s).calibration?.tasks ?? []).map((t) => [t.key, { status: t.status, reasons: t.reasons }]));
-  const taskRow = (t: EvalTaskRowDb, cal?: Map<string, EvalTaskCalibration>): EvalTaskRow => ({ ...(cal ? { calibration: cal.get(t.key) ?? null } : {}), id: t.id, key: t.key, category: t.category, prompt: t.prompt, rubric: t.rubric, assertions: parseJsonColumn(t.assertions) ?? [], referenceCalls: parseJsonColumn(t.reference_calls) ?? [], seedState: parseJsonColumn(t.seed_state), limits: parseJsonColumn(t.limits), tags: parseJsonColumn(t.tags) ?? [], enabled: t.enabled === 1, source: t.source });
+  const taskRow = (t: EvalTaskRowDb, cal?: Map<string, EvalTaskCalibration>): EvalTaskRow => ({ ...(cal ? { calibration: cal.get(t.key) ?? null } : {}), id: t.id, key: t.key, category: t.category, prompt: t.prompt, rubric: t.rubric, assertions: parseJsonColumn(t.assertions) ?? [], referenceCalls: parseJsonColumn(t.reference_calls) ?? [], seedState: parseJsonColumn(t.seed_state), limits: parseJsonColumn(t.limits), tags: parseJsonColumn(t.tags) ?? [], enabled: t.enabled === 1, source: t.source, split: t.split === 'dev' || t.split === 'heldout' ? t.split : null, origin: t.origin ?? null });
   const runRow = async (r: EvalRunRowDb): Promise<EvalRunRow> => {
     const s = await db.selectFrom('servers').where('tenant_id', '=', r.tenant_id).select(['id', 'slug', 'name']).where('id', '=', r.server_id).executeTakeFirst();
     const e = await db.selectFrom('environments').where('tenant_id', '=', r.tenant_id).select(['id', 'slug', 'name']).where('id', '=', r.environment_id).executeTakeFirst();
@@ -70,6 +73,7 @@ export async function evalsRoutes(app: FastifyInstance, c0: ApiContext): Promise
       usage: parseJsonColumn(r.usage) ?? {},
       live: parseJsonColumn<{ writes: boolean }>(r.live),
       estimate: ev.estimate(r),
+      faults: runFaults(r),
     } as EvalRunRow;
   };
   const apiScore = (r: EvalRunRowDb): ReadinessScore | null => {
@@ -80,7 +84,8 @@ export async function evalsRoutes(app: FastifyInstance, c0: ApiContext): Promise
   const matrix = (r: EvalRunRowDb): MatrixCell[] => ((ev.score(r) as EvalScore | null)?.cells ?? []).map((x) => ({ model: x.model, mode: x.mode, successRate: x.successRate, score: x.score, avgTokens: x.avgTokens, avgCachedTokens: x.avgCachedTokens ?? 0, avgTokensMulti: x.avgTokensMulti ?? null, avgCalls: x.avgCalls, avgLatencyMs: x.avgLatencyMs, flakyTasks: x.flakyTasks, excludedAttempts: x.excludedFallback ?? 0, best: x.best }));
   const taskResults = async (r: EvalRunRowDb, filter: { model?: string; mode?: string; passed?: boolean; category?: string } = {}): Promise<TaskResultRow[]> => {
     const tasks = r.suite_id ? await ev.suiteTasks(r.tenant_id, r.suite_id) : [];
-    const runs = await db.selectFrom('eval_task_runs').select(['id', 'task_id', 'model', 'mode', 'attempt', 'passed', 'failure_cause', 'input_tokens', 'output_tokens', 'cache_read_tokens', 'tool_calls', 'task_id_neurouter', 'claim']).where('run_id', '=', r.id).where('tenant_id', '=', r.tenant_id).orderBy('attempt').execute();
+    // stress-test attempts (evals spec C6) are listed in their own table, never in the task results
+    const runs = await db.selectFrom('eval_task_runs').select(['id', 'task_id', 'model', 'mode', 'attempt', 'passed', 'failure_cause', 'input_tokens', 'output_tokens', 'cache_read_tokens', 'tool_calls', 'task_id_neurouter', 'claim']).where('run_id', '=', r.id).where('tenant_id', '=', r.tenant_id).where('fault', 'is', null).orderBy('attempt').execute();
     const traced = runs.map((x) => x.task_id_neurouter).filter((x): x is string => !!x);
     const alive = new Set(traced.length ? (await db.selectFrom('tasks').select('id').where('tenant_id', '=', r.tenant_id).where('id', 'in', traced).execute()).map((t) => t.id) : []);
     const out: TaskResultRow[] = [];
@@ -114,11 +119,44 @@ export async function evalsRoutes(app: FastifyInstance, c0: ApiContext): Promise
     }
     return out;
   };
-  const suggestionRow = async (s: SuggestionRowDb): Promise<SuggestionRow> => {
+  /** The stress-test attempts of a run (evals spec C6): how each went, with its trace. */
+  const stressAttempts = async (r: EvalRunRowDb): Promise<NonNullable<EvalRunDetail['stressAttempts']>> => {
+    if (!runFaults(r)) return [];
+    const results = (await ev.taskResults(r.tenant_id, r.id)).filter((x) => x.fault);
+    const ids = await db.selectFrom('eval_task_runs as x').innerJoin('eval_tasks as t', 't.id', 'x.task_id').select(['x.id', 'x.task_id_neurouter', 'x.model', 'x.mode', 'x.attempt', 'x.fault', 't.key', 't.prompt']).where('x.run_id', '=', r.id).where('x.tenant_id', '=', r.tenant_id).where('x.fault', 'is not', null).execute();
+    return ids.map((x) => {
+      const res = results.find((y) => y.taskKey === x.key && y.model === x.model && y.mode === x.mode && y.attempt === x.attempt && y.fault === x.fault);
+      return { id: x.id, taskKey: x.key, prompt: x.prompt, model: x.model, mode: x.mode, attempt: x.attempt, fault: x.fault as 'silent_cap', outcome: (res && stressOutcome(res)) ?? 'not_measured', taskId: x.task_id_neurouter };
+    });
+  };
+  /** The stored result, with each changed task's prompt and its traces in the verify runs (evals spec C5.6). */
+  const verdictOf = async (s: SuggestionRowDb): Promise<VerdictDetail | null> => {
+    const d = parseJsonColumn<VerdictDetail>(s.verdict_detail);
+    if (!d || !s.verdict || !d.flipped?.length) return d && s.verdict ? d : null;
+    const runIds = [s.verify_run_id, ...(d.extraRuns ?? []).map((x) => x.after)].filter((x): x is string => !!x);
+    const rows = runIds.length ? await db.selectFrom('eval_task_runs as x').innerJoin('eval_tasks as t', 't.id', 'x.task_id').select(['t.key', 't.prompt', 'x.task_id_neurouter', 'x.fault']).where('x.tenant_id', '=', s.tenant_id).where('x.run_id', 'in', runIds).execute() : [];
+    return {
+      ...d,
+      flipped: d.flipped.map((f) => {
+        const [key, fault] = f.task.split('@') as [string, string | undefined];
+        const mine = rows.filter((x) => x.key === key && (x.fault ?? undefined) === fault);
+        return { ...f, ...(mine[0] ? { prompt: mine[0].prompt } : {}), traces: [...new Set(mine.map((x) => x.task_id_neurouter).filter((x): x is string => !!x))] };
+      }),
+    };
+  };
+  const suggestionRow = async (s: SuggestionRowDb, full = false): Promise<SuggestionRow> => {
     const ids = parseJsonColumn<string[]>(s.affected_task_ids) ?? [];
     // tenant-scope: child-of-scoped (task ids of a tenant-scoped run)
     const keys = ids.length ? (await db.selectFrom('eval_tasks').select(['id', 'key']).where('id', 'in', ids).execute()).map((t) => t.key) : [];
-    return { id: s.id, runId: s.run_id, serverId: s.server_id, cause: (s.cause === 'toolset_size' ? 'wrong_tool' : s.cause) as SuggestionRow['cause'], kind: s.kind, tools: parseJsonColumn<string[]>(s.tools) ?? [], affectedTaskKeys: keys.length ? keys : ids, overlayPatch: EvalsService.patchOf(s).yaml, specPatch: s.spec_patch, rationale: s.rationale, predictedDelta: s.predicted_delta, status: s.status, verifyRunId: s.verify_run_id, verifiedDelta: s.verified_delta, createdAt: toIso(s.created_at), updatedAt: toIso(s.updated_at) };
+    const generated = await db.selectFrom('eval_tasks').select((eb) => eb.fn.countAll<number>().as('n')).where('tenant_id', '=', s.tenant_id).where('origin', '=', `suggestion:${s.id}`).executeTakeFirst();
+    return {
+      id: s.id, runId: s.run_id, serverId: s.server_id, cause: (s.cause === 'toolset_size' ? 'wrong_tool' : s.cause) as SuggestionRow['cause'], kind: s.kind, tools: parseJsonColumn<string[]>(s.tools) ?? [], affectedTaskKeys: keys.length ? keys : ids, overlayPatch: EvalsService.patchOf(s).yaml, specPatch: s.spec_patch, rationale: s.rationale, predictedDelta: s.predicted_delta, status: s.status, verifyRunId: s.verify_run_id, verifiedDelta: s.verified_delta,
+      verdict: (s.verdict as SuggestionRow['verdict']) ?? null,
+      verdictDetail: full ? await verdictOf(s) : s.verdict ? parseJsonColumn<VerdictDetail>(s.verdict_detail) : null,
+      unseenToolTasks: await ev.unseenToolTasks(s.tenant_id, s).catch(() => null),
+      generatedTasks: Number(generated?.n ?? 0),
+      createdAt: toIso(s.created_at), updatedAt: toIso(s.updated_at),
+    };
   };
   const suiteOr404 = async (req: FastifyRequest, id: string) => {
     const s = await db.selectFrom('eval_suites').selectAll().where('id', '=', id).where('tenant_id', '=', tenantOf(req)).executeTakeFirst();
@@ -216,7 +254,7 @@ export async function evalsRoutes(app: FastifyInstance, c0: ApiContext): Promise
       buildId = t.build.id;
     }
     const taskKeys = await taskKeysOf(req, b);
-    const run = await ev.createRun(tenantOf(req), { serverId: b.serverId, suiteId: b.suiteId ?? null, environmentId: b.environmentId ?? null, models: b.models ?? null, modes: b.modes ?? null, repeats: b.preset === 'quick' ? 1 : (b.repeats ?? null), buildId, preset: b.preset ?? null, taskKeys, live: b.live ?? null, trigger: 'console', createdBy: userOf(req), ...(b.claims === false ? { claims: false } : {}) });
+    const run = await ev.createRun(tenantOf(req), { serverId: b.serverId, suiteId: b.suiteId ?? null, environmentId: b.environmentId ?? null, models: b.models ?? null, modes: b.modes ?? null, repeats: b.preset === 'quick' ? 1 : (b.repeats ?? null), buildId, preset: b.preset ?? null, taskKeys, live: b.live ?? null, trigger: 'console', createdBy: userOf(req), ...(b.claims === false ? { claims: false } : {}), ...(b.stressTest ? { stressTest: true } : {}) });
     return reply.status(202).send((await runRow(run)) as never);
   });
 
@@ -224,7 +262,7 @@ export async function evalsRoutes(app: FastifyInstance, c0: ApiContext): Promise
   route(app, 'evals.estimateRun', api.evals.estimateRun, async (req) => {
     const b = req.body;
     await serverOr404(c, req, b.serverId);
-    return ev.estimateRun(tenantOf(req), { serverId: b.serverId, suiteId: b.suiteId ?? null, environmentId: b.environmentId ?? null, models: b.models ?? null, modes: b.modes ?? null, repeats: b.preset === 'quick' ? 1 : (b.repeats ?? null), preset: b.preset ?? null, taskKeys: await taskKeysOf(req, b), ...(b.claims === false ? { claims: false } : {}) });
+    return ev.estimateRun(tenantOf(req), { serverId: b.serverId, suiteId: b.suiteId ?? null, environmentId: b.environmentId ?? null, models: b.models ?? null, modes: b.modes ?? null, repeats: b.preset === 'quick' ? 1 : (b.repeats ?? null), preset: b.preset ?? null, taskKeys: await taskKeysOf(req, b), live: b.live ?? null, ...(b.claims === false ? { claims: false } : {}), ...(b.stressTest ? { stressTest: true } : {}) });
   });
 
   route(app, 'evals.compare', api.evals.compare, async (req) => {
@@ -265,7 +303,7 @@ export async function evalsRoutes(app: FastifyInstance, c0: ApiContext): Promise
   route(app, 'evals.run', api.evals.run, async (req) => {
     const r = await ev.run(tenantOf(req), req.params.id);
     const sc = await db.selectFrom('suggestions').where('tenant_id', '=', tenantOf(req)).select((eb) => eb.fn.countAll<number>().as('n')).where('run_id', '=', r.id).executeTakeFirst();
-    return { ...(await runRow(r)), score: apiScore(r), matrix: matrix(r), tasks: await taskResults(r), suggestionsCount: Number(sc?.n ?? 0), correctness: null, stats: ev.stats(r) };
+    return { ...(await runRow(r)), score: apiScore(r), matrix: matrix(r), tasks: await taskResults(r), suggestionsCount: Number(sc?.n ?? 0), correctness: null, stats: ev.stats(r), stressAttempts: await stressAttempts(r) };
   });
 
   route(app, 'evals.runTasks', api.evals.runTasks, async (req) => {
@@ -331,7 +369,7 @@ export async function evalsRoutes(app: FastifyInstance, c0: ApiContext): Promise
   route(app, 'suggestions.list', api.suggestions.list, async (req) => {
     await ev.run(tenantOf(req), req.params.id);
     const rows = await db.selectFrom('suggestions').where('tenant_id', '=', tenantOf(req)).selectAll().where('run_id', '=', req.params.id).orderBy('predicted_delta', 'desc').execute();
-    return { items: await Promise.all(rows.map(suggestionRow)) };
+    return { items: await Promise.all(rows.map((x) => suggestionRow(x, true))) };
   });
 
   route(app, 'suggestions.search', api.suggestions.search, async (req) => {
@@ -345,7 +383,7 @@ export async function evalsRoutes(app: FastifyInstance, c0: ApiContext): Promise
     let rows = await qb.orderBy('created_at', 'desc').limit(limit + 1).execute();
     if (q.toolName) rows = rows.filter((r) => (parseJsonColumn<string[]>(r.tools) ?? []).includes(q.toolName!));
     const page = toPage(rows, limit, (r) => r, (r) => [r.created_at]);
-    return { ...page, items: await Promise.all(page.items.map(suggestionRow)) };
+    return { ...page, items: await Promise.all(page.items.map((x) => suggestionRow(x))) };
   });
 
   route(app, 'suggestions.get', api.suggestions.get, async (req) => {
@@ -353,10 +391,20 @@ export async function evalsRoutes(app: FastifyInstance, c0: ApiContext): Promise
     const vr = s.verify_run_id ? await ev.run(tenantOf(req), s.verify_run_id).catch(() => null) : null;
     const run = await ev.run(tenantOf(req), s.run_id);
     const affected = parseJsonColumn<string[]>(s.affected_task_ids) ?? [];
-    return { ...(await suggestionRow(s)), verifyRun: vr ? await runRow(vr) : null, affectedTasks: (await taskResults(run)).filter((t) => affected.includes(t.taskId) || affected.includes(t.key)) };
+    return { ...(await suggestionRow(s, true)), verifyRun: vr ? await runRow(vr) : null, affectedTasks: (await taskResults(run)).filter((t) => affected.includes(t.taskId) || affected.includes(t.key)) };
   });
 
   route(app, 'suggestions.verify', api.suggestions.verify, async (req, reply) => reply.status(202).send((await suggestionRow(await ev.verify(tenantOf(req), req.params.id, userOf(req)))) as never));
+
+  // evals spec C5.5: test tasks for the suggestion's tools (the cost first, then a job)
+  route(app, 'suggestions.estimateTasks', api.suggestions.estimateTasks, async (req) => ev.estimateSuggestionTasks(tenantOf(req), req.params.id));
+
+  route(app, 'suggestions.generateTasks', api.suggestions.generateTasks, async (req, reply) => {
+    const sg = await ev.suggestion(tenantOf(req), req.params.id);
+    await ev.llm(tenantOf(req));
+    const jobId = await c.jobs.start(tenantOf(req), 'eval_generate', { suggestionId: sg.id }, userOf(req), async () => suggestionRow(await ev.generateSuggestionTasks(tenantOf(req), sg.id, userOf(req)), true));
+    return reply.status(202).send({ jobId, status: 'running' } as never);
+  });
 
   route(app, 'suggestions.apply', api.suggestions.apply, async (req) => {
     const sg = await ev.suggestion(tenantOf(req), req.params.id);
