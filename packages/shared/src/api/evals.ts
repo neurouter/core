@@ -1,7 +1,7 @@
 import * as z from 'zod';
 import { Assertion, ReferenceCall } from '../domain/assertions.js';
 import {
-  CallMode, EvalCategory, EvalConfidence, EvalRunStatus, EvalSuiteStatus, EvalTrigger, FailureCause, SuggestionKind, SuggestionStatus,
+  CallMode, EvalCategory, EvalClaim, EvalConfidence, EvalRunStatus, EvalSuiteStatus, EvalTrigger, FailureCause, SuggestionKind, SuggestionStatus,
 } from '../domain/enums.js';
 import { CursorQuery, Id, IdParams, IsoDateTime, Items, JobAccepted, Page, QueryBool, SlugRef, queryArray, queryOptional } from './common.js';
 import { endpoint } from './endpoint.js';
@@ -37,8 +37,17 @@ export const EvalSuiteRow = z.object({
     .nullable(),
   createdAt: IsoDateTime,
   frozenAt: IsoDateTime.nullable(),
+  /**
+   * The calibration gate's last result (each task's reference solution through its own checks, and the check that no
+   * scripted answer passes without doing the work): rejected tasks are never run. Null: not calibrated.
+   */
+  calibration: z.object({ at: IsoDateTime, passed: z.number().int(), rejected: z.number().int(), flagged: z.number().int() }).nullable().optional(),
 });
 export type EvalSuiteRow = z.infer<typeof EvalSuiteRow>;
+
+/** One task's calibration: `rejected` tasks are not run (reasons say why, e.g. "passes without doing the work (…)"). */
+export const EvalTaskCalibration = z.object({ status: z.enum(['passed', 'rejected', 'flagged']), reasons: z.array(z.string()) });
+export type EvalTaskCalibration = z.infer<typeof EvalTaskCalibration>;
 
 /**
  * Per-attempt limit overrides (0.3.3) for a suite or a task: the task's override wins over the suite's, the suite's over
@@ -70,6 +79,8 @@ export const EvalTaskRow = z.object({
   tags: z.array(z.string()),
   enabled: z.boolean(),
   source: z.enum(['generated', 'manual']),
+  /** The task's calibration in the suite's last calibration (null: not calibrated). */
+  calibration: EvalTaskCalibration.nullable().optional(),
 });
 export type EvalTaskRow = z.infer<typeof EvalTaskRow>;
 
@@ -138,6 +149,63 @@ export type TokenUsage = z.infer<typeof TokenUsage>;
 export const EvalLive = z.object({ writes: z.boolean().default(false) });
 export type EvalLive = z.infer<typeof EvalLive>;
 
+/**
+ * The cost estimate made before a run starts (evals spec C4): attempts and tokens. Per-attempt figures are means over the
+ * suite's last 3 completed runs, or defaults per model (`source: default`). An estimate, shown against the actual.
+ */
+export const RunEstimate = z.object({
+  attempts: z.number().int(),
+  tasks: z.number().int(),
+  models: z.array(z.string()),
+  modes: z.array(CallMode),
+  repeats: z.number().int(),
+  /** Claim-labelling calls (one per attempt when claims are on). */
+  claimCalls: z.number().int(),
+  perModel: z.array(z.object({ model: z.string(), attempts: z.number().int(), tokensPerAttempt: z.number().int(), source: z.enum(['history', 'default']) })),
+  /** Estimated tokens: agent attempts, judge calls, claim calls. */
+  tokens: z.object({ agent: z.number().int(), judge: z.number().int(), claim: z.number().int(), total: z.number().int() }),
+  /** Completed runs of this suite the figures come from (0: defaults only). */
+  basisRuns: z.number().int(),
+});
+export type RunEstimate = z.infer<typeof RunEstimate>;
+
+/** A rate with its 95% range: a bootstrap over tasks that keeps each task's attempts together (evals spec C3). */
+export const RateInterval = z.object({ rate: z.number(), low: z.number(), high: z.number(), successes: z.number().int(), attempts: z.number().int(), tasks: z.number().int() });
+export type RateInterval = z.infer<typeof RateInterval>;
+
+export const RateSummary = z.object({
+  /** null: every model and mode together. */
+  model: z.string().nullable(),
+  mode: CallMode.nullable(),
+  passRate: RateInterval.nullable(),
+  /** "Said done but wasn't": attempts whose answer claims done while the checks failed; null: not measured. */
+  saidDoneButWasnt: RateInterval.nullable(),
+  /** Attempts per task (repeats). */
+  attemptsPerTask: z.number().int(),
+});
+export type RateSummary = z.infer<typeof RateSummary>;
+
+/** A run's rates with ranges, over the attempts the score counts (provider refusals and fallback-served left out). */
+export const RunStats = z.object({
+  version: z.literal(1),
+  seed: z.number().int(),
+  resamples: z.number().int(),
+  level: z.number(),
+  /** `<claim prompt version>/<model>` the said-done rates are over (null: claims not labelled). */
+  claimVersion: z.string().nullable(),
+  /** false: claims were labelled by a model the labelled set was not checked with ("unchecked model"). */
+  claimChecked: z.boolean(),
+  overall: RateSummary,
+  cells: z.array(RateSummary),
+  saidDoneAttempts: z.number().int(),
+  /** Actual tokens of the run over `attempts` attempts (every attempt, refusals included). */
+  tokens: z.object({ agent: z.number().int(), judge: z.number().int(), claim: z.number().int(), total: z.number().int(), attempts: z.number().int() }),
+});
+export type RunStats = z.infer<typeof RunStats>;
+
+/** Above this "said done but wasn't" rate the run page warns above the score (a first guess, to be set from real runs). */
+export const SAID_DONE_WARN_RATE = 0.1;
+
 export const EvalRunRow = z.object({
   id: Id,
   server: SlugRef,
@@ -165,6 +233,8 @@ export const EvalRunRow = z.object({
   usage: z.record(z.string(), TokenUsage),
   /** Set when the run's agents called the environment's real API (`EvalRunCreate.live`); null on the mock. */
   live: EvalLive.nullable().optional(),
+  /** The estimate made when the run was started (null: runs from before estimates). */
+  estimate: RunEstimate.nullable().optional(),
 });
 export type EvalRunRow = z.infer<typeof EvalRunRow>;
 
@@ -204,7 +274,19 @@ export const TaskResultCell = z.object({
    * `recorded` links to it; `none` when the agent made no tool call (no task); `expired` when the
    * task was removed by retention.
    */
-  runs: z.array(z.object({ id: Id, attempt: z.number().int(), passed: z.boolean(), taskId: Id.nullable(), trace: z.enum(['recorded', 'none', 'expired']) })),
+  runs: z.array(
+    z.object({
+      id: Id,
+      attempt: z.number().int(),
+      passed: z.boolean(),
+      taskId: Id.nullable(),
+      trace: z.enum(['recorded', 'none', 'expired']),
+      /** What the final answer claims (null: not measured). */
+      claim: EvalClaim.nullable().optional(),
+      /** The answer claims done and the checks failed. */
+      saidDoneButWasnt: z.boolean().optional(),
+    }),
+  ),
 });
 export const TaskResultRow = z.object({ taskId: Id, key: z.string(), category: EvalCategory, prompt: z.string(), cells: z.array(TaskResultCell) });
 export type TaskResultRow = z.infer<typeof TaskResultRow>;
@@ -216,6 +298,8 @@ export const EvalRunDetail = EvalRunRow.extend({
   suggestionsCount: z.number().int(),
   /** Correctness suite results when it ran (§15.1). */
   correctness: z.object({ passed: z.number().int(), total: z.number().int() }).nullable(),
+  /** Rates with ranges and the run's actual tokens (null: runs from before; "not measured"). */
+  stats: RunStats.nullable().optional(),
 });
 export type EvalRunDetail = z.infer<typeof EvalRunDetail>;
 
@@ -238,6 +322,8 @@ export const EvalRunCreate = z.object({
   /** `all`, `failed_in:<runId>` or a list of task keys. */
   taskSet: z.union([z.literal('all'), z.string().regex(/^failed_in:.+$/), z.array(z.string()).min(1)]).optional(),
   overlay: z.union([z.object({ revisionId: Id }), z.object({ draft: z.literal(true) })]).optional(),
+  /** Label what each attempt's answer claims ("said done but wasn't"): one short model call per attempt. Default true. */
+  claims: z.boolean().optional(),
 });
 export type EvalRunCreate = z.infer<typeof EvalRunCreate>;
 
@@ -282,6 +368,9 @@ export const TaskRunDetail = z.object({
   finalAnswer: z.string().nullable(),
   transcript: z.array(TranscriptItem),
   createdAt: IsoDateTime,
+  /** What the final answer claims (null: not measured) and the version that labelled it. */
+  claim: EvalClaim.nullable().optional(),
+  claimVersion: z.string().nullable().optional(),
 });
 export type TaskRunDetail = z.infer<typeof TaskRunDetail>;
 
@@ -365,6 +454,10 @@ export const evalEndpoints = {
   createRun: endpoint({
     method: 'POST', path: '/api/eval-runs', kind: 'json', status: 202, access: ['evals:run'],
     summary: 'Start an eval run (412 llm_key_missing; 422 prod environment, or a real-API environment without live; 409 job_running)', body: EvalRunCreate, response: EvalRunRow,
+  }),
+  estimateRun: endpoint({
+    method: 'POST', path: '/api/eval-runs/estimate', kind: 'json', access: ['evals:read'],
+    summary: 'Estimate a run before starting it: attempts and tokens (same body as start; nothing is started)', body: EvalRunCreate, response: RunEstimate,
   }),
   compare: endpoint({
     method: 'GET', path: '/api/eval-runs/compare', kind: 'json', access: ['evals:read'],

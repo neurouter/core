@@ -4,7 +4,14 @@ import type { Kysely, Selectable } from 'kysely';
 import { applyOverlayPatch, diffOverlays, mockScaleSegment, sha256Hex, withMockDataVersion, withMockScale, type MockDataVersion, type MockNs, type MockScale } from '@neurouter/compiler';
 import {
   calibrateOnReference,
+  claimModelFor,
   computeGroundTruth,
+  estimateRun,
+  ESTIMATE_HISTORY_RUNS,
+  runStats,
+  type EstimateHistory,
+  type RunEstimate,
+  type RunStats,
   hasScriptReference,
   taskMockScale,
   createMcpHttpClient,
@@ -128,6 +135,8 @@ export interface CreateRunInput {
   transcriptMaxChars?: number | null;
   /** Hard token cap (agent + judge) for the run; it stops gracefully and is marked incomplete. */
   maxRunTokens?: number | null;
+  /** Label what each attempt's answer claims (evals spec C1): one short model call per attempt. Default true. */
+  claims?: boolean | null;
   /** Attempts in flight at once (default 4; CLI `--concurrency`). */
   concurrency?: number | null;
   /** `announce`: tell each agent its tool-call budget and enforce it (CLI default); default `off`. */
@@ -228,6 +237,16 @@ export class EvalsService {
     const t = await this.d.tenancy.byId(tenantId);
     if (t && (await hasProviderKey({ env: this.d.env, settings: this.d.settings, tenantId, allowEnvKeys: this.d.modelKeys.allowEnvKeys(t) }, 'gemini'))) return DETERMINISTIC_JUDGE_MODEL;
     return fallback;
+  }
+  /**
+   * The model that labels claims (evals spec C1): the fixed claim model when a Gemini key is available, else the run's
+   * judge model ("claims labelled by an unchecked model"). The stub and the fake label with the run's own model label.
+   */
+  async claimModel(tenantId: string, judgeModel: string, llm: LlmClient, runModel: string): Promise<{ model: string; checked: boolean }> {
+    if (llm.provider === 'stub' || llm.provider === 'fake' || llm.provider === 'scripted') return { model: runModel, checked: false };
+    const t = await this.d.tenancy.byId(tenantId);
+    const gemini = !!t && (await hasProviderKey({ env: this.d.env, settings: this.d.settings, tenantId, allowEnvKeys: this.d.modelKeys.allowEnvKeys(t) }, 'gemini'));
+    return claimModelFor({ hasClaimModelKey: gemini, judgeModel });
   }
   /** The run's MCP endpoint on this instance: the tenant's 3-segment URL on a multi-tenant deployment (spec §3.9). */
   private async mcpUrlOf(tenantId: string, server: string, env: string): Promise<string> {
@@ -465,7 +484,11 @@ export class EvalsService {
     const { server, env } = await this.serverAndEnv(tenantId, serverId, opts.environmentId);
     const buildId = env.build_id ?? server.latest_build_id;
     if (!buildId) throw AppError.conflict('The server has no build');
-    const tasks = resolveTaskTools((await this.suiteTasks(tenantId, suiteId)).map(taskFromRow), await this.d.builds.tools(buildId));
+    const buildTools = await this.d.builds.tools(buildId);
+    const tasks = resolveTaskTools((await this.suiteTasks(tenantId, suiteId)).map(taskFromRow), buildTools);
+    // evals spec C2: the "reference reads only" script needs to know which tools write
+    const writes = new Set(buildTools.filter((t) => t.risk.write).map((t) => t.name));
+    const isWrite = (tool: string) => writes.has(tool);
     const key = await this.evalKey(tenantId, serverId, env.id, refScopes(tasks), 'eval calibration');
     const openKeys = new Set<string>();
     try {
@@ -475,7 +498,7 @@ export class EvalsService {
       for (const t of tasks) {
         try {
           // state assertions are checked on the mock state the reference path leaves (T1)
-          const { groundTruth: gt, calibration } = await calibrateOnReference(t, openerOf(t));
+          const { groundTruth: gt, calibration } = await calibrateOnReference(t, openerOf(t), { isWrite });
           gts.set(t.key, gt);
           results.push(calibration);
         } catch (err) {
@@ -628,22 +651,9 @@ export class EvalsService {
     const stubLlm = !this.d.env.NEUROUTER_EVAL_FAKE_LLM && this.d.env.NEUROUTER_EVAL_LLM === 'stub';
     const runModels = input.models?.length ? input.models : [await this.model(tenantId)];
     await this.llm(tenantId, stubLlm ? [] : [...runModels, await this.judgeModel(tenantId, runModels[0]!)]);
-    let suiteId = input.suiteId ?? null;
-    let suiteTasks: number | null = null;
-    if (suiteId) suiteTasks = (await this.d.db.selectFrom('eval_suites').select('task_count').where('id', '=', suiteId).where('tenant_id', '=', tenantId).executeTakeFirst())?.task_count ?? null;
-    else {
-      const latest = await this.d.db.selectFrom('eval_suites').select(['id', 'task_count']).where('tenant_id', '=', tenantId).where('server_id', '=', input.serverId).orderBy('version', 'desc').executeTakeFirst();
-      suiteId = latest && latest.task_count > 0 ? latest.id : null;
-      if (suiteId) suiteTasks = latest!.task_count;
-    }
-    const quick = input.preset === 'quick';
-    // the stub plays every model: record it as such, never as the configured (real) model name
-    const stub = !this.d.env.NEUROUTER_EVAL_FAKE_LLM && this.d.env.NEUROUTER_EVAL_LLM === 'stub';
-    const models = stub ? [STUB_RUN_MODEL] : input.models?.length ? input.models : [await this.model(tenantId)];
-    // default modes: code mode too when the environment has it and the organization's switch and plan allow it
-    const codeOk = env.code_mode === 1 && (this.d.codeModeFor ? await this.d.codeModeFor(tenantId) : true);
-    const modes = input.modes?.length ? input.modes : codeOk ? (['tool', 'code'] as const) : (['tool'] as const);
-    const repeats = Math.min(5, Math.max(1, input.repeats ?? (quick ? 1 : await this.d.settings.get('evalRepeats', tenantId))));
+    const plan = await this.runPlan(tenantId, input, env);
+    let suiteId = plan.suiteId;
+    const { suiteTasks, quick, models, modes, repeats } = plan;
     // quota (spec §6.2) before anything is written: tasks × models × modes × repeats; the task count is the
     // selection, else the suite's, else what the generator will produce for a suite without tasks yet
     if (this.d.quotas) {
@@ -651,6 +661,8 @@ export class EvalsService {
       const tasks = input.taskKeys?.length ? input.taskKeys.length : suiteTasks ? suiteTasks : Object.values(quick ? QUICK_COUNTS : DEFAULT_COUNTS).reduce((a, b) => a + b, 0);
       if (tenant) await assertQuota(this.d.quotas, tenant, { kind: 'eval_run', taskRuns: tasks * models.length * modes.length * repeats });
     }
+    // evals spec C4: the estimate shown before the run, stored with it (estimate vs actual on the run page)
+    const estimate = await this.planEstimate(tenantId, plan, input.taskKeys ?? null, input.claims !== false);
     // no suite yet: an empty draft suite now (the job generates its tasks), so the run always names its suite
     if (!suiteId) suiteId = (await this.saveSuite(tenantId, input.serverId, null, [], { pending: true }, input.createdBy)).id;
     const buildId = input.buildId ?? env.build_id ?? server.latest_build_id;
@@ -679,15 +691,84 @@ export class EvalsService {
         created_by: input.createdBy,
         created_at: now,
         live: live ? toJsonColumn(live) : null,
+        estimate: toJsonColumn(estimate),
       })
       .execute();
-    const work = async () => this.executeRun(tenantId, id, { quick, createdBy: input.createdBy, ...(input.transcriptMaxChars !== undefined ? { transcriptMaxChars: input.transcriptMaxChars } : {}), ...(input.maxRunTokens ? { maxRunTokens: input.maxRunTokens } : {}), ...(input.concurrency ? { concurrency: input.concurrency } : {}), ...(input.callBudget === 'announce' ? { callBudget: 'announce' as const } : {}), ...(input.suggest === false ? { suggest: false } : {}) });
+    const work = async () => this.executeRun(tenantId, id, { quick, createdBy: input.createdBy, ...(input.claims === false ? { claims: false as const } : {}), ...(input.transcriptMaxChars !== undefined ? { transcriptMaxChars: input.transcriptMaxChars } : {}), ...(input.maxRunTokens ? { maxRunTokens: input.maxRunTokens } : {}), ...(input.concurrency ? { concurrency: input.concurrency } : {}), ...(input.callBudget === 'announce' ? { callBudget: 'announce' as const } : {}), ...(input.suggest === false ? { suggest: false } : {}) });
     if (input.wait) await work();
     else {
       const jobId = await this.d.jobs.start(tenantId, 'eval_run', { runId: id }, input.createdBy, work);
       await this.d.db.updateTable('eval_runs').set({ job_id: jobId }).where('id', '=', id).where('tenant_id', '=', tenantId).execute();
     }
     return this.run(tenantId, id);
+  }
+
+  /** What a run covers: its suite (the given one, else the latest with tasks), models, modes and repeats. */
+  private async runPlan(tenantId: string, input: Pick<CreateRunInput, 'serverId' | 'suiteId' | 'models' | 'modes' | 'repeats' | 'preset'>, env: { code_mode: number }) {
+    let suiteId = input.suiteId ?? null;
+    let suiteTasks: number | null = null;
+    if (suiteId) suiteTasks = (await this.d.db.selectFrom('eval_suites').select('task_count').where('id', '=', suiteId).where('tenant_id', '=', tenantId).executeTakeFirst())?.task_count ?? null;
+    else {
+      const latest = await this.d.db.selectFrom('eval_suites').select(['id', 'task_count']).where('tenant_id', '=', tenantId).where('server_id', '=', input.serverId).orderBy('version', 'desc').executeTakeFirst();
+      suiteId = latest && latest.task_count > 0 ? latest.id : null;
+      if (suiteId) suiteTasks = latest!.task_count;
+    }
+    const quick = input.preset === 'quick';
+    // the stub plays every model: record it as such, never as the configured (real) model name
+    const stub = !this.d.env.NEUROUTER_EVAL_FAKE_LLM && this.d.env.NEUROUTER_EVAL_LLM === 'stub';
+    const models = stub ? [STUB_RUN_MODEL] : input.models?.length ? input.models : [await this.model(tenantId)];
+    // default modes: code mode too when the environment has it and the organization's switch and plan allow it
+    const codeOk = env.code_mode === 1 && (this.d.codeModeFor ? await this.d.codeModeFor(tenantId) : true);
+    const modes: Array<'tool' | 'code'> = input.modes?.length ? [...input.modes] : codeOk ? ['tool', 'code'] : ['tool'];
+    const repeats = Math.min(5, Math.max(1, input.repeats ?? (quick ? 1 : await this.d.settings.get('evalRepeats', tenantId))));
+    return { suiteId, suiteTasks, quick, models, modes, repeats };
+  }
+
+  /**
+   * The estimate of a planned run (evals spec C4): the tasks it will run (the selection, else the suite's enabled tasks
+   * calibration did not reject, else what the generator will produce), and per-attempt tokens from the suite's last
+   * completed runs (agent tokens by model from the attempts; judge and claim tokens from their stats).
+   */
+  private async planEstimate(tenantId: string, plan: Awaited<ReturnType<EvalsService['runPlan']>>, taskKeys: string[] | null, claims: boolean): Promise<RunEstimate> {
+    let tasks: number;
+    let history: EstimateHistory | undefined;
+    if (taskKeys?.length) tasks = taskKeys.length;
+    else if (plan.suiteId) {
+      const suite = await this.d.db.selectFrom('eval_suites').select('generator').where('id', '=', plan.suiteId).where('tenant_id', '=', tenantId).executeTakeFirst();
+      const rejected = new Set((this.suiteMeta({ generator: suite?.generator ?? '{}' }).calibration?.tasks ?? []).filter((t) => t.status === 'rejected').map((t) => t.key));
+      tasks = (await this.suiteTasks(tenantId, plan.suiteId)).filter((t) => t.enabled === 1 && !rejected.has(t.key)).length;
+    } else tasks = Object.values(plan.quick ? QUICK_COUNTS : DEFAULT_COUNTS).reduce((a, b) => a + b, 0);
+    if (plan.suiteId) {
+      const runs = await this.d.db.selectFrom('eval_runs').select(['id', 'stats']).where('tenant_id', '=', tenantId).where('suite_id', '=', plan.suiteId).where('status', '=', 'succeeded').orderBy('created_at', 'desc').limit(ESTIMATE_HISTORY_RUNS).execute();
+      if (runs.length) {
+        const rows = await this.d.db
+          .selectFrom('eval_task_runs')
+          .select((eb) => ['model', eb.fn.avg<number>(eb(eb('input_tokens', '+', eb.ref('cache_read_tokens')), '+', eb.ref('output_tokens'))).as('tokens')])
+          .where('tenant_id', '=', tenantId)
+          .where('run_id', 'in', runs.map((r) => r.id))
+          .groupBy('model')
+          .execute();
+        const stats = runs.map((r) => parseJsonColumn<RunStats>(r.stats)).filter((x): x is RunStats => !!x?.tokens?.attempts);
+        const n = stats.reduce((a, x) => a + x.tokens.attempts, 0);
+        const claimed = stats.filter((x) => x.tokens.claim > 0);
+        const nc = claimed.reduce((a, x) => a + x.tokens.attempts, 0);
+        history = {
+          agentByModel: Object.fromEntries(rows.map((r) => [r.model, Number(r.tokens)])),
+          judgePerAttempt: n ? stats.reduce((a, x) => a + x.tokens.judge, 0) / n : null,
+          claimPerAttempt: nc ? claimed.reduce((a, x) => a + x.tokens.claim, 0) / nc : null,
+          runs: runs.length,
+        };
+      }
+    }
+    return estimateRun({ tasks, models: plan.models, modes: plan.modes, repeats: plan.repeats, claims, ...(history ? { history } : {}) });
+  }
+
+  /** Estimate a run without starting it (evals spec C4): same input as `createRun`, nothing is written. */
+  async estimateRun(tenantId: string, input: Omit<CreateRunInput, 'createdBy'>): Promise<RunEstimate> {
+    const { env } = await this.serverAndEnv(tenantId, input.serverId, input.environmentId);
+    if (input.suiteId) await this.suiteOf(tenantId, input.serverId, input.suiteId);
+    const plan = await this.runPlan(tenantId, input, env);
+    return this.planEstimate(tenantId, plan, input.taskKeys ?? null, input.claims !== false);
   }
 
   async run(tenantId: string, id: string): Promise<EvalRunRowDb> {
@@ -703,7 +784,7 @@ export class EvalsService {
     return this.run(tenantId, id);
   }
 
-  private async executeRun(tenantId: string, runId: string, opts: { quick: boolean; createdBy: string | null; transcriptMaxChars?: number | null; maxRunTokens?: number; concurrency?: number; callBudget?: 'announce'; suggest?: false }): Promise<void> {
+  private async executeRun(tenantId: string, runId: string, opts: { quick: boolean; createdBy: string | null; transcriptMaxChars?: number | null; maxRunTokens?: number; concurrency?: number; callBudget?: 'announce'; suggest?: false; claims?: false }): Promise<void> {
     const ac = new AbortController();
     this.cancels.set(runId, ac);
     const db = this.d.db;
@@ -735,6 +816,8 @@ export class EvalsService {
       const effort = await this.d.settings.get('evalEffort', tenantId);
       const fallbacks = await this.d.settings.get('evalFallbacks', tenantId);
       const judgeModel = await this.judgeModel(tenantId, models[0]!);
+      // evals spec C1: one claim call per attempt, by the fixed claim model (or the judge's without its key)
+      const claims = opts.claims === false ? null : await this.claimModel(tenantId, judgeModel, llm, models[0]!);
       const total = tasks.length * models.length * modes.length * run.repeats;
       const existing = new Set((await db.selectFrom('eval_task_runs').where('tenant_id', '=', tenantId).select(['task_id', 'model', 'mode', 'attempt']).where('run_id', '=', runId).execute()).map((r) => `${r.task_id}|${r.model}|${r.mode}|${r.attempt}`));
       const taskIds = new Map((await this.suiteTasks(tenantId, run.suite_id)).map((t) => [t.key, t.id]));
@@ -766,6 +849,7 @@ export class EvalsService {
         ...(opts.concurrency ? { concurrency: opts.concurrency } : {}),
         ...(opts.callBudget ? { callBudget: opts.callBudget } : {}),
         ...(meta.limits ? { limits: meta.limits } : {}),
+        ...(claims ? { claims: { model: claims.model } } : {}),
         openSession: async (ctx) =>
           live
             ? this.liveAttemptSession(tenantId, run.server_id, server, env, ctx.mode, live, buildHeader, openKeys)
@@ -805,7 +889,9 @@ export class EvalsService {
               served_by_model: r.servedByModel,
               fallback_used: r.fallbackUsed ? 1 : 0,
               task_id_neurouter: r.neurouterTaskId,
-              transcript: gz({ transcript: r.transcript, calls: r.calls, endReason: r.endReason, error: r.error, primaryTool: r.primaryTool, referenceCallCount: r.referenceCallCount, category: r.category, taskKey: r.taskKey, upstreamCalls: r.upstreamCalls, callBudget: r.callBudget, overBudget: r.overBudget, judgeUsage: r.judgeUsage, toolsListBytes: r.toolsListBytes, framingPassed: r.framingPassed, judgeVotes: r.judgeVotes ?? null, limits: r.limits ?? null, ...(r.llmRetries?.length ? { llmRetries: r.llmRetries } : {}), ...(r.trips ? { trips: r.trips } : {}), ...(typeof r.announcedBudget === 'number' ? { announcedBudget: r.announcedBudget } : {}) }),
+              claim: r.claim ?? null,
+              claim_version: r.claimVersion ?? null,
+              transcript: gz({ transcript: r.transcript, calls: r.calls, endReason: r.endReason, error: r.error, primaryTool: r.primaryTool, referenceCallCount: r.referenceCallCount, category: r.category, taskKey: r.taskKey, upstreamCalls: r.upstreamCalls, callBudget: r.callBudget, overBudget: r.overBudget, judgeUsage: r.judgeUsage, toolsListBytes: r.toolsListBytes, framingPassed: r.framingPassed, judgeVotes: r.judgeVotes ?? null, limits: r.limits ?? null, ...(r.llmRetries?.length ? { llmRetries: r.llmRetries } : {}), ...(r.trips ? { trips: r.trips } : {}), ...(typeof r.announcedBudget === 'number' ? { announcedBudget: r.announcedBudget } : {}), ...(r.claimUsage ? { claimUsage: r.claimUsage } : {}) }),
               created_at: this.d.clock.now(),
             })
             .execute();
@@ -819,9 +905,11 @@ export class EvalsService {
       const all = await this.taskResults(tenantId, runId);
       const lint = (await db.selectFrom('builds').where('tenant_id', '=', tenantId).select('lint_score').where('id', '=', run.build_id).executeTakeFirst())?.lint_score ?? 0;
       const score = { ...scoreRun({ tasks, results: all, models, modes, lintScore: lint }), incomplete: outcome.incomplete };
+      // evals spec C3: rates with ranges (pass rate, said done but wasn't) and the actual tokens, beside the score
+      const stats = runStats(all, { models, modes });
       await db
         .updateTable('eval_runs').where('tenant_id', '=', tenantId)
-        .set({ status: 'succeeded', score: toJsonColumn(score), headline: score.headline, recommended_mode: score.recommendedMode, confidence: score.confidence, usage: toJsonColumn(usage), progress: toJsonColumn({ done: total, total }), ended_at: this.d.clock.now() })
+        .set({ status: 'succeeded', score: toJsonColumn(score), stats: toJsonColumn(stats), headline: score.headline, recommended_mode: score.recommendedMode, confidence: score.confidence, usage: toJsonColumn(usage), progress: toJsonColumn({ done: total, total }), ended_at: this.d.clock.now() })
         .where('id', '=', runId)
         .execute();
       // B3: the suggestion LLM spends from the same --max-run-tokens cap as the attempts and judges
@@ -859,9 +947,9 @@ export class EvalsService {
 
   /** Stored attempt results, rebuilt as TaskRunResult (scoring, suggestions, resume). */
   async taskResults(tenantId: string, runId: string): Promise<TaskRunResult[]> {
-    const rows = await this.d.db.selectFrom('eval_task_runs as r').where('r.tenant_id', '=', tenantId).innerJoin('eval_tasks as t', 't.id', 'r.task_id').select(['r.id', 'r.model', 'r.mode', 'r.attempt', 'r.passed', 'r.assertion_results', 'r.judge', 'r.failure_cause', 'r.framing_ok', 'r.tool_calls', 'r.scripts', 'r.input_tokens', 'r.output_tokens', 'r.cache_read_tokens', 'r.cache_write_tokens', 'r.latency_ms', 'r.served_by_model', 'r.fallback_used', 'r.task_id_neurouter', 'r.transcript', 't.key', 't.category']).where('r.run_id', '=', runId).execute();
+    const rows = await this.d.db.selectFrom('eval_task_runs as r').where('r.tenant_id', '=', tenantId).innerJoin('eval_tasks as t', 't.id', 'r.task_id').select(['r.id', 'r.model', 'r.mode', 'r.attempt', 'r.passed', 'r.assertion_results', 'r.judge', 'r.failure_cause', 'r.framing_ok', 'r.tool_calls', 'r.scripts', 'r.input_tokens', 'r.output_tokens', 'r.cache_read_tokens', 'r.cache_write_tokens', 'r.latency_ms', 'r.served_by_model', 'r.fallback_used', 'r.task_id_neurouter', 'r.transcript', 'r.claim', 'r.claim_version', 't.key', 't.category']).where('r.run_id', '=', runId).execute();
     return rows.map((r) => {
-      const tr = gunz<{ transcript: TaskRunResult['transcript']; calls: ObservedCall[]; endReason: TaskRunResult['endReason']; error: string | null; primaryTool: string | null; referenceCallCount: number; framingPassed?: boolean | null; judgeVotes?: TaskRunResult['judgeVotes']; limits?: TaskRunResult['limits'] | null; llmRetries?: TaskRunResult['llmRetries']; trips?: TaskRunResult['trips']; announcedBudget?: number | null } & Pick<TaskRunResult, 'upstreamCalls' | 'callBudget' | 'overBudget' | 'judgeUsage' | 'toolsListBytes'>>(r.transcript);
+      const tr = gunz<{ transcript: TaskRunResult['transcript']; calls: ObservedCall[]; endReason: TaskRunResult['endReason']; error: string | null; primaryTool: string | null; referenceCallCount: number; framingPassed?: boolean | null; judgeVotes?: TaskRunResult['judgeVotes']; limits?: TaskRunResult['limits'] | null; llmRetries?: TaskRunResult['llmRetries']; trips?: TaskRunResult['trips']; announcedBudget?: number | null; claimUsage?: TaskRunResult['claimUsage'] } & Pick<TaskRunResult, 'upstreamCalls' | 'callBudget' | 'overBudget' | 'judgeUsage' | 'toolsListBytes'>>(r.transcript);
       return {
         key: `${r.key}|${r.model}|${r.mode}|${r.attempt}`,
         taskKey: r.key,
@@ -899,12 +987,23 @@ export class EvalsService {
         ...(tr?.llmRetries?.length ? { llmRetries: tr.llmRetries } : {}),
         ...(tr?.trips ? { trips: tr.trips } : {}),
         ...(typeof tr?.announcedBudget === 'number' ? { announcedBudget: tr.announcedBudget } : {}),
+        ...(r.claim ? { claim: r.claim as TaskRunResult['claim'], claimVersion: r.claim_version } : {}),
+        ...(tr?.claimUsage ? { claimUsage: tr.claimUsage } : {}),
       } as TaskRunResult;
     });
   }
 
   score(run: EvalRunRowDb): ReadinessScore | null {
     return parseJsonColumn<ReadinessScore>(run.score);
+  }
+
+  /** The run's rates with ranges (null: runs from before 0029, "not measured"). */
+  stats(run: Pick<EvalRunRowDb, 'stats'>): RunStats | null {
+    return parseJsonColumn<RunStats>(run.stats);
+  }
+
+  estimate(run: Pick<EvalRunRowDb, 'estimate'>): RunEstimate | null {
+    return parseJsonColumn<RunEstimate>(run.estimate);
   }
 
   /* ------------------------------------------------------------------ suggestions (§15.7) */
