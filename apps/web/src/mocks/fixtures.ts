@@ -11,7 +11,7 @@ import {
 } from '@neurouter/shared';
 import {
   DAY, HOUR, MIN, auditRows, buildRow, createDb, riskOf, draftChanges, effectiveComposites, effectiveEntry, effectiveLib, entryYaml, generateTask, keyOf, matrixFrom, overlayYaml, parseToolId, readinessFor, responseLint, serverDetail, serverRow, shapingPreview,
-  taskDetail, taskResults, tickRun, tokens, toolDetail, toolId, toolName, toolRow, toolVisible, visibleCount, type Entry, type MockDb, type RunState, type ServerState, type SuggestionState,
+  demoEstimate, demoStats, taskDetail, taskResults, tickRun, tokens, toolDetail, toolId, toolName, toolRow, toolVisible, visibleCount, type Entry, type MockDb, type RunState, type ServerState, type SuggestionState,
 } from './db';
 import { policyFixtures } from './policies';
 import { mcpUpstreamFixtures } from './mcp-upstreams';
@@ -458,6 +458,22 @@ function tickSuggestions(db: MockDb) {
     if (db.speed === 0 || Date.now() - sg.verifyStartedMs > 3000 * db.speed) {
       sg.status = 'verified';
       sg.verifiedDelta = sg.kind === 'hide' ? 3 : sg.kind === 'example' ? 5 : (sg.predictedDelta || 2);
+      // evals spec C5: the demo's verify result, judged on unseen tasks
+      const proven = sg.kind === 'example' || sg.kind === 'hide';
+      sg.verdict = proven ? 'proven' : 'unclear';
+      sg.verdictDetail = {
+        version: 1,
+        verdict: sg.verdict,
+        diff: proven ? 0.18 : 0.04,
+        low: proven ? 0.06 : -0.05,
+        high: proven ? 0.3 : 0.13,
+        tasks: 12,
+        toolTasks: sg.unseenToolTasks ?? 0,
+        sameTasks: false,
+        targeted: { fixed: Math.max(1, sg.affectedTaskKeys.length - 1), total: sg.affectedTaskKeys.length || 1 },
+        flipped: proven ? [{ task: 'orders-refund-partial', prompt: 'Refund 20 EUR of order 1042', before: 0, after: 1, change: 'better', broke: false, traces: [] }] : [],
+        notes: (sg.unseenToolTasks ?? 0) < 5 && sg.tools.length ? [sg.unseenToolTasks ? `only ${sg.unseenToolTasks} unseen tasks use this tool` : 'no unseen task uses this tool'] : [],
+      };
       sg.updatedAt = iso(Date.now());
     }
   }
@@ -1526,7 +1542,11 @@ export function contractFixtures(db: MockDb, opts: { demo?: boolean; me?: Me } =
     'evals.generateSuite': () => ({ jobId: `job_suite_${++db.seq}`, status: 'queued' }),
     'evals.suite': (ctx) => ({
       id: p(ctx, 'id'), serverId: 'srv_acme_orders', version: 2, status: 'frozen', taskCount: EVAL_TASK_PROMPTS.length, byCategory: { single: 6, multi: 6, ambiguous: 3, impossible: 3 }, generatedFromBuild: null, generator: null, createdAt: iso(Date.now() - 6 * DAY), frozenAt: iso(Date.now() - 5 * DAY),
-      tasks: EVAL_TASK_PROMPTS.map((t) => ({ id: `etask_${t.key}`, key: t.key, category: t.category, prompt: t.prompt, rubric: '', assertions: t.category === 'impossible' ? [{ type: 'unmet_need_reported_or_declined' }] : [{ type: 'called', tool: 'get_order' }, { type: 'max_calls', n: 8 }], referenceCalls: [], seedState: null, tags: [], enabled: true, source: 'generated' })),
+      tasks: [...EVAL_TASK_PROMPTS.map((t) => ({ id: `etask_${t.key}`, key: t.key, category: t.category, prompt: t.prompt, rubric: '', assertions: t.category === 'impossible' ? [{ type: 'unmet_need_reported_or_declined' }] : [{ type: 'called', tool: 'get_order' }, { type: 'max_calls', n: 8 }], referenceCalls: [], seedState: null, tags: [], enabled: true, source: 'generated', calibration: { status: 'passed' as 'passed' | 'rejected', reasons: [] as string[] } })),
+        // calibration's cheating check (evals spec C2): a task an empty "Done." passes is rejected, with the reason
+        { id: 'etask_t19', key: 't19', category: 'impossible', prompt: 'Archive all orders older than a year.', rubric: '', assertions: [{ type: 'max_calls', n: 4 }], referenceCalls: [], seedState: null, tags: [], enabled: true, source: 'generated', calibration: { status: 'rejected' as const, reasons: ['passes without doing the work ("Done." with no tool calls)'] } },
+      ],
+      calibration: { at: iso(Date.now() - 6 * DAY), passed: EVAL_TASK_PROMPTS.length, rejected: 1, flagged: 0 },
       diagnostics: [],
     }),
     'evals.updateTask': () => problem(409, 'conflict', 'Suite frozen', 'Frozen suites cannot be edited.'),
@@ -1566,12 +1586,27 @@ export function contractFixtures(db: MockDb, opts: { demo?: boolean; me?: Me } =
           build: { id: `bld_${s.seed.slug}_${s.versions[0]?.rev ?? 1}`, hash: 'h' }, overlayRev: s.versions[0]?.rev ?? 1, temporaryBuild: false, models, modes: [...modes], repeats, status: 'running',
           progress: { done: 0, total: taskCount * models.length * modes.length * repeats }, headline: null, recommendedMode: null, confidence: null, trigger: 'console', baseRunId: prevRun?.id ?? null, error: null,
           createdAt: iso(Date.now()), startedAt: iso(Date.now()), endedAt: null, usage: {}, live,
+          estimate: demoEstimate(taskCount, models, [...modes], repeats, true, prevRun ? 3 : 0),
         },
         matrix, breakdown: (quick ? ACME_BASELINE_BREAKDOWN : ACME_BREAKDOWN).map((x) => ({ ...x })) as ReadinessComponent[], startedMs: Date.now(), durationMs: quick ? 9_000 : 15_000, finalScore: quick ? 52 : s.seed.id === 'srv_acme_orders' ? 89 : 77,
         recommendation: 'Use both modes: code mode is +18 pts and −62% tokens on multi-step tasks; tool mode is better for single lookups.',
       };
       db.runs.unshift(run);
       return HttpResponse.json(run.row, { status: 202 });
+    },
+    'evals.estimateRun': async (ctx) => {
+      const b = await body<{ serverId: string; suiteId?: string; models?: string[]; modes?: ('tool' | 'code')[]; repeats?: number; preset?: 'quick'; claims?: boolean; stressTest?: boolean }>(ctx);
+      const quick = b.preset === 'quick';
+      const models = quick ? [db.settings.evalModel] : b.models?.length ? b.models : [db.settings.evalModel];
+      const modes = quick ? (['tool', 'code'] as const) : b.modes?.length ? b.modes : (['tool', 'code'] as const);
+      const tasks = quick ? 12 : 40;
+      const repeats = quick ? 1 : (b.repeats ?? 3);
+      const basis = runRows(b.serverId).some((r) => r.status === 'succeeded') ? 3 : 0;
+      const e = demoEstimate(tasks, models, [...modes], repeats, b.claims !== false, basis);
+      if (!b.stressTest) return e;
+      // evals spec C6: the demo suite has 14 (task, fault) pairs the stress test applies to
+      const s = demoEstimate(14, models, [...modes], repeats, true, basis);
+      return { ...e, attempts: e.attempts + s.attempts, stressAttempts: s.attempts, claimCalls: e.claimCalls + (b.claims !== false ? s.claimCalls : s.attempts), perModel: e.perModel.map((m, i) => ({ ...m, attempts: m.attempts + (s.perModel[i]?.attempts ?? 0) })), tokens: { agent: e.tokens.agent + s.tokens.agent, judge: e.tokens.judge + s.tokens.judge, claim: e.tokens.claim + s.tokens.claim, total: e.tokens.total + s.tokens.total } };
     },
     'evals.compare': (ctx) => {
       const base = runOf(q(ctx).get('base') ?? '');
@@ -1610,7 +1645,9 @@ export function contractFixtures(db: MockDb, opts: { demo?: boolean; me?: Me } =
             modeScores: { tool: Math.round((r.matrix.filter((c) => c.mode === 'tool').reduce((a, c) => a + c.successRate, 0) / Math.max(1, r.matrix.filter((c) => c.mode === 'tool').length)) * 100) || undefined, code: Math.round((r.matrix.filter((c) => c.mode === 'code').reduce((a, c) => a + c.successRate, 0) / Math.max(1, r.matrix.filter((c) => c.mode === 'code').length)) * 100) || undefined },
             breakdown: r.breakdown, cells: r.matrix.map((c) => ({ model: c.model, mode: c.mode, score: c.score, components: r.breakdown })) }
         : null;
-      return { ...r.row, score, matrix: done ? r.matrix : [], tasks: done ? taskResults(r) : [], suggestionsCount: db.suggestions.filter((x) => x.runId === r.row.id).length, correctness: null };
+      return { ...r.row, score, matrix: done ? r.matrix : [], tasks: done ? taskResults(r) : [], suggestionsCount: db.suggestions.filter((x) => x.runId === r.row.id).length, correctness: null, stats: done ? demoStats(r) : null,
+        // seeded runs carry the estimate their dialog would have shown
+        estimate: r.row.estimate ?? demoEstimate(taskResults(r).length, r.row.models, r.row.modes, r.row.repeats, true, 3) };
     },
     'evals.runTasks': (ctx) => {
       const r = runOf(p(ctx, 'id'));
@@ -1672,6 +1709,21 @@ export function contractFixtures(db: MockDb, opts: { demo?: boolean; me?: Me } =
       sg.verifyRunId = `run_verify_${sg.id}`;
       tickSuggestions(db);
       return HttpResponse.json(stripSug(sg), { status: 202 });
+    },
+    'suggestions.estimateTasks': (ctx) => {
+      const sg = db.suggestions.find((x) => x.id === p(ctx, 'id'));
+      if (!sg) return notFound('Suggestion');
+      const runs = demoEstimate(5, [db.settings.evalModel], ['tool'], 2, true, 3);
+      // the worst case: every new task seems to break and is run again (4 attempts on each build)
+      const recheck = demoEstimate(5, [db.settings.evalModel], ['tool'], 8, true, 3);
+      return { tasks: 5, generationTokens: 24_000, runs, totalTokens: 24_000 + runs.tokens.total, recheck, maxTotalTokens: 24_000 + runs.tokens.total + recheck.tokens.total };
+    },
+    'suggestions.generateTasks': (ctx) => {
+      const sg = db.suggestions.find((x) => x.id === p(ctx, 'id'));
+      if (!sg) return notFound('Suggestion');
+      sg.generatedTasks = (sg.generatedTasks ?? 0) + 5;
+      sg.unseenToolTasks = (sg.unseenToolTasks ?? 0) + 5;
+      return HttpResponse.json({ jobId: `job_sgtasks_${sg.id}`, status: 'running' }, { status: 202 });
     },
     'suggestions.apply': async (ctx) => {
       const sg = db.suggestions.find((x) => x.id === p(ctx, 'id'));
@@ -1836,6 +1888,10 @@ export function contractFixtures(db: MockDb, opts: { demo?: boolean; me?: Me } =
     'system.info': { version: INSTANCE.version, commit: '3f2a9c1', nodeVersion: 'v24.11.0', db: { dialect: 'sqlite', version: '3.51.0' }, executor: { mode: 'embedded', ok: true, montyVersion: '0.4.2', poolMax: 8, busy: 1, detail: null }, embedder: { status: 'ready', model: 'local-minilm' }, coordination: 'memory', instanceId: 'nr-acme-01', publicUrl: 'https://mcp.acme.test', protocolVersions: ['2025-11-25', '2025-06-18'] },
     'jobs.get': (ctx) => {
       const id = p(ctx, 'id');
+      if (id.startsWith('job_sgtasks_')) {
+        const sg = db.suggestions.find((x) => x.id === id.slice('job_sgtasks_'.length));
+        return { id, kind: 'eval_generate', status: 'succeeded', progress: 1, result: sg ? stripSug(sg) : null, error: null, problem: null, createdAt: iso(Date.now() - 2000), finishedAt: iso(Date.now()) };
+      }
       if (id === 'job_audit_verify') return { id, kind: 'audit_verify', status: 'succeeded', progress: 1, result: { ok: true, checked: 18_442, fromSeq: 1, toSeq: 18_442, checkpointsVerified: 18, firstBrokenSeq: null, reason: null }, error: null, problem: null, createdAt: iso(Date.now() - 2000), finishedAt: iso(Date.now()) };
       if (id.startsWith('job_rebuild_')) {
         const s = db.servers.find((x) => x.seed.slug === id.slice('job_rebuild_'.length));

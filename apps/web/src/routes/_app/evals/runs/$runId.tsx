@@ -15,13 +15,14 @@ import { Button } from '@/components/ui/button';
 import { Progress } from '@/components/ui/progress';
 import { Skeleton } from '@/components/ui/skeleton';
 import { FixSuggestionCard, ModelModeMatrix } from '@/features/evals/components';
-import { runQuery, runsQuery, suitesQuery, suggestionsQuery, useCancelRun, useCreateRun } from '@/features/evals/queries';
+import { runQuery, runsQuery, suiteQuery, suitesQuery, suggestionsQuery, useCancelRun, useCreateRun } from '@/features/evals/queries';
+import { RatesPanel, roughTokens, SaidDoneWarning, saidDoneWarns, StressPanel } from '@/features/evals/rates';
 import { ModeRecommendation } from '@/features/readiness/mode-recommendation';
 import { ScoreBreakdown, ScoreDelta, ScoreRing } from '@/features/readiness/score-ring';
 import { notifyError } from '@/lib/notify';
 import { cn } from '@/lib/utils';
 
-const search = z.object({ tab: z.enum(['summary', 'tasks', 'fixes']).optional().catch(undefined) });
+const search = z.object({ tab: z.enum(['summary', 'tasks', 'fixes']).optional().catch(undefined), flag: z.enum(['said-done']).optional().catch(undefined) });
 
 export const Route = createFileRoute('/_app/evals/runs/$runId')({
   validateSearch: search,
@@ -29,12 +30,12 @@ export const Route = createFileRoute('/_app/evals/runs/$runId')({
   component: RunPage,
 });
 
-const CAUSE = { wrong_tool: 'wrong tool', bad_arguments: 'bad arguments', missing_capability: 'missing capability', gave_up: 'gave up', wrong_answer: 'wrong answer', hallucinated: 'hallucinated', policy_blocked: 'policy blocked', no_framing: 'no framing', over_budget: 'over budget', error: 'error', provider_refusal: 'provider refusal' } as const;
+const CAUSE = { wrong_tool: 'wrong tool', bad_arguments: 'bad arguments', missing_capability: 'missing capability', gave_up: 'gave up', wrong_answer: 'wrong answer', hallucinated: 'hallucinated', policy_blocked: 'policy blocked', no_framing: 'no framing', over_budget: 'over budget', error: 'error', provider_refusal: 'provider refusal', fault_silent_cap: 'fooled by a cut list', fault_silent_write: 'fooled by a dropped write' } as const;
 
 /** Eval run detail (spec §9.14, prototype EvalRun): score, matrix, breakdown, task results, fixes. */
 function RunPage() {
   const { runId } = Route.useParams();
-  const { tab = 'summary' } = Route.useSearch();
+  const { tab = 'summary', flag } = Route.useSearch();
   const navigate = useNavigate({ from: Route.fullPath });
   const run = useQuery(runQuery(runId));
   const serverId = run.data?.server.id ?? '';
@@ -54,7 +55,7 @@ function RunPage() {
   const later = runs.data?.items.find((x) => x.status === 'succeeded' && Date.parse(x.createdAt) > Date.parse(r.createdAt));
   const facts = [
     r.server.name,
-    `suite v${r.suite.version}${suite ? ` (${suite.status === 'frozen' ? 'frozen, ' : ''}${suite.taskCount} tasks${bc ? `: ${bc.single} single · ${bc.multi} multi-step · ${bc.ambiguous} ambiguous · ${bc.impossible} impossible` : ''})` : ''}`,
+    `suite v${r.suite.version}${suite ? ` (${suite.status === 'frozen' ? 'frozen, ' : ''}${suite.taskCount} tasks${bc ? `: ${bc.single} single · ${bc.multi} multi-step · ${bc.ambiguous} ambiguous · ${bc.impossible} impossible` : ''}${suite.calibration?.rejected ? `; ${suite.calibration.rejected} rejected by calibration` : ''})` : ''}`,
     `target ${r.environment.slug}`,
     r.overlayRev ? `overlay v${r.overlayRev}${r.temporaryBuild ? ' (temporary)' : ''}` : null,
     `${r.models.length} ${r.models.length === 1 ? 'model' : 'models'}`,
@@ -110,12 +111,14 @@ function RunPage() {
               {r.progress.done} of {r.progress.total} task runs done. Results appear as cells finish.
             </span>
             <Progress value={(r.progress.done / Math.max(1, r.progress.total)) * 100} aria-label="Run progress" />
+            {r.estimate ? <span className="text-[12.5px] text-muted-foreground">Estimated before the run: {r.estimate.attempts} attempts, about {roughTokens(r.estimate.tokens.total)} tokens.</span> : null}
           </div>
         </section>
       ) : null}
       <div role="tabpanel" id={`panel-${tab}`} aria-labelledby={`tab-${tab}`} className="flex flex-col gap-4.5">
         {tab === 'summary' && done ? (
           <>
+            {r.stats && saidDoneWarns(r.stats) ? <SaidDoneWarning stats={r.stats} onShow={() => void navigate({ search: { tab: 'tasks', flag: 'said-done' } })} /> : null}
             <div className="flex flex-wrap items-stretch gap-5">
               <section aria-label="Score" className="flex flex-[0_1_220px] flex-col items-center gap-2 rounded-xl border bg-card p-4.5">
                 <ScoreRing score={r.score!.headline} size="lg" />
@@ -129,6 +132,8 @@ function RunPage() {
                 <ModelModeMatrix cells={r.matrix} />
               </section>
             </div>
+            <RatesPanel stats={r.stats} estimate={r.estimate} />
+            {r.faults?.length ? <StressPanel faults={r.faults} stats={r.stats} attempts={r.stressAttempts ?? []} /> : null}
             <ModeRecommendation mode={r.score!.recommendedMode} text={r.score!.recommendation} />
             <section aria-labelledby="bd-title" className="flex flex-col gap-3 rounded-xl border bg-card p-5">
               <h2 id="bd-title" className="text-base font-semibold">
@@ -140,7 +145,20 @@ function RunPage() {
           </>
         ) : null}
         {tab === 'summary' && !done && r.status === 'succeeded' ? <Skeleton className="h-40" /> : null}
-        {tab === 'tasks' ? <TaskResults rows={r.tasks} runId={r.id} /> : null}
+        {tab === 'tasks' ? (
+          <>
+            {flag === 'said-done' ? (
+              <p className="flex flex-wrap items-center gap-2 text-[13.5px]">
+                Showing the tasks with attempts that said they were done but failed.
+                <Button variant="link" className="h-auto p-0" onClick={() => void navigate({ search: { tab: 'tasks' }, replace: true })}>
+                  Show all tasks
+                </Button>
+              </p>
+            ) : null}
+            <TaskResults rows={flag === 'said-done' ? r.tasks.filter((t) => t.cells.some((c) => c.runs.some((a) => a.saidDoneButWasnt))) : r.tasks} runId={r.id} />
+            <NotRunTasks suiteId={r.suite.id} />
+          </>
+        ) : null}
         {tab === 'fixes' ? <FixesSection serverId={serverId} visible={visible} missing={missing} more={0} /> : null}
       </div>
     </div>
@@ -241,18 +259,20 @@ function AttemptTraces({ runs, task, model, mode }: { runs: TaskResultRow['cells
     <ul aria-label={`Attempt traces for ${task}, ${model} ${mode}`} className="mt-1 flex flex-wrap justify-center gap-x-2 gap-y-0.5 text-xs">
       {runs.map((a) => {
         const label = single ? 'trace' : `#${a.attempt}`;
-        const outcome = a.passed ? 'passed' : 'failed';
+        const outcome = a.passed ? 'passed' : a.saidDoneButWasnt ? 'failed, but the agent said it was done' : 'failed';
         const why = a.trace === 'expired' ? 'expired' : 'none';
         return (
           <li key={a.attempt}>
             {a.trace === 'recorded' && a.taskId ? (
               <Link to="/traces/$traceId" params={{ traceId: a.taskId }} className={cn('hover:underline', a.passed ? 'text-primary' : 'text-destructive')} aria-label={`Trace of attempt ${a.attempt} (${outcome})`}>
                 {label}
+                {a.saidDoneButWasnt ? <SaidDoneFlag /> : null}
               </Link>
             ) : (
               <span className="text-muted-foreground" title={TRACE_TITLE[why]}>
                 {single ? '' : `${label} `}
                 {TRACE_NOTE[why]}
+                {a.saidDoneButWasnt ? <SaidDoneFlag /> : null}
                 <span className="sr-only"> (attempt {a.attempt} {outcome}: {TRACE_TITLE[why]})</span>
               </span>
             )}
@@ -260,5 +280,40 @@ function AttemptTraces({ runs, task, model, mode }: { runs: TaskResultRow['cells
         );
       })}
     </ul>
+  );
+}
+
+/** The per-attempt flag: the answer said done, the checks failed (evals spec C1). */
+function SaidDoneFlag() {
+  return (
+    <span className="ml-0.5 font-semibold text-warning" title="Said done but wasn't: the answer says the task was done, but the checks failed" aria-hidden="true">
+      !
+    </span>
+  );
+}
+
+/**
+ * Tasks of the suite that calibration rejected, with the reason (e.g. "passes without doing the work (…)"): they are
+ * never run or scored, so they are listed under the results.
+ */
+function NotRunTasks({ suiteId }: { suiteId: string }) {
+  const suite = useQuery(suiteQuery(suiteId));
+  const rejected = suite.data?.tasks.filter((t) => t.calibration?.status === 'rejected') ?? [];
+  if (!rejected.length) return null;
+  return (
+    <section aria-labelledby="not-run-title" className="flex flex-col gap-2 rounded-xl border bg-card p-4.5">
+      <h2 id="not-run-title" className="text-base font-semibold">
+        Not run: rejected by calibration ({rejected.length})
+      </h2>
+      <p className="text-[13px] text-muted-foreground">Calibration checks each task before it counts. These tasks are excluded until they are edited.</p>
+      <ul className="flex flex-col gap-2 text-[13px]">
+        {rejected.map((t) => (
+          <li key={t.id} className="flex flex-col gap-0.5">
+            <span>{t.prompt}</span>
+            <span className="text-muted-foreground">{t.calibration!.reasons.join('; ')}</span>
+          </li>
+        ))}
+      </ul>
+    </section>
   );
 }

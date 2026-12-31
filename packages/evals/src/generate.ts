@@ -75,6 +75,11 @@ export interface GenerateSuiteOptions {
    * schemas plus a names-only catalog. Default DEFAULT_MAX_GENERATOR_TOKENS.
    */
   maxGeneratorTokens?: number;
+  /**
+   * Tasks the suite already has (adding tasks to a suite, e.g. test tasks for a fix's tools): new tasks must not
+   * duplicate or nearly duplicate them (`nearDuplicateOf`), and their keys stay unique.
+   */
+  existing?: EvalTask[];
 }
 
 /** Generator LLM usage over all calls of one suite generation. */
@@ -121,7 +126,8 @@ export async function generateSuite(opts: GenerateSuiteOptions): Promise<Generat
   const seed = opts.seed ?? 42;
   const tasks: EvalTask[] = [];
   const diagnostics: GenerateDiagnostic[] = [];
-  const seen = new Set<string>();
+  const existing = opts.existing ?? [];
+  const seen = new Set<string>(existing.map((t) => normPrompt(t.prompt)));
   const cats = EvalCategory.options.filter((c) => counts[c] > 0);
   const budget = Math.max(MIN_CALL_PROMPT_TOKENS, opts.maxGeneratorTokens ?? DEFAULT_MAX_GENERATOR_TOKENS);
   const usage: GeneratorUsage = { calls: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, totalTokens: 0, budgetTokens: budget, toolsWithSchemas: {}, visibleTools: opts.tools.length };
@@ -160,7 +166,7 @@ export async function generateSuite(opts: GenerateSuiteOptions): Promise<Generat
         seed: seed + round,
         ...(errors.length ? { previousErrors: errors } : {}),
         ...(topics.length ? { topics } : {}),
-        ...(tasks.length + accepted.length ? { existingPrompts: [...tasks, ...accepted].map((t) => t.prompt).slice(-40) } : {}),
+        ...(existing.length + tasks.length + accepted.length ? { existingPrompts: [...existing, ...tasks, ...accepted].map((t) => t.prompt).slice(-40) } : {}),
       };
       let raw: GeneratedTask[];
       try {
@@ -182,7 +188,7 @@ export async function generateSuite(opts: GenerateSuiteOptions): Promise<Generat
       errors = [];
       const roundFailures: GenerateDiagnostic[] = [];
       for (const g of raw.slice(0, input.count)) {
-        const v = await validateGenerated(g, category, opts, seen, [...tasks, ...accepted]);
+        const v = await validateGenerated(g, category, opts, seen, [...existing, ...tasks, ...accepted]);
         if (v.ok) {
           accepted.push(v.task);
           seen.add(normPrompt(v.task.prompt));
@@ -199,7 +205,7 @@ export async function generateSuite(opts: GenerateSuiteOptions): Promise<Generat
       if (accepted.length >= counts[category] || (!errors.length && raw.length)) break;
       if (!errors.length) errors = ['you returned no tasks'];
     }
-    accepted = dedupeKeys(accepted, tasks);
+    accepted = dedupeKeys(accepted, [...existing, ...tasks]);
     tasks.push(...accepted);
     opts.onProgress?.(++done, cats.length);
   }
@@ -445,7 +451,10 @@ export async function validateGenerated(
       const gt: GroundTruth = await computeGroundTruth(refs, open);
       task = upgradeTask(task, { tools: upTools, groundTruth: gt }).task;
       // the upgraded task on a fresh reference session (state assertions read its mock state, T1)
-      calibration = refs.length || task.assertions.some((a) => a.type === 'state') ? (await calibrateOnReference(task, open)).calibration : await calibrateTask(task, gt);
+      // evals spec C2: the read-only script needs to know which tools write
+      const writes = new Set(opts.tools.filter((t) => t.write).map((t) => t.name));
+      const isWrite = (tool: string) => writes.has(tool);
+      calibration = refs.length || task.assertions.some((a) => a.type === 'state') ? (await calibrateOnReference(task, open, { isWrite })).calibration : await calibrateTask(task, gt, { isWrite });
     } catch (err) {
       return { ok: false, errors: [`calibration: reference execution failed: ${(err as Error).message}`] };
     }

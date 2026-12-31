@@ -98,6 +98,55 @@ describe('evals REST flow (stub provider)', () => {
     expect(badge.body).toContain('<svg');
   }, 120_000);
 
+  it('evals spec C1–C4 over REST: estimate before the run (stored), rates with ranges, claims per attempt, calibration on the suite', async () => {
+    const est = await t.json(t.admin, { method: 'POST', url: '/api/eval-runs/estimate', payload: { serverId, modes: ['tool'], repeats: 2 } }, 200);
+    // the previous test's runs are the history: per-model tokens from them, not defaults
+    expect(est).toMatchObject({ modes: ['tool'], repeats: 2, models: ['stub (simulated, not a real model)'] });
+    expect(est.attempts).toBe(est.tasks * 2);
+    expect(est.claimCalls).toBe(est.attempts);
+    expect(est.basisRuns).toBeGreaterThan(0);
+    expect(est.perModel[0].source).toBe('history');
+    const off = await t.json(t.admin, { method: 'POST', url: '/api/eval-runs/estimate', payload: { serverId, modes: ['tool'], repeats: 2, claims: false } }, 200);
+    expect(off).toMatchObject({ claimCalls: 0, tokens: { claim: 0 } });
+    const runsBefore = (await t.json(t.admin, { url: `/api/eval-runs?serverId=${serverId}` }, 200)).items.length;
+    expect(runsBefore).toBeGreaterThan(0);
+
+    const run = await t.json(t.admin, { method: 'POST', url: '/api/eval-runs', payload: { serverId, modes: ['tool'], repeats: 2 } }, 202);
+    expect(run.estimate).toEqual(est);
+    await t.s.services.jobs.idle();
+    const d = await t.json(t.admin, { url: `/api/eval-runs/${run.id}` }, 200);
+    expect(d.status).toBe('succeeded');
+    expect(d.estimate).toEqual(est);
+    // the stub labels claims with the run's model: the version says so, and the page says "unchecked"
+    expect(d.stats).toMatchObject({ version: 1, seed: 1, resamples: 2000, level: 0.95, claimVersion: 'claim-v1/stub (simulated, not a real model)', claimChecked: false });
+    const pr = d.stats.overall.passRate;
+    expect(pr.low).toBeLessThanOrEqual(pr.rate);
+    expect(pr.high).toBeGreaterThanOrEqual(pr.rate);
+    expect(pr.tasks).toBe(est.tasks);
+    expect(d.stats.overall.attemptsPerTask).toBe(2);
+    expect(d.stats.overall.saidDoneButWasnt).not.toBeNull();
+    expect(d.stats.tokens.claim).toBeGreaterThan(0);
+    expect(d.stats.tokens.total).toBe(d.stats.tokens.agent + d.stats.tokens.judge + d.stats.tokens.claim);
+    const attempts = d.tasks.flatMap((x: { cells: Array<{ runs: Array<{ id: string; passed: boolean; claim: string | null; saidDoneButWasnt: boolean | null }> }> }) => x.cells.flatMap((c) => c.runs));
+    expect(attempts.every((a: { claim: string | null }) => a.claim !== null)).toBe(true);
+    expect(attempts.filter((a: { saidDoneButWasnt: boolean | null }) => a.saidDoneButWasnt).length).toBe(d.stats.saidDoneAttempts);
+    expect(attempts.every((a: { passed: boolean; claim: string | null; saidDoneButWasnt: boolean | null }) => a.saidDoneButWasnt === (!a.passed && a.claim === 'done'))).toBe(true);
+    const tr = await t.json(t.admin, { url: `/api/eval-runs/${run.id}/task-runs/${attempts[0].id}` }, 200);
+    expect(tr).toMatchObject({ claim: attempts[0].claim, claimVersion: 'claim-v1/stub (simulated, not a real model)' });
+
+    // claims off: nothing labelled, the rate is "not measured"
+    const quiet = await t.json(t.admin, { method: 'POST', url: '/api/eval-runs', payload: { serverId, modes: ['tool'], repeats: 1, claims: false } }, 202);
+    await t.s.services.jobs.idle();
+    const q = await t.json(t.admin, { url: `/api/eval-runs/${quiet.id}` }, 200);
+    expect(q.stats).toMatchObject({ claimVersion: null, overall: { saidDoneButWasnt: null } });
+    expect(q.stats.overall.passRate).not.toBeNull();
+
+    // calibration on the suite (C2): counts, and per task the status and reasons
+    const suite = await t.json(t.admin, { url: `/api/eval-suites/${d.suite.id}` }, 200);
+    expect(suite.calibration).toMatchObject({ passed: expect.any(Number), rejected: expect.any(Number) });
+    expect(suite.tasks.every((x: { calibration: unknown }) => x.calibration === null || typeof x.calibration === 'object')).toBe(true);
+  }, 120_000);
+
   it('viewer cannot start runs; evals never target prod', async () => {
     const viewer = await t.user('viewer@test.dev', 'viewer');
     const r = await t.as(viewer, { method: 'POST', url: '/api/eval-runs', payload: { serverId } });

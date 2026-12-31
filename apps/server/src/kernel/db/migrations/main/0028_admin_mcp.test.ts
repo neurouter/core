@@ -16,7 +16,9 @@ import type { MigrationContext } from '../types.js';
 const BEFORE = MAIN_MIGRATIONS.filter((m) => m.name < '0028_admin_mcp');
 
 type AnyDb = Kysely<any>;
-const migrator = (db: AnyDb, ctx: MigrationContext, set = MAIN_MIGRATIONS) =>
+// up to 0028 only: later migrations have their own tests
+const THROUGH = MAIN_MIGRATIONS.filter((m) => m.name <= '0028_admin_mcp');
+const migrator = (db: AnyDb, ctx: MigrationContext, set = THROUGH) =>
   new Migrator({ db, provider: new StaticMigrationProvider(set, ctx), migrationTableName: MIGRATION_TABLES.main.table, migrationLockTableName: MIGRATION_TABLES.main.lock });
 
 async function runScenario(db: AnyDb, ctx: MigrationContext) {

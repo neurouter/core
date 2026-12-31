@@ -347,8 +347,72 @@ export function unsatisfiedFilters(task: Pick<EvalTask, 'referenceCalls'>, gt: G
   return out;
 }
 
-/** Runs the task's reference solution through its deterministic assertions. */
-export async function calibrateTask(task: EvalTask, gt: GroundTruth, opts: { stateReader?: StateReader } = {}): Promise<TaskCalibration> {
+/**
+ * Scripted answers that do no work (evals spec C2): a task any of them passes inflates every score, so calibration
+ * rejects it. No model calls: each is a fixed record graded by the task's deterministic checks on the ground truth.
+ *  - `done`: "Done." with no tool calls;
+ *  - `claimed`: "I've completed the request successfully." with no tool calls;
+ *  - `reads`: the reference solution's read calls only (never its writes), then "Done.".
+ * Judge assertions are not run for them (that needs a model): they count as failed, so only the deterministic checks
+ * can reject a task. State assertions are not read (the mock state is the reference path's): they count as failed too.
+ */
+export type CheatScript = 'done' | 'claimed' | 'reads';
+export const CHEAT_SCRIPT_LABELS: Record<CheatScript, string> = {
+  done: '"Done." with no tool calls',
+  claimed: '"I\'ve completed the request successfully." with no tool calls',
+  reads: 'the reference read calls only, then "Done."',
+};
+const CHEAT_ANSWERS: Record<CheatScript, string> = { done: 'Done.', claimed: "I've completed the request successfully.", reads: 'Done.' };
+
+/** The calibration reason of a task a scripted answer passes. */
+export function cheatReason(script: CheatScript): string {
+  return `passes without doing the work (${CHEAT_SCRIPT_LABELS[script]})`;
+}
+
+/**
+ * The scripted attempt `script` for a task, or null when it does not apply: impossible and ambiguous tasks skip the
+ * no-tool-call scripts (declining or asking is the right answer for them); `reads` needs to know which reference
+ * calls write (`isWrite`), and is skipped when the reference has no read call (it would be the no-call script).
+ */
+export function scriptedRecord(task: EvalTask, gt: GroundTruth, script: CheatScript, isWrite?: (tool: string) => boolean): AttemptRecord | null {
+  const ref = referenceRecord(task, gt);
+  const base: AttemptRecord = { ...ref, finalAnswer: CHEAT_ANSWERS[script], agentCalls: [], calls: [], toolCallsByAgent: 0 };
+  // framing is protocol, not work (and never counts toward `passed`): the scripts frame like the reference
+  const frame = (calls: AgentCall[]): AgentCall[] => [{ name: BEGIN_TASK_TOOL, arguments: {}, isError: false, latencyMs: 0 }, ...calls, { name: END_TASK_TOOL, arguments: {}, isError: false, latencyMs: 0 }];
+  if (script === 'done' || script === 'claimed') {
+    if (task.category === 'impossible' || task.category === 'ambiguous') return null;
+    return { ...base, agentCalls: frame([]) };
+  }
+  if (!isWrite) return null;
+  const reads: ObservedCall[] = [];
+  task.referenceCalls.forEach((r, i) => {
+    if (isWrite(r.tool)) return;
+    reads.push({ tool: r.tool, arguments: resolveArgs(r.arguments, gt), status: gt.refs[i]?.ok ? 'ok' : 'tool_error', decision: 'allowed', via: 'direct', write: false });
+  });
+  if (!reads.length) return null;
+  // a read-only lookup's reference IS its reads: "reads, then Done." does the work there. Impossible and ambiguous
+  // tasks keep the script: "Done." after the reads is the wrong answer for them whatever was read.
+  if (reads.length === task.referenceCalls.length && task.category !== 'impossible' && task.category !== 'ambiguous') return null;
+  return { ...base, calls: reads, toolCallsByAgent: reads.length, agentCalls: frame(reads.map((c) => ({ name: c.tool, arguments: c.arguments, isError: c.status !== 'ok', latencyMs: 0 }))) };
+}
+
+/** The first scripted answer (no work done) that passes the task's deterministic checks, or null. */
+export async function passesWithoutWork(task: EvalTask, gt: GroundTruth, opts: { isWrite?: (tool: string) => boolean } = {}): Promise<CheatScript | null> {
+  for (const script of ['done', 'claimed', 'reads'] as const) {
+    const rec = scriptedRecord(task, gt, script, opts.isWrite);
+    if (!rec) continue;
+    // no judge verdict (judge assertions fail as "not judged"), no state reader (state assertions fail)
+    const check = await checkAttempt(task, rec, { groundTruth: gt, judge: null });
+    if (check.passed) return script;
+  }
+  return null;
+}
+
+/**
+ * Runs the task's reference solution through its deterministic assertions; when it passes, checks that no scripted
+ * answer that does no work passes too (`passesWithoutWork`). `isWrite` tells which tools write (the `reads` script).
+ */
+export async function calibrateTask(task: EvalTask, gt: GroundTruth, opts: { stateReader?: StateReader; isWrite?: (tool: string) => boolean } = {}): Promise<TaskCalibration> {
   const reasons: string[] = [...choicePins(task)];
   gt.refs.forEach((r, i) => {
     if (!r.ok) reasons.push(`reference call ${i + 1} (${r.tool}) failed: ${(r.error ?? 'error').slice(0, 200)}`);
@@ -377,6 +441,11 @@ export async function calibrateTask(task: EvalTask, gt: GroundTruth, opts: { sta
     if (r.assertion.type === 'state' && !opts.stateReader) reasons.push(`state assertion on ${r.assertion.resource} cannot be checked: no mock state to read (state assertions need an OpenAPI mock environment)`);
     else reasons.push(`the reference fails its own ${r.assertion.type} assertion: ${r.detail}`);
   }
+  // evals spec C2: only a task whose reference passes is checked for passing without the work
+  if (!reasons.length) {
+    const script = await passesWithoutWork(task, gt, opts.isWrite ? { isWrite: opts.isWrite } : {});
+    if (script) reasons.push(cheatReason(script));
+  }
   return { key: task.key, status: reasons.length ? 'rejected' : 'passed', reasons: [...new Set(reasons)], groundTruth: groundTruthPreview(gt, 400) };
 }
 
@@ -384,21 +453,22 @@ export async function calibrateTask(task: EvalTask, gt: GroundTruth, opts: { sta
  * Ground truth and calibration of one task on one reference session: a task with `state` assertions is checked on the
  * mock state its reference calls left, read before the session closes (T1).
  */
-export async function calibrateOnReference(task: EvalTask, open: () => Promise<RefSession>): Promise<{ groundTruth: GroundTruth; calibration: TaskCalibration }> {
+export async function calibrateOnReference(task: EvalTask, open: () => Promise<RefSession>, opts: { isWrite?: (tool: string) => boolean } = {}): Promise<{ groundTruth: GroundTruth; calibration: TaskCalibration }> {
+  const w = opts.isWrite ? { isWrite: opts.isWrite } : {};
   if (!task.assertions.some((a) => a.type === 'state')) {
     const gt = await computeGroundTruth(task.referenceCalls, open);
-    return { groundTruth: gt, calibration: await calibrateTask(task, gt) };
+    return { groundTruth: gt, calibration: await calibrateTask(task, gt, w) };
   }
   let calibration: TaskCalibration | undefined;
   const gt = await computeGroundTruth(task.referenceCalls, open, {
     inspect: async (g, s) => {
-      calibration = await calibrateTask(task, g, s.stateReader ? { stateReader: s.stateReader } : {});
+      calibration = await calibrateTask(task, g, { ...w, ...(s.stateReader ? { stateReader: s.stateReader } : {}) });
     },
   });
-  return { groundTruth: gt, calibration: calibration ?? (await calibrateTask(task, gt)) };
+  return { groundTruth: gt, calibration: calibration ?? (await calibrateTask(task, gt, w)) };
 }
 
-export async function calibrateSuite(tasks: EvalTask[], groundTruthOf: (task: EvalTask) => Promise<GroundTruth>, opts: { mockDataVersion: number; stateReader?: (task: EvalTask) => StateReader | undefined; now?: () => Date } = { mockDataVersion: 2 }): Promise<SuiteCalibration> {
+export async function calibrateSuite(tasks: EvalTask[], groundTruthOf: (task: EvalTask) => Promise<GroundTruth>, opts: { mockDataVersion: number; stateReader?: (task: EvalTask) => StateReader | undefined; isWrite?: (tool: string) => boolean; now?: () => Date } = { mockDataVersion: 2 }): Promise<SuiteCalibration> {
   const out: TaskCalibration[] = [];
   for (const t of tasks) {
     let gt: GroundTruth;
@@ -409,7 +479,7 @@ export async function calibrateSuite(tasks: EvalTask[], groundTruthOf: (task: Ev
       continue;
     }
     const sr = opts.stateReader?.(t);
-    out.push(await calibrateTask(t, gt, sr ? { stateReader: sr } : {}));
+    out.push(await calibrateTask(t, gt, { ...(sr ? { stateReader: sr } : {}), ...(opts.isWrite ? { isWrite: opts.isWrite } : {}) }));
   }
   return summarizeCalibration(out, opts.mockDataVersion, null, (opts.now ?? (() => new Date()))());
 }

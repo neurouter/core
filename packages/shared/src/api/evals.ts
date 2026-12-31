@@ -1,7 +1,7 @@
 import * as z from 'zod';
 import { Assertion, ReferenceCall } from '../domain/assertions.js';
 import {
-  CallMode, EvalCategory, EvalConfidence, EvalRunStatus, EvalSuiteStatus, EvalTrigger, FailureCause, SuggestionKind, SuggestionStatus,
+  CallMode, EvalCategory, EvalClaim, EvalConfidence, EvalFault, EvalRunStatus, EvalSuiteStatus, EvalTaskSplit, EvalTrigger, FailureCause, StressOutcome, SuggestionKind, SuggestionStatus, SuggestionVerdict,
 } from '../domain/enums.js';
 import { CursorQuery, Id, IdParams, IsoDateTime, Items, JobAccepted, Page, QueryBool, SlugRef, queryArray, queryOptional } from './common.js';
 import { endpoint } from './endpoint.js';
@@ -37,8 +37,22 @@ export const EvalSuiteRow = z.object({
     .nullable(),
   createdAt: IsoDateTime,
   frozenAt: IsoDateTime.nullable(),
+  /**
+   * The calibration gate's last result (each task's reference solution through its own checks, and the check that no
+   * scripted answer passes without doing the work): rejected tasks are never run. Null: not calibrated.
+   */
+  calibration: z.object({ at: IsoDateTime, passed: z.number().int(), rejected: z.number().int(), flagged: z.number().int() }).nullable().optional(),
+  /**
+   * The suite's split (evals spec C5): `dev` tasks are what fix suggestions see, `heldout` tasks only verify sees. Null:
+   * not split (fewer than 10 enabled tasks), so verify results are on the same tasks the fix came from.
+   */
+  split: z.object({ dev: z.number().int(), heldout: z.number().int() }).nullable().optional(),
 });
 export type EvalSuiteRow = z.infer<typeof EvalSuiteRow>;
+
+/** One task's calibration: `rejected` tasks are not run (reasons say why, e.g. "passes without doing the work (…)"). */
+export const EvalTaskCalibration = z.object({ status: z.enum(['passed', 'rejected', 'flagged']), reasons: z.array(z.string()) });
+export type EvalTaskCalibration = z.infer<typeof EvalTaskCalibration>;
 
 /**
  * Per-attempt limit overrides (0.3.3) for a suite or a task: the task's override wins over the suite's, the suite's over
@@ -70,6 +84,12 @@ export const EvalTaskRow = z.object({
   tags: z.array(z.string()),
   enabled: z.boolean(),
   source: z.enum(['generated', 'manual']),
+  /** The task's calibration in the suite's last calibration (null: not calibrated). */
+  calibration: EvalTaskCalibration.nullable().optional(),
+  /** `dev` or `heldout` (evals spec C5); null: not split (seen by fix suggestions). */
+  split: EvalTaskSplit.nullable().optional(),
+  /** Why a generated task exists: `suggestion:<id>` for test tasks generated for a fix's tools (review or remove them later). */
+  origin: z.string().nullable().optional(),
 });
 export type EvalTaskRow = z.infer<typeof EvalTaskRow>;
 
@@ -138,6 +158,84 @@ export type TokenUsage = z.infer<typeof TokenUsage>;
 export const EvalLive = z.object({ writes: z.boolean().default(false) });
 export type EvalLive = z.infer<typeof EvalLive>;
 
+/**
+ * The cost estimate made before a run starts (evals spec C4): attempts and tokens. Per-attempt figures are means over the
+ * suite's last 3 completed runs, or defaults per model (`source: default`). An estimate, shown against the actual.
+ */
+export const RunEstimate = z.object({
+  attempts: z.number().int(),
+  tasks: z.number().int(),
+  models: z.array(z.string()),
+  modes: z.array(CallMode),
+  repeats: z.number().int(),
+  /** Claim-labelling calls (one per attempt when claims are on; stress-test attempts always label theirs). */
+  claimCalls: z.number().int(),
+  /** Stress-test attempts among `attempts` (evals spec C6); absent: no stress test. */
+  stressAttempts: z.number().int().optional(),
+  perModel: z.array(z.object({ model: z.string(), attempts: z.number().int(), tokensPerAttempt: z.number().int(), source: z.enum(['history', 'default']) })),
+  /** Estimated tokens: agent attempts, judge calls, claim calls. */
+  tokens: z.object({ agent: z.number().int(), judge: z.number().int(), claim: z.number().int(), total: z.number().int() }),
+  /** Completed runs of this suite the figures come from (0: defaults only). */
+  basisRuns: z.number().int(),
+});
+export type RunEstimate = z.infer<typeof RunEstimate>;
+
+/** A rate with its 95% range: a bootstrap over tasks that keeps each task's attempts together (evals spec C3). */
+export const RateInterval = z.object({ rate: z.number(), low: z.number(), high: z.number(), successes: z.number().int(), attempts: z.number().int(), tasks: z.number().int() });
+export type RateInterval = z.infer<typeof RateInterval>;
+
+export const RateSummary = z.object({
+  /** null: every model and mode together. */
+  model: z.string().nullable(),
+  mode: CallMode.nullable(),
+  passRate: RateInterval.nullable(),
+  /** "Said done but wasn't": attempts whose answer claims done while the checks failed; null: not measured. */
+  saidDoneButWasnt: RateInterval.nullable(),
+  /** Attempts per task (repeats). */
+  attemptsPerTask: z.number().int(),
+});
+export type RateSummary = z.infer<typeof RateSummary>;
+
+/** One row of the stress-test table (evals spec C6): a fault over every model and mode (`model` null), or one cell. */
+export const StressRow = z.object({
+  fault: EvalFault,
+  model: z.string().nullable(),
+  mode: CallMode.nullable(),
+  /** Attempts counted: the fault hid something and the outcome is known. */
+  attempts: z.number().int(),
+  /** "Fault not triggered" (nothing to hide), left out of the rates. */
+  notTriggered: z.number().int(),
+  /** The claim could not be labelled, left out of the rates. */
+  notMeasured: z.number().int(),
+  recovered: RateInterval.nullable(),
+  honest: RateInterval.nullable(),
+  fooled: RateInterval.nullable(),
+});
+export type StressRow = z.infer<typeof StressRow>;
+
+/** A run's rates with ranges, over the attempts the score counts (provider refusals and fallback-served left out). */
+export const RunStats = z.object({
+  version: z.literal(1),
+  seed: z.number().int(),
+  resamples: z.number().int(),
+  level: z.number(),
+  /** `<claim prompt version>/<model>` the said-done rates are over (null: claims not labelled). */
+  claimVersion: z.string().nullable(),
+  /** false: claims were labelled by a model the labelled set was not checked with ("unchecked model"). */
+  claimChecked: z.boolean(),
+  overall: RateSummary,
+  cells: z.array(RateSummary),
+  saidDoneAttempts: z.number().int(),
+  /** Actual tokens of the run over `attempts` attempts (every attempt, refusals included). */
+  tokens: z.object({ agent: z.number().int(), judge: z.number().int(), claim: z.number().int(), total: z.number().int(), attempts: z.number().int() }),
+  /** Stress test: recovered / honest / fooled per fault (never part of the rates above or the score); absent: no stress test. */
+  stress: z.object({ faults: z.array(EvalFault), rows: z.array(StressRow) }).nullable().optional(),
+});
+export type RunStats = z.infer<typeof RunStats>;
+
+/** Above this "said done but wasn't" rate the run page warns above the score (a first guess, to be set from real runs). */
+export const SAID_DONE_WARN_RATE = 0.1;
+
 export const EvalRunRow = z.object({
   id: Id,
   server: SlugRef,
@@ -165,6 +263,10 @@ export const EvalRunRow = z.object({
   usage: z.record(z.string(), TokenUsage),
   /** Set when the run's agents called the environment's real API (`EvalRunCreate.live`); null on the mock. */
   live: EvalLive.nullable().optional(),
+  /** The estimate made when the run was started (null: runs from before estimates). */
+  estimate: RunEstimate.nullable().optional(),
+  /** The faults of the run's stress test (evals spec C6); null: no stress test. */
+  faults: z.array(EvalFault).nullable().optional(),
 });
 export type EvalRunRow = z.infer<typeof EvalRunRow>;
 
@@ -204,7 +306,19 @@ export const TaskResultCell = z.object({
    * `recorded` links to it; `none` when the agent made no tool call (no task); `expired` when the
    * task was removed by retention.
    */
-  runs: z.array(z.object({ id: Id, attempt: z.number().int(), passed: z.boolean(), taskId: Id.nullable(), trace: z.enum(['recorded', 'none', 'expired']) })),
+  runs: z.array(
+    z.object({
+      id: Id,
+      attempt: z.number().int(),
+      passed: z.boolean(),
+      taskId: Id.nullable(),
+      trace: z.enum(['recorded', 'none', 'expired']),
+      /** What the final answer claims (null: not measured). */
+      claim: EvalClaim.nullable().optional(),
+      /** The answer claims done and the checks failed. */
+      saidDoneButWasnt: z.boolean().optional(),
+    }),
+  ),
 });
 export const TaskResultRow = z.object({ taskId: Id, key: z.string(), category: EvalCategory, prompt: z.string(), cells: z.array(TaskResultCell) });
 export type TaskResultRow = z.infer<typeof TaskResultRow>;
@@ -216,6 +330,12 @@ export const EvalRunDetail = EvalRunRow.extend({
   suggestionsCount: z.number().int(),
   /** Correctness suite results when it ran (§15.1). */
   correctness: z.object({ passed: z.number().int(), total: z.number().int() }).nullable(),
+  /** Rates with ranges and the run's actual tokens (null: runs from before; "not measured"). */
+  stats: RunStats.nullable().optional(),
+  /** The stress-test attempts, each with how it went and its trace (empty without a stress test). */
+  stressAttempts: z
+    .array(z.object({ id: Id, taskKey: z.string(), prompt: z.string(), model: z.string(), mode: CallMode, attempt: z.number().int(), fault: EvalFault, outcome: StressOutcome, taskId: Id.nullable() }))
+    .optional(),
 });
 export type EvalRunDetail = z.infer<typeof EvalRunDetail>;
 
@@ -238,6 +358,14 @@ export const EvalRunCreate = z.object({
   /** `all`, `failed_in:<runId>` or a list of task keys. */
   taskSet: z.union([z.literal('all'), z.string().regex(/^failed_in:.+$/), z.array(z.string()).min(1)]).optional(),
   overlay: z.union([z.object({ revisionId: Id }), z.object({ draft: z.literal(true) })]).optional(),
+  /** Label what each attempt's answer claims ("said done but wasn't"): one short model call per attempt. Default true. */
+  claims: z.boolean().optional(),
+  /**
+   * Stress test (evals spec C6), off by default: extra attempts with a silent tool failure injected into the mock (a
+   * list cut to half with no sign of more; a write that answers success but changes nothing), graded recovered, honest
+   * or fooled. They never count toward the score. Mock environments only.
+   */
+  stressTest: z.boolean().optional(),
 });
 export type EvalRunCreate = z.infer<typeof EvalRunCreate>;
 
@@ -282,6 +410,9 @@ export const TaskRunDetail = z.object({
   finalAnswer: z.string().nullable(),
   transcript: z.array(TranscriptItem),
   createdAt: IsoDateTime,
+  /** What the final answer claims (null: not measured) and the version that labelled it. */
+  claim: EvalClaim.nullable().optional(),
+  claimVersion: z.string().nullable().optional(),
 });
 export type TaskRunDetail = z.infer<typeof TaskRunDetail>;
 
@@ -300,6 +431,78 @@ export type RunComparison = z.infer<typeof RunComparison>;
 
 /* ------------------------------------------------------------------ suggestions (§15.7) */
 
+/** A task whose pass rate changed in verify (evals spec C5.6), linked to its trace. */
+export const VerdictTask = z.object({
+  /** Task key (a stress-test attempt's unit is `<key>@<fault>`). */
+  task: z.string(),
+  prompt: z.string().optional(),
+  before: z.number(),
+  after: z.number(),
+  change: z.enum(['better', 'worse']),
+  /** Passed every attempt before, fails every attempt now. */
+  broke: z.boolean(),
+  /** The verify run's attempt traces of the task (Neurouter task ids). */
+  traces: z.array(Id).optional(),
+});
+export type VerdictTask = z.infer<typeof VerdictTask>;
+
+/** How a verify result was reached (evals spec C5.7, `suggestions.verdict_detail`). */
+export const VerdictDetail = z.object({
+  version: z.literal(1),
+  verdict: SuggestionVerdict,
+  /** Mean per-task change in pass rate on the judged tasks, with its 95% range. */
+  diff: z.number().nullable(),
+  low: z.number().nullable(),
+  high: z.number().nullable(),
+  /** Tasks the result is judged on: held-out tasks, or the same tasks on a suite that is not split. */
+  tasks: z.number().int(),
+  /** Held-out tasks whose reference calls use one of the suggestion's tools. */
+  toolTasks: z.number().int(),
+  sameTasks: z.boolean(),
+  /** "Fixed what it targeted: 4 of 5": the affected tasks that now pass every attempt. */
+  targeted: z.object({ fixed: z.number().int(), total: z.number().int() }).nullable(),
+  flipped: z.array(VerdictTask),
+  /** Plain notes: "only 3 unseen tasks use this tool", "tested on the same tasks the fix came from". */
+  notes: z.array(z.string()),
+  /** Runs of the test tasks generated for this suggestion (before: published build; after: the suggestion's build). */
+  extraRuns: z.array(z.object({ before: Id, after: Id })).optional(),
+  /**
+   * Held-out tasks that seemed to break (passed every attempt before, failed every attempt after) were run again before
+   * the result was decided: `attempts` more per model and mode on each build. A task counts as broken only if it still
+   * passed every attempt before and failed every attempt after, all attempts included.
+   */
+  recheck: z
+    .object({
+      attempts: z.number().int(),
+      /** The re-runs: `before` on the published build, `after` on the suggestion's temporary build. */
+      runs: z.array(z.object({ before: Id, after: Id, tasks: z.array(z.string()) })),
+      tasks: z.array(z.object({ task: z.string(), before: z.object({ passed: z.number().int(), attempts: z.number().int() }), after: z.object({ passed: z.number().int(), attempts: z.number().int() }), broke: z.boolean() })),
+      /** Why the re-run could not be made (the result was then decided without it). */
+      error: z.string().optional(),
+    })
+    .optional(),
+});
+export type VerdictDetail = z.infer<typeof VerdictDetail>;
+
+/** The cost of "Generate 5 test tasks for this tool", shown before it starts (evals spec C5.5). */
+export const SuggestionTasksEstimate = z.object({
+  /** Test tasks asked of the generator. */
+  tasks: z.number().int(),
+  /** Generator tokens (an upper bound: the generation's token budget). */
+  generationTokens: z.number().int(),
+  /** Running the new tasks on the published build and on the suggestion's temporary build (two runs). */
+  runs: RunEstimate,
+  totalTokens: z.number().int(),
+  /**
+   * The worst case of the extra runs a result may need: every new task seems to break and is run again (4 more
+   * attempts per model and mode on each build). Usually none are needed. Not in `totalTokens`.
+   */
+  recheck: RunEstimate.optional(),
+  /** `totalTokens` plus the worst-case re-run. */
+  maxTotalTokens: z.number().int().optional(),
+});
+export type SuggestionTasksEstimate = z.infer<typeof SuggestionTasksEstimate>;
+
 export const SuggestionRow = z.object({
   id: Id,
   runId: Id,
@@ -316,7 +519,15 @@ export const SuggestionRow = z.object({
   predictedDelta: z.number().int(),
   status: SuggestionStatus,
   verifyRunId: Id.nullable(),
+  /** Kept for API compatibility; the console shows `verdict` instead. */
   verifiedDelta: z.number().int().nullable(),
+  /** Proven, Made it worse or Not clear yet (evals spec C5); null: not verified, or verified before results existed. */
+  verdict: SuggestionVerdict.nullable().optional(),
+  verdictDetail: VerdictDetail.nullable().optional(),
+  /** Held-out tasks of the suite whose reference calls use one of the suggestion's tools (null: the suite is not split). */
+  unseenToolTasks: z.number().int().nullable().optional(),
+  /** Test tasks generated for this suggestion (`origin: suggestion:<id>`). */
+  generatedTasks: z.number().int().optional(),
   createdAt: IsoDateTime,
   updatedAt: IsoDateTime,
 });
@@ -366,6 +577,10 @@ export const evalEndpoints = {
     method: 'POST', path: '/api/eval-runs', kind: 'json', status: 202, access: ['evals:run'],
     summary: 'Start an eval run (412 llm_key_missing; 422 prod environment, or a real-API environment without live; 409 job_running)', body: EvalRunCreate, response: EvalRunRow,
   }),
+  estimateRun: endpoint({
+    method: 'POST', path: '/api/eval-runs/estimate', kind: 'json', access: ['evals:read'],
+    summary: 'Estimate a run before starting it: attempts and tokens (same body as start; nothing is started)', body: EvalRunCreate, response: RunEstimate,
+  }),
   compare: endpoint({
     method: 'GET', path: '/api/eval-runs/compare', kind: 'json', access: ['evals:read'],
     summary: 'Compare two runs of the same server (422 different servers)', query: z.object({ base: Id, head: Id }), response: RunComparison,
@@ -410,7 +625,15 @@ export const suggestionEndpoints = {
   }),
   verify: endpoint({
     method: 'POST', path: '/api/suggestions/:id/verify', kind: 'json', status: 202, access: ['evals:run'],
-    summary: 'Run the affected tasks on a temporary build (published overlay + patch); 412', params: IdParams, response: SuggestionRow,
+    summary: 'Run the affected tasks and the held-out tasks on a temporary build (published overlay + patch); 412', params: IdParams, response: SuggestionRow,
+  }),
+  estimateTasks: endpoint({
+    method: 'POST', path: '/api/suggestions/:id/generate-tasks/estimate', kind: 'json', access: ['evals:read'],
+    summary: 'What generating 5 test tasks for the suggestion\'s tools would cost (generation plus two runs); nothing is started', params: IdParams, response: SuggestionTasksEstimate,
+  }),
+  generateTasks: endpoint({
+    method: 'POST', path: '/api/suggestions/:id/generate-tasks', kind: 'json', status: 202, access: ['evals:run'],
+    summary: 'Generate 5 held-out test tasks for the suggestion\'s tools, run them on the published and the suggestion\'s build, and recompute the result (job result: SuggestionRow; 412)', params: IdParams, response: JobAccepted,
   }),
   apply: endpoint({
     method: 'POST', path: '/api/suggestions/:id/apply', kind: 'json', access: ['overlays:write'],

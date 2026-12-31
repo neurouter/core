@@ -85,7 +85,7 @@ ones are always listed (`whoami`, `list_servers`, `get_server`, `list_environmen
 | Policies | `save_environment_policy_draft`, `validate_policies`, `simulate_policy`, `analyze_policy`, `publish_environment_policies`, `publish_org_policies` |
 | Keys and access | `list_api_keys`, `create_api_key`, `rotate_api_key`, `revoke_api_key`, `block_oauth_client`, `revoke_oauth_grant` |
 | Traces and audit | `list_tasks`, `get_task`, `get_call`, `get_script_run`, `list_audit`, `verify_audit_chain` |
-| Inbox and evals | `list_needs`, `triage_issue`, `generate_eval_suite`, `start_eval_run`, `compare_eval_runs`, `apply_suggestion` |
+| Inbox and evals | `list_needs`, `triage_issue`, `generate_eval_suite`, `estimate_eval_run`, `start_eval_run`, `compare_eval_runs`, `verify_suggestion`, `generate_suggestion_tasks`, `apply_suggestion` |
 | Settings | `get_settings`, `update_settings`, `set_kill_switch`, `list_members` (read-only), `get_config_status` |
 | Helpers | `whoami` (who the agent acts as, and its scopes), `get_job` (wait for an import, rebuild or eval) |
 

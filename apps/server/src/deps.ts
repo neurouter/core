@@ -616,6 +616,9 @@ export function createServices(input: ServiceInputs) {
       evalArgs,
       baseUrl: () => localUrl.value,
       resetMock: (ns) => mockStore.reset(ns),
+      // evals spec C6: the stress test's fault plan of one attempt namespace (the runner reaches this process's mock)
+      setMockFault: (ns, fault) => mock.faults.set(ns, fault ? { fault } : null),
+      mockFaultTriggered: (ns) => mock.faults.report(ns)?.triggered ?? false,
       seedMock: async (ns, seedState) => {
         if (!seedStateCollections(seedState).length) return;
         const m = await mockModelFor(ns.tenantId, ns.environmentId);

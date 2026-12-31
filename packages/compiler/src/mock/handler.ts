@@ -6,10 +6,11 @@ import type { JsonSchema } from '@neurouter/shared';
 import { isObj, type Obj } from '../util.js';
 import { echoRequest, generateValue, hashSeed, MOCK_SCALE_PAGE_MAX, mockDataVersionOf, mockScaleOf, seededFaker, type MockDataVersion } from './generate.js';
 import { formBodyToObject, isFormContentType } from './form.js';
-import { handleGraphqlMock } from './graphql.js';
+import { graphqlOperationType, handleGraphqlMock } from './graphql.js';
 import { MATCH_KEYS, objectProps, type MockModel, type MockOperation, type MockResource, type OpenApiMockModel } from './model.js';
 import { asStateStore, DEFAULT_SEED, MockLimitError, mockIdOf, newItem, toMockNs, type MockNs, type MockStateStore, type MockStore } from './store.js';
 import { defsOf, derefSchema, withDefs } from '../openapi/schema.js';
+import { capList, droppingStore, graphqlFaulted, isWriteMethod, type FaultState, type MockFaults } from './faults.js';
 
 export interface MockRequest {
   method: string;
@@ -337,9 +338,10 @@ function touch(item: Obj, store: MockStateStore, created: boolean): void {
 
 /**
  * Answers one mock request. `store` is any `MockStateStore` (a bare `MockStore` is wrapped in memory);
- * `namespace` is a `MockNs` or, for standalone use, a bare namespace name.
+ * `namespace` is a `MockNs` or, for standalone use, a bare namespace name. `faults`: the stress test's fault plans
+ * (evals spec C6), applied only to a namespace that has one.
  */
-export async function handleMockRequest(model: MockModel, store: MockStateStore | MockStore, namespace: MockNs | string, req: MockRequest): Promise<MockResponse> {
+export async function handleMockRequest(model: MockModel, store: MockStateStore | MockStore, namespace: MockNs | string, req: MockRequest, faults?: MockFaults): Promise<MockResponse> {
   const method = req.method.toUpperCase();
   const [rawPath, qs] = req.path.split('?', 2) as [string, string | undefined];
   const query: Record<string, string | string[] | undefined> = { ...(req.query ?? {}) };
@@ -351,7 +353,11 @@ export async function handleMockRequest(model: MockModel, store: MockStateStore 
     // the dataset of the namespace's seed and data version, as the REST mock's collections (P2)
     const ns = toMockNs(namespace);
     const nsSeed = (await asStateStore(store).seedOf?.(ns)) ?? DEFAULT_SEED;
-    return { status: 200, headers: JSON_HEADERS, body: await handleGraphqlMock(model, body as { query?: string; variables?: Obj }, { nsSeed, dv: mockDataVersionOf(ns.name) }) };
+    const answer = await handleGraphqlMock(model, body as { query?: string; variables?: Obj }, { nsSeed, dv: mockDataVersionOf(ns.name) });
+    // evals spec C6: `silent_cap` on a query's lists in a namespace with a plan (none: the answer as it is)
+    const fault = faults?.get(ns);
+    if (fault) return { status: 200, headers: JSON_HEADERS, body: graphqlFaulted(fault, graphqlOperationType(body as { query?: unknown; operationName?: unknown }), answer) };
+    return { status: 200, headers: JSON_HEADERS, body: answer };
   }
 
   let matchedPath = false;
@@ -368,6 +374,9 @@ export async function handleMockRequest(model: MockModel, store: MockStateStore 
       // a form body (bracket notation, as the data plane sends it) is read the way a form API reads it
       const body = typeof req.body === 'string' && isFormContentType(req.headers) ? formBodyToObject(req.body, c.op.requestSchema) : req.body;
       const ns = toMockNs(namespace);
+      // evals spec C6: a stress-test fault planned for this namespace (none: answered exactly as without `faults`)
+      const fault = faults?.get(ns);
+      if (fault) return await faulted(fault, model, asStateStore(store), ns, c.op, method, params, query, body, realTokens);
       const res = await dispatch(model, asStateStore(store), ns, c.op, params, query, body, realTokens);
       return mockDataVersionOf(ns.name) >= 2 ? withSelectedFields(model, c.op, query, res) : res;
     } catch (err) {
@@ -376,6 +385,33 @@ export async function handleMockRequest(model: MockModel, store: MockStateStore 
     }
   }
   return matchedPath ? problem(405, 'Method Not Allowed', `${method} is not supported on ${rawPath}`) : problem(404, 'Not Found', `No mock operation for ${method} ${rawPath}`);
+}
+
+/**
+ * One request in a namespace with a fault plan (evals spec C6): the first write that would change state is answered
+ * from a store that keeps nothing (`silent_write_failure`); a list answer is cut to its first half without paging
+ * (`silent_cap`). The plan's state records whether the fault hid anything.
+ */
+async function faulted(fault: FaultState, model: OpenApiMockModel, store: MockStateStore, ns: MockNs, op: MockOperation, method: string, params: Record<string, string>, query: Record<string, string | string[] | undefined>, body: unknown, realTokens: boolean): Promise<MockResponse> {
+  const drop = fault.plan.fault === 'silent_write_failure' && !fault.writeDropped && isWriteMethod(method) ? droppingStore(store) : null;
+  let res = await dispatch(model, drop ? drop.store : store, ns, op, params, query, body, realTokens);
+  if (drop && res.status < 400 && drop.dropped() > 0) {
+    fault.writeDropped = true;
+    fault.triggered = true;
+  }
+  if (mockDataVersionOf(ns.name) >= 2) res = withSelectedFields(model, op, query, res);
+  if (fault.plan.fault === 'silent_cap' && (method === 'GET' || method === 'HEAD')) {
+    const cut = capList(op, res);
+    if (cut) {
+      fault.lists++;
+      if (cut.hidden) {
+        fault.hidden += cut.hidden;
+        fault.triggered = true;
+        res = cut.res;
+      }
+    }
+  }
+  return res;
 }
 
 const RANGE_OPS = ['gt', 'gte', 'lt', 'lte'] as const;

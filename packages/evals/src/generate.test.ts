@@ -35,6 +35,14 @@ describe('generateSuite', () => {
     expect(s.generator).toMatchObject({ seed: 3, promptVersion: 'gen-5', mockDataVersion: 2 });
   });
 
+  it('adding to a suite: tasks the suite has are duplicates, and new keys stay unique (test tasks for a fix, evals spec C5.5)', async () => {
+    const existing: EvalTask[] = [{ key: 'a', category: 'single', prompt: 'Get pet a', rubric: '', assertions: [], referenceCalls: [{ tool: 'get_pet_by_id', arguments: { petId: 1 } }], tags: [], enabled: true }];
+    const llm = new ScriptedLlmClient([json([single('a', 'list_pets', 'Get pet a'), { ...single('a', 'list_pets', 'List every pet in the store'), reference_calls: [{ tool: 'list_pets', arguments: {} }] }])]);
+    const s = await generateSuite({ llm, model: 'm', server: { name: 'P', slug: 'p' }, tools, samples: {}, counts: { single: 2, multi: 0, ambiguous: 0, impossible: 0 }, existing });
+    expect(s.tasks.map((t) => t.key)).toEqual(['a-2']);
+    expect(readMarkerInput(String(llm.requests[0]!.messages[0]!.content), GENERATOR_MARKER)).toMatchObject({ existingPrompts: ['Get pet a'] });
+  });
+
   it('regenerates once with the errors appended, then drops with a diagnostic', async () => {
     const llm = new ScriptedLlmClient([json([single('bad', 'nope')]), json([single('bad2', 'nope2')])]);
     const s = await generateSuite({ llm, model: 'm', server: { name: 'P', slug: 'p' }, tools, samples: {}, counts: { single: 1, multi: 0, ambiguous: 0, impossible: 0 } });

@@ -3,6 +3,7 @@ import { DECLINE_MARKER, EQUIV_MARKER, GENERATOR_MARKER, JUDGE_MARKER, SUGGEST_M
 import { firstSentence, mulberry32, shuffle, tokens } from '../rng.js';
 import type { GeneratedTask, GeneratorCategoryInput, GenTool } from '../types.js';
 import { llmResponse } from './fake.js';
+import { CLAIM_MARKER, heuristicClaim } from '../claim.js';
 import type { LlmClient, LlmMessageParam, LlmRequest, LlmResponse, LlmTool, LlmToolUseBlock } from './types.js';
 
 /**
@@ -23,6 +24,9 @@ export class StubLlmClient implements LlmClient {
     if (gen) return this.reply(req, [{ type: 'text', text: JSON.stringify({ tasks: stubGenerate(gen) }) }]);
     const judge = readMarkerInput(first, JUDGE_MARKER) as StubJudgeInput | null;
     if (judge) return this.reply(req, [{ type: 'text', text: JSON.stringify(stubJudge(judge)) }]);
+    // claims (evals spec C1): a fixed heuristic over the final answer, never a real label
+    const claim = readMarkerInput(first, CLAIM_MARKER) as { finalAnswer?: string } | null;
+    if (claim) return this.reply(req, [{ type: 'text', text: JSON.stringify({ claim: heuristicClaim(String(claim.finalAnswer ?? '')) }) }]);
     if (first.includes(SUGGEST_MARKER)) return this.reply(req, [{ type: 'text', text: '{}' }]);
     // the stub never rules an answer equivalent: normalized matching decides alone
     if (first.includes(EQUIV_MARKER)) return this.reply(req, [{ type: 'text', text: '{"items":[]}' }]);

@@ -20,7 +20,8 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Label } from '@/components/ui/label';
 import { Progress } from '@/components/ui/progress';
 import { environmentsQuery } from '@/features/environments/queries';
-import { runStartError, runsQuery, suitesQuery, useCreateRun } from '@/features/evals/queries';
+import { estimateQuery, runStartError, runsQuery, suitesQuery, useCreateRun } from '@/features/evals/queries';
+import { EstimateLine } from '@/features/evals/rates';
 import { formatScoreDelta } from '@/features/readiness/score';
 import { ScoreBadge } from '@/features/readiness/score-ring';
 import { serversQuery } from '@/features/servers/queries';
@@ -156,16 +157,19 @@ function NewRunDialog({ defaultServer, onClose }: { defaultServer?: string | und
   // a real-API environment needs an explicit opt-in (API `live`); both boxes start unticked for every environment
   const [live, setLive] = useState(false);
   const [allowWrites, setAllowWrites] = useState(false);
+  // evals spec C6: silent failures in the mock; off by default, mock environments only
+  const [stressTest, setStressTest] = useState(false);
   const create = useCreateRun();
   const envList = envs.data?.items ?? [];
   const envId = env || envList.find((e) => e.isMock)?.id || '';
   const realApi = envList.find((e) => e.id === envId)?.isMock === false;
   const suiteList = suites.data?.items ?? [];
   const suiteId = suite || suiteList.find((s) => s.status === 'frozen')?.id || suiteList[0]?.id || '';
-  const taskCount = suiteList.find((s) => s.id === suiteId)?.taskCount ?? 40;
   const MODEL_LIST = availableModels(settings.data);
   const models = picked ?? MODEL_LIST.slice(0, 1);
-  const calls = taskCount * models.length * modes.length * repeats;
+  // evals spec C4: the estimate before the run starts (attempts and tokens, from the suite's last runs)
+  const stress = stressTest && !realApi;
+  const estimate = useQuery({ ...estimateQuery({ serverId: sid, ...(envId ? { environmentId: envId } : {}), ...(suiteId ? { suiteId } : {}), models, modes, repeats, ...(stress ? { stressTest: true } : {}) }), enabled: !!sid && !!models.length && !!modes.length && me.features.evals });
   if (!me.features.evals)
     return (
       <Dialog open onOpenChange={(o) => !o && onClose()}>
@@ -189,7 +193,9 @@ function NewRunDialog({ defaultServer, onClose }: { defaultServer?: string | und
       <DialogContent className="sm:max-w-lg">
         <DialogHeader>
           <DialogTitle>New eval run</DialogTitle>
-          <DialogDescription>~{calls.toLocaleString()} model conversations on your own API key.</DialogDescription>
+          <DialogDescription>
+            <EstimateLine estimate={estimate.data} pending={estimate.isPending} />
+          </DialogDescription>
         </DialogHeader>
         <form
           id="new-run"
@@ -198,7 +204,7 @@ function NewRunDialog({ defaultServer, onClose }: { defaultServer?: string | und
             e.preventDefault();
             setError(null);
             create.mutate(
-              { serverId: sid, environmentId: envId, ...(suiteId ? { suiteId } : {}), models, modes, repeats, ...(realApi && live ? { live: { writes: allowWrites } } : {}) },
+              { serverId: sid, environmentId: envId, ...(suiteId ? { suiteId } : {}), models, modes, repeats, ...(realApi && live ? { live: { writes: allowWrites } } : {}), ...(stress ? { stressTest: true } : {}) },
               {
                 onSuccess: (run) => {
                   notifySuccess('Eval run started');
@@ -277,6 +283,14 @@ function NewRunDialog({ defaultServer, onClose }: { defaultServer?: string | und
               ))}
             </div>
           </fieldset>
+          {!realApi ? (
+            <div className="flex flex-col gap-1">
+              <label className="inline-flex items-center gap-1.5 text-[13.5px] font-medium">
+                <Checkbox checked={stressTest} onCheckedChange={(v) => setStressTest(v === true)} /> Stress test
+              </label>
+              <p className="ml-5 text-[12.5px] text-muted-foreground">Also runs tasks with a silent failure in the mock (a list quietly cut to half, a write that quietly does nothing) to see whether agents notice. Lists are cut on OpenAPI, GraphQL and MCP-server mocks; writes are dropped only on OpenAPI mocks, the only ones that keep state. Shown separately; not part of the score.</p>
+            </div>
+          ) : null}
           <div className="flex items-center gap-2">
             <Label htmlFor="nr-n">Repetitions</Label>
             <select id="nr-n" className="h-9 rounded-lg border bg-background px-2 text-sm" value={repeats} onChange={(e) => setRepeats(Number(e.target.value))}>

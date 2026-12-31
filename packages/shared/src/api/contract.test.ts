@@ -40,8 +40,10 @@ const SPEC_KEYS = [
   'inbox.summary', 'inbox.needGroups', 'inbox.needGroup', 'inbox.triageNeedGroup', 'inbox.mergeNeedGroups', 'inbox.issues', 'inbox.issue',
   'inbox.triageIssue', 'inbox.exportNeedMarkdown', 'inbox.exportIssueMarkdown',
   // §14.11
-  'evals.suites', 'evals.generateSuite', 'evals.suite', 'evals.updateTask', 'evals.createTask', 'evals.freezeSuite', 'evals.runs', 'evals.createRun',
+  'evals.suites', 'evals.generateSuite', 'evals.suite', 'evals.updateTask', 'evals.createTask', 'evals.freezeSuite', 'evals.runs', 'evals.createRun', 'evals.estimateRun',
   'evals.run', 'evals.taskRun', 'evals.cancelRun', 'evals.compare', 'readiness.get', 'suggestions.list', 'suggestions.verify', 'suggestions.apply', 'suggestions.dismiss',
+  // evals spec C5.5: test tasks for a suggestion's tools
+  'suggestions.estimateTasks', 'suggestions.generateTasks',
   // §14.12
   'audit.list', 'audit.get', 'audit.export', 'audit.verify',
   // §14.13
@@ -133,7 +135,7 @@ describe('endpoint registry', () => {
       for (const a of def.access) expect(allowed.has(a), `${key}: ${a}`).toBe(true);
     }
     // documented exceptions: read-only computations behind POST
-    const readPosts = new Set(['environments.test', 'overlays.validate', 'overlays.preview', 'overlays.impact', 'overlays.searchPreview', 'config.validate', 'audit.verify', 'policies.validate', 'policies.analyze']);
+    const readPosts = new Set(['environments.test', 'overlays.validate', 'overlays.preview', 'overlays.impact', 'overlays.searchPreview', 'config.validate', 'audit.verify', 'policies.validate', 'policies.analyze', 'evals.estimateRun', 'suggestions.estimateTasks']);
     for (const { key, def } of ALL_ENDPOINTS) {
       if (def.method === 'GET' || readPosts.has(key) || def.access.includes('public') || def.access.includes('user')) continue;
       expect(def.access.some((a) => a.endsWith(':read')), key).toBe(false);

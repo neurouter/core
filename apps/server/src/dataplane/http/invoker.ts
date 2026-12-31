@@ -31,6 +31,11 @@ export class InvokeError extends Error {
 export interface MockUpstream {
   /** `ns`: the state namespace, bound to the request's tenant and environment (multi-tenancy spec §7.4). */
   handle(req: { ns: MockNs; method: string; path: string; query: Record<string, string | string[]>; headers: Record<string, string>; body: unknown; mockModel: unknown }): Promise<{ status: number; headers?: Record<string, string>; body: unknown }>;
+  /**
+   * An MCP-upstream schema mock's result in `ns`, after the namespace's stress-test fault (evals spec C6): `list` says
+   * the tool is one `silent_cap` cuts. Without a plan for `ns` the value is returned as it is.
+   */
+  mcpResult?(ns: MockNs, list: boolean, value: unknown): unknown;
 }
 
 const KEEP_HEADERS = /^(link|retry-after|x-ratelimit-.*)$/i;
