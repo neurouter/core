@@ -102,4 +102,50 @@ describe('verify re-runs held-out tasks that seem to break', () => {
     expect(d.flipped.find((f: { task: string }) => f.task === 'h1')).toMatchObject({ broke: false, change: 'worse' });
     expect(sg.verdict).not.toBe('worse');
   }, 120_000);
+
+  it('a verify whose result cannot be decided gives the suggestion back (not stuck verifying) and keeps its run succeeded', async () => {
+    const ev = s.services.evals;
+    const db = s.services.dbs.main.db;
+    const srv = (await s.services.servers.bySlug(DEFAULT_TENANT_ID, 'petstore'))!;
+    const env = (await s.services.servers.environments(srv.id)).find((e) => e.slug === 'dev')!;
+    const suite = await ev.saveSuite(DEFAULT_TENANT_ID, srv.id, null, [byId('d1', 'dev'), byId('h1', 'heldout', 2)], { mockDataVersion: 2 }, null, true);
+    const base = await ev.createRun(DEFAULT_TENANT_ID, { serverId: srv.id, suiteId: suite.id, environmentId: env.id, modes: ['tool'], repeats: 1, trigger: 'cli', createdBy: null, wait: true, suggest: false });
+    const d1 = await db.selectFrom('eval_tasks').select('id').where('suite_id', '=', suite.id).where('key', '=', 'd1').executeTakeFirstOrThrow();
+    const sid = newId();
+    const now = Date.now();
+    await db
+      .insertInto('suggestions')
+      .values({ tenant_id: DEFAULT_TENANT_ID, id: sid, run_id: base.id, server_id: srv.id, cause: 'wrong_tool', kind: 'describe', tools: JSON.stringify(['get_pet_by_id']), affected_task_ids: JSON.stringify([d1.id]), overlay_patch: JSON.stringify({ ops: [{ op: 'set', selector: 'operationId:getPetById', field: 'description', value: 'Find pet by ID.' }] }), spec_patch: null, rationale: 'r', predicted_delta: 1, status: 'proposed', created_at: now, updated_at: now })
+      .execute();
+    const proto = Object.getPrototypeOf(ev) as { settleVerdict: () => Promise<unknown> };
+    const spy = vi.spyOn(proto, 'settleVerdict').mockRejectedValue(new Error('boom'));
+    try {
+      await ev.verify(DEFAULT_TENANT_ID, sid, null);
+      await s.services.jobs.idle();
+    } finally {
+      spy.mockRestore();
+    }
+    const sg = await ev.suggestion(DEFAULT_TENANT_ID, sid);
+    expect(sg.status).toBe('proposed');
+    expect((await ev.run(DEFAULT_TENANT_ID, sg.verify_run_id!)).status).toBe('succeeded');
+  }, 120_000);
+
+  it('a cancelled verify run gives the suggestion back', async () => {
+    const ev = s.services.evals;
+    const db = s.services.dbs.main.db;
+    const srv = (await s.services.servers.bySlug(DEFAULT_TENANT_ID, 'petstore'))!;
+    const env = (await s.services.servers.environments(srv.id)).find((e) => e.slug === 'dev')!;
+    const suite = await ev.saveSuite(DEFAULT_TENANT_ID, srv.id, null, [byId('d1', 'dev')], { mockDataVersion: 2 }, null, true);
+    const base = await ev.createRun(DEFAULT_TENANT_ID, { serverId: srv.id, suiteId: suite.id, environmentId: env.id, modes: ['tool'], repeats: 1, trigger: 'cli', createdBy: null, wait: true, suggest: false });
+    const sid = newId();
+    const now = Date.now();
+    await db
+      .insertInto('suggestions')
+      .values({ tenant_id: DEFAULT_TENANT_ID, id: sid, run_id: base.id, server_id: srv.id, cause: 'wrong_tool', kind: 'describe', tools: JSON.stringify(['get_pet_by_id']), affected_task_ids: JSON.stringify(['d1']), overlay_patch: JSON.stringify({ ops: [{ op: 'set', selector: 'operationId:getPetById', field: 'description', value: 'Find pet by ID.' }] }), spec_patch: null, rationale: 'r', predicted_delta: 1, status: 'proposed', created_at: now, updated_at: now })
+      .execute();
+    const started = await ev.verify(DEFAULT_TENANT_ID, sid, null);
+    await ev.cancel(DEFAULT_TENANT_ID, started.verify_run_id!);
+    await s.services.jobs.idle();
+    expect((await ev.suggestion(DEFAULT_TENANT_ID, sid)).status).toBe('proposed');
+  }, 120_000);
 });

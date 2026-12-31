@@ -208,7 +208,9 @@ export function runLive(run: Pick<EvalRunRowDb, 'live'>): { writes: boolean } | 
  */
 export function attemptNamespace(runId: string, attemptKey: string, dv: MockDataVersion, scale: MockScale | null): string {
   const key = attemptKey.replace(/[^A-Za-z0-9:_-]/g, '_');
-  if (!scale) return withMockDataVersion(`eval:${runId}:${key.slice(0, 140)}`, dv);
+  // a key over 140 characters keeps a hash of the whole key: cutting it would drop its end (the attempt number, the
+  // stress-test fault) and give two attempts one namespace (and the fault plan of one to the other)
+  if (!scale) return withMockDataVersion(`eval:${runId}:${key.length <= 140 ? key : `${key.slice(0, 127)}_${sha256Hex(key).slice(0, 12)}`}`, dv);
   const room = Math.max(24, 140 - mockScaleSegment(scale).length - 1);
   const short = key.length <= room ? key : `${key.slice(0, room - 13)}_${sha256Hex(key).slice(0, 12)}`;
   return withMockScale(withMockDataVersion(`eval:${runId}:${short}`, dv), scale);
@@ -883,8 +885,20 @@ export class EvalsService {
   async cancel(tenantId: string, id: string): Promise<EvalRunRowDb> {
     this.cancels.get(id)?.abort(new Error('cancelled'));
     const r = await this.run(tenantId, id);
-    if (r.status === 'queued' || r.status === 'running') await this.d.db.updateTable('eval_runs').set({ status: 'cancelled', ended_at: this.d.clock.now() }).where('id', '=', id).where('tenant_id', '=', tenantId).execute();
+    if (r.status === 'queued' || r.status === 'running') {
+      await this.d.db.updateTable('eval_runs').set({ status: 'cancelled', ended_at: this.d.clock.now() }).where('id', '=', id).where('tenant_id', '=', tenantId).execute();
+      await this.releaseVerify(tenantId, id);
+    }
     return this.run(tenantId, id);
+  }
+
+  /**
+   * A suggestion still `verifying` on a verify run that ended without a result (failed, cancelled, or its result could
+   * not be decided) goes back to `proposed`, so it can be verified again. Re-runs of tasks that seemed to break are
+   * not any suggestion's verify run: nothing changes for them.
+   */
+  private async releaseVerify(tenantId: string, verifyRunId: string): Promise<void> {
+    await this.d.db.updateTable('suggestions').where('tenant_id', '=', tenantId).where('verify_run_id', '=', verifyRunId).where('status', '=', 'verifying').set({ status: 'proposed', updated_at: this.d.clock.now() }).execute();
   }
 
   private async executeRun(tenantId: string, runId: string, opts: { quick: boolean; createdBy: string | null; transcriptMaxChars?: number | null; maxRunTokens?: number; concurrency?: number; callBudget?: 'announce'; suggest?: false; claims?: false }): Promise<void> {
@@ -1025,12 +1039,20 @@ export class EvalsService {
         .execute();
       // B3: the suggestion LLM spends from the same --max-run-tokens cap as the attempts and judges
       const suggestBudget = opts.maxRunTokens ? Math.max(0, opts.maxRunTokens - outcome.tokensUsed) : null;
-      if (run.trigger === 'suggestion_verify') await this.finishVerify(tenantId, runId);
-      else if (opts.suggest !== false) await this.createSuggestions(tenantId, runId, { maxTokens: suggestBudget }).catch((err: unknown) => this.d.log.warn({ err, runId }, 'suggestion generation failed'));
+      if (run.trigger === 'suggestion_verify') {
+        // the verify run itself succeeded: a failure while deciding the result must not mark it failed, and must not
+        // leave its suggestion `verifying` (the console offers Verify again only on a suggestion that is not verifying)
+        await this.finishVerify(tenantId, runId).catch(async (err: unknown) => {
+          this.d.log.warn({ err, runId }, 'verify: deciding the result failed');
+          await this.releaseVerify(tenantId, runId);
+        });
+      } else if (opts.suggest !== false) await this.createSuggestions(tenantId, runId, { maxTokens: suggestBudget }).catch((err: unknown) => this.d.log.warn({ err, runId }, 'suggestion generation failed'));
     } catch (err) {
       const msg = err instanceof AppError ? err.message : (err as Error).message;
       this.d.log.warn({ err, runId }, 'eval run failed');
       await db.updateTable('eval_runs').where('tenant_id', '=', tenantId).set({ status: ac.signal.aborted ? 'cancelled' : 'failed', error: msg.slice(0, 1000), ended_at: this.d.clock.now() }).where('id', '=', runId).execute();
+      // a verify run that failed or was cancelled gives its suggestion back (it can be verified again)
+      await this.releaseVerify(tenantId, runId).catch((e: unknown) => this.d.log.warn({ err: e, runId }, 'verify: releasing the suggestion failed'));
     } finally {
       this.cancels.delete(runId);
       if (refKey) await this.d.keys.revoke(tenantId, refKey.id, null).catch((err: unknown) => this.d.log.warn({ err, runId }, 'eval key revoke failed'));
@@ -1211,7 +1233,7 @@ export class EvalsService {
    * suggestion's tools and affected tasks, and the verify set. A suggestion whose affected tasks include held-out ones
    * (written before its suite was split) saw them: it is judged on the same tasks, as on a suite that is not split.
    */
-  private async verifyPlan(tenantId: string, sg: SuggestionRowDb) {
+  private async verifyPlan(tenantId: string, sg: SuggestionRowDb, opts: { passing?: boolean } = {}) {
     const run = await this.run(tenantId, sg.run_id);
     const rows = await this.suiteTasks(tenantId, run.suite_id);
     const tasks = resolveTaskTools(rows.map(taskFromRow), await this.d.builds.tools(run.build_id)).filter((t) => t.enabled);
@@ -1220,8 +1242,8 @@ export class EvalsService {
     const tools = parseJsonColumn<string[]>(sg.tools) ?? [];
     const sawHeldOut = tasks.some((t) => t.split === 'heldout' && affected.includes(t.key));
     const judged = sawHeldOut ? tasks.map((t) => ({ ...t, split: null })) : tasks;
-    const results = await this.taskResults(tenantId, run.id);
-    const passing = [...new Set(results.filter((r) => r.passed && !r.fault).map((r) => r.taskKey))].filter((k) => !affected.includes(k));
+    // the passing tasks matter only on a suite that is not split (they are read with every transcript: skipped for counts)
+    const passing = opts.passing === false ? [] : await this.passingTasks(tenantId, run.id, affected);
     const selection = selectVerifySet({ affected, tasks: judged, tools, passing });
     const toolTasks = tasks.filter((t) => t.split === 'heldout' && referenceTools(t).some((x) => tools.includes(x))).length;
     return { run, tasks: judged, affected, tools, selection, toolTasks: sawHeldOut ? 0 : toolTasks };
@@ -1353,9 +1375,15 @@ export class EvalsService {
       .execute();
   }
 
+  /** Task keys with a passing normal attempt in a run, other than `except` (no transcripts read). */
+  private async passingTasks(tenantId: string, runId: string, except: string[]): Promise<string[]> {
+    const rows = await this.d.db.selectFrom('eval_task_runs as r').innerJoin('eval_tasks as t', 't.id', 'r.task_id').select('t.key').distinct().where('r.tenant_id', '=', tenantId).where('r.run_id', '=', runId).where('r.passed', '=', 1).where('r.fault', 'is', null).execute();
+    return rows.map((r) => r.key).filter((k) => !except.includes(k)).sort();
+  }
+
   /** Held-out tasks of a suggestion's suite whose reference calls use one of its tools (null: the suite is not split). */
   async unseenToolTasks(tenantId: string, sg: SuggestionRowDb): Promise<number | null> {
-    const plan = await this.verifyPlan(tenantId, sg);
+    const plan = await this.verifyPlan(tenantId, sg, { passing: false });
     return plan.selection.sameTasks ? null : plan.toolTasks;
   }
 

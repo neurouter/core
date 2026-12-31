@@ -24,4 +24,15 @@ describe('attemptNamespace (long-workflow mock scale)', () => {
     }
     expect(a).not.toBe(b);
   });
+
+  it('keeps long unscaled keys apart, stress-test attempts from the normal ones too', () => {
+    const task = 'k'.repeat(80);
+    const model = 'openrouter/some-provider/a-rather-long-model-name';
+    const normal = attemptNamespace(RUN, `${task}|${model}|tool|1`, 2, null);
+    const cap = attemptNamespace(RUN, `${task}|${model}|tool|1|silent_cap`, 2, null);
+    const write = attemptNamespace(RUN, `${task}|${model}|tool|1|silent_write_failure`, 1, null);
+    const second = attemptNamespace(RUN, `${task}|${model}|tool|2|silent_cap`, 2, null);
+    expect(new Set([normal, cap, write, second]).size).toBe(4);
+    for (const ns of [normal, cap, write, second]) expect(EVAL_NS_RE.test(ns)).toBe(true);
+  });
 });
