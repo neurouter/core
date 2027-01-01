@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { mulberry32 } from './rng.js';
 import type { RateItem } from './stats.js';
-import { RECHECK_ATTEMPTS, recheckTasks, SAME_TASKS_NOTE, toolTasksNote, verifyVerdict, type VerdictDetail } from './verdict.js';
+import { noComparisonNote, RECHECK_ATTEMPTS, recheckTasks, SAME_TASKS_NOTE, toolTasksNote, verifyVerdict, type VerdictDetail } from './verdict.js';
 
 const items = (task: string, passes: number, n: number): RateItem[] => Array.from({ length: n }, (_, i) => ({ task, success: i < passes }));
 const side = (spec: Record<string, [number, number]>) => Object.entries(spec).flatMap(([t, [p, n]]) => items(t, p, n));
@@ -38,6 +38,17 @@ describe('verify verdict (evals spec C5.4)', () => {
     expect(same.verdict).toBe('unclear');
     expect(same.notes).toEqual(['only 2 unseen tasks use this tool']);
     expect(verifyVerdict({ before: [], after: [], heldOut: new Set(), targeted: [], toolTasks: 0 }).verdict).toBe('unclear');
+  });
+
+  it('no held-out task with results before and after: Not clear yet, and says none could be compared', () => {
+    // the verify sampled a held-out task the base run never ran: it has results after only
+    const v = verifyVerdict({ before: side({ t1: [0, 1] }), after: side({ t1: [0, 1], h9: [1, 1] }), heldOut: new Set(['h9']), targeted: ['t1'], toolTasks: 0 });
+    expect(v).toMatchObject({ verdict: 'unclear', tasks: 0, diff: null, low: null, high: null, flipped: [] });
+    expect(v.notes).toEqual(['no unseen task has results both before and after the fix, so none could be compared', 'no unseen task uses this tool']);
+    expect(v.notes.join(' ')).not.toMatch(/chance/);
+    const unsplit = verifyVerdict({ before: side({ a: [0, 1] }), after: side({ b: [1, 1] }), heldOut: null, targeted: ['b'], toolTasks: 0 });
+    expect(unsplit).toMatchObject({ verdict: 'unclear', tasks: 0 });
+    expect(unsplit.notes).toEqual([noComparisonNote(true), SAME_TASKS_NOTE]);
   });
 
   it('a suite that is not split is judged on the same tasks, and says so', () => {

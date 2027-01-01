@@ -45,6 +45,14 @@ describe('eval run: rates, said done but wasn\'t, estimate', () => {
     expect(screen.getByText(/Not measured: this run is from before/)).toBeInTheDocument();
   });
 
+  it('the actual tokens include the fix-suggestion calls after the run, and say how much of it they were', () => {
+    const db = createDb({ speed: 0 });
+    const stats = demoStats(db.runs.find((r) => r.row.id === 'run_14')!);
+    const tokens = { ...stats.tokens, suggest: 12_000, total: stats.tokens.total + 12_000 };
+    render(<RatesPanel stats={{ ...stats, tokens }} estimate={null} />);
+    expect(screen.getByText(/Tokens: .* used \(12k of it for fix suggestions after the run\)/)).toBeInTheDocument();
+  });
+
   it('the start-run dialog shows the estimate from the server, not a local count', async () => {
     await renderRoute('/evals?new=1&server=srv_acme_orders');
     const dialog = await screen.findByRole('dialog');

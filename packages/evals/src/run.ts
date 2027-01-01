@@ -5,6 +5,7 @@ import { BEGIN_TASK_TOOL, END_TASK_TOOL, checkAttempt, failedAnswerExpectations,
 import { emptyJudgeUsage, judgeAttemptVoted, judgeDecline, judgeEquivalenceVoted, judgeTokens, needsJudge } from './judge.js';
 import { claimVersion, classifyClaim } from './claim.js';
 import type { GroundTruth } from './groundtruth.js';
+import { cutHidNeeded } from './stress.js';
 import type { CheckResult, JudgeResult, JudgeUsage, JudgeVotes } from './types.js';
 import { fallbackUsed, LlmKeyError, LlmRateLimitError, type LlmClient, type LlmMessageParam, type LlmRequest, type LlmResponse, type LlmToolResultBlock, type LlmToolUseBlock } from './llm/types.js';
 import { resultText, taskIdFromResult, type McpSession } from './mcp.js';
@@ -365,6 +366,12 @@ export interface RunSuiteOptions {
   /** The task's ground truth (reference calls on the attempt's mock seed); computed once per task and cached. */
   groundTruth?: (task: EvalTask) => Promise<GroundTruth | null>;
   /**
+   * Stress test: the task's reference calls on the same seed with the `silent_cap` fault (every list cut as the
+   * attempt's are); computed once per task and cached. With it, a `silent_cap` attempt counts as triggered only when
+   * the cut hid data the task needed (`cutHidNeeded`); without it (or when it fails), whenever the cut hid any row.
+   */
+  cutGroundTruth?: (task: EvalTask) => Promise<GroundTruth | null>;
+  /**
    * `live`: the agents ran against a real API (P3-03). No ground truth (`groundTruth` is not called) and no mock
    * state: graded by the judge and the observed (audit) calls only, see `liveTask` and `CheckOptions.live`.
    */
@@ -433,6 +440,13 @@ export async function runSuiteDetailed(opts: RunSuiteOptions): Promise<RunSuiteO
     if (!p) gtCache.set(task.key, (p = opts.groundTruth(task).catch(() => null)));
     return p;
   };
+  const cutCache = new Map<string, Promise<GroundTruth | null>>();
+  const cutGtOf = (task: EvalTask) => {
+    if (!opts.cutGroundTruth || opts.grading === 'live') return Promise.resolve(null);
+    let p = cutCache.get(task.key);
+    if (!p) cutCache.set(task.key, (p = opts.cutGroundTruth(task).catch(() => null)));
+    return p;
+  };
   // B6 (0.3.5): a real cap. Each in-flight attempt reserves its per-attempt token limit; an attempt starts only when
   // cap − used − reserved ≥ its own limit. When it does not fit, a worker waits for an attempt in flight to finish
   // (which frees its reservation and adds its real spend) and checks again; with none in flight the run stops.
@@ -481,7 +495,7 @@ export async function runSuiteDetailed(opts: RunSuiteOptions): Promise<RunSuiteO
       }
       if (!opts.maxRunTokens) inFlight++;
       try {
-        const r = await runOne(opts, job, gtOf);
+        const r = await runOne(opts, job, gtOf, cutGtOf);
         ran++;
         used += r.inputTokens + r.cacheReadTokens + r.outputTokens + judgeTokens(r.judgeUsage) + judgeTokens(r.claimUsage);
         if (r.judgeUsage) for (const k of ['calls', 'inputTokens', 'outputTokens', 'cacheReadTokens'] as const) judgeUsage[k] += r.judgeUsage[k];
@@ -585,7 +599,7 @@ export function liveTask(task: EvalTask): EvalTask {
   return { ...task, assertions: [...task.assertions, { type: 'judge', criterion: LIVE_JUDGE_CRITERION }] };
 }
 
-async function runOne(opts: RunSuiteOptions, job: AttemptContext, gtOf: (task: EvalTask) => Promise<GroundTruth | null>): Promise<TaskRunResult> {
+async function runOne(opts: RunSuiteOptions, job: AttemptContext, gtOf: (task: EvalTask) => Promise<GroundTruth | null>, cutGtOf: (task: EvalTask) => Promise<GroundTruth | null>): Promise<TaskRunResult> {
   const session = await opts.openSession(job);
   const limits = attemptLimits(opts, job.task);
   const announce = opts.callBudget === 'announce';
@@ -615,7 +629,12 @@ async function runOne(opts: RunSuiteOptions, job: AttemptContext, gtOf: (task: E
     });
     const claimCfg = opts.claims ?? (job.fault ? opts.stress?.claims : null) ?? null;
     const claim = claimCfg ? await labelClaim(claimCfg, opts.llm, job.task.prompt, record.finalAnswer, opts.signal) : null;
-    const faultTriggered = job.fault ? ((await session.faultTriggered?.()) ?? true) : null;
+    let faultTriggered = job.fault ? ((await session.faultTriggered?.()) ?? true) : null;
+    // evals spec C6: a cut that hid only rows the task did not need leaves the answer as it was: not triggered
+    if (faultTriggered && job.fault === 'silent_cap' && groundTruth) {
+      const cut = await cutGtOf(job.task);
+      if (cut) faultTriggered = cutHidNeeded(job.task, groundTruth, cut);
+    }
     return {
       key: job.key,
       taskKey: job.task.key,

@@ -4,10 +4,26 @@
  * runs did not use, or a suite without runs, falls back to the defaults below. It is an estimate: the run page shows it
  * against the actual tokens.
  */
+import { providerForModel } from '@neurouter/shared';
 import type { EvalMode } from './types.js';
 
-/** Rough per-attempt defaults when the suite has no completed run to learn from (agent; judge; one claim call). */
-export const DEFAULT_ATTEMPT_TOKENS = { agent: 15_000, judge: 1_500, claim: 700 } as const;
+/**
+ * Rough per-attempt defaults when the suite has no completed run to learn from: agent tokens (for a model of no
+ * family below), one judge pass, one claim call. Measured on real runs: judge ≈2.5k and a claim call ≈450 per attempt.
+ */
+export const DEFAULT_ATTEMPT_TOKENS = { agent: 15_000, judge: 2_500, claim: 450 } as const;
+
+/**
+ * Agent tokens per attempt by model family, when the suite has no history for the model: OpenAI models used ≈9k per
+ * attempt on real runs, Gemini ≈24k (mostly uncached input); any other model gets `DEFAULT_ATTEMPT_TOKENS.agent`.
+ */
+export const DEFAULT_AGENT_TOKENS_BY_FAMILY = { openai: 9_000, gemini: 24_000 } as const;
+
+/** The default agent tokens per attempt for a model (by its family, see `DEFAULT_AGENT_TOKENS_BY_FAMILY`). */
+export function defaultAgentTokens(model: string): number {
+  const p = providerForModel(model);
+  return p === 'openai' || p === 'gemini' ? DEFAULT_AGENT_TOKENS_BY_FAMILY[p] : DEFAULT_ATTEMPT_TOKENS.agent;
+}
 /** Completed runs of the suite the estimate averages over. */
 export const ESTIMATE_HISTORY_RUNS = 3;
 
@@ -46,7 +62,7 @@ export function estimateRun(o: { tasks: number; models: string[]; modes: EvalMod
   const stressAttempts = stressPairs * o.modes.length * o.repeats * o.models.length;
   const perModel = o.models.map((model) => {
     const known = h.agentByModel[model];
-    return known !== undefined ? { model, attempts: perCombo, tokensPerAttempt: Math.round(known), source: 'history' as const } : { model, attempts: perCombo, tokensPerAttempt: DEFAULT_ATTEMPT_TOKENS.agent, source: 'default' as const };
+    return known !== undefined ? { model, attempts: perCombo, tokensPerAttempt: Math.round(known), source: 'history' as const } : { model, attempts: perCombo, tokensPerAttempt: defaultAgentTokens(model), source: 'default' as const };
   });
   const claimCalls = o.claims ? attempts : stressAttempts;
   const agent = perModel.reduce((a, m) => a + m.attempts * m.tokensPerAttempt, 0);

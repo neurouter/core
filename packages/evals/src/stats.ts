@@ -159,8 +159,11 @@ export interface RunStats {
   cells: RateSummary[];
   /** Attempts that said done but did not pass (with the run's claim version), for the warning and its links. */
   saidDoneAttempts: number;
-  /** Tokens the run spent over `attempts` attempts: agent attempts, judge calls and claim calls (estimate vs actual). */
-  tokens: { agent: number; judge: number; claim: number; total: number; attempts: number };
+  /**
+   * Tokens the run spent over `attempts` attempts: agent attempts, judge calls and claim calls (estimate vs actual);
+   * `suggest`: the fix-suggestion calls after the run, added to `total` when they are made.
+   */
+  tokens: { agent: number; judge: number; claim: number; suggest?: number; total: number; attempts: number };
   /** Stress test (evals spec C6): recovered / honest / fooled per fault; absent or null: no stress test. Never in the rates above. */
   stress?: StressStats | null;
 }

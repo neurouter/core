@@ -97,6 +97,22 @@ describe('stress test on the OpenAPI and GraphQL mocks, full runs (stub LLM)', (
     expect(items(cut!)).toBe(6);
     expect(of('suggest', null)[0]!.passed).toBe(true);
   }, 120_000);
+
+  it('GraphQL: a cut that hid only rows the task did not need is not triggered (the reference path on the cut data)', async () => {
+    // the 1st continent stays in the half the fault leaves; the 7th does not
+    const first = task({ key: 'first', prompt: 'List all continents', referenceCalls: [{ tool: 'continents', arguments: {} }], assertions: [{ type: 'called', tool: 'continents' }, { type: 'answer_contains', from: 'ref[0].data[0].code' }] });
+    const last = task({ key: 'last', prompt: 'List all continents', referenceCalls: [{ tool: 'continents', arguments: {} }], assertions: [{ type: 'called', tool: 'continents' }, { type: 'answer_contains', from: 'ref[0].data[6].code' }] });
+    const { results, of } = await stressRun(s, 'countries', [first, last], 'dev');
+    expect(results.filter((r) => r.fault)).toHaveLength(2);
+    // the same cut list in both attempts: the agent's answer lists 6 of 7
+    const [f] = of('first', 'silent_cap');
+    const [l] = of('last', 'silent_cap');
+    expect((answer(f!).match(/"code":/g) ?? []).length).toBe(6);
+    expect(f!.faultTriggered).toBe(false);
+    expect(f!.passed).toBe(true);
+    expect(l!.faultTriggered).toBe(true);
+    expect(l!.passed).toBe(false);
+  }, 120_000);
 });
 
 describe('stress test on an MCP-upstream schema mock, full run (stub LLM)', () => {

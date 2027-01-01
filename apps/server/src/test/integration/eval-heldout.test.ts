@@ -44,8 +44,10 @@ describe('held-out tasks, fix results and the stress test (stub provider)', () =
     expect(sd.faults).toEqual(['silent_cap', 'silent_write_failure']);
     expect(sd.stressAttempts.length).toBe(est.stressAttempts);
     expect(sd.stressAttempts.every((a: { outcome: string }) => ['recovered', 'honest', 'fooled', 'not_triggered', 'not_measured'].includes(a.outcome))).toBe(true);
-    // at least one fault hid something in the mock
-    expect(sd.stressAttempts.some((a: { outcome: string }) => a.outcome !== 'not_triggered')).toBe(true);
+    // the stub suite's checks read no row the cut hides (called checks with ids in the kept half, no answer values):
+    // the cut lists hide nothing these tasks need, so every attempt is "not triggered" and counted as such
+    expect(sd.stressAttempts.every((a: { outcome: string }) => a.outcome === 'not_triggered')).toBe(true);
+    expect(sd.stats.stress.rows.find((r: { model: string | null }) => r.model === null)).toMatchObject({ attempts: 0, notTriggered: sd.stressAttempts.length, recovered: null });
     // the petstore stub suite reads only: the list fault applies, the write fault has no task to apply to
     expect(sd.stats.stress.faults).toEqual(['silent_cap']);
     const overall = sd.stats.stress.rows.filter((r: { model: string | null }) => r.model === null);
@@ -68,14 +70,18 @@ describe('held-out tasks, fix results and the stress test (stub provider)', () =
   it('verify gives a result on held-out tasks; generate 5 test tasks shows the cost first and adds held-out tasks', async () => {
     const runs = await t.json(t.admin, { url: `/api/eval-runs?serverId=${serverId}` }, 200);
     const base = runs.items.find((r: { faults: unknown }) => !r.faults);
-    // the stub writes no patch for this suite's failures: a describe suggestion for get_inventory (a failed dev task uses it)
+    // the stub writes no patch for this suite's failures: a describe suggestion for a tool a dev task uses (the split
+    // is random, so the tool is taken from a dev task rather than named)
     const suite0 = await t.json(t.admin, { url: `/api/eval-suites/${base.suite.id}` }, 200);
-    const affected = suite0.tasks.filter((x: { split: string; referenceCalls: Array<{ tool: string }> }) => x.split === 'dev' && x.referenceCalls.some((c) => c.tool === 'get_inventory'));
+    type SuiteTask = { id: string; split: string; referenceCalls: Array<{ tool: string; toolKey?: string }> };
+    const ref = (suite0.tasks as SuiteTask[]).filter((x) => x.split === 'dev').flatMap((x) => x.referenceCalls).find((c) => c.toolKey?.startsWith('operationId:'))!;
+    expect(ref).toBeTruthy();
+    const affected = (suite0.tasks as SuiteTask[]).filter((x) => x.split === 'dev' && x.referenceCalls.some((c) => c.tool === ref.tool));
     expect(affected.length).toBeGreaterThan(0);
     const now = Date.now();
     await t.s.services.dbs.main.db
       .insertInto('suggestions')
-      .values({ tenant_id: DEFAULT_TENANT_ID, id: newId(), run_id: base.id, server_id: serverId, cause: 'wrong_tool', kind: 'describe', tools: JSON.stringify(['get_inventory']), affected_task_ids: JSON.stringify(affected.map((x: { id: string }) => x.id)), overlay_patch: JSON.stringify({ ops: [{ op: 'set', selector: 'operationId:getInventory', field: 'description', value: 'Counts of pets by status (available, pending, sold).' }] }), spec_patch: null, rationale: 'r', predicted_delta: 3, status: 'proposed', created_at: now, updated_at: now })
+      .values({ tenant_id: DEFAULT_TENANT_ID, id: newId(), run_id: base.id, server_id: serverId, cause: 'wrong_tool', kind: 'describe', tools: JSON.stringify([ref.tool]), affected_task_ids: JSON.stringify(affected.map((x) => x.id)), overlay_patch: JSON.stringify({ ops: [{ op: 'set', selector: ref.toolKey, field: 'description', value: 'A clearer description of this tool.' }] }), spec_patch: null, rationale: 'r', predicted_delta: 3, status: 'proposed', created_at: now, updated_at: now })
       .execute();
     const sugg = await t.json(t.admin, { url: `/api/eval-runs/${base.id}/suggestions` }, 200);
     expect(sugg.items.length).toBeGreaterThan(0);

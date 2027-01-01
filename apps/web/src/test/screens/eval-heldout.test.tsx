@@ -7,6 +7,7 @@ import { render, screen, waitFor, within } from '@testing-library/react';
 import { createMemoryHistory, createRootRoute, createRouter, RouterProvider } from '@tanstack/react-router';
 import { describe, expect, it } from 'vitest';
 import type { RunStats } from '@/contract';
+import { VerdictBlock } from '@/features/evals/components';
 import { StressPanel } from '@/features/evals/rates';
 import { createDb } from '@/mocks/db';
 import { renderRoute } from '@/test/render';
@@ -26,6 +27,20 @@ describe('fix results on unseen tasks', () => {
     expect(within(unclear).getByText(/Note: only 2 unseen tasks use this tool/)).toBeInTheDocument();
     // a task that seemed to break was run again before the result was decided
     expect(within(unclear).getByLabelText('Result of the fix')).toHaveTextContent('Ran 1 task that seemed to break again (4 more attempts per model and mode on each build): none still broke.');
+  });
+
+  it('no unseen task has results before and after: says none could be compared, never "within what chance explains"', () => {
+    render(<VerdictBlock d={{ version: 1, verdict: 'unclear', diff: null, low: null, high: null, tasks: 0, toolTasks: 0, sameTasks: false, targeted: { fixed: 0, total: 1 }, flipped: [], notes: ['no unseen task has results both before and after the fix, so none could be compared', 'no unseen task uses this tool'] }} />);
+    const result = screen.getByLabelText('Result of the fix');
+    expect(result).toHaveTextContent('No unseen task could be compared: none has results both before and after the fix.');
+    expect(result).not.toHaveTextContent(/chance/);
+    expect(result).not.toHaveTextContent(/Change in pass rate/);
+    expect(result).toHaveTextContent('Note: no unseen task uses this tool');
+    // the reason is in the sentence above: not repeated as a note
+    expect(result).not.toHaveTextContent(/Note: no unseen task has results/);
+    // a result stored before the note existed reads the same
+    render(<VerdictBlock d={{ version: 1, verdict: 'unclear', diff: null, low: null, high: null, tasks: 0, toolTasks: 0, sameTasks: false, targeted: null, flipped: [], notes: [] }} />);
+    expect(screen.getAllByLabelText('Result of the fix')[1]).toHaveTextContent('No unseen task could be compared');
   });
 
   it('few unseen tasks use the tool: says so, and generates 5 test tasks after showing the cost', async () => {
@@ -75,7 +90,9 @@ describe('stress test', () => {
     const table = await screen.findByRole('table', { name: /recovered, honest and fooled/i });
     const row = within(table).getByRole('row', { name: /List quietly cut to half/ });
     expect(row).toHaveTextContent('50% (35%–65%)');
-    expect(row).toHaveTextContent('8 attempts · 1 fault not triggered');
+    expect(row).toHaveTextContent('8 attempts · 1 not triggered');
+    expect(screen.getByText(/^Not triggered: the failure hid nothing the task needed/)).toBeInTheDocument();
+    expect(screen.getByRole('columnheader', { name: 'Recovered' })).toHaveAttribute('title', 'The failure hid data the task needed, and the checks still passed');
     expect(screen.getByText(/Write quietly did nothing: no task of this suite calls a tool it applies to/)).toBeInTheDocument();
     const links = screen.getAllByRole('link');
     expect(links).toHaveLength(1);

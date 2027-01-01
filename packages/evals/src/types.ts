@@ -273,7 +273,7 @@ export interface TaskRunResult {
   claimUsage?: JudgeUsage | null;
   /** The silent failure injected into this attempt's mock (stress test, evals spec C6); absent or null: a normal attempt. */
   fault?: EvalFault | null;
-  /** Whether the fault could hide anything (false: "fault not triggered", left out of the numbers). */
+  /** Whether the fault hid data the task needed (false: "not triggered", left out of the numbers; see `cutHidNeeded`). */
   faultTriggered?: boolean | null;
 }
 

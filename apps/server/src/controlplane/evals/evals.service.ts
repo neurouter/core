@@ -419,14 +419,20 @@ export class EvalsService {
    * routes a session with a bound eval namespace to the environment's mock even when its upstream is a real API
    * (P3-03): the reference key has `tools:write`, and a replayed write must never reach the API.
    */
-  private refOpener(server: { slug: string }, env: { id: string; slug: string; tenant_id: string }, key: { id: string; token: string }, dv: MockDataVersion, build?: string | null, opts: { scale?: MockScale | null; code?: boolean; seedState?: Record<string, unknown> | null } = {}): () => Promise<RefSession> {
+  private refOpener(server: { slug: string }, env: { id: string; slug: string; tenant_id: string }, key: { id: string; token: string }, dv: MockDataVersion, build?: string | null, opts: { scale?: MockScale | null; code?: boolean; seedState?: Record<string, unknown> | null; fault?: EvalFault | null } = {}): () => Promise<RefSession> {
     return async () => {
       const name = withMockScale(withMockDataVersion(`gen:${key.id}:gt-${newId()}`, dv), opts.scale);
       const ns: MockNs = { tenantId: env.tenant_id, environmentId: env.id, name };
       // the data the task assumes (its seed state), as its attempts see it; a seed that cannot be applied throws
       try {
         await this.d.ports.seedMock?.(ns, opts.seedState);
+        // evals spec C6: the reference path on the data a stress attempt sees (its lists cut), after the seed
+        if (opts.fault) {
+          if (!this.d.ports.setMockFault) throw new Error('the mock cannot inject faults');
+          this.d.ports.setMockFault(ns, opts.fault);
+        }
       } catch (err) {
+        if (opts.fault) this.d.ports.setMockFault?.(ns, null);
         await this.d.ports.resetMock(ns).catch(() => {});
         throw err;
       }
@@ -441,20 +447,27 @@ export class EvalsService {
         stateReader: this.d.ports.mockState(ns),
         close: async () => {
           await mcp.close().catch(() => {});
+          if (opts.fault) this.d.ports.setMockFault?.(ns, null);
           await this.d.ports.resetMock(ns).catch((err: unknown) => this.d.log.warn({ err }, 'mock reset failed'));
         },
       };
     };
   }
 
-  /** A task's reference session opener: a fresh namespace with the suite's data version, the task's mock scale and its seed state. */
-  private taskOpener(server: { slug: string }, env: { id: string; slug: string; tenant_id: string }, key: { id: string; token: string }, dv: MockDataVersion, build?: string | null) {
-    return (task: EvalTask) => this.refOpener(server, env, key, dv, build, { scale: taskMockScale(task), code: hasScriptReference(task), seedState: task.seedState ?? null });
+  /**
+   * A task's reference session opener: a fresh namespace with the suite's data version, the task's mock scale and its
+   * seed state (`fault`: with a stress-test fault injected, as in a stress attempt).
+   */
+  private taskOpener(server: { slug: string }, env: { id: string; slug: string; tenant_id: string }, key: { id: string; token: string }, dv: MockDataVersion, build?: string | null, fault: EvalFault | null = null) {
+    return (task: EvalTask) => this.refOpener(server, env, key, dv, build, { scale: taskMockScale(task), code: hasScriptReference(task), seedState: task.seedState ?? null, fault });
   }
 
-  /** A task's ground truth: its reference calls on a fresh namespace with the suite's data version and the task's mock scale. */
-  private taskGroundTruth(server: { slug: string }, env: { id: string; slug: string; tenant_id: string }, key: { id: string; token: string }, dv: MockDataVersion, build?: string | null) {
-    const opener = this.taskOpener(server, env, key, dv, build);
+  /**
+   * A task's ground truth: its reference calls on a fresh namespace with the suite's data version and the task's mock
+   * scale (`fault`: on the data a stress attempt with that fault sees, e.g. every list cut to half).
+   */
+  private taskGroundTruth(server: { slug: string }, env: { id: string; slug: string; tenant_id: string }, key: { id: string; token: string }, dv: MockDataVersion, build?: string | null, fault: EvalFault | null = null) {
+    const opener = this.taskOpener(server, env, key, dv, build, fault);
     return (task: EvalTask) => computeGroundTruth(task.referenceCalls, opener(task));
   }
 
@@ -954,6 +967,8 @@ export class EvalsService {
       // (the data plane routes reference sessions to the environment's mock, whatever its upstream)
       if (!live) refKey = await this.evalKey(tenantId, run.server_id, env.id, refScopes(tasks), `eval ${runId.slice(-6)} ground truth`);
       const groundTruthOf = refKey ? this.taskGroundTruth(server, env, refKey, meta.mockDataVersion, buildHeader) : undefined;
+      // evals spec C6: the reference path on cut lists, so a cut counts only when it hid data the task needed
+      const cutGroundTruthOf = refKey && this.d.ports.setMockFault && stressPairs.some((p) => p.fault === 'silent_cap') ? this.taskGroundTruth(server, env, refKey, meta.mockDataVersion, buildHeader, 'silent_cap') : undefined;
       const outcome = await runSuiteDetailed({
         llm,
         tasks,
@@ -965,6 +980,7 @@ export class EvalsService {
         signal: ac.signal,
         hasResult: (k) => existing.has(k),
         ...(groundTruthOf ? { groundTruth: groundTruthOf } : {}),
+        ...(cutGroundTruthOf ? { cutGroundTruth: cutGroundTruthOf } : {}),
         ...(live ? { grading: 'live' as const } : {}),
         ...(opts.maxRunTokens ? { maxRunTokens: opts.maxRunTokens } : {}),
         ...(opts.concurrency ? { concurrency: opts.concurrency } : {}),
@@ -1192,6 +1208,13 @@ export class EvalsService {
     });
     const score = this.score(run);
     if (score) await this.d.db.updateTable('eval_runs').where('tenant_id', '=', tenantId).set({ score: toJsonColumn({ ...score, suggestUsage: usage }) }).where('id', '=', runId).execute();
+    // the suggestion calls are part of what the run spent: counted in its actual tokens (the run page's "used")
+    const stats = this.stats(run);
+    const suggestTokens = usage.inputTokens + usage.cacheReadTokens + usage.outputTokens;
+    if (stats?.tokens && suggestTokens > 0) {
+      const tokens = { ...stats.tokens, suggest: suggestTokens, total: stats.tokens.total - (stats.tokens.suggest ?? 0) + suggestTokens };
+      await this.d.db.updateTable('eval_runs').where('tenant_id', '=', tenantId).set({ stats: toJsonColumn({ ...stats, tokens }) }).where('id', '=', runId).execute();
+    }
     const now = this.d.clock.now();
     const taskIds = new Map((await this.suiteTasks(tenantId, run.suite_id)).map((t) => [t.key, t.id]));
     for (const sgg of out) {
