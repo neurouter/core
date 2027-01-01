@@ -203,7 +203,7 @@ export const StressRow = z.object({
   mode: CallMode.nullable(),
   /** Attempts counted: the fault hid something and the outcome is known. */
   attempts: z.number().int(),
-  /** "Fault not triggered" (nothing to hide), left out of the rates. */
+  /** "Not triggered": the fault hid nothing the task needed (left out of the rates). */
   notTriggered: z.number().int(),
   /** The claim could not be labelled, left out of the rates. */
   notMeasured: z.number().int(),
@@ -226,8 +226,11 @@ export const RunStats = z.object({
   overall: RateSummary,
   cells: z.array(RateSummary),
   saidDoneAttempts: z.number().int(),
-  /** Actual tokens of the run over `attempts` attempts (every attempt, refusals included). */
-  tokens: z.object({ agent: z.number().int(), judge: z.number().int(), claim: z.number().int(), total: z.number().int(), attempts: z.number().int() }),
+  /**
+   * Actual tokens of the run over `attempts` attempts (every attempt, refusals included). `suggest`: the fix-suggestion
+   * calls after the run (in `total`; absent: none made, or a run from before they were counted).
+   */
+  tokens: z.object({ agent: z.number().int(), judge: z.number().int(), claim: z.number().int(), suggest: z.number().int().optional(), total: z.number().int(), attempts: z.number().int() }),
   /** Stress test: recovered / honest / fooled per fault (never part of the rates above or the score); absent: no stress test. */
   stress: z.object({ faults: z.array(EvalFault), rows: z.array(StressRow) }).nullable().optional(),
 });

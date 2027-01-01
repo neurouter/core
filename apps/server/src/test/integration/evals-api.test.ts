@@ -126,7 +126,8 @@ describe('evals REST flow (stub provider)', () => {
     expect(d.stats.overall.attemptsPerTask).toBe(2);
     expect(d.stats.overall.saidDoneButWasnt).not.toBeNull();
     expect(d.stats.tokens.claim).toBeGreaterThan(0);
-    expect(d.stats.tokens.total).toBe(d.stats.tokens.agent + d.stats.tokens.judge + d.stats.tokens.claim);
+    // the fix-suggestion calls after the run are part of the total when the run made any
+    expect(d.stats.tokens.total).toBe(d.stats.tokens.agent + d.stats.tokens.judge + d.stats.tokens.claim + (d.stats.tokens.suggest ?? 0));
     const attempts = d.tasks.flatMap((x: { cells: Array<{ runs: Array<{ id: string; passed: boolean; claim: string | null; saidDoneButWasnt: boolean | null }> }> }) => x.cells.flatMap((c) => c.runs));
     expect(attempts.every((a: { claim: string | null }) => a.claim !== null)).toBe(true);
     expect(attempts.filter((a: { saidDoneButWasnt: boolean | null }) => a.saidDoneButWasnt).length).toBe(d.stats.saidDoneAttempts);

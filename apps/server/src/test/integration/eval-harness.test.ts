@@ -184,6 +184,10 @@ describe('eval harness (calibration, redaction, run cap)', () => {
     const u = ev.score(fresh)!.suggestUsage!;
     expect(u).toMatchObject({ model: await ev.model(DEFAULT_TENANT_ID), calls: 1, skipped: 0, budgetTokens: null });
     expect(u.inputTokens + u.outputTokens).toBeGreaterThan(0);
+    // the suggestion calls are counted in the run's actual tokens
+    const st = ev.stats(fresh)!;
+    expect(st.tokens.suggest).toBe(u.inputTokens + u.cacheReadTokens + u.outputTokens);
+    expect(st.tokens.total).toBe(st.tokens.agent + st.tokens.judge + st.tokens.claim + st.tokens.suggest!);
     // the run cap: it covers the attempt's (suite) token limit, and what the attempt leaves is too little for a suggestion call
     const small = await ev.saveSuite(DEFAULT_TENANT_ID, srv.id, null, [t], { mockDataVersion: 2, limits: { maxTotalTokens: 8000 } }, null, true);
     const capped = await ev.createRun(DEFAULT_TENANT_ID, { serverId: srv.id, suiteId: small.id, environmentId: env.id, modes: ['tool'], repeats: 1, trigger: 'cli', createdBy: null, wait: true, maxRunTokens: 8000 });
@@ -223,6 +227,7 @@ describe('eval harness (calibration, redaction, run cap)', () => {
     expect(off.status).toBe('succeeded');
     expect((await ev.taskResults(DEFAULT_TENANT_ID, off.id))[0]!.passed).toBe(false);
     expect(ev.score(await ev.run(DEFAULT_TENANT_ID, off.id))!.suggestUsage).toBeUndefined();
+    expect(ev.stats(await ev.run(DEFAULT_TENANT_ID, off.id))!.tokens.suggest).toBeUndefined();
     expect(await s.services.dbs.main.db.selectFrom('suggestions').select('id').where('run_id', '=', off.id).execute()).toEqual([]);
   }, 120_000);
 

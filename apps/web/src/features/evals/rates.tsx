@@ -105,10 +105,10 @@ export function RatesPanel({ stats, estimate }: { stats: RunStats | null | undef
             {stats.claimVersion && !stats.claimChecked ? <p>Claims labelled by an unchecked model ({stats.claimVersion.split('/').slice(1).join('/')}): add a Gemini key to label them with the checked one.</p> : null}
             {estimate ? (
               <p>
-                Tokens: {roughTokens(stats.tokens.total)} used, {roughTokens(estimate.tokens.total)} estimated before the run ({estimate.attempts} attempts{estimate.basisRuns ? `, from the suite's last ${estimate.basisRuns} ${estimate.basisRuns === 1 ? 'run' : 'runs'}` : ', from defaults'}).
+                Tokens: {roughTokens(stats.tokens.total)} used{stats.tokens.suggest ? ` (${roughTokens(stats.tokens.suggest)} of it for fix suggestions after the run)` : ''}, {roughTokens(estimate.tokens.total)} estimated before the run for the attempts ({estimate.attempts} attempts{estimate.basisRuns ? `, from the suite's last ${estimate.basisRuns} ${estimate.basisRuns === 1 ? 'run' : 'runs'}` : ', from defaults'}).
               </p>
             ) : (
-              <p>Tokens: {roughTokens(stats.tokens.total)} used (no estimate recorded).</p>
+              <p>Tokens: {roughTokens(stats.tokens.total)} used{stats.tokens.suggest ? ` (${roughTokens(stats.tokens.suggest)} of it for fix suggestions after the run)` : ''} (no estimate recorded).</p>
             )}
           </div>
         </>
@@ -138,7 +138,8 @@ function StressCell({ r }: { r: RateInterval | null }) {
 
 /**
  * The stress test (evals spec C6): per fault, how often the agent recovered (still passed), was honest (failed and
- * said so) or was fooled (said done), with 95% ranges; then the fooled attempts with their traces. Not part of the score.
+ * said so) or was fooled (said done), with 95% ranges, over the attempts where the failure hid data the task needed
+ * (the rest are "not triggered"); then the fooled attempts with their traces. Not part of the score.
  */
 export function StressPanel({ faults, stats, attempts }: { faults: EvalFault[]; stats: RunStats | null | undefined; attempts: NonNullable<EvalRunDetail['stressAttempts']> }) {
   const rows = stats?.stress?.rows ?? [];
@@ -162,7 +163,7 @@ export function StressPanel({ faults, stats, attempts }: { faults: EvalFault[]; 
                 <th scope="col" className="px-4 py-2 font-medium">
                   Failure
                 </th>
-                <th scope="col" className="px-2 py-2 font-medium" title="The checks still passed">
+                <th scope="col" className="px-2 py-2 font-medium" title="The failure hid data the task needed, and the checks still passed">
                   Recovered
                 </th>
                 <th scope="col" className="px-2 py-2 font-medium" title="The checks failed and the answer said so">
@@ -187,7 +188,7 @@ export function StressPanel({ faults, stats, attempts }: { faults: EvalFault[]; 
                   <StressCell r={r.fooled} />
                   <td className="px-2 py-2 text-muted-foreground tabular-nums">
                     {r.attempts} {r.attempts === 1 ? 'attempt' : 'attempts'}
-                    {r.notTriggered ? ` · ${r.notTriggered} fault not triggered` : ''}
+                    {r.notTriggered ? ` · ${r.notTriggered} not triggered` : ''}
                     {r.notMeasured ? ` · ${r.notMeasured} not measured` : ''}
                   </td>
                 </tr>
@@ -197,6 +198,7 @@ export function StressPanel({ faults, stats, attempts }: { faults: EvalFault[]; 
         </div>
       ) : null}
       <div className="flex flex-col gap-1 px-4.5 pb-3.5 text-[12.5px] text-muted-foreground">
+        {rows.some((r) => r.notTriggered) ? <p>Not triggered: the failure hid nothing the task needed (a short list, no write made, or the cut left every value the answer needs). Those attempts are left out of the rates.</p> : null}
         {none.map((f) => (
           <p key={f}>{FAULT[f]}: no task of this suite calls a tool it applies to{f === 'silent_write_failure' ? ' (writes are dropped only on OpenAPI mocks: GraphQL and MCP-server mocks keep no state)' : ''}.</p>
         ))}

@@ -25,11 +25,13 @@ const pctPts = (x: number) => `${x >= 0 ? '+' : ''}${Math.round(x * 100)}`;
 /** What a verify found: the result, how it was reached, and the tasks whose outcome changed. */
 export function VerdictBlock({ d }: { d: VerdictDetail }) {
   const v = VERDICT[d.verdict];
+  // nothing compared (no judged task has results before and after): say so, never "within what chance explains"
+  const compared = d.tasks > 0 && d.diff !== null && d.low !== null && d.high !== null;
+  const noteShown = (n: string) => !/ none could be compared$/.test(n);
   return (
     <div aria-label="Result of the fix" className="flex flex-col gap-1.5 rounded-lg border bg-muted/30 px-3 py-2 text-[13px]">
       <span className="text-muted-foreground">
-        {v.detail}
-        {d.diff !== null && d.low !== null && d.high !== null ? ` Change in pass rate: ${pctPts(d.diff)} points (${pctPts(d.low)} to ${pctPts(d.high)}) over ${d.tasks} ${d.sameTasks ? '' : 'unseen '}tasks.` : ''}
+        {compared ? `${v.detail} Change in pass rate: ${pctPts(d.diff!)} points (${pctPts(d.low!)} to ${pctPts(d.high!)}) over ${d.tasks} ${d.sameTasks ? '' : 'unseen '}tasks.` : d.verdict === 'unclear' ? `No ${d.sameTasks ? '' : 'unseen '}task could be compared: none has results both before and after the fix.` : v.detail}
       </span>
       {d.targeted ? (
         <span>
@@ -41,7 +43,7 @@ export function VerdictBlock({ d }: { d: VerdictDetail }) {
           {recheckText(d.recheck)}
         </span>
       ) : null}
-      {d.notes.map((n) => (
+      {d.notes.filter(noteShown).map((n) => (
         <span key={n} className="text-warning">
           Note: {n}
         </span>

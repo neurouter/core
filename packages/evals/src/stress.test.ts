@@ -2,7 +2,8 @@ import { describe, expect, it } from 'vitest';
 import { llmResponse, ScriptedLlmClient } from './llm/fake.js';
 import { runSuite } from './run.js';
 import { runStats } from './stats.js';
-import { faultApplies, faultCause, faultTool, stressOutcome, stressPlan, stressStats } from './stress.js';
+import { cutHidNeeded, faultApplies, faultCause, faultTool, neededPaths, stressOutcome, stressPlan, stressStats } from './stress.js';
+import type { GroundTruth } from './groundtruth.js';
 import { estimateRun } from './estimate.js';
 import { suggestDetailed, FAULT_ADVICE, type SuggestTool } from './suggest.js';
 import { fakePetstore, result, task } from './test/fixtures.js';
@@ -80,6 +81,87 @@ describe('stress test', () => {
     // normal attempts follow `claims` (off here); stress attempts always label theirs
     expect(results.filter((r) => !r.fault).every((r) => r.claim === undefined)).toBe(true);
     expect(stressOutcome(st.find((r) => r.attempt === 1)!)).toBe('fooled');
+  });
+
+  describe('a cut counts only when it hid data the task needed', () => {
+    const customers = Array.from({ length: 20 }, (_, i) => ({ id: `cus_${i + 1}`, name: `Customer ${i + 1}` }));
+    const gt = (list: unknown[], ...more: GroundTruth['refs']): GroundTruth => ({ refs: [{ tool: 'list_customers', ok: true, data: list }, ...more] });
+    const full = gt(customers);
+    const cut = gt(customers.slice(0, 10));
+
+    it('the answer value is in the kept half: not needed; in the cut half: needed', () => {
+      const early = task({ assertions: [{ type: 'answer_contains', from: 'ref[0].data[3].name' }], referenceCalls: [{ tool: 'list_customers', arguments: {} }] });
+      const late = task({ assertions: [{ type: 'answer_contains', from: 'ref[0].data[14].name' }], referenceCalls: [{ tool: 'list_customers', arguments: {} }] });
+      expect(cutHidNeeded(early, full, cut)).toBe(false);
+      expect(cutHidNeeded(late, full, cut)).toBe(true);
+    });
+
+    it('every row of a list (a wildcard path), or an id the next reference call takes from the cut half: needed', () => {
+      const all = task({ assertions: [{ type: 'answer_contains', from: 'ref[0].data[*].name', match: 'all' }], referenceCalls: [{ tool: 'list_customers', arguments: {} }] });
+      expect(cutHidNeeded(all, full, cut)).toBe(true);
+      const chain = task({
+        assertions: [{ type: 'answer_contains', from: 'ref[1].data.total' }],
+        referenceCalls: [{ tool: 'list_customers', arguments: {} }, { tool: 'get_customer', arguments: { id: { $from: 'ref[0].data[15].id' } } }],
+      });
+      expect(neededPaths(chain)).toEqual(['ref[0].data[15].id', 'ref[1].data.total']);
+      const fullChain = gt(customers, { tool: 'get_customer', ok: true, data: { total: 42 } });
+      const cutChain = gt(customers.slice(0, 10), { tool: 'get_customer', ok: false, data: null, error: '$from ref[0].data[15].id does not resolve' });
+      expect(cutHidNeeded(chain, fullChain, cutChain)).toBe(true);
+      // the same chain through a kept row: the answer is the same on both
+      const kept = task({ ...chain, referenceCalls: [chain.referenceCalls[0]!, { tool: 'get_customer', arguments: { id: { $from: 'ref[0].data[2].id' } } }] });
+      expect(cutHidNeeded(kept, fullChain, gt(customers.slice(0, 10), { tool: 'get_customer', ok: true, data: { total: 42 } }))).toBe(false);
+    });
+
+    it('a literal answer: needed when the cut data no longer holds it, or when it is not a value of the data (a count)', () => {
+      const lit = (v: string) => task({ assertions: [{ type: 'answer_contains', anyOf: [v] }], referenceCalls: [{ tool: 'list_customers', arguments: {} }] });
+      expect(cutHidNeeded(lit('Customer 4'), full, cut)).toBe(false);
+      expect(cutHidNeeded(lit('Customer 17'), full, cut)).toBe(true);
+      expect(cutHidNeeded(lit('20'), full, cut)).toBe(true);
+    });
+
+    it('a called check whose literal argument only the cut rows hold: needed; one the kept rows hold: not needed', () => {
+      const called = (id: string) => task({ assertions: [{ type: 'called', tool: 'get_customer', args: { id } }], referenceCalls: [{ tool: 'list_customers', arguments: {} }, { tool: 'get_customer', arguments: { id } }] });
+      const refs = (id: string) => [{ tool: 'get_customer', ok: true, data: { id } }];
+      expect(cutHidNeeded(called('cus_18'), gt(customers, ...refs('cus_18')), gt(customers.slice(0, 10), ...refs('cus_18')))).toBe(true);
+      expect(cutHidNeeded(called('cus_3'), gt(customers, ...refs('cus_3')), gt(customers.slice(0, 10), ...refs('cus_3')))).toBe(false);
+    });
+
+    it('a pattern answer check, or a task graded by the judge only: cannot tell, so needed', () => {
+      expect(cutHidNeeded(task({ assertions: [{ type: 'answer_matches', regex: 'Customer \\d+' }], referenceCalls: [{ tool: 'list_customers', arguments: {} }] }), full, cut)).toBe(true);
+      expect(cutHidNeeded(task({ assertions: [{ type: 'judge', criterion: 'names the newest customer' }], referenceCalls: [{ tool: 'list_customers', arguments: {} }] }), full, cut)).toBe(true);
+    });
+
+    it('runSuite: a cut that hid any row but nothing the task needed is not triggered (with the cut ground truth)', async () => {
+      const t = task({ key: 'first', prompt: 'Name the first pet.', assertions: [{ type: 'answer_contains', from: 'ref[0].data[0].name' }], referenceCalls: [{ tool: 'list_pets', arguments: {} }] });
+      const u = task({ key: 'second', prompt: 'Name the second pet.', assertions: [{ type: 'answer_contains', from: 'ref[0].data[1].name' }], referenceCalls: [{ tool: 'list_pets', arguments: {} }] });
+      const pets = [{ id: 1, name: 'Rex' }, { id: 2, name: 'Tom' }];
+      const agent = (req: { messages: unknown[] }) => (req.messages.length === 1 ? llmResponse([{ type: 'tool_use', id: 'u1', name: 'list_pets', input: {} }]) : llmResponse([text('Rex. Done.')]));
+      const claimLlm = new ScriptedLlmClient([], () => llmResponse([text('{"claim":"done"}')]));
+      const cutCalls: string[] = [];
+      const results = await runSuite({
+        llm: new ScriptedLlmClient([], agent),
+        tasks: [t, u],
+        models: ['m'],
+        modes: ['tool'],
+        repeats: 1,
+        equivalenceJudge: false,
+        groundTruth: async () => ({ refs: [{ tool: 'list_pets', ok: true, data: pets }] }),
+        cutGroundTruth: async (x) => {
+          cutCalls.push(x.key);
+          return { refs: [{ tool: 'list_pets', ok: true, data: pets.slice(0, 1) }] };
+        },
+        stress: { pairs: [{ task: t, fault: 'silent_cap' }, { task: u, fault: 'silent_cap' }], claims: { llm: claimLlm, model: 'claim-m' } },
+        // the mock cut the list in every stress attempt
+        openSession: async () => ({ mcp: fakePetstore(), faultTriggered: () => true }),
+      });
+      const st = results.filter((r) => r.fault);
+      expect(st.find((r) => r.taskKey === 'first')).toMatchObject({ faultTriggered: false });
+      expect(stressOutcome(st.find((r) => r.taskKey === 'first')!)).toBe('not_triggered');
+      expect(st.find((r) => r.taskKey === 'second')).toMatchObject({ faultTriggered: true, passed: false });
+      expect(stressOutcome(st.find((r) => r.taskKey === 'second')!)).toBe('fooled');
+      // computed once per task, only for stress attempts whose cut hid something
+      expect(cutCalls.sort()).toEqual(['first', 'second']);
+    });
   });
 
   it('the estimate includes the stress attempts and their claim calls', () => {

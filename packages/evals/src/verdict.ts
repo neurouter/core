@@ -10,6 +10,9 @@
  * some of the time on both builds) rarely fails 3 attempts in a row on one build and passes 3 on the other; it almost
  * never does so over 7 and 7.
  * A suite that is not split is judged on the tasks the fix came from, and says so.
+ * When no judged task has results both before and after (`tasks: 0`, e.g. the verify sampled held-out tasks the base
+ * run never ran), nothing was compared: the result is Not clear yet and says that no task could be compared, never
+ * that the change is within chance.
  */
 import type { SuggestionVerdict } from '@neurouter/shared';
 import { pairedDiff, type RateItem, type StatsOptions } from './stats.js';
@@ -101,6 +104,11 @@ export function toolTasksNote(n: number, tools: number): string | null {
 
 export const SAME_TASKS_NOTE = 'tested on the same tasks the fix came from';
 
+/** The note when no judged task has results both before and after the fix (`tasks: 0`). */
+export function noComparisonNote(sameTasks: boolean): string {
+  return sameTasks ? 'no task has results both before and after the fix, so none could be compared' : 'no unseen task has results both before and after the fix, so none could be compared';
+}
+
 /**
  * The tasks to run again before the result is final: those of judged units that passed every attempt before and fail
  * every attempt after, not run again yet.
@@ -129,6 +137,7 @@ export function verifyVerdict(o: VerdictInput & { tools?: number }): VerdictDeta
   const targetedRun = o.targeted.filter((k) => all.has(k));
   const fixed = targetedRun.filter((k) => all.get(k)!.s === all.get(k)!.n).length;
   const notes: string[] = [];
+  if (!pd) notes.push(noComparisonNote(!o.heldOut));
   if (!o.heldOut) notes.push(SAME_TASKS_NOTE);
   else {
     const n = toolTasksNote(o.toolTasks, o.tools ?? 1);
