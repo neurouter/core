@@ -75,8 +75,10 @@ A layout that keeps scripts away from everything the server holds:
   server, so also attach an empty Cloud DNS private zone for `.` to that network: every name then fails to resolve.
   Scripts then can't open connections out or resolve names, even after an escape from the interpreter.
 - **Metadata server.** Cloud Run always serves its metadata server, firewall or not: a process in the executor
-  container can get an access token and ID tokens for the executor's service account. That is why the account has
-  no IAM roles (and nothing grants it `run.invoker`), and with no egress the container can't use a token itself.
+  container's own network can get an access token and ID tokens for the executor's service account. The Monty
+  workers, where a script runs, don't have that network (see *Worker network isolation* below; set
+  `NEUROUTER_EXECUTOR_NETWORK_ISOLATION=required`), and the account still gets no IAM roles (nothing grants it
+  `run.invoker`) in case something else in the container is compromised.
 - **Reaching an internal service.** The server needs Direct VPC egress too. `--vpc-egress private-ranges-only`
   keeps its normal outbound traffic (APIs, model providers, Cloud SQL) on the default path. Its subnet needs Private
   Google Access, and the executor's `run.app` host must resolve to `private.googleapis.com` (199.36.153.8/30): a
@@ -87,6 +89,34 @@ A layout that keeps scripts away from everything the server holds:
 - **Health checks.** Cloud Run reserves paths ending in `z` on `run.app` hosts, so `GET /healthz` doesn't reach the
   executor there; `GET /` answers the same.
 - **Scale.** Minimum instances 0 gives a cold start on the first script after idle; set it to 1 to avoid that.
+
+## Worker network isolation
+
+Scripts run in Monty worker processes, which talk to the executor over pipes only. On Linux the executor starts
+each worker in its own user and network namespace (`unshare --user --map-current-user --net`, util-linux): the
+worker has no network interfaces, so code that escaped the interpreter can't open connections, resolve names,
+reach a cloud metadata server (no tokens) or any other host. From the child user namespace it also can't read the
+executor's memory or environment. The worker keeps the same uid, and the CPU time limit still applies (the wrapper
+execs the binary, so the worker keeps its pid).
+
+`NEUROUTER_EXECUTOR_NETWORK_ISOLATION` (executor, and the server for embedded and local executors):
+
+| Value | Behaviour |
+|---|---|
+| `auto` (default) | Isolate when the platform allows unprivileged user namespaces; otherwise log a warning and run workers on the executor's network |
+| `required` | Isolate, or refuse every script: the executor still answers, health is not ok and says why (`/readyz`, console), and runs fail with `executor_unavailable` |
+| `off` | Don't isolate (logged at startup) |
+
+At startup the executor self-tests the namespace (another network namespace, no interfaces, a connection to the
+metadata address and to the internet both fail), and after starting the prewarmed workers it checks that each one
+is in a network namespace other than its own. Any failure counts as unavailable. The executor log line
+`monty pool started` and the console show `workerNetwork: isolated` or `shared`.
+
+Where it works: Cloud Run (second-generation execution environment) and Linux hosts, VMs, Docker and Kubernetes
+nodes that allow unprivileged user namespaces (the container needs no extra capabilities). Some setups block
+them, for example Ubuntu's `kernel.apparmor_restrict_unprivileged_userns=1`, a seccomp profile that denies
+`unshare`, or sandboxed runtimes: there `auto` falls back with the warning, and `required` refuses scripts. The executor process itself keeps its network (it has to accept connections); it
+holds no secrets other than its token.
 
 Console: Settings → Code mode shows the executor as `remote (WebSocket)` with its Monty version and pool size.
 `/readyz` includes the executor check.

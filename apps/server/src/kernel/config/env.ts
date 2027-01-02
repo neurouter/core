@@ -300,6 +300,11 @@ export const EnvFields = z
     NEUROUTER_EXECUTOR_SOCKET: z.string().default('/tmp/neurouter-executor.sock'),
     NEUROUTER_EXECUTOR_POOL_MAX: z.coerce.number().int().min(1).max(256).default(4),
     NEUROUTER_EXECUTOR_PREWARM: z.coerce.number().int().min(0).max(256).default(2),
+    /**
+     * Run each script's worker process in its own network namespace (Linux user namespaces): `auto` when the
+     * platform allows it, `required` refuses scripts when it doesn't, `off` never. Embedded and local executors.
+     */
+    NEUROUTER_EXECUTOR_NETWORK_ISOLATION: z.enum(['auto', 'required', 'off']).default('auto'),
     MONTY_BINARY_PATH: opt(z.string()),
     MONTY_BINARY_SHA256: opt(z.string()),
     /** BYOK model provider keys (each optional; an env key wins over a key stored in the console). */

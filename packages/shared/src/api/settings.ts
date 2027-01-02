@@ -15,6 +15,8 @@ export const ExecutorStatus = z.object({
   mode: z.enum(['embedded', 'remote', 'local', 'off']),
   /** How the server reaches the executor: a child process, in-process, or a Unix socket, TCP or WebSocket connection. */
   transport: z.enum(['child', 'in-process', 'unix', 'tcp', 'websocket']).nullable().optional(),
+  /** `isolated`: scripts' worker processes have no network; `shared`: they use the executor's network. */
+  workerNetwork: z.enum(['isolated', 'shared']).nullable().optional(),
   ok: z.boolean(),
   montyVersion: z.string().nullable(),
   poolMax: z.number().int(),

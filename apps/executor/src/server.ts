@@ -5,13 +5,19 @@ import net from 'node:net';
 import type { Duplex } from 'node:stream';
 import { createWebSocketStream, WebSocketServer } from 'ws';
 import { encodeFrame, FrameDecoder, FrameError, MAX_CALL_RESULT_BYTES, MAX_FRAME_BYTES, parseFrame, SnapshotJoin, snapshotParts, ToExecutorFrame, type RunFrame } from './frames.js';
+import { montyVersion } from './monty-info.js';
 import type { MontyRunner } from './monty-runner.js';
 import { silentLogger } from './logger.js';
 import { PROTOCOL_VERSION, type ExecLogger, type HostCallResult, type RunRequest, type RunResult } from './types.js';
 import { EXECUTOR_VERSION } from './version.js';
 
 export interface ExecutorServerOptions {
-  runner: MontyRunner;
+  /** null: the executor refuses every run (with `unavailable` as the reason) but still answers `hello` and health. */
+  runner: MontyRunner | null;
+  /** Why scripts are refused (when `runner` is null). */
+  unavailable?: string;
+  /** The Monty binary's sha256 when `runner` is null. */
+  montyBinarySha256?: string;
   /** Shared secret the server must present in `hello`. */
   token: string;
   logger?: ExecLogger;
@@ -145,10 +151,11 @@ export class ExecutorServer {
             type: 'hello_ack',
             protocol: PROTOCOL_VERSION,
             executorVersion: EXECUTOR_VERSION,
-            montyVersion: this.opts.runner.montyVersion,
-            montyBinarySha256: this.opts.runner.binarySha256,
-            poolMax: this.opts.runner.poolMax,
+            montyVersion: this.opts.runner?.montyVersion ?? montyVersion(),
+            montyBinarySha256: this.opts.runner?.binarySha256 ?? this.opts.montyBinarySha256 ?? '',
+            poolMax: this.opts.runner?.poolMax ?? 0,
             features: ['call_result_parts', 'snapshots'],
+            ...(this.opts.runner ? { workerNetwork: this.opts.runner.workerNetwork } : { unavailable: this.opts.unavailable ?? 'scripts are refused' }),
           });
           continue;
         }
@@ -272,7 +279,13 @@ export class ExecutorServer {
     const { type: _t, resume: _r, ...rest } = frame;
     const req: RunRequest = { ...rest, ...(snapshot ? { resume: { snapshot } } : {}) };
     const t0 = Date.now();
-    void this.opts.runner
+    const runner = this.opts.runner;
+    if (!runner) {
+      runs.delete(frame.runId);
+      send({ type: 'done', runId: frame.runId, status: 'crashed', valueBytes: 0, error: { type: 'executor_unavailable', message: this.opts.unavailable ?? 'scripts are refused' }, stats: { wallMs: 0, suspensions: 0, toolCalls: 0 }, stdout: '' });
+      return;
+    }
+    void runner
       .run(req, bridge, state.ac.signal)
       .then((result: RunResult) => {
         runs.delete(frame.runId);

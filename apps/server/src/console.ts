@@ -249,7 +249,7 @@ export function buildApiContext(s: Services, opts: { oidcProvider?: OidcProvider
     },
     executorStatus() {
       const last = s.executorHealth.last;
-      return { mode: config.env.NEUROUTER_EXECUTOR_MODE, transport: executorTransport(config), ok: s.executorHealth.healthy, montyVersion: last?.montyVersion || null, poolMax: last?.poolSize ?? config.env.NEUROUTER_EXECUTOR_POOL_MAX, busy: last?.busy ?? 0, detail: last?.detail ?? null };
+      return { mode: config.env.NEUROUTER_EXECUTOR_MODE, transport: executorTransport(config), ok: s.executorHealth.healthy, montyVersion: last?.montyVersion || null, poolMax: last?.poolSize ?? config.env.NEUROUTER_EXECUTOR_POOL_MAX, busy: last?.busy ?? 0, detail: last?.detail ?? null, workerNetwork: last?.workerNetwork ?? null };
     },
   };
 

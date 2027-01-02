@@ -4,6 +4,14 @@
 
 ### Added
 
+- **Script workers without network.** On Linux the executor starts each Monty worker in its own user and network
+  namespace: no network interfaces, so code that escaped the interpreter can't reach the network, a cloud metadata
+  server or the executor's memory. `NEUROUTER_EXECUTOR_NETWORK_ISOLATION`: `auto` (default; falls back with a
+  warning where unprivileged user namespaces are blocked), `required` (refuse scripts
+  instead: health says why and runs fail with `executor_unavailable`) or `off`. The executor self-tests the
+  namespace at startup and checks its workers. `/readyz`, the console and `executor.workerNetwork` in the settings
+  API show whether workers are isolated. Details: [docs/executor.md](docs/executor.md#worker-network-isolation).
+
 - **WebSocket transport for the code-mode executor**, for platforms that route only HTTP (Cloud Run). The executor
   takes `--ws [host]:port` (it answers `GET /healthz` too), and the server connects with `NEUROUTER_EXECUTOR_MODE=remote`
   and `NEUROUTER_EXECUTOR_URL=ws://…` or `wss://…`. Same frame protocol and limits as TCP: one connection per server

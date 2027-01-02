@@ -153,6 +153,8 @@ export interface ExecutorHealth {
   poolSize: number;
   busy: number;
   detail?: string;
+  /** `isolated`: scripts' workers have no network; `shared`: they use the executor's network (unknown: older executor). */
+  workerNetwork?: 'isolated' | 'shared';
 }
 
 export interface Executor {

@@ -31,7 +31,7 @@ access, inside a separate executor process:
 |---|---|
 | L1 language | Source validator (no imports, classes, dunders, eval/exec/open, async), Monty without mounts, `os` callbacks denied, frozen clock, seeded random, 16 KiB source cap |
 | L2 runtime | CPU time (Linux) / wall time, 64 MiB heap, recursion 200, 200 tool calls, 1 MiB result; one session per worker, worker discarded after every run; Monty binary pinned by path + sha256 |
-| L3 process | Monty worker subprocesses with an empty environment; executor child process with a minimal environment and no secrets; non-root image |
+| L3 process | Monty worker subprocesses with an empty environment, each in its own user and network namespace on Linux (no network interfaces, so no metadata-server tokens; `NEUROUTER_EXECUTOR_NETWORK_ISOLATION`, `required` refuses scripts when it can't be set up); executor child process with a minimal environment and no secrets; non-root image |
 | L4 egress | **Not enforceable inside one container** (Docker, Cloud Run): the executor holds no secrets and only knows its socket. Run it as a separate service with no egress: on Kubernetes `executor.mode: deployment` (deny-all egress NetworkPolicy); on Cloud Run a WebSocket executor service with internal ingress, a service account without roles and all egress into a deny-all VPC subnet ([docs/executor.md](docs/executor.md)) |
 | L5 capabilities | Per-run capability token, allowed-function list per principal, every inner call through the full policy pipeline |
 
