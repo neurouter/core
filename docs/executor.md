@@ -23,8 +23,9 @@ NEUROUTER_EXECUTOR_TOKEN=<at least 32 chars> neurouter-executor --tcp 0.0.0.0:77
 NEUROUTER_EXECUTOR_TOKEN=<at least 32 chars> neurouter-executor --ws :8080           # WebSocket (HTTP-only platforms)
 ```
 
-In the Docker image (`ghcr.io/neurouter/core`) the command is `node apps/executor/dist/main.js --ws :8080`; the
-image's entrypoint pins the Monty binary as for the server. `--ws` alone listens on `$PORT`
+In the Docker image (`ghcr.io/neurouter/core`) run `node apps/executor/dist/main.js --ws :8080` as the container's
+arguments (the image's CMD), not as its entrypoint: the entrypoint pins the Monty binary (path and sha256) as for the
+server. `--ws` alone listens on `$PORT`
 (else 8080). Executor settings: `NEUROUTER_EXECUTOR_POOL_MAX` (workers, default 4), `NEUROUTER_EXECUTOR_PREWARM`
 (default 2), `MONTY_BINARY_PATH`, `MONTY_BINARY_SHA256`, `LOG_LEVEL`.
 
@@ -61,7 +62,8 @@ The server keeps one connection per server process and multiplexes every run on 
 
 A layout that keeps scripts away from everything the server holds:
 
-- **Executor service.** Same image, command `node apps/executor/dist/main.js --ws :8080`, the
+- **Executor service.** Same image, with container arguments `node apps/executor/dist/main.js --ws :8080`
+  (`gcloud run deploy --args`; `--command` would replace the entrypoint that pins the Monty binary), the
   executor token as its only secret, and no database attachment. Its service account has no IAM roles. Concurrency
   counts WebSocket connections (one per server instance), not runs; `NEUROUTER_EXECUTOR_POOL_MAX` bounds the
   parallel runs per executor instance.
@@ -80,6 +82,8 @@ A layout that keeps scripts away from everything the server holds:
   Google Access, and the executor's `run.app` host must resolve to `private.googleapis.com` (199.36.153.8/30): a
   Cloud DNS private zone for exactly that host on the server's network, with an A record to those four addresses.
   Don't point all of `run.app` there, or the server's other `run.app` calls change path too.
+  Use that same host in `NEUROUTER_EXECUTOR_URL` (the `<service>-<project number>.<region>.run.app` form): the
+  service's other URL form isn't in the zone, leaves through the default path and gets a 404 from internal ingress.
 - **Health checks.** Cloud Run reserves paths ending in `z` on `run.app` hosts, so `GET /healthz` doesn't reach the
   executor there; `GET /` answers the same.
 - **Scale.** Minimum instances 0 gives a cold start on the first script after idle; set it to 1 to avoid that.
