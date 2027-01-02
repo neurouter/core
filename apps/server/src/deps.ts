@@ -8,7 +8,7 @@ import { AdminTargetResolver } from './kernel/admin-mcp/target.js';
 import type { AdminLimits, AdminPipelineHooks } from './kernel/admin-mcp/hooks.js';
 import type { Classification } from './kernel/admin-mcp/classification.js';
 import { EvalArgsTap } from './kernel/audit/eval-args-tap.js';
-import { LocalExecutor, parseExecutorUrl, SocketExecutor, spawnEmbeddedExecutor, type EmbeddedExecutor, type Executor } from '@neurouter/executor';
+import { GcpIdTokenSource, LocalExecutor, parseExecutorUrl, SocketExecutor, spawnEmbeddedExecutor, WebSocketExecutor, type EmbeddedExecutor, type Executor } from '@neurouter/executor';
 import { AuditRecorder } from './kernel/audit/recorder.js';
 import { SqlAuditStore, type AuditStore } from './kernel/audit/store.js';
 import { createArchiveStore, type ArchiveStore } from './kernel/audit/archive/index.js';
@@ -142,7 +142,12 @@ export async function bootExecutor(config: Config, logger: Logger): Promise<Exec
   let embedded: EmbeddedExecutor | null = null;
   try {
     if (mode === 'local') return { executor: await LocalExecutor.create({ poolMax: config.env.NEUROUTER_EXECUTOR_POOL_MAX, prewarm: config.env.NEUROUTER_EXECUTOR_PREWARM, ...(config.env.MONTY_BINARY_PATH ? { binaryPath: config.env.MONTY_BINARY_PATH } : {}) }), embedded: null };
-    if (mode === 'remote') return { executor: new SocketExecutor({ address: parseExecutorUrl(config.env.NEUROUTER_EXECUTOR_URL!), token: config.env.NEUROUTER_EXECUTOR_TOKEN!, ...(config.env.MONTY_BINARY_SHA256 ? { expectedMontySha256: config.env.MONTY_BINARY_SHA256 } : {}) }), embedded: null };
+    if (mode === 'remote') {
+      const executor = remoteExecutor(config, logger);
+      // a WebSocket executor may be scaled to zero: start waking it now, while the database is set up
+      if (executor.kind === 'websocket') void executor.health().catch(() => {});
+      return { executor, embedded: null };
+    }
     embedded = spawnEmbeddedExecutor({
       poolMax: config.env.NEUROUTER_EXECUTOR_POOL_MAX,
       prewarm: config.env.NEUROUTER_EXECUTOR_PREWARM,
@@ -163,6 +168,35 @@ export async function bootExecutor(config: Config, logger: Logger): Promise<Exec
     if (embedded) await embedded.close().catch(() => {});
     return { executor: null, embedded: null, error: err };
   }
+}
+
+/** The client for `NEUROUTER_EXECUTOR_MODE=remote`: WebSocket for `ws(s)://` URLs, else a Unix or TCP socket. */
+export function remoteExecutor(config: Config, logger?: Logger): Executor {
+  const url = config.env.NEUROUTER_EXECUTOR_URL!;
+  const token = config.env.NEUROUTER_EXECUTOR_TOKEN!;
+  // as for every remote executor: a pinned Monty checksum must match the executor's
+  const sha = config.env.MONTY_BINARY_SHA256 ? { expectedMontySha256: config.env.MONTY_BINARY_SHA256 } : {};
+  if (/^wss?:\/\//.test(url)) {
+    return new WebSocketExecutor({
+      url,
+      token,
+      idleCloseMs: config.env.NEUROUTER_EXECUTOR_IDLE_SEC * 1000,
+      ...(config.env.NEUROUTER_EXECUTOR_AUTH === 'gcp-id-token' ? { bearer: new GcpIdTokenSource(GcpIdTokenSource.audienceFor(url)) } : {}),
+      ...sha,
+      ...(logger ? { logger } : {}),
+    });
+  }
+  return new SocketExecutor({ address: parseExecutorUrl(url), token, ...sha });
+}
+
+/** The transport the console shows next to the executor mode. */
+export function executorTransport(config: Config): 'child' | 'in-process' | 'unix' | 'tcp' | 'websocket' | null {
+  const mode = config.env.NEUROUTER_EXECUTOR_MODE;
+  if (mode === 'off') return null;
+  if (mode === 'embedded') return 'child';
+  if (mode === 'local') return 'in-process';
+  const url = config.env.NEUROUTER_EXECUTOR_URL ?? '';
+  return /^wss?:\/\//.test(url) ? 'websocket' : url.startsWith('unix://') ? 'unix' : 'tcp';
 }
 
 /** Releases an executor boot that was never handed to the services (startup failed before). */

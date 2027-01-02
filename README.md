@@ -249,7 +249,9 @@ Local dev uses SQLite (no Docker). Production uses Postgres with pgvector.
 - Docker image: `ghcr.io/neurouter/core:<version>`.
 - Kubernetes: the `neurouter-core` chart, `helm install neurouter oci://ghcr.io/neurouter/charts/neurouter-core --version <version> -f values.yaml`
   (source in `deploy/helm/neurouter-core`; executor as a sidecar, or a separate Deployment with a deny-all
-  egress NetworkPolicy, recommended for production). Model provider keys: `openai.existingSecret`,
+  egress NetworkPolicy, recommended for production). On HTTP-only platforms such as Cloud Run the executor runs as its
+  own service over WebSocket (`--ws`, `NEUROUTER_EXECUTOR_URL=wss://…`): see [docs/executor.md](docs/executor.md).
+  Model provider keys: `openai.existingSecret`,
   `anthropic.existingSecret`, `gemini.existingSecret`.
 - Prometheus `/metrics` is open by default (keep it on a private network). `NEUROUTER_METRICS_TOKEN` (Helm
   `metrics.token`, or `metrics.existingSecret` with key `NEUROUTER_METRICS_TOKEN`) makes it require

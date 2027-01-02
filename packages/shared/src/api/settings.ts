@@ -13,6 +13,8 @@ import { endpoint } from './endpoint.js';
 
 export const ExecutorStatus = z.object({
   mode: z.enum(['embedded', 'remote', 'local', 'off']),
+  /** How the server reaches the executor: a child process, in-process, or a Unix socket, TCP or WebSocket connection. */
+  transport: z.enum(['child', 'in-process', 'unix', 'tcp', 'websocket']).nullable().optional(),
   ok: z.boolean(),
   montyVersion: z.string().nullable(),
   poolMax: z.number().int(),

@@ -47,9 +47,13 @@
   },
   "dependencies": {
     "@pydantic/monty": "1.7.0",
+    "ws": "8.23.0",
     "zod": "4.6.7"
   },
   "publishConfig": {
     "access": "public"
+  },
+  "devDependencies": {
+    "@types/ws": "8.18.1"
   }
 }

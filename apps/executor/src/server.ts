@@ -1,7 +1,10 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { chmodSync, existsSync, unlinkSync } from 'node:fs';
+import http from 'node:http';
 import net from 'node:net';
-import { encodeFrame, FrameDecoder, FrameError, MAX_CALL_RESULT_BYTES, parseFrame, SnapshotJoin, snapshotParts, ToExecutorFrame, type RunFrame } from './frames.js';
+import type { Duplex } from 'node:stream';
+import { createWebSocketStream, WebSocketServer } from 'ws';
+import { encodeFrame, FrameDecoder, FrameError, MAX_CALL_RESULT_BYTES, MAX_FRAME_BYTES, parseFrame, SnapshotJoin, snapshotParts, ToExecutorFrame, type RunFrame } from './frames.js';
 import type { MontyRunner } from './monty-runner.js';
 import { silentLogger } from './logger.js';
 import { PROTOCOL_VERSION, type ExecLogger, type HostCallResult, type RunRequest, type RunResult } from './types.js';
@@ -14,7 +17,14 @@ export interface ExecutorServerOptions {
   logger?: ExecLogger;
 }
 
-export type ListenAddress = { socketPath: string } | { host: string; port: number };
+/**
+ * Where the executor listens: a Unix socket, raw TCP, or WebSocket (`ws`: an HTTP server that accepts WebSocket
+ * upgrades on any path and answers `GET /healthz`; for platforms that only route HTTP, such as Cloud Run).
+ */
+export type ListenAddress = { socketPath: string } | { host: string; port: number; ws?: boolean };
+
+/** Largest WebSocket message either side accepts: one protocol frame plus its length prefix, with headroom. */
+export const MAX_WS_MESSAGE_BYTES = MAX_FRAME_BYTES * 2;
 
 interface RunState {
   capability: string;
@@ -36,8 +46,9 @@ function tokenEquals(a: string, b: string): boolean {
  * scripts multiplexed by `runId`, forwarding each host call as a `call` frame.
  */
 export class ExecutorServer {
-  private server: net.Server | null = null;
-  private readonly sockets = new Set<net.Socket>();
+  private server: net.Server | http.Server | null = null;
+  private wss: WebSocketServer | null = null;
+  private readonly sockets = new Set<Duplex>();
   private readonly log: ExecLogger;
 
   constructor(private readonly opts: ExecutorServerOptions) {
@@ -45,6 +56,7 @@ export class ExecutorServer {
   }
 
   async listen(addr: ListenAddress): Promise<string> {
+    if ('ws' in addr && addr.ws) return this.listenWs(addr.host, addr.port);
     const server = net.createServer((sock) => this.onConnection(sock));
     this.server = server;
     if ('socketPath' in addr) {
@@ -64,12 +76,32 @@ export class ExecutorServer {
     return typeof a === 'object' && a ? `${a.address}:${a.port}` : String(a);
   }
 
+  /** WebSocket transport: each connection carries the same byte stream of frames as a socket. */
+  private async listenWs(host: string, port: number): Promise<string> {
+    const server = http.createServer((req, res) => {
+      const ok = req.method === 'GET' && (req.url === '/healthz' || req.url === '/');
+      res.writeHead(ok ? 200 : 426, { 'content-type': 'text/plain' }).end(ok ? 'ok\n' : 'WebSocket upgrade required\n');
+    });
+    const wss = new WebSocketServer({ server, maxPayload: MAX_WS_MESSAGE_BYTES, perMessageDeflate: false });
+    wss.on('connection', (ws) => this.onConnection(createWebSocketStream(ws)));
+    this.server = server;
+    this.wss = wss;
+    await new Promise<void>((res, rej) => {
+      server.once('error', rej);
+      server.listen(port, host, () => res());
+    });
+    const a = server.address();
+    return typeof a === 'object' && a ? `ws://${a.address}:${a.port}` : String(a);
+  }
+
   async close(): Promise<void> {
     for (const s of this.sockets) s.destroy();
+    if (this.wss) await new Promise<void>((res) => this.wss!.close(() => res()));
+    if (this.server instanceof http.Server) this.server.closeAllConnections();
     await new Promise<void>((res) => (this.server ? this.server.close(() => res()) : res()));
   }
 
-  private onConnection(sock: net.Socket): void {
+  private onConnection(sock: Duplex): void {
     this.sockets.add(sock);
     const decoder = new FrameDecoder();
     const runs = new Map<string, RunState>();
@@ -207,6 +239,7 @@ export class ExecutorServer {
       }
     });
     sock.on('error', () => {});
+    sock.on('end', () => sock.destroy());
     sock.on('close', () => {
       clearTimeout(helloTimer);
       this.sockets.delete(sock);

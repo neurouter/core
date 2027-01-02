@@ -1,5 +1,6 @@
 import net from 'node:net';
 import { createHash } from 'node:crypto';
+import type { Duplex } from 'node:stream';
 import { callResultParts, encodeFrame, FrameDecoder, MAX_CALL_RESULT_BYTES, MAX_FRAME_BYTES, parseFrame, SnapshotJoin, snapshotParts, ToServerFrame, type CallFrame, type HelloAckFrame } from './frames.js';
 import { silentLogger } from './logger.js';
 import { PROTOCOL_VERSION, type ExecLogger, type Executor, type ExecutorHealth, type ExecutorIdentity, type HostBridge, type RunCheckpoint, type RunRequest, type RunResult } from './types.js';
@@ -7,7 +8,10 @@ import { PROTOCOL_VERSION, type ExecLogger, type Executor, type ExecutorHealth, 
 export type ExecutorAddress = { socketPath: string } | { host: string; port: number };
 
 export interface SocketExecutorOptions {
-  address: ExecutorAddress;
+  /** Where to connect; not needed with `dial`. */
+  address?: ExecutorAddress;
+  /** Opens the byte stream instead of `address` (the WebSocket transport); resolves once it is open. */
+  dial?: () => Promise<Duplex>;
   token: string;
   /** How long `run()`/`health()` keep retrying to connect (default 5000 ms). */
   connectTimeoutMs?: number;
@@ -32,7 +36,20 @@ export function parseExecutorUrl(url: string): ExecutorAddress {
   if (url.startsWith('unix://')) return { socketPath: url.slice('unix://'.length) };
   const m = /^tcp:\/\/([^:/]+):(\d+)\/?$/.exec(url);
   if (m) return { host: m[1]!, port: Number(m[2]) };
-  throw new Error(`invalid executor URL ${url} (expected unix:///path.sock or tcp://host:port)`);
+  throw new Error(`invalid executor URL ${url} (expected unix:///path.sock, tcp://host:port, ws://host:port/ or wss://host/)`);
+}
+
+/** Opens a Unix or TCP socket; resolves once connected. */
+function openSocket(addr: ExecutorAddress | undefined): Promise<Duplex> {
+  if (!addr) return Promise.reject(new Error('no executor address'));
+  return new Promise<Duplex>((resolve, reject) => {
+    const sock = 'socketPath' in addr ? net.createConnection(addr.socketPath) : net.createConnection(addr.port, addr.host);
+    sock.once('error', reject);
+    sock.once('connect', () => {
+      sock.off('error', reject);
+      resolve(sock);
+    });
+  });
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -45,7 +62,7 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
  */
 export class SocketExecutor implements Executor {
   readonly kind = 'socket' as const;
-  private sock: net.Socket | null = null;
+  private sock: Duplex | null = null;
   private connecting: Promise<void> | null = null;
   private ack: HelloAckFrame | null = null;
   private readonly runs = new Map<string, PendingRun>();
@@ -91,10 +108,14 @@ export class SocketExecutor implements Executor {
     }
   }
 
-  private connectOnce(): Promise<void> {
+  private async connectOnce(): Promise<void> {
+    const sock = this.opts.dial ? await this.opts.dial() : await openSocket(this.opts.address);
+    return this.handshake(sock);
+  }
+
+  /** Sends `hello` on an open stream and waits for `hello_ack`. */
+  private handshake(sock: Duplex): Promise<void> {
     return new Promise<void>((resolve, reject) => {
-      const addr = this.opts.address;
-      const sock = 'socketPath' in addr ? net.createConnection(addr.socketPath) : net.createConnection(addr.port, addr.host);
       const decoder = new FrameDecoder();
       let settled = false;
       const settle = (err?: Error) => {
@@ -107,9 +128,7 @@ export class SocketExecutor implements Executor {
         } else resolve();
       };
       const timer = setTimeout(() => settle(new Error('hello timeout')), 5000);
-      sock.once('connect', () => {
-        sock.write(encodeFrame({ type: 'hello', protocol: PROTOCOL_VERSION, token: this.opts.token }));
-      });
+      sock.write(encodeFrame({ type: 'hello', protocol: PROTOCOL_VERSION, token: this.opts.token }));
       sock.on('data', (chunk: Buffer) => {
         let raws: unknown[];
         try {
@@ -145,6 +164,8 @@ export class SocketExecutor implements Executor {
         this.lastError = err.message;
         settle(err);
       });
+      // a WebSocket stream only ends its readable side when the peer closes: treat that as the close
+      sock.on('end', () => sock.destroy());
       sock.on('close', () => {
         settle(new Error('connection closed'));
         if (this.sock === sock) this.onDisconnect('executor connection lost');
@@ -152,7 +173,7 @@ export class SocketExecutor implements Executor {
     });
   }
 
-  private startPings(sock: net.Socket): void {
+  private startPings(sock: Duplex): void {
     this.missedPongs = 0;
     if (this.pingTimer) clearInterval(this.pingTimer);
     this.pingTimer = setInterval(() => {
@@ -167,7 +188,7 @@ export class SocketExecutor implements Executor {
     this.pingTimer.unref();
   }
 
-  private protocolError(sock: net.Socket, err: unknown): void {
+  private protocolError(sock: Duplex, err: unknown): void {
     this.log.warn({ err }, 'executor protocol error');
     const msg = err instanceof Error ? err.message : 'protocol error';
     this.failAll('executor_protocol_error', msg);
@@ -195,7 +216,7 @@ export class SocketExecutor implements Executor {
     return true;
   }
 
-  private onFrame(sock: net.Socket, frame: ToServerFrame): void {
+  private onFrame(sock: Duplex, frame: ToServerFrame): void {
     switch (frame.type) {
       case 'pong':
         this.missedPongs = 0;

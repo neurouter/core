@@ -3,7 +3,9 @@
  * Neurouter code-mode executor (§10.6). Usage:
  *   node dist/main.js --socket /path/executor.sock     (embedded: spawned by the server)
  *   node dist/main.js --tcp 127.0.0.1:7777             (sidecar / separate deployment)
- * Env: NEUROUTER_EXECUTOR_TOKEN (required; ≥ 32 chars for --tcp), NEUROUTER_EXECUTOR_POOL_MAX (4),
+ *   node dist/main.js --ws :8080                       (WebSocket, for HTTP-only platforms such as Cloud Run;
+ *                                                       `--ws` alone listens on $PORT or 8080, all interfaces)
+ * Env: NEUROUTER_EXECUTOR_TOKEN (required; ≥ 32 chars for --tcp and --ws), NEUROUTER_EXECUTOR_POOL_MAX (4),
  * NEUROUTER_EXECUTOR_PREWARM (2), MONTY_BINARY_PATH, MONTY_BINARY_SHA256, LOG_LEVEL.
  */
 import { createStderrLogger } from './logger.js';
@@ -18,7 +20,13 @@ function parseArgs(argv: string[]): ListenAddress {
     const m = /^(.+):(\d+)$/.exec(argv[j + 1]!);
     if (m) return { host: m[1]!, port: Number(m[2]) };
   }
-  throw new Error('usage: neurouter-executor --socket <path> | --tcp <host:port>');
+  const k = argv.indexOf('--ws');
+  if (k >= 0) {
+    const v = argv[k + 1] && !argv[k + 1]!.startsWith('--') ? argv[k + 1]! : `:${process.env.PORT ?? 8080}`;
+    const m = /^(?:(.*):)?(\d+)$/.exec(v);
+    if (m) return { host: m[1] || '0.0.0.0', port: Number(m[2]), ws: true };
+  }
+  throw new Error('usage: neurouter-executor --socket <path> | --tcp <host:port> | --ws [host]:<port>');
 }
 
 async function main(): Promise<void> {
@@ -26,7 +34,7 @@ async function main(): Promise<void> {
   const addr = parseArgs(process.argv.slice(2));
   const token = process.env.NEUROUTER_EXECUTOR_TOKEN ?? '';
   if (!token) throw new Error('NEUROUTER_EXECUTOR_TOKEN is required');
-  if ('host' in addr && token.length < 32) throw new Error('NEUROUTER_EXECUTOR_TOKEN must be at least 32 characters for --tcp');
+  if ('host' in addr && token.length < 32) throw new Error(`NEUROUTER_EXECUTOR_TOKEN must be at least 32 characters for ${addr.ws ? '--ws' : '--tcp'}`);
   const runner = await MontyRunner.create({
     poolMax: Number(process.env.NEUROUTER_EXECUTOR_POOL_MAX ?? 4),
     prewarm: Number(process.env.NEUROUTER_EXECUTOR_PREWARM ?? 2),
