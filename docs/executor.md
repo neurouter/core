@@ -96,8 +96,8 @@ Scripts run in Monty worker processes, which talk to the executor over pipes onl
 each worker in its own user and network namespace (`unshare --user --map-current-user --net`, util-linux): the
 worker has no network interfaces, so code that escaped the interpreter can't open connections, resolve names,
 reach a cloud metadata server (no tokens) or any other host. From the child user namespace it also can't read the
-executor's memory or environment. The worker keeps the same uid, and the CPU time limit still applies (the wrapper
-execs the binary, so the worker keeps its pid).
+executor's memory or environment. The worker keeps its uid (with util-linux 2.38+, else it runs as the overflow
+uid), and the CPU time limit still applies (the wrapper execs the binary, so the worker keeps its pid).
 
 `NEUROUTER_EXECUTOR_NETWORK_ISOLATION` (executor, and the server for embedded and local executors):
 
