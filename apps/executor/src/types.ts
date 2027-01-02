@@ -156,7 +156,7 @@ export interface ExecutorHealth {
 }
 
 export interface Executor {
-  readonly kind: 'socket' | 'local';
+  readonly kind: 'socket' | 'websocket' | 'local';
   health(): Promise<ExecutorHealth>;
   /** The executor's versions (null: not known yet, or not reachable). */
   identity?(): Promise<ExecutorIdentity | null>;

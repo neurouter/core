@@ -290,8 +290,13 @@ export const EnvFields = z
     NEUROUTER_EXECUTOR_MODE: z.enum(['embedded', 'remote', 'local', 'off']).default('embedded'),
     /** Mock state (multi-tenancy spec §7): `db` (shared by every instance) or `memory` (one process; the CLI). */
     NEUROUTER_MOCK_STORE: z.enum(['db', 'memory']).default('db'),
+    /** Remote executor: `unix:///path.sock`, `tcp://host:port`, or `ws://` / `wss://` (WebSocket, e.g. a Cloud Run service). */
     NEUROUTER_EXECUTOR_URL: opt(z.string()),
     NEUROUTER_EXECUTOR_TOKEN: opt(z.string()),
+    /** WebSocket executor only: `gcp-id-token` also sends a Google ID token from the metadata server (Cloud Run IAM invoker). */
+    NEUROUTER_EXECUTOR_AUTH: z.enum(['none', 'gcp-id-token']).default('none'),
+    /** WebSocket executor only: close the connection after this many idle seconds, so the executor can scale to zero (0 = keep it open). */
+    NEUROUTER_EXECUTOR_IDLE_SEC: z.coerce.number().int().min(0).max(86_400).default(60),
     NEUROUTER_EXECUTOR_SOCKET: z.string().default('/tmp/neurouter-executor.sock'),
     NEUROUTER_EXECUTOR_POOL_MAX: z.coerce.number().int().min(1).max(256).default(4),
     NEUROUTER_EXECUTOR_PREWARM: z.coerce.number().int().min(0).max(256).default(2),
@@ -333,6 +338,8 @@ export const Env = EnvFields.superRefine((e, ctx) => {
       ctx.addIssue({ code: 'custom', path: ['NEUROUTER_EXECUTOR_MODE'], message: 'NEUROUTER_EXECUTOR_MODE=local is refused in production (use embedded or remote)' });
     if (e.NEUROUTER_EXECUTOR_MODE === 'remote') {
       if (!e.NEUROUTER_EXECUTOR_URL) ctx.addIssue({ code: 'custom', path: ['NEUROUTER_EXECUTOR_URL'], message: 'NEUROUTER_EXECUTOR_URL is required when NEUROUTER_EXECUTOR_MODE=remote' });
+      if (e.NEUROUTER_EXECUTOR_AUTH === 'gcp-id-token' && e.NEUROUTER_EXECUTOR_URL && !/^wss?:\/\//.test(e.NEUROUTER_EXECUTOR_URL))
+        ctx.addIssue({ code: 'custom', path: ['NEUROUTER_EXECUTOR_AUTH'], message: 'NEUROUTER_EXECUTOR_AUTH=gcp-id-token needs a ws:// or wss:// NEUROUTER_EXECUTOR_URL' });
       if (!e.NEUROUTER_EXECUTOR_TOKEN || e.NEUROUTER_EXECUTOR_TOKEN.length < 32)
         ctx.addIssue({ code: 'custom', path: ['NEUROUTER_EXECUTOR_TOKEN'], message: 'NEUROUTER_EXECUTOR_TOKEN (≥ 32 chars) is required when NEUROUTER_EXECUTOR_MODE=remote' });
     }

@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+### Added
+
+- **WebSocket transport for the code-mode executor**, for platforms that route only HTTP (Cloud Run). The executor
+  takes `--ws [host]:port` (it answers `GET /healthz` too), and the server connects with `NEUROUTER_EXECUTOR_MODE=remote`
+  and `NEUROUTER_EXECUTOR_URL=ws://…` or `wss://…`. Same frame protocol and limits as TCP: one connection per server
+  process, runs multiplexed by run id. The connection opens on demand and closes after `NEUROUTER_EXECUTOR_IDLE_SEC`
+  (default 60) without a run, so the executor can scale to zero; a dropped connection fails its in-flight runs and the
+  next run reconnects; connections older than 50 minutes are replaced between runs.
+  `NEUROUTER_EXECUTOR_AUTH=gcp-id-token` also sends a Google ID token on the upgrade (a private Cloud Run service with
+  IAM invoker); the executor token in `hello` is still required. The console shows the executor as
+  `remote (WebSocket)`, and the settings and system info APIs return `executor.transport`. Setup, including a
+  no-egress Cloud Run layout: [docs/executor.md](docs/executor.md).
+
 ### Fixed
 
 - **Overlay `exclude` and `redact` apply a plain key to each item of a list**, as `include` already did:

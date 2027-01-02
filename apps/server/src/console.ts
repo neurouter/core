@@ -2,7 +2,7 @@ import { accountOf } from './kernel/identity/account.js';
 import { GRAPHQL_ACCEPT, matchErrorBody } from '@neurouter/compiler';
 import type { FastifyInstance } from 'fastify';
 import type { ToolDef } from '@neurouter/shared';
-import type { Services } from './deps.js';
+import { executorTransport, type Services } from './deps.js';
 import { newId } from './kernel/lib/ids.js';
 import type { RuntimeBundle } from './kernel/runtime-config.js';
 import { apiToolEntry } from './dataplane/mcp/surface.js';
@@ -249,7 +249,7 @@ export function buildApiContext(s: Services, opts: { oidcProvider?: OidcProvider
     },
     executorStatus() {
       const last = s.executorHealth.last;
-      return { mode: config.env.NEUROUTER_EXECUTOR_MODE, ok: s.executorHealth.healthy, montyVersion: last?.montyVersion || null, poolMax: last?.poolSize ?? config.env.NEUROUTER_EXECUTOR_POOL_MAX, busy: last?.busy ?? 0, detail: last?.detail ?? null };
+      return { mode: config.env.NEUROUTER_EXECUTOR_MODE, transport: executorTransport(config), ok: s.executorHealth.healthy, montyVersion: last?.montyVersion || null, poolMax: last?.poolSize ?? config.env.NEUROUTER_EXECUTOR_POOL_MAX, busy: last?.busy ?? 0, detail: last?.detail ?? null };
     },
   };
 
