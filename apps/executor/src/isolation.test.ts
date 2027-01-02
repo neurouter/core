@@ -1,4 +1,3 @@
-import { spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -13,8 +12,14 @@ import type { ExecLogger } from './types.js';
 
 const TOKEN = 't'.repeat(40);
 const linux = process.platform === 'linux';
-/** Whether this machine lets an unprivileged process create user + network namespaces (often not in CI or Docker). */
-const userns = linux && spawnSync('unshare', ['--user', '--map-current-user', '--net', '--', 'true']).status === 0;
+const silent: ExecLogger = { debug() {}, info() {}, warn() {}, error() {} };
+/** Whether this machine lets the executor isolate workers (unprivileged user + network namespaces; not everywhere). */
+const userns = ((): boolean => {
+  if (!linux) return false;
+  const iso = setupWorkerIsolation({ mode: 'auto', montyBinaryPath: '/bin/true', logger: silent });
+  iso.dispose();
+  return iso.active;
+})();
 
 function recordingLogger() {
   const lines: { level: string; msg: string; obj: object }[] = [];
