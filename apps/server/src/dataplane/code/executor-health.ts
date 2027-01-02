@@ -4,7 +4,7 @@ import type { Metrics } from '../../kernel/observability/metrics.js';
 /** Executor health loop (§9.3): `run_script` is listed only while the executor is healthy. */
 export class ExecutorHealth {
   healthy = false;
-  last: { ok: boolean; montyVersion: string; poolSize: number; busy: number; detail?: string } | null = null;
+  last: { ok: boolean; montyVersion: string; poolSize: number; busy: number; detail?: string; workerNetwork?: 'isolated' | 'shared' } | null = null;
   private timer: NodeJS.Timeout | null = null;
 
   constructor(

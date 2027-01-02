@@ -344,6 +344,7 @@ function CodeMode() {
       <p className="text-[13.5px]">
         Executor{org ? ' (shared by the instance)' : ''}: <Pill tone={ex.ok ? 'ok' : 'err'}>{ex.ok ? 'healthy' : 'unavailable'}</Pill> {ex.mode}
         {ex.transport === 'websocket' ? ' (WebSocket)' : ''} · Monty {ex.montyVersion ?? '—'} · {ex.busy} of {ex.poolMax} workers busy
+        {ex.workerNetwork === 'isolated' ? ' · workers have no network' : ex.workerNetwork === 'shared' ? ' · workers share the network' : ''}
       </p>
     </section>
   );

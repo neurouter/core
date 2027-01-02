@@ -39,7 +39,7 @@ export interface ConsolePorts {
   resetMock(tenantId: string, environmentId: string, seed?: number): Promise<void>;
   /** Mock sample for a tool (overlay preview): runs the tool against a scratch mock namespace. */
   mockSample(tenantId: string, environmentId: string, tool: ToolDef, userId: string): Promise<unknown>;
-  executorStatus(): { mode: 'embedded' | 'remote' | 'local' | 'off'; transport?: 'child' | 'in-process' | 'unix' | 'tcp' | 'websocket' | null; ok: boolean; montyVersion: string | null; poolMax: number; busy: number; detail?: string | null };
+  executorStatus(): { mode: 'embedded' | 'remote' | 'local' | 'off'; transport?: 'child' | 'in-process' | 'unix' | 'tcp' | 'websocket' | null; ok: boolean; montyVersion: string | null; poolMax: number; busy: number; detail?: string | null; workerNetwork?: 'isolated' | 'shared' | null };
   /** Whether the user has connected an upstream account (oauth_passthrough broker). */
   upstreamConnected?(tenantId: string, environmentId: string, userId: string): Promise<boolean>;
 }

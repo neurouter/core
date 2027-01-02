@@ -141,7 +141,7 @@ export async function bootExecutor(config: Config, logger: Logger): Promise<Exec
   if (mode === 'off') return { executor: null, embedded: null };
   let embedded: EmbeddedExecutor | null = null;
   try {
-    if (mode === 'local') return { executor: await LocalExecutor.create({ poolMax: config.env.NEUROUTER_EXECUTOR_POOL_MAX, prewarm: config.env.NEUROUTER_EXECUTOR_PREWARM, ...(config.env.MONTY_BINARY_PATH ? { binaryPath: config.env.MONTY_BINARY_PATH } : {}) }), embedded: null };
+    if (mode === 'local') return { executor: await LocalExecutor.create({ poolMax: config.env.NEUROUTER_EXECUTOR_POOL_MAX, prewarm: config.env.NEUROUTER_EXECUTOR_PREWARM, networkIsolation: config.env.NEUROUTER_EXECUTOR_NETWORK_ISOLATION, ...(config.env.MONTY_BINARY_PATH ? { binaryPath: config.env.MONTY_BINARY_PATH } : {}) }), embedded: null };
     if (mode === 'remote') {
       const executor = remoteExecutor(config, logger);
       // a WebSocket executor may be scaled to zero: start waking it now, while the database is set up
@@ -151,6 +151,7 @@ export async function bootExecutor(config: Config, logger: Logger): Promise<Exec
     embedded = spawnEmbeddedExecutor({
       poolMax: config.env.NEUROUTER_EXECUTOR_POOL_MAX,
       prewarm: config.env.NEUROUTER_EXECUTOR_PREWARM,
+      networkIsolation: config.env.NEUROUTER_EXECUTOR_NETWORK_ISOLATION,
       socketPath: config.env.NEUROUTER_EXECUTOR_SOCKET,
       logLevel: config.env.LOG_LEVEL,
       nodeEnv: config.env.NODE_ENV,

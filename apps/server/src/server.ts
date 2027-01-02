@@ -139,7 +139,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     version: SERVER_VERSION,
     metrics: services.metrics,
     readinessInfo: {
-      executor: async () => (services.executorHealth.healthy ? { ok: true, detail: services.executorHealth.last?.montyVersion ?? '' } : { ok: false, error: config.env.NEUROUTER_EXECUTOR_MODE === 'off' ? 'code mode off' : (services.executorHealth.last?.detail ?? 'executor unavailable') }),
+      executor: async () => (services.executorHealth.healthy ? { ok: true, detail: `${services.executorHealth.last?.montyVersion ?? ''}${services.executorHealth.last?.workerNetwork ? `, workers ${services.executorHealth.last.workerNetwork === 'isolated' ? 'without network' : 'on the shared network'}` : ''}` } : { ok: false, error: config.env.NEUROUTER_EXECUTOR_MODE === 'off' ? 'code mode off' : (services.executorHealth.last?.detail ?? 'executor unavailable') }),
       embedder: async () => ({ ok: services.embedder.status() !== 'error', detail: services.embedder.status() }),
     },
     plugins: routePlugins(services),

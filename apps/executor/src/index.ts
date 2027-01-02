@@ -1,6 +1,7 @@
 export * from './types.js';
 export * from './frames.js';
 export { toJson, jsonBytes, truncateUtf8 } from './convert.js';
+export { NETWORK_ISOLATION_ENV, parseNetworkIsolation, setupWorkerIsolation, verifyWorkerNamespaces, WorkerIsolationError, type NetworkIsolationMode, type WorkerIsolation, type WorkerIsolationOptions } from './isolation.js';
 export { MontyRunner, mapError, type MontyRunnerOptions } from './monty-runner.js';
 export { LocalExecutor, type LocalExecutorOptions } from './local-executor.js';
 export { ExecutorServer, MAX_WS_MESSAGE_BYTES, type ExecutorServerOptions, type ListenAddress } from './server.js';

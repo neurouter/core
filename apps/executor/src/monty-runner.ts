@@ -3,6 +3,7 @@ import type { ExternalModule, FunctionSnapshot, Monty, MontySession, Snapshot } 
 import { jsonBytes, toJson, truncateUtf8 } from './convert.js';
 import { EXECUTOR_VERSION } from './version.js';
 import { montyVersion, resolveMontyBinary, verifyMontyBinary } from './monty-info.js';
+import { NETWORK_ISOLATION_ENV, parseNetworkIsolation, setupWorkerIsolation, verifyWorkerNamespaces, WorkerIsolationError, type NetworkIsolationMode, type WorkerIsolation } from './isolation.js';
 import {
   DEFAULT_LIMITS,
   HOST_ERROR_TYPES,
@@ -49,6 +50,8 @@ export interface MontyRunnerOptions {
   executionClock?: 'wall' | 'cpu';
   /** Per-turn wall backstop (Monty `requestTimeout`, default 35 s). */
   requestTimeoutSec?: number;
+  /** Worker network isolation (default: `NEUROUTER_EXECUTOR_NETWORK_ISOLATION`, else `auto`); see `isolation.ts`. */
+  networkIsolation?: NetworkIsolationMode;
   logger?: ExecLogger;
 }
 
@@ -91,16 +94,32 @@ export class MontyRunner {
     readonly binaryPath: string,
     readonly binarySha256: string,
     private readonly log: ExecLogger,
+    private readonly isolation: WorkerIsolation,
   ) {}
+
+  /** `isolated`: every worker runs in a namespace without network; `shared`: workers use the executor's network. */
+  get workerNetwork(): 'isolated' | 'shared' {
+    return this.isolation.active ? 'isolated' : 'shared';
+  }
 
   static async create(opts: MontyRunnerOptions): Promise<MontyRunner> {
     const binaryPath = resolveMontyBinary(opts.binaryPath);
     const sha = verifyMontyBinary(binaryPath, opts.binarySha256 ?? process.env.MONTY_BINARY_SHA256);
+    const log = opts.logger ?? noopLogger;
+    const mode = opts.networkIsolation ?? parseNetworkIsolation(process.env[NETWORK_ISOLATION_ENV]);
+    let isolation: WorkerIsolation;
+    try {
+      isolation = setupWorkerIsolation({ mode, montyBinaryPath: binaryPath, logger: log });
+    } catch (err) {
+      if (err instanceof WorkerIsolationError) err.binarySha256 = sha;
+      throw err;
+    }
     const poolMax = Math.max(1, opts.poolMax);
     const prewarm = Math.max(0, Math.min(opts.prewarm, poolMax));
     const clock = opts.executionClock ?? (process.platform === 'linux' ? 'cpu' : 'wall');
     const pool = await (await loadMonty()).Monty.create({
-      binaryPath,
+      // the wrapper that starts each worker in its own network namespace, when isolation is on
+      binaryPath: isolation.binaryPath,
       executionClock: clock,
       minProcesses: prewarm,
       preWarm: prewarm,
@@ -112,9 +131,23 @@ export class MontyRunner {
       // one session per worker: discard after every run (plan L2/L6)
       maxCheckoutsPerWorker: 1,
     });
-    const log = opts.logger ?? noopLogger;
-    log.info({ binaryPath, sha256: sha, poolMax, prewarm, clock, montyVersion: montyVersion() }, 'monty pool started');
-    return new MontyRunner(pool, poolMax, binaryPath, sha, log);
+    if (isolation.active && prewarm > 0) {
+      // the prewarmed workers are live now: prove they are outside our network namespace before taking any run
+      try {
+        // a prewarmed worker may still be between the wrapper and the binary: wait up to 5 s for one to check
+        for (let i = 0; verifyWorkerNamespaces(binaryPath) === 0; i++) {
+          if (i >= 50) throw new WorkerIsolationError('no worker process could be checked for its network namespace');
+          await new Promise((r) => setTimeout(r, 100));
+        }
+      } catch (err) {
+        await pool.close().catch(() => {});
+        isolation.dispose();
+        if (err instanceof WorkerIsolationError) err.binarySha256 = sha;
+        throw err;
+      }
+    }
+    log.info({ binaryPath, sha256: sha, poolMax, prewarm, clock, montyVersion: montyVersion(), workerNetwork: isolation.active ? 'isolated' : 'shared' }, 'monty pool started');
+    return new MontyRunner(pool, poolMax, binaryPath, sha, log, isolation);
   }
 
   get busy(): number {
@@ -130,13 +163,14 @@ export class MontyRunner {
   }
 
   health(): ExecutorHealth {
-    return { ok: !this.closed, montyVersion: montyVersion(), poolSize: this.poolMax, busy: this.active, ...(this.closed ? { detail: 'closed' } : {}) };
+    return { ok: !this.closed, montyVersion: montyVersion(), poolSize: this.poolMax, busy: this.active, workerNetwork: this.workerNetwork, ...(this.closed ? { detail: 'closed' } : {}) };
   }
 
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
     await this.pool.close().catch(() => {});
+    this.isolation.dispose();
   }
 
   async run(req: RunRequest, host: HostBridge, signal: AbortSignal): Promise<RunResult> {

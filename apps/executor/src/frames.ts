@@ -46,6 +46,10 @@ export const HelloAckFrame = z.object({
   poolMax: z.number().int(),
   /** Optional protocol features (0.3.3: `call_result_parts`); an older executor sends none. */
   features: z.array(z.string().max(64)).max(32).optional(),
+  /** 0.6.28: `isolated` when scripts' workers run without network, `shared` otherwise. */
+  workerNetwork: z.enum(['isolated', 'shared']).optional(),
+  /** 0.6.28: set when the executor refuses to run scripts (e.g. required isolation is unavailable); the reason. */
+  unavailable: z.string().max(1024).optional(),
 });
 export const RunFrame = z.object({
   type: z.literal('run'),

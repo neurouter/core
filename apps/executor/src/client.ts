@@ -295,7 +295,9 @@ export class SocketExecutor implements Executor {
     } catch (err) {
       return { ok: false, montyVersion: 'unknown', poolSize: 0, busy: this.runs.size, detail: err instanceof Error ? err.message : String(err) };
     }
-    return { ok: true, montyVersion: this.ack?.montyVersion ?? 'unknown', poolSize: this.ack?.poolMax ?? 0, busy: this.runs.size };
+    const a = this.ack;
+    if (a?.unavailable) return { ok: false, montyVersion: a.montyVersion, poolSize: 0, busy: this.runs.size, detail: `executor refuses scripts: ${a.unavailable}` };
+    return { ok: true, montyVersion: a?.montyVersion ?? 'unknown', poolSize: a?.poolMax ?? 0, busy: this.runs.size, ...(a?.workerNetwork ? { workerNetwork: a.workerNetwork } : {}) };
   }
 
   async identity(): Promise<ExecutorIdentity | null> {
@@ -317,6 +319,7 @@ export class SocketExecutor implements Executor {
     } catch (err) {
       return crashed('executor_unavailable', err instanceof Error ? err.message : String(err));
     }
+    if (this.ack?.unavailable) return crashed('executor_unavailable', `executor refuses scripts: ${this.ack.unavailable}`);
     if (this.runs.has(req.runId)) return crashed('executor_error', `duplicate runId ${req.runId}`);
     if (req.resume && !this.ack?.features?.includes('snapshots')) return crashed('executor_no_snapshots', 'this executor cannot resume from a snapshot; upgrade it');
     const allowed = new Set<string>();

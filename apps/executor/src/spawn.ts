@@ -16,6 +16,8 @@ export interface SpawnExecutorOptions {
   token?: string;
   poolMax: number;
   prewarm: number;
+  /** Worker network isolation for the child (`NEUROUTER_EXECUTOR_NETWORK_ISOLATION`; default auto). */
+  networkIsolation?: 'required' | 'auto' | 'off';
   logLevel?: string;
   /** Executor entry; default `dist/main.js` next to this module, else `src/main.ts` through tsx (dev). */
   entry?: string;
@@ -87,6 +89,7 @@ export function spawnEmbeddedExecutor(opts: SpawnExecutorOptions): EmbeddedExecu
     NEUROUTER_EXECUTOR_TOKEN: token,
     NEUROUTER_EXECUTOR_POOL_MAX: String(opts.poolMax),
     NEUROUTER_EXECUTOR_PREWARM: String(opts.prewarm),
+    ...(opts.networkIsolation ? { NEUROUTER_EXECUTOR_NETWORK_ISOLATION: opts.networkIsolation } : {}),
     LOG_LEVEL: opts.logLevel ?? 'info',
     // the image's prebuilt V8 compile cache (not a secret)
     ...(process.env.NODE_COMPILE_CACHE ? { NODE_COMPILE_CACHE: process.env.NODE_COMPILE_CACHE } : {}),

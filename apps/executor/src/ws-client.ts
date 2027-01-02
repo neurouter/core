@@ -192,11 +192,11 @@ export class WebSocketExecutor implements Executor {
   private snapshot(): ExecutorHealth {
     const busy = (this.active?.inflight ?? 0) + [...this.draining].reduce((n, c) => n + c.inflight, 0);
     const a = this.active;
-    if (a?.exec.connected) {
-      const ack = a.exec.helloAck ?? this.lastAck;
-      return { ok: true, montyVersion: ack?.montyVersion ?? 'unknown', poolSize: ack?.poolMax ?? 0, busy, detail: 'connected' };
-    }
-    if (this.lastAck && this.lastError === null) return { ok: true, montyVersion: this.lastAck.montyVersion, poolSize: this.lastAck.poolMax, busy, detail: 'idle (connects on demand)' };
+    const ack = (a?.exec.connected ? a.exec.helloAck : null) ?? this.lastAck;
+    if (ack?.unavailable && (a?.exec.connected || this.lastError === null)) return { ok: false, montyVersion: ack.montyVersion, poolSize: 0, busy, detail: `executor refuses scripts: ${ack.unavailable}` };
+    const net = ack?.workerNetwork ? { workerNetwork: ack.workerNetwork } : {};
+    if (a?.exec.connected) return { ok: true, montyVersion: ack?.montyVersion ?? 'unknown', poolSize: ack?.poolMax ?? 0, busy, detail: 'connected', ...net };
+    if (this.lastAck && this.lastError === null) return { ok: true, montyVersion: this.lastAck.montyVersion, poolSize: this.lastAck.poolMax, busy, detail: 'idle (connects on demand)', ...net };
     return { ok: false, montyVersion: this.lastAck?.montyVersion ?? 'unknown', poolSize: this.lastAck?.poolMax ?? 0, busy, detail: this.lastError ?? 'connecting' };
   }
 
